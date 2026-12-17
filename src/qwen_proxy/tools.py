@@ -57,11 +57,17 @@ _PARAM = re.compile(r"<parameter=([^>\s]+)>(.*?)(?:</parameter>|(?=<parameter=)|
 _LEGACY = re.compile(r"\[Tool call:\s*([^\]\s]+)\]\s*(?:\(id=[^)\n]*\))?\s*Arguments:\s*(?=\{)")
 _FENCE = re.compile(r"^[ \t]*```[^\n]*$", re.MULTILINE)
 _STRAY_TAG = re.compile(r"</?tool_call>|</?function(?:=[^>\s]*)?>|</?parameter(?:=[^>\s]*)?>")
-_TRAILING_COMMA = re.compile(r",(\s*[}\]])")
+# Beside a kept call: an empty <tool_call> line (or an empty pair) with no function inside.
+_BARE_TAG = re.compile(r"^[ \t]*(?:<tool_call>\s*</tool_call>|</?tool_call>)[ \t]*(?:\r?\n|\Z)", re.MULTILINE)
+_CALL_TAG = re.compile(r"<(/?)tool_call>")
+_OPENER_LINE = re.compile(r"[ \t]*<tool_call>[ \t]*(?:\r?\n|\Z)")
+_ENVELOPE = re.compile(r'\{[\s,]*"tool_calls"\s*:')
 _FENCE_OPENER = re.compile(r"[ \t]*```[\w+-]*[ \t]*")
 _LINE_END = re.compile(r"[ \t]*(?:```[ \t]*)?(?:\r?\n|\Z)")
 
 _CALL_KEYS = frozenset({"name", "tool", "arguments", "parameters", "id", "type", "function"})
+_UNWRAP = 2
+"""Wrapper levels around a call that are removed ({"name": "UseTool", "arguments": {CALL}})."""
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +114,9 @@ def tool_prompt(tools: list[OpenAITool], *, results: str = "headed [Tool respons
         "Tool interface of this conversation: the calling application provides the functions listed "
         "below and runs them on its side. They are separate from the assistant's built-in tools, so a "
         "call is written in the reply text as a JSON object of this form: " + _FORMAT,
+        "Each call is one JSON object in the tool_calls array. Its name is one of the tool names listed below, "
+        "spelled as listed, with no wrapper object around the call and no call nested inside another call's "
+        "arguments.",
         f"A reply may contain any number of calls. Each result arrives in a later message {results}. "
         "A reply that needs no function is plain text (Markdown is fine).",
         "",
@@ -345,10 +354,11 @@ def _scan_object(text: str, start: int) -> tuple[int, int] | None:
     return None if in_string else (len(text), depth)
 
 
-def _strip_trailing_commas(raw: str) -> str:
-    """Drop ``,`` before ``}``/``]`` outside strings."""
+def _strip_commas(raw: str, *, slots: bool = False) -> str:
+    """Drop ``,`` before ``}``/``]`` outside strings; with ``slots`` also a ``,`` after ``[``, ``{`` or ``,``."""
     out: list[str] = []
     in_string = escaped = False
+    last = ""  # the last character kept outside whitespace
     for i, ch in enumerate(raw):
         if in_string:
             out.append(ch)
@@ -363,20 +373,25 @@ def _strip_trailing_commas(raw: str) -> str:
             in_string = True
         elif ch == ",":
             rest = raw[i + 1:].lstrip()
-            if rest[:1] in ("}", "]"):
+            if slots:
+                rest = rest.lstrip(" \t\r\n,")
+            if rest[:1] in ("}", "]") or (slots and last in ("[", "{", ",")):
                 continue
         out.append(ch)
+        if not ch.isspace():
+            last = ch
     return "".join(out)
 
 
 def _loads(raw: str) -> Any:
-    """Lenient JSON: raw control characters in strings and trailing commas are tolerated."""
+    """Lenient JSON: raw control characters in strings and trailing commas are tolerated, and in a
+    ``{"tool_calls": ...}`` envelope also empty slots and doubled commas (``[, {...}]``, live 2026-12-17)."""
     try:
         return json.loads(raw, strict=False)
     except ValueError:
         pass
     try:
-        return json.loads(_strip_trailing_commas(raw), strict=False)
+        return json.loads(_strip_commas(raw, slots=bool(_ENVELOPE.match(raw))), strict=False)
     except ValueError:
         return None
 
@@ -393,8 +408,8 @@ def _read_object(text: str, start: int) -> tuple[int, Any] | None:
     return (end, value) if isinstance(value, dict) else None
 
 
-def _as_call(obj: Any, names: set[str], *, bare: bool) -> tuple[str, dict[str, Any]] | None:
-    """``(name, arguments)`` when ``obj`` is a call to a known tool.
+def _name_args(obj: Any, *, bare: bool) -> tuple[str, dict[str, Any]] | None:
+    """``(name, arguments)`` of a call-shaped object, whatever the name.
 
     A bare object (not inside a ``tool_calls`` wrapper) must carry its arguments explicitly.
     """
@@ -415,17 +430,71 @@ def _as_call(obj: Any, names: set[str], *, bare: bool) -> tuple[str, dict[str, A
         args = _loads(args) if args.strip() else {}
     if args is None:
         args = {}
-    if not isinstance(name, str) or name not in names or not isinstance(args, dict):
+    if not isinstance(name, str) or not isinstance(args, dict):
         return None
     return name, args
 
 
-def _calls_in(value: Any, names: set[str]) -> list[tuple[str, dict[str, Any]]] | None:
+def _resolve(name: str, names: set[str]) -> str | None:
+    """The declared tool ``name`` means: itself, or the one tool whose name ends with ``_`` + ``name``.
+
+    Qwen drops a client's prefix (``run_script`` for ``mcp__road_tip__salute_run_script``, live 2026-12-17).
+    """
+    if name in names:
+        return name
+    # One word ("file", "script") is too common to stand for a declared tool.
+    if "_" not in name.strip("_"):
+        return None
+    matches = [known for known in names if known.endswith("_" + name)]
+    if len(matches) != 1:
+        return None
+    log.info("tool name %r resolved to %r", name, matches[0])
+    return matches[0]
+
+
+def _as_call(obj: Any, names: set[str], *, bare: bool, dropped: list[str] | None = None) -> tuple[str, dict[str, Any]] | None:
+    """``(name, arguments)`` when ``obj`` is a call to a known tool (see :func:`_resolve`).
+
+    A call to an undeclared tool whose arguments hold a call is a wrapper the model made up
+    (``UseTool``, live 2026-12-17): up to :data:`_UNWRAP` levels are removed. The chain of a
+    wrapper that reaches no known tool is added to ``dropped``.
+    """
+    call = _name_args(obj, bare=bare)
+    chain: list[str] = []
+    while call:
+        known = _resolve(call[0], names)
+        if known:
+            return known, call[1]
+        if len(chain) >= _UNWRAP:
+            break
+        inner = _nested_call(call[1])
+        if inner is None:
+            break
+        chain.append(call[0])
+        call = inner
+    if call and chain and dropped is not None:
+        dropped.append(" -> ".join([*chain, call[0]]))
+    return None
+
+
+def _nested_call(args: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """The call in a wrapper's arguments: a name AND an ``arguments`` object (or a JSON string of one).
+
+    Plain data with a ``name`` field (``{"name": "read_file"}``) is no call.
+    """
+    fn = args.get("function")
+    raw = (fn if isinstance(fn, dict) else args).get("arguments")
+    if isinstance(raw, str):
+        raw = _loads(raw)
+    return _name_args(args, bare=True) if isinstance(raw, dict) else None
+
+
+def _calls_in(value: Any, names: set[str], dropped: list[str]) -> list[tuple[str, dict[str, Any]]] | None:
     """Calls in a parsed JSON value, or None when it is not call JSON at all."""
     if isinstance(value, dict) and isinstance(value.get("tool_calls"), list):
-        found = [_as_call(item, names, bare=False) for item in value["tool_calls"]]
+        found = [_as_call(item, names, bare=False, dropped=dropped) for item in value["tool_calls"]]
         return [c for c in found if c]
-    call = _as_call(value, names, bare=True)
+    call = _as_call(value, names, bare=True, dropped=dropped)
     return [call] if call else None
 
 
@@ -483,8 +552,8 @@ def _native_calls(text: str, names: set[str], schemas: dict[str, Any]) -> tuple[
     spans: list[tuple[int, int]] = []
     for match in _NATIVE.finditer(text):
         spans.append(match.span())
-        name = match.group(1)
-        if name not in names:
+        name = _resolve(match.group(1), names)
+        if name is None:
             continue
         props = (schemas.get(name) or {}).get("properties")
         props = props if isinstance(props, dict) else {}
@@ -506,13 +575,15 @@ def _legacy_calls(text: str, names: set[str], blocked: list[tuple[int, int]]) ->
         if _inside(match.start(), blocked):
             continue
         read = _read_object(text, match.end())
-        if read and match.group(1) in names:
-            found.append(_Found(match.start(), read[0], match.group(1), read[1]))
+        name = _resolve(match.group(1), names) if read else None
+        if name:
+            found.append(_Found(match.start(), read[0], name, read[1]))
     return found
 
 
 def _json_calls(
     text: str, names: set[str], blocked: list[tuple[int, int]], rejected: list[tuple[int, int, str]],
+    dropped: list[tuple[int, int, str]],
 ) -> list[_Found]:
     found = []
     pos = text.find("{")
@@ -527,15 +598,41 @@ def _json_calls(
             continue
         end, value = read
         # A whole object is consumed even when it is no call, so nothing nested in an example matches.
-        calls = _calls_in(value, names) or []
+        chains: list[str] = []
+        calls = _calls_in(value, names, chains) or []
         # The wrapper is the format the prompt asks for: after prose on the same line it still counts
         # when it ends the line (qwen4-max wrote "...conventions: {"tool_calls": [...]}", 2026-12-17).
         if _starts_statement(text, pos) or (_is_wrapper(value) and _LINE_END.match(text, end)):
             found.extend(_Found(pos, end, name, args) for name, args in calls)
-        elif calls:
+            dropped.extend((pos, end, chain) for chain in chains)
+        elif calls or chains:
             rejected.append((pos, end, "it sits mid-sentence, so it was taken for an example"))
         pos = text.find("{", end)
     return found
+
+
+def _strip_lone_openers(text: str) -> str:
+    """``text`` less each ``<tool_call>`` line that no later ``</tool_call>`` closes: a call the model began and
+    never wrote. Paired tags and anything in a fenced block (an unclosed fence runs to the end) are left alone."""
+    markers = list(_FENCE.finditer(text))
+    fenced = [(a.start(), b.end() if b else len(text)) for a, b in zip(markers[::2], [*markers[1::2], None])]
+    open_tags: list[re.Match[str]] = []
+    for tag in _CALL_TAG.finditer(text):
+        if _inside(tag.start(), fenced):
+            continue
+        if not tag.group(1):
+            open_tags.append(tag)
+        elif open_tags:
+            open_tags.pop()
+    pieces, cursor = [], 0
+    for tag in open_tags:
+        line = text.rfind("\n", 0, tag.start()) + 1
+        whole = _OPENER_LINE.match(text, line)
+        if whole:
+            pieces.append(text[cursor:line])
+            cursor = whole.end()
+    pieces.append(text[cursor:])
+    return "".join(pieces)
 
 
 def _fences(text: str) -> Iterator[tuple[int, int]]:
@@ -562,18 +659,20 @@ def _prose_after(text: str, pos: int, markup: list[tuple[int, int]]) -> int:
 
 def _find(
     text: str, tools: list[OpenAITool],
-) -> tuple[list[_Found], list[tuple[int, int]], list[tuple[int, int, str]]]:
-    """Kept calls in text order, every span of call markup (for content stripping), and
-    ``(start, end, reason)`` of each call that was found but not kept."""
+) -> tuple[list[_Found], list[tuple[int, int]], list[tuple[int, int, str]], list[tuple[int, int, str]]]:
+    """Kept calls in text order, every span of call markup (for content stripping),
+    ``(start, end, reason)`` of each call that was found but not kept, and ``(start, end, chain)``
+    of each wrapper call that reached no offered tool."""
     names = set(tool_names(tools))
     if not names or not text:
-        return [], [], []
+        return [], [], [], []
     schemas = _schemas(tools)
     rejected: list[tuple[int, int, str]] = []
+    dropped: list[tuple[int, int, str]] = []
     native, native_spans = _native_calls(text, names, schemas)
     legacy = _legacy_calls(text, names, native_spans)
     blocked = native_spans + [(f.start, f.end) for f in legacy]
-    calls = native + legacy + _json_calls(text, names, blocked, rejected)
+    calls = native + legacy + _json_calls(text, names, blocked, rejected, dropped)
     markup = native_spans + [(f.start, f.end) for f in calls]
 
     for start, end in _fences(text):
@@ -597,7 +696,7 @@ def _find(
         if key not in seen:
             seen.add(key)
             unique.append(call)
-    return unique, markup, rejected
+    return unique, markup, rejected, dropped
 
 
 def _call_signs(names: list[str]) -> re.Pattern[str]:
@@ -660,17 +759,25 @@ def split_tool_calls(text: str, tools: list[OpenAITool]) -> tuple[list[ToolCall]
 
     Native markup is always removed (even for unknown tools). JSON calls that were
     judged examples stay in the text, and anything there that still looks like a call
-    to an offered tool is logged (WARNING). When no call is found the text is returned as is.
+    to an offered tool is logged (WARNING); so is a wrapper call that reaches no offered
+    tool. When no call is found the text is returned as is, less any ``<tool_call>`` line left unclosed.
     """
-    calls, markup, rejected = _find(text, tools)
+    calls, markup, rejected, dropped = _find(text, tools)
     native_spans = [s for s in markup if _NATIVE.fullmatch(text, *s)]
     # Every kept call and every duplicate of one; a call the guards dropped stays as text.
-    dropped = {(start, end) for start, end, _ in rejected}
-    removed = sorted({s for s in markup if s not in dropped})
+    kept_out = {(start, end) for start, end, _ in rejected}
+    removed = sorted({s for s in markup if s not in kept_out})
     names = tool_names(tools)
+    if dropped:
+        log.warning("dropped %d tool call(s) wrapped in a name that is not an offered tool: %s",
+                    len(dropped), "; ".join(chain for _, _, chain in dropped))
     if text and names:
-        _warn_leftovers(text, names, removed, rejected)
+        # A dropped wrapper is reported above; whatever it nests is not reported again.
+        _warn_leftovers(text, names, removed + [(start, end) for start, end, _ in dropped], rejected)
     if not calls and not native_spans:
+        stripped = _strip_lone_openers(text) if names else text
+        if stripped != text:
+            return [], re.sub(r"\n{3,}", "\n\n", stripped).strip()
         return [], text
     pieces, cursor = [], 0
     for start, end in removed:
@@ -680,7 +787,7 @@ def split_tool_calls(text: str, tools: list[OpenAITool]) -> tuple[list[ToolCall]
         else:
             cursor = max(cursor, end)
     pieces.append(text[cursor:])
-    content = _STRAY_TAG.sub("", "".join(pieces))
+    content = _STRAY_TAG.sub("", _BARE_TAG.sub("", "".join(pieces)))
     content = re.sub(r"^[ \t]*```[^\n]*\n\s*```[ \t]*$", "", content, flags=re.MULTILINE)
     content = re.sub(r"[ \t]*```[\w+-]*[ \t]*```[ \t]*$", "", content, flags=re.MULTILINE)
     content = re.sub(r"\n{3,}", "\n\n", content).strip()
