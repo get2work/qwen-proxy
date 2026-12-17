@@ -1,5 +1,407 @@
-"""Lane E - Qwen Projects routing and registry (spec §6).
+"""Qwen Projects routing and registry (spec §6).
+
+A request's project comes from, highest first: the ``X-Qwen-Project`` header, a
+``model@project`` suffix (both need QWEN_PROJECT_HEADER), a ``project directory:``
+line in the system prompt (QWEN_PROJECT_FROM_PROMPT), then QWEN_PROJECT_ID /
+QWEN_PROJECT. :class:`ProjectRegistry` turns a reference into a Qwen project id,
+creating the project when allowed. It runs before any stream starts, so a
+refusal is an HTTP 400.
 
 Public API: ProjectRef, project_from_request, ProjectRegistry, PROJECTS.
-Signatures: docs/LANES.md, lane E.
 """
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+import weakref
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
+
+from .errors import (
+    AuthError,
+    ProjectError,
+    ProjectLimitReached,
+    ProjectNotFound,
+    ProjectRoutingDisabled,
+    QwenError,
+)
+
+if TYPE_CHECKING:
+    from .contracts import Message, Transport
+    from .settings import Settings
+
+__all__ = [
+    "RECHECK_SECONDS",
+    "MAX_NAME_LENGTH",
+    "DEFAULT_PROJECT_LIMIT",
+    "ProjectRef",
+    "project_from_request",
+    "project_dir_key",
+    "ProjectRegistry",
+    "PROJECTS",
+]
+
+log = logging.getLogger(__name__)
+
+RECHECK_SECONDS = 60.0
+MAX_NAME_LENGTH = 150
+DEFAULT_PROJECT_LIMIT = 10
+PROJECT_ICON = "icon=icon-line-folder-01&style=text-primary"
+
+ProjectSource = Literal["header", "suffix", "prompt", "default"]
+
+_PROMPT_DIR = re.compile(r"""\bproject directory:[ \t]*(`[^`]*`|"[^"]*"|'[^']*'|\S+)""", re.IGNORECASE)
+_TRAILING = ".,;)]}>\"'`"
+
+
+@dataclass(frozen=True)
+class ProjectRef:
+    """Which project a request wants. ``id`` is a pinned id (never created); ``creatable`` allows creating ``name``."""
+
+    name: str | None
+    id: str | None
+    source: ProjectSource
+    creatable: bool
+
+
+def project_dir_key(path: str) -> str:
+    """Directory compare key: forward slashes, no trailing slash, case-folded."""
+    return path.replace("\\", "/").rstrip("/").casefold()
+
+
+def _default_ref(settings: Settings) -> ProjectRef | None:
+    if settings.project_id:
+        return ProjectRef(settings.project or None, settings.project_id, "default", False)
+    if settings.project:
+        return ProjectRef(settings.project, None, "default", True)
+    return None
+
+
+def _allowed(name: str, settings: Settings) -> bool:
+    folded = name.casefold()
+    return any(folded == a.casefold() for a in settings.projects_allowed)
+
+
+def _named_ref(name: str, source: ProjectSource, creatable: bool, settings: Settings) -> ProjectRef:
+    if settings.project and name == settings.project:
+        default = _default_ref(settings)
+        assert default is not None
+        return default
+    return ProjectRef(name, None, source, creatable)
+
+
+def _message_text(message: Message) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(part.get("text", "")) for part in content
+            if isinstance(part, dict) and part.get("type") in ("text", "input_text")
+        )
+    return ""
+
+
+def _prompt_directory(messages: list[Message]) -> str | None:
+    for message in messages:
+        if message.get("role") not in ("system", "developer"):
+            continue
+        match = _PROMPT_DIR.search(_message_text(message))
+        if match:
+            raw = match.group(1)
+            if raw[:1] in "`\"'" and raw[-1:] == raw[:1] and len(raw) >= 2:
+                raw = raw[1:-1]
+            path = raw.strip().rstrip(_TRAILING).strip()
+            if path:
+                return path
+    return None
+
+
+def _prompt_ref(messages: list[Message], settings: Settings) -> ProjectRef | None:
+    directory = _prompt_directory(messages)
+    if directory is None:
+        return None
+    key = project_dir_key(directory)
+    for mapped_dir, name in settings.project_map.items():
+        if project_dir_key(mapped_dir) == key and name:
+            return _named_ref(name, "prompt", True, settings)
+    base = directory.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    if not base or base.endswith(":"):
+        return None
+    return _named_ref(base, "prompt", _allowed(base, settings), settings)
+
+
+def _check_name(name: str) -> None:
+    if len(name) > MAX_NAME_LENGTH:
+        raise ProjectError(f"project name is longer than {MAX_NAME_LENGTH} characters")
+
+
+def project_from_request(
+    *,
+    header: str | None,
+    suffix: str | None,
+    messages: list[Message],
+    settings: Settings,
+) -> ProjectRef | None:
+    """Pick the request's project reference (no network). None means no project.
+
+    ``suffix`` is the part after ``@`` in the model id: None when there was no
+    ``@``, ``""`` for a bare ``@`` (a 400). Without QWEN_PROJECT_HEADER the header
+    is ignored and a suffix is refused (``project_routing_disabled``).
+    """
+    header = header.strip() if header else None
+    if header and settings.project_header:
+        _check_name(header)
+        return _named_ref(header, "header", _allowed(header, settings), settings)
+    if suffix is not None:
+        if not settings.project_header:
+            raise ProjectRoutingDisabled("model@project needs QWEN_PROJECT_HEADER=1")
+        name = suffix.strip()
+        if not name:
+            raise ProjectError("no project name after '@' in the model id")
+        _check_name(name)
+        return _named_ref(name, "suffix", _allowed(name, settings), settings)
+    if settings.project_from_prompt:
+        ref = _prompt_ref(messages, settings)
+        if ref is not None:
+            return ref
+    return _default_ref(settings)
+
+
+def _code(answer: dict[str, Any]) -> str | None:
+    data = answer.get("data")
+    if isinstance(data, dict) and isinstance(data.get("code"), str):
+        return data["code"]
+    return None
+
+
+def _failure(answer: dict[str, Any], what: str) -> QwenError:
+    code = _code(answer)
+    if code and code.lower() == "unauthorized":
+        return AuthError(f"Qwen login expired while trying to {what}")
+    detail = code or answer.get("status") or str(answer.get("raw", ""))[:200]
+    return QwenError(f"could not {what}: {detail}", status=answer.get("status"), details=answer)
+
+
+def _project_list(answer: dict[str, Any]) -> list[dict[str, Any]]:
+    data = answer.get("data")
+    if isinstance(data, dict):
+        data = data.get("data", data.get("projects"))
+    return [p for p in data if isinstance(p, dict)] if isinstance(data, list) else []
+
+
+@dataclass
+class _Cached:
+    id: str
+    checked: float
+
+
+class ProjectRegistry:
+    """Resolves :class:`ProjectRef` to project ids, per login, with a 60 s re-check.
+
+    Entries are keyed by ``(account, "name:<name>" | "id:<id>")``. A cached id older
+    than ``recheck`` seconds is confirmed with ``GET /projects/{id}``, because Qwen
+    silently accepts chats in a deleted project; only ``Not_Found`` drops it. A
+    name that was not found and may not be created is cached negatively for the
+    same time. One lock per event loop, shared by all names, keeps concurrent
+    first requests from creating the project twice.
+    """
+
+    def __init__(self, *, recheck: float = RECHECK_SECONDS, clock: Callable[[], float] = time.monotonic) -> None:
+        self.recheck = recheck
+        self._clock = clock
+        self._ids: dict[tuple[str | None, str], _Cached] = {}
+        self._missing: dict[tuple[str | None, str], float] = {}
+        self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+        self._inspected: set[str] = set()
+        self._warning: str | None = None
+        self._last: dict[str, Any] | None = None
+        self._default_id: str | None = None
+
+    def _lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._locks.get(loop)
+        if lock is None:
+            lock = self._locks[loop] = asyncio.Lock()
+        return lock
+
+    def clear(self) -> None:
+        """Forget every cached id and negative entry (tests, settings changes)."""
+        self._ids.clear()
+        self._missing.clear()
+        self._inspected.clear()
+        self._warning = self._last = self._default_id = None
+
+    async def ensure(self, ref: ProjectRef | None, transport: Transport, *, token: str | None, account: str | None) -> str | None:
+        """The project id for ``ref`` (None for no project), creating the project when allowed.
+
+        Raises ProjectError (400) for header/suffix/default refs. A prompt-derived
+        ref falls back to the default project on any ProjectError.
+        """
+        if ref is None:
+            return None
+        if ref.source != "prompt":
+            return await self._resolve(ref, transport, token, account)
+        try:
+            return await self._resolve(ref, transport, token, account)
+        except ProjectError as exc:
+            level = logging.INFO if isinstance(exc, ProjectNotFound) else logging.WARNING
+            log.log(level, "project %r from the system prompt: %s; using the default project", ref.name, exc.message)
+            from .settings import get_settings
+
+            default = _default_ref(get_settings())
+            if default is None:
+                return None
+            return await self._resolve(default, transport, token, account)
+
+    async def _resolve(self, ref: ProjectRef, transport: Transport, token: str | None, account: str | None) -> str | None:
+        if ref.id:
+            key = (account, "id:" + ref.id)
+        elif ref.name:
+            _check_name(ref.name)
+            key = (account, "name:" + ref.name)
+        else:
+            return None
+        project_id = await self._lookup(ref, key, transport, token)
+        if ref.source == "default":
+            self._default_id = project_id
+        self._last = {"name": ref.name, "id": project_id, "source": ref.source}
+        log.info("Qwen project %s (%s) from %s", ref.name or ref.id, project_id, ref.source)
+        return project_id
+
+    def _raise_if_missing(self, ref: ProjectRef, key: tuple[str | None, str]) -> None:
+        if ref.creatable or ref.id:
+            return
+        since = self._missing.get(key)
+        if since is None:
+            return
+        if self._clock() - since < self.recheck:
+            raise ProjectNotFound(f"project {ref.name!r} not found and not in QWEN_PROJECTS_ALLOWED")
+        del self._missing[key]
+
+    async def _lookup(self, ref: ProjectRef, key: tuple[str | None, str], transport: Transport, token: str | None) -> str:
+        cached = self._ids.get(key)
+        if cached and self._clock() - cached.checked < self.recheck:
+            return cached.id
+        self._raise_if_missing(ref, key)
+        async with self._lock():
+            cached = self._ids.get(key)
+            if cached and self._clock() - cached.checked < self.recheck:
+                return cached.id
+            self._raise_if_missing(ref, key)
+            if cached:
+                if await self._still_exists(cached.id, transport, token):
+                    cached.checked = self._clock()
+                    return cached.id
+                log.warning("Qwen project %s (%s) was deleted; resolving it again", ref.name or ref.id, cached.id)
+                del self._ids[key]
+            project_id = await self._find_or_create(ref, key, transport, token)
+            self._ids[key] = _Cached(project_id, self._clock())
+            return project_id
+
+    async def _still_exists(self, project_id: str, transport: Transport, token: str | None) -> bool:
+        answer = await transport.fetch_json(f"/api/v2/projects/{project_id}", method="GET", token=token)
+        # Anything but an explicit Not_Found (a blip, an expired login) keeps the id.
+        return not (answer.get("success") is False and _code(answer) == "Not_Found")
+
+    async def _find_or_create(self, ref: ProjectRef, key: tuple[str | None, str], transport: Transport, token: str | None) -> str:
+        if ref.id:
+            answer = await transport.fetch_json(f"/api/v2/projects/{ref.id}", method="GET", token=token)
+            if answer.get("success") is False:
+                if _code(answer) == "Not_Found":
+                    raise ProjectNotFound(f"project id {ref.id!r} (QWEN_PROJECT_ID) does not exist")
+                raise _failure(answer, "check the Qwen project")
+            data = answer.get("data")
+            await self._inspect(data if isinstance(data, dict) else {"id": ref.id}, transport, token)
+            return ref.id
+        assert ref.name is not None
+        projects = await self._list(transport, token)
+        found = next((p for p in projects if p.get("name") == ref.name and p.get("id")), None)
+        if found:
+            await self._inspect(found, transport, token)
+            return str(found["id"])
+        if not ref.creatable:
+            self._missing[key] = self._clock()
+            raise ProjectNotFound(f"project {ref.name!r} not found and not in QWEN_PROJECTS_ALLOWED")
+        limit = await self._limit(transport, token)
+        if len(projects) >= limit:
+            raise ProjectLimitReached(
+                f"cannot create project {ref.name!r}: the account already has {len(projects)} of {limit} projects"
+            )
+        return await self._create(ref.name, transport, token)
+
+    async def _list(self, transport: Transport, token: str | None) -> list[dict[str, Any]]:
+        answer = await transport.fetch_json("/api/v2/projects/", method="GET", token=token)
+        if answer.get("success") is False:
+            raise _failure(answer, "list Qwen projects")
+        return _project_list(answer)
+
+    async def _limit(self, transport: Transport, token: str | None) -> int:
+        answer = await transport.fetch_json("/api/v2/configs/", method="GET", token=token)
+        try:
+            value = answer["data"]["features"]["limits"]["project"]["project_max_count"]
+            return int(value)
+        except (KeyError, TypeError, ValueError):
+            return DEFAULT_PROJECT_LIMIT
+
+    async def _create(self, name: str, transport: Transport, token: str | None) -> str:
+        body = {
+            "name": name,
+            "icon": PROJECT_ICON,
+            "custom_instruction": "",
+            "memory_span": "project_only",
+            "files": [],
+        }
+        answer = await transport.fetch_json("/api/v2/projects/", body, method="POST", token=token)
+        if answer.get("success") is False:
+            raise _failure(answer, f"create Qwen project {name!r}")
+        data = answer.get("data")
+        project_id = data.get("id") if isinstance(data, dict) else None
+        if not project_id:
+            again = next((p for p in await self._list(transport, token) if p.get("name") == name and p.get("id")), None)
+            project_id = again.get("id") if again else None
+        if not project_id:
+            raise ProjectError(f"Qwen created project {name!r} but returned no id")
+        log.info("created Qwen project %r (%s)", name, project_id)
+        self._inspected.add(str(project_id))
+        return str(project_id)
+
+    async def _inspect(self, project: dict[str, Any], transport: Transport, token: str | None) -> None:
+        """Warn once per project that carries an instruction or files: Qwen applies them to every chat."""
+        project_id = str(project.get("id", ""))
+        if not project_id or project_id in self._inspected:
+            return
+        self._inspected.add(project_id)
+        reasons = []
+        if str(project.get("custom_instruction") or "").strip():
+            reasons.append("an instruction")
+        answer = await transport.fetch_json(f"/api/v2/projects/{project_id}/files", method="GET", token=token)
+        data = answer.get("data") if answer.get("success") is not False else None
+        files = data.get("files") if isinstance(data, dict) else data
+        if isinstance(files, list) and files:
+            reasons.append(f"{len(files)} file(s)")
+        if reasons:
+            self._warning = (
+                f"Qwen project {project.get('name') or project_id!r} has {' and '.join(reasons)}; "
+                "Qwen applies them to every chat in it"
+            )
+            log.warning(self._warning)
+
+    def health(self) -> dict:
+        """``/health.project``: ``{name, id, warning, last}``."""
+        from .settings import get_settings
+
+        settings = get_settings()
+        return {
+            "name": settings.project,
+            "id": settings.project_id or self._default_id,
+            "warning": self._warning,
+            "last": dict(self._last) if self._last else None,
+        }
+
+
+PROJECTS = ProjectRegistry()

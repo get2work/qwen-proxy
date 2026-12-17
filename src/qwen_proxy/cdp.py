@@ -1,5 +1,303 @@
-"""Lane B - minimal Chrome DevTools Protocol client and Chrome launch (spec §2.7).
+"""Minimal Chrome DevTools Protocol client and Chrome launch (spec §2.7).
 
-Public API: probe, chrome_candidates, launch_chrome, CDPPage.
-Signatures: docs/LANES.md, lane B.
+Public API: probe, chrome_candidates, launch_chrome, CDPPage (also DEFAULT_PORT).
 """
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import itertools
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+
+from .errors import ConnectionLost, TransportError, UpstreamTimeout
+
+__all__ = ["DEFAULT_PORT", "probe", "chrome_candidates", "launch_chrome", "CDPPage"]
+
+log = logging.getLogger(__name__)
+
+DEFAULT_PORT = 9222
+_HOST = "127.0.0.1"
+_LAUNCH_WAIT = 20.0
+_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=5)
+
+
+def _base(port: int) -> str:
+    return f"http://{_HOST}:{port}"
+
+
+async def probe(port: int = DEFAULT_PORT) -> dict | None:
+    """``/json/version`` of a Chrome listening on ``port``, or None when nothing answers."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as session:
+            async with session.get(f"{_base(port)}/json/version") as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json(content_type=None)
+                return data if isinstance(data, dict) else None
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):
+        return None
+
+
+def chrome_candidates() -> list[Path]:
+    """Chrome/Chromium/Edge executables that exist on this machine, best first."""
+    found: list[Path] = []
+    if sys.platform == "win32":
+        roots = [os.environ.get(k) for k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")]
+        tails = (
+            r"Google\Chrome\Application\chrome.exe",
+            r"Chromium\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+        )
+        paths = [Path(root) / tail for tail in tails for root in roots if root]
+    elif sys.platform == "darwin":
+        paths = [
+            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        ]
+        paths += [Path.home() / str(p).lstrip("/") for p in paths]
+    else:
+        paths = []
+    names = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "chrome", "msedge")
+    paths += [Path(hit) for hit in (shutil.which(n) for n in names) if hit]
+    for path in paths:
+        if path.is_file() and path not in found:
+            found.append(path)
+    return found
+
+
+def _chrome_args(executable: Path, port: int, profile: Path, headless: bool) -> list[str]:
+    args = [
+        str(executable),
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-blink-features=AutomationControlled",
+        "--disable-background-networking",
+    ]
+    if headless:
+        args.append("--headless=new")
+    args.append("about:blank")
+    return args
+
+
+async def launch_chrome(*, port: int, profile: Path, headless: bool, executable: Path | None) -> subprocess.Popen:
+    """Start Chrome with remote debugging on ``port`` and wait until it answers.
+
+    Raises TransportError when no browser is found or it does not come up in time;
+    a process we started is terminated in that case.
+    """
+    if executable is None:
+        candidates = chrome_candidates()
+        if not candidates:
+            raise TransportError("no Chrome, Chromium or Edge found; set QWEN_CHROME to its executable")
+        executable = candidates[0]
+    profile.mkdir(parents=True, exist_ok=True)
+    try:
+        proc = subprocess.Popen(
+            _chrome_args(executable, port, profile, headless),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise TransportError(f"cannot start {executable}: {exc}") from exc
+    deadline = time.monotonic() + _LAUNCH_WAIT
+    while time.monotonic() < deadline:
+        if await probe(port) is not None:
+            return proc
+        if proc.poll() is not None:
+            break
+        await asyncio.sleep(0.25)
+    _terminate(proc)
+    raise TransportError(f"Chrome did not open DevTools on port {port} within {_LAUNCH_WAIT:.0f} s")
+
+
+def _terminate(proc: subprocess.Popen) -> None:
+    with contextlib.suppress(Exception):
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+class CDPPage:
+    """One DevTools websocket session on a page target.
+
+    Commands are matched to replies by id, so any number may be in flight at
+    once. Events go to callbacks registered with :meth:`on_event`. When the
+    socket dies every pending command fails with ConnectionLost and ``closed``
+    becomes True.
+    """
+
+    def __init__(self, ws_url: str, *, target_id: str | None = None, url: str = "", created: bool = False) -> None:
+        self.ws_url = ws_url
+        self.target_id = target_id
+        self.url = url
+        self.created = created
+        self.closed = True
+        self._session: aiohttp.ClientSession | None = None
+        self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._reader: asyncio.Task | None = None
+        self._ids = itertools.count(1)
+        self._pending: dict[int, asyncio.Future] = {}
+        self._handlers: dict[str, list[Callable[[dict], Any]]] = {}
+        self._tasks: set[asyncio.Task] = set()
+
+    @classmethod
+    async def attach(cls, port: int = DEFAULT_PORT, *, url_contains: str = "chat.qwen.ai") -> CDPPage:
+        """Connect to a page whose URL contains ``url_contains``, or to a new blank tab."""
+        try:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
+                async with session.get(f"{_base(port)}/json/list") as resp:
+                    targets = await resp.json(content_type=None)
+                for target in targets if isinstance(targets, list) else []:
+                    if target.get("type") == "page" and url_contains in target.get("url", "") \
+                            and target.get("webSocketDebuggerUrl"):
+                        return await cls.connect(target["webSocketDebuggerUrl"], _target=target)
+                async with session.put(f"{_base(port)}/json/new?about:blank") as resp:
+                    target = await resp.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as exc:
+            raise TransportError(f"cannot reach Chrome DevTools on port {port}: {exc}") from exc
+        if not isinstance(target, dict) or not target.get("webSocketDebuggerUrl"):
+            raise TransportError("Chrome did not open a new tab")
+        return await cls.connect(target["webSocketDebuggerUrl"], _target=target, _created=True)
+
+    @classmethod
+    async def connect(cls, ws_url: str, *, _target: dict | None = None, _created: bool = False) -> CDPPage:
+        """Open a session on ``ws_url`` (a second session on the same tab is allowed)."""
+        target = _target or {}
+        page = cls(ws_url, target_id=target.get("id"), url=target.get("url", ""), created=_created)
+        page._session = aiohttp.ClientSession()
+        try:
+            # max_msg_size=0: evaluate results (whole SSE bodies) can be large.
+            page._ws = await page._session.ws_connect(ws_url, max_msg_size=0, autoping=True)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            await page._session.close()
+            raise ConnectionLost(f"cannot open DevTools session {ws_url}: {exc}") from exc
+        page.closed = False
+        page._reader = asyncio.ensure_future(page._read())
+        return page
+
+    async def _read(self) -> None:
+        reason = "DevTools socket closed"
+        try:
+            assert self._ws is not None
+            async for msg in self._ws:
+                if msg.type != aiohttp.WSMsgType.TEXT:
+                    reason = f"unexpected DevTools frame {msg.type!r}"
+                    break
+                try:
+                    data = json.loads(msg.data)
+                except ValueError:
+                    continue
+                if "id" in data:
+                    fut = self._pending.pop(data["id"], None)
+                    if fut is not None and not fut.done():
+                        fut.set_result(data)
+                elif "method" in data:
+                    self._dispatch(data["method"], data.get("params") or {})
+        except (aiohttp.ClientError, ConnectionError, OSError) as exc:
+            reason = f"DevTools socket failed: {exc}"
+        except asyncio.CancelledError:
+            reason = "DevTools session closed"
+        finally:
+            self._mark_closed(reason)
+
+    def _dispatch(self, method: str, params: dict) -> None:
+        for callback in list(self._handlers.get(method, ())):
+            try:
+                result = callback(params)
+            except Exception:
+                log.exception("CDP event handler for %s failed", method)
+                continue
+            if asyncio.iscoroutine(result):
+                task = asyncio.ensure_future(result)
+                self._tasks.add(task)
+                task.add_done_callback(self._task_done)
+
+    def _task_done(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            log.warning("CDP event handler failed: %s", task.exception())
+
+    def _mark_closed(self, reason: str) -> None:
+        self.closed = True
+        pending, self._pending = self._pending, {}
+        for fut in pending.values():
+            if not fut.done():
+                fut.set_exception(ConnectionLost(reason))
+
+    async def send(self, method: str, params: dict | None = None, *, timeout: float = 30) -> dict:
+        """Send one command and return its ``result``. Raises ConnectionLost, TransportError, UpstreamTimeout."""
+        if self.closed or self._ws is None:
+            raise ConnectionLost("DevTools session is closed")
+        msg_id = next(self._ids)
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._pending[msg_id] = fut
+        try:
+            await self._ws.send_str(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+        except (aiohttp.ClientError, ConnectionError, OSError, RuntimeError) as exc:
+            self._pending.pop(msg_id, None)
+            self._mark_closed(f"DevTools send failed: {exc}")
+            raise ConnectionLost(f"DevTools send failed: {exc}") from exc
+        try:
+            reply = await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            raise UpstreamTimeout(f"{method}: no DevTools reply within {timeout:g} s") from None
+        finally:
+            self._pending.pop(msg_id, None)
+        if "error" in reply:
+            err = reply["error"] or {}
+            raise TransportError(f"{method}: {err.get('message', err)}", details=err)
+        return reply.get("result") or {}
+
+    async def evaluate(self, expression: str, *, await_promise: bool = True, timeout: float = 60) -> Any:
+        """Run JS in the page and return its value (by value). A thrown JS error raises TransportError."""
+        result = await self.send("Runtime.evaluate", {
+            "expression": expression,
+            "returnByValue": True,
+            "awaitPromise": await_promise,
+            "userGesture": True,
+        }, timeout=timeout)
+        if result.get("exceptionDetails"):
+            details = result["exceptionDetails"]
+            text = (details.get("exception") or {}).get("description") or details.get("text") or "JS error"
+            raise TransportError(f"page script failed: {text}", details=details)
+        return (result.get("result") or {}).get("value")
+
+    def on_event(self, method: str, callback: Callable[[dict], Any]) -> Callable[[], None]:
+        """Call ``callback(params)`` for each ``method`` event (coroutines are scheduled). Returns an unsubscribe."""
+        self._handlers.setdefault(method, []).append(callback)
+
+        def unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._handlers.get(method, []).remove(callback)
+
+        return unsubscribe
+
+    async def close(self) -> None:
+        """Close the session (not the tab). Idempotent."""
+        self._mark_closed("DevTools session closed")
+        if self._ws is not None:
+            with contextlib.suppress(Exception):
+                await self._ws.close()
+        if self._reader is not None and not self._reader.done():
+            self._reader.cancel()
+            with contextlib.suppress(BaseException):
+                await self._reader
+        for task in list(self._tasks):
+            task.cancel()
+        if self._session is not None:
+            with contextlib.suppress(Exception):
+                await self._session.close()
+            self._session = None

@@ -16,7 +16,7 @@ Typical use::
 Lanes read settings at USE time through :func:`get_settings` (never cache a value
 in a module global), so a live update (``settings.project = "x"``) takes effect.
 Writing the config file (``config set``), masking and ``config list`` belong to
-lane G (``settings_store.py``); it builds on :data:`SETTINGS`, :func:`parse_value`,
+``settings_store.py``; it builds on :data:`SETTINGS`, :func:`parse_value`,
 :func:`format_value` and :func:`read_layers` here.
 
 Nothing here mutates ``os.environ``.

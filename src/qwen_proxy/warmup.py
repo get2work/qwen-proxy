@@ -1,5 +1,68 @@
-"""Lane G - qwen-proxy warmup: open Chrome for login/captcha.
+"""Qwen-proxy warmup: open Chrome for login/captcha.
 
 Public API: warmup.
-Signatures: docs/LANES.md, lane G.
+
+Starts (or finds) the DevTools Chrome the browser transport attaches to, with
+the same profile, and makes sure a chat.qwen.ai tab is open so the user can log
+in or finish a captcha before the first request needs it.
 """
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import time
+from urllib.parse import quote
+
+import aiohttp
+
+from .contracts import QWEN_BASE_URL
+from .errors import TransportError
+from .settings import Settings
+
+_LAUNCH_WAIT = 20.0
+
+
+async def _open_qwen_tab(port: int) -> None:
+    """Open a chat.qwen.ai tab via the DevTools HTTP endpoint unless one is already open."""
+    base = f"http://127.0.0.1:{port}"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        async with session.get(f"{base}/json/list") as resp:
+            targets = await resp.json(content_type=None)
+        if any(t.get("type") == "page" and "chat.qwen.ai" in t.get("url", "") for t in targets):
+            return
+        # Recent Chrome refuses GET on /json/new.
+        async with session.put(f"{base}/json/new?{quote(QWEN_BASE_URL + '/', safe=':/')}") as resp:
+            resp.raise_for_status()
+
+
+async def warmup(settings: Settings) -> int:
+    """Open Chrome on the DevTools port with the configured profile at chat.qwen.ai. Returns an exit code."""
+    from .cdp import DEFAULT_PORT, launch_chrome, probe
+
+    port = DEFAULT_PORT
+    if not settings.browser:
+        print("note: QWEN_BROWSER=0, so the server will not use this Chrome", file=sys.stderr)
+    if await probe(port):
+        print(f"Chrome is already running with DevTools on port {port}.")
+    else:
+        if settings.browser_headless:
+            print("note: QWEN_BROWSER_HEADLESS is ignored here; logging in needs a window", file=sys.stderr)
+        try:
+            await launch_chrome(port=port, profile=settings.browser_profile, headless=False, executable=settings.chrome)
+        except (OSError, TransportError) as exc:
+            print(f"error: could not start Chrome: {exc} (set QWEN_CHROME to its path)", file=sys.stderr)
+            return 1
+        deadline = time.monotonic() + _LAUNCH_WAIT
+        while not await probe(port):
+            if time.monotonic() > deadline:
+                print(f"error: Chrome did not open DevTools on port {port} within {_LAUNCH_WAIT:.0f}s", file=sys.stderr)
+                return 1
+            await asyncio.sleep(0.25)
+        print(f"Started Chrome with profile {settings.browser_profile} (DevTools port {port}).")
+    try:
+        await _open_qwen_tab(port)
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+        print(f"warning: could not open {QWEN_BASE_URL}/ automatically ({exc}); open it in that window", file=sys.stderr)
+    print(f"Log in at {QWEN_BASE_URL}/ in that window (and finish any captcha), then run `qwen-proxy`.")
+    return 0

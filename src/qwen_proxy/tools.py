@@ -1,5 +1,553 @@
-"""Lane D - OpenAI tools <-> Qwen text protocol; pure (spec §5).
+"""OpenAI tools <-> Qwen's text protocol, as pure functions (spec §5, §2.4 step 2).
 
-Public API: tool_names, tool_prompt, inject_tools, tool_reminder, preprocess, render_history, parse_tool_calls.
-Signatures: docs/LANES.md, lane D.
+Qwen's web chat has no tool API, so tools are described in a system prompt and
+calls are parsed back out of the reply text. The parser accepts, in any mix:
+
+* Qwen's native markup ``<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>``
+  (the outer tags are optional);
+* the legacy history form ``[Tool call: NAME] (id=X)`` + ``Arguments: {json}``;
+* JSON: a ``{"tool_calls": [...]}`` wrapper or a bare ``{"name", "arguments"}`` object,
+  found by scanning balanced braces (a reply that is a JSON list works too).
+
+Examples are not calls: JSON must start a statement, a fenced block followed by
+long prose is an example, and long prose after the last JSON call drops the JSON calls.
 """
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
+
+from .contracts import Message, OpenAITool, ToolCall
+
+__all__ = [
+    "PROSE_LIMIT",
+    "tool_names",
+    "tool_prompt",
+    "inject_tools",
+    "tool_reminder",
+    "preprocess",
+    "render_history",
+    "parse_tool_calls",
+    "split_tool_calls",
+]
+
+log = logging.getLogger(__name__)
+
+PROSE_LIMIT = 1000
+"""More prose than this after a fence or after the last JSON call marks it as an example."""
+
+_FORMAT = '{"tool_calls": [{"name": "TOOL_NAME", "arguments": {"param": "value"}}]}'
+
+_NATIVE = re.compile(
+    r"(?:<tool_call>\s*)?<function=([^>\s]+)>(.*?)</function>(?:\s*</tool_call>)?",
+    re.DOTALL,
+)
+# A parameter may lose its closing tag when the model is cut off; the next tag or the end closes it.
+_PARAM = re.compile(r"<parameter=([^>\s]+)>(.*?)(?:</parameter>|(?=<parameter=)|\Z)", re.DOTALL)
+_LEGACY = re.compile(r"\[Tool call:\s*([^\]\s]+)\]\s*(?:\(id=[^)\n]*\))?\s*Arguments:\s*(?=\{)")
+_FENCE = re.compile(r"^[ \t]*```[^\n]*$", re.MULTILINE)
+_STRAY_TAG = re.compile(r"</?tool_call>|</?function(?:=[^>\s]*)?>|</?parameter(?:=[^>\s]*)?>")
+_TRAILING_COMMA = re.compile(r",(\s*[}\]])")
+
+_CALL_KEYS = frozenset({"name", "tool", "arguments", "parameters", "id", "type", "function"})
+
+
+# ---------------------------------------------------------------------------
+# Prompt side
+
+
+def _function(tool: OpenAITool) -> dict[str, Any]:
+    fn = tool.get("function")
+    return fn if isinstance(fn, dict) else tool
+
+
+def tool_names(tools: list[OpenAITool]) -> list[str]:
+    """Names of the offered tools, in order, without duplicates (OpenAI or bare ``{"name"}`` shape)."""
+    names: list[str] = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        name = _function(tool).get("name")
+        if isinstance(name, str) and name and name not in names:
+            names.append(name)
+    return names
+
+
+def _schemas(tools: list[OpenAITool]) -> dict[str, dict[str, Any] | None]:
+    out: dict[str, dict[str, Any] | None] = {}
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        fn = _function(tool)
+        name = fn.get("name")
+        if isinstance(name, str) and name and name not in out:
+            params = fn.get("parameters")
+            out[name] = params if isinstance(params, dict) else None
+    return out
+
+
+def tool_prompt(tools: list[OpenAITool]) -> str:
+    """The system prompt that teaches the model the call format and lists the tools."""
+    names = tool_names(tools)
+    lines = [
+        "You can call tools. To call tools, reply with a JSON object in exactly this format: "
+        f"{_FORMAT}. You may list as many calls as you need in one reply. "
+        "Use only the tools listed below. Their results come back in the next message as "
+        "[Tool response: NAME (id=...)]. When no tool is needed, answer normally (Markdown is fine).",
+        "",
+        "Available tools: " + ", ".join(names),
+    ]
+    described = []
+    for tool in tools or []:
+        if isinstance(tool, dict):
+            fn = _function(tool)
+            desc = fn.get("description")
+            if fn.get("name") in names and isinstance(desc, str) and desc.strip():
+                described.append(f"- {fn['name']}: {desc.strip()}")
+    if described:
+        lines += ["", "Tool descriptions:", *described]
+    lines += ["", "Parameter schemas (JSON Schema): " + json.dumps(_schemas(tools), ensure_ascii=False)]
+    return "\n".join(lines)
+
+
+def tool_reminder(tools: list[OpenAITool]) -> str:
+    """The short format reminder appended to the prompt of every turn that offers tools."""
+    return (
+        f"[Tool format] To call tools ({', '.join(tool_names(tools))}), reply with {_FORMAT}, "
+        "listing one or more calls. Otherwise answer normally."
+    )
+
+
+def _text(content: Any) -> str:
+    """Plain text of an OpenAI message content (string or list of parts)."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and part.get("type") in ("text", "input_text", "output_text"):
+                parts.append(str(part.get("text") or ""))
+        return "\n".join(p for p in parts if p)
+    return str(content)
+
+
+def inject_tools(messages: list[Message], tools: list[OpenAITool]) -> list[Message]:
+    """Put :func:`tool_prompt` before the first system/developer message, or add a system message.
+
+    Returns a new list; the input messages are not modified.
+    """
+    out = [dict(m) if isinstance(m, dict) else m for m in messages]
+    if not tool_names(tools):
+        return out
+    prompt = tool_prompt(tools)
+    for msg in out:
+        if isinstance(msg, dict) and msg.get("role") in ("system", "developer"):
+            existing = _text(msg.get("content"))
+            msg["content"] = prompt + ("\n\n" + existing if existing else "")
+            return out
+    return [{"role": "system", "content": prompt}, *out]
+
+
+def _arguments(raw: Any) -> Any:
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw
+    return {} if raw is None else raw
+
+
+def _assistant_calls(msg: Message) -> list[tuple[str, str, Any]]:
+    """``(id, name, arguments)`` for each call an assistant message made (``tool_calls`` or legacy ``function_call``)."""
+    calls = []
+    for item in msg.get("tool_calls") or []:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        calls.append((str(item.get("id") or ""), str(fn.get("name") or ""), _arguments(fn.get("arguments"))))
+    legacy = msg.get("function_call")
+    if isinstance(legacy, dict):
+        calls.append(("", str(legacy.get("name") or ""), _arguments(legacy.get("arguments"))))
+    return calls
+
+
+def preprocess(messages: list[Message]) -> list[Message]:
+    """Reduce OpenAI messages to user/assistant text messages Qwen understands.
+
+    * system/developer text becomes a ``[System]`` prefix on the next user or tool message;
+    * assistant tool calls are rendered as ``{"tool_calls": [{"name", "arguments"}]}``;
+    * tool results become user messages headed ``[Tool response: NAME (id=ID)]``.
+    """
+    out: list[Message] = []
+    pending: list[str] = []
+    call_names: dict[str, str] = {}
+
+    def with_system(text: str) -> str:
+        if not pending:
+            return text
+        prefix = "[System]\n" + "\n".join(pending)
+        pending.clear()
+        return prefix + ("\n\n" + text if text else "")
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        text = _text(msg.get("content"))
+        if role in ("system", "developer"):
+            if text.strip():
+                pending.append(text)
+        elif role == "assistant":
+            calls = _assistant_calls(msg)
+            for call_id, name, _ in calls:
+                if call_id:
+                    call_names[call_id] = name
+            if calls:
+                rendered = json.dumps(
+                    {"tool_calls": [{"name": name, "arguments": args} for _, name, args in calls]},
+                    ensure_ascii=False,
+                )
+                text = text + "\n" + rendered if text else rendered
+            out.append({"role": "assistant", "content": text})
+        elif role in ("tool", "function"):
+            call_id = str(msg.get("tool_call_id") or "")
+            name = msg.get("name") or call_names.get(call_id) or "tool"
+            header = f"[Tool response: {name} (id={call_id})]" if call_id else f"[Tool response: {name}]"
+            out.append({"role": "user", "content": with_system(header + "\n" + text)})
+        else:
+            out.append({"role": "user", "content": with_system(text)})
+    if pending:
+        out.append({"role": "user", "content": with_system("")})
+    return out
+
+
+def render_history(messages: list[Message]) -> str:
+    """Merge preprocessed messages into one text: ``[User]\\n...\\n\\n[Assistant]\\n...``.
+
+    Only user and assistant messages with text are kept; run :func:`preprocess` first.
+    """
+    parts = []
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") not in ("user", "assistant"):
+            continue
+        text = _text(msg.get("content"))
+        if text.strip():
+            parts.append(("[User]\n" if msg["role"] == "user" else "[Assistant]\n") + text)
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Parser
+
+
+@dataclass
+class _Found:
+    start: int
+    end: int
+    name: str
+    arguments: dict[str, Any]
+    native: bool = False
+
+
+def _scan_object(text: str, start: int) -> tuple[int, int] | None:
+    """End (exclusive) of the ``{...}`` at ``start`` and how many ``}`` are missing at the end of text.
+
+    None when the text ends inside a string.
+    """
+    depth = 0
+    in_string = escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1, 0
+    return None if in_string else (len(text), depth)
+
+
+def _strip_trailing_commas(raw: str) -> str:
+    """Drop ``,`` before ``}``/``]`` outside strings."""
+    out: list[str] = []
+    in_string = escaped = False
+    for i, ch in enumerate(raw):
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == ",":
+            rest = raw[i + 1:].lstrip()
+            if rest[:1] in ("}", "]"):
+                continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _loads(raw: str) -> Any:
+    """Lenient JSON: raw control characters in strings and trailing commas are tolerated."""
+    try:
+        return json.loads(raw, strict=False)
+    except ValueError:
+        pass
+    try:
+        return json.loads(_strip_trailing_commas(raw), strict=False)
+    except ValueError:
+        return None
+
+
+def _read_object(text: str, start: int) -> tuple[int, Any] | None:
+    """Parse the JSON object at ``start``; returns (end, value). One missing final ``}`` is allowed."""
+    scanned = _scan_object(text, start)
+    if scanned is None:
+        return None
+    end, missing = scanned
+    if missing > 1:
+        return None
+    value = _loads(text[start:end] + "}" * missing)
+    return (end, value) if isinstance(value, dict) else None
+
+
+def _as_call(obj: Any, names: set[str], *, bare: bool) -> tuple[str, dict[str, Any]] | None:
+    """``(name, arguments)`` when ``obj`` is a call to a known tool.
+
+    A bare object (not inside a ``tool_calls`` wrapper) must carry its arguments explicitly.
+    """
+    if not isinstance(obj, dict) or not obj or not set(obj) <= _CALL_KEYS:
+        return None
+    fn = obj.get("function")
+    source = fn if isinstance(fn, dict) else obj
+    name = source.get("name") or source.get("tool") or (fn if isinstance(fn, str) else None)
+    if "arguments" in source:
+        args = source["arguments"]
+    elif "parameters" in source:
+        args = source["parameters"]
+    elif bare:
+        return None
+    else:
+        args = {}
+    if isinstance(args, str):
+        args = _loads(args) if args.strip() else {}
+    if args is None:
+        args = {}
+    if not isinstance(name, str) or name not in names or not isinstance(args, dict):
+        return None
+    return name, args
+
+
+def _calls_in(value: Any, names: set[str]) -> list[tuple[str, dict[str, Any]]] | None:
+    """Calls in a parsed JSON value, or None when it is not call JSON at all."""
+    if isinstance(value, dict) and isinstance(value.get("tool_calls"), list):
+        found = [_as_call(item, names, bare=False) for item in value["tool_calls"]]
+        return [c for c in found if c]
+    call = _as_call(value, names, bare=True)
+    return [call] if call else None
+
+
+def _starts_statement(text: str, pos: int) -> bool:
+    i = pos - 1
+    while i >= 0 and text[i] in " \t":
+        i -= 1
+    return i < 0 or text[i] in "\r\n[,>"
+
+
+def _layout_trim(value: str) -> str:
+    """Remove one layout newline or space at each end (the markup puts values on their own line)."""
+    for lead in ("\r\n", "\n", " "):
+        if value.startswith(lead):
+            value = value[len(lead):]
+            break
+    for trail in ("\r\n", "\n", " "):
+        if value.endswith(trail):
+            value = value[: -len(trail)]
+            break
+    return value
+
+
+def _types(schema: Any) -> set[str]:
+    if not isinstance(schema, dict):
+        return set()
+    kind = schema.get("type")
+    if isinstance(kind, str):
+        return {kind}
+    if isinstance(kind, list):
+        return {k for k in kind if isinstance(k, str)}
+    return set()
+
+
+def _typed(raw: str, schema: Any) -> Any:
+    text = _layout_trim(raw)
+    kinds = _types(schema) - {"null"}
+    if kinds == {"string"}:
+        return text
+    try:
+        return json.loads(text.strip())
+    except ValueError:
+        return text if not kinds or "string" in kinds else text.strip()
+
+
+def _native_calls(text: str, names: set[str], schemas: dict[str, Any]) -> tuple[list[_Found], list[tuple[int, int]]]:
+    found: list[_Found] = []
+    spans: list[tuple[int, int]] = []
+    for match in _NATIVE.finditer(text):
+        spans.append(match.span())
+        name = match.group(1)
+        if name not in names:
+            continue
+        props = (schemas.get(name) or {}).get("properties")
+        props = props if isinstance(props, dict) else {}
+        args = {key: _typed(value, props.get(key)) for key, value in _PARAM.findall(match.group(2))}
+        found.append(_Found(match.start(), match.end(), name, args, native=True))
+    return found, spans
+
+
+def _inside(pos: int, spans: list[tuple[int, int]]) -> tuple[int, int] | None:
+    for span in spans:
+        if span[0] <= pos < span[1]:
+            return span
+    return None
+
+
+def _legacy_calls(text: str, names: set[str], blocked: list[tuple[int, int]]) -> list[_Found]:
+    found = []
+    for match in _LEGACY.finditer(text):
+        if _inside(match.start(), blocked):
+            continue
+        read = _read_object(text, match.end())
+        if read and match.group(1) in names:
+            found.append(_Found(match.start(), read[0], match.group(1), read[1]))
+    return found
+
+
+def _json_calls(text: str, names: set[str], blocked: list[tuple[int, int]]) -> list[_Found]:
+    found = []
+    pos = text.find("{")
+    while pos != -1:
+        span = _inside(pos, blocked)
+        if span:
+            pos = text.find("{", span[1])
+            continue
+        read = _read_object(text, pos)
+        if read is None:
+            pos = text.find("{", pos + 1)
+            continue
+        end, value = read
+        # A whole object is consumed even when it is no call, so nothing nested in an example matches.
+        if _starts_statement(text, pos):
+            for name, args in _calls_in(value, names) or []:
+                found.append(_Found(pos, end, name, args))
+        pos = text.find("{", end)
+    return found
+
+
+def _fences(text: str) -> Iterator[tuple[int, int]]:
+    """``(start, end)`` of each closed fenced block, markers included."""
+    markers = list(_FENCE.finditer(text))
+    for opening, closing in zip(markers[::2], markers[1::2]):
+        yield opening.start(), closing.end()
+
+
+def _prose_after(text: str, pos: int, markup: list[tuple[int, int]]) -> int:
+    """Characters of prose after ``pos``: call markup and fence markers excluded, whitespace collapsed."""
+    pieces = []
+    cursor = pos
+    for start, end in sorted(markup):
+        if end <= cursor:
+            continue
+        if start > cursor:
+            pieces.append(text[cursor:start])
+        cursor = max(cursor, end)
+    pieces.append(text[cursor:])
+    rest = _FENCE.sub(" ", "".join(pieces))
+    return len(" ".join(rest.split()))
+
+
+def _find(text: str, tools: list[OpenAITool]) -> tuple[list[_Found], list[tuple[int, int]]]:
+    """Kept calls in text order, and every span of call markup (for content stripping)."""
+    names = set(tool_names(tools))
+    if not names or not text:
+        return [], []
+    schemas = _schemas(tools)
+    native, native_spans = _native_calls(text, names, schemas)
+    legacy = _legacy_calls(text, names, native_spans)
+    blocked = native_spans + [(f.start, f.end) for f in legacy]
+    calls = native + legacy + _json_calls(text, names, blocked)
+    markup = native_spans + [(f.start, f.end) for f in calls]
+
+    for start, end in _fences(text):
+        inside = [c for c in calls if start <= c.start and c.end <= end]
+        if inside and _prose_after(text, end, markup) > PROSE_LIMIT:
+            log.warning("ignoring %d tool call(s) in a fenced example followed by prose", len(inside))
+            calls = [c for c in calls if c not in inside]
+
+    loose = [c for c in calls if not c.native]
+    if loose:
+        last = max(c.end for c in loose)
+        if _prose_after(text, last, markup) > PROSE_LIMIT:
+            log.warning("ignoring %d JSON tool call(s) followed by more than %d chars of prose", len(loose), PROSE_LIMIT)
+            calls = [c for c in calls if c.native]
+
+    calls.sort(key=lambda c: c.start)
+    unique: list[_Found] = []
+    seen: set[tuple[str, str]] = set()
+    for call in calls:
+        key = (call.name, json.dumps(call.arguments, sort_keys=True, ensure_ascii=False))
+        if key not in seen:
+            seen.add(key)
+            unique.append(call)
+    return unique, markup
+
+
+def parse_tool_calls(text: str, tools: list[OpenAITool]) -> list[ToolCall]:
+    """Tool calls in a full reply, in order, de-duplicated, each with a fresh id."""
+    return split_tool_calls(text, tools)[0]
+
+
+def split_tool_calls(text: str, tools: list[OpenAITool]) -> tuple[list[ToolCall], str]:
+    """Calls in a full reply plus the reply text with the call markup removed.
+
+    Native markup is always removed (even for unknown tools). JSON calls that were
+    judged examples stay in the text. When no call is found the text is returned as is.
+    """
+    calls, markup = _find(text, tools)
+    native_spans = [s for s in markup if _NATIVE.fullmatch(text, *s)]
+    if not calls and not native_spans:
+        return [], text
+    removed = sorted(native_spans + [(c.start, c.end) for c in calls])
+    pieces, cursor = [], 0
+    for start, end in removed:
+        if start >= cursor:
+            pieces.append(text[cursor:start])
+            cursor = end
+        else:
+            cursor = max(cursor, end)
+    pieces.append(text[cursor:])
+    content = _STRAY_TAG.sub("", "".join(pieces))
+    content = re.sub(r"^[ \t]*```[^\n]*\n\s*```[ \t]*$", "", content, flags=re.MULTILINE)
+    content = re.sub(r"\n{3,}", "\n\n", content).strip()
+    return [ToolCall(c.name, c.arguments) for c in calls], content

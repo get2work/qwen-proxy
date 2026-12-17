@@ -1,13 +1,12 @@
 """Shared contracts: the transport interface, the backend interface, stream events and request types.
 
-Every lane codes against this module; it is frozen once step 0 lands. Lanes may
-ADD private helpers in their own files but must not change anything here.
+Every layer codes against this module; change it only together with both sides of an interface.
 
-Layers (see docs/LANES.md)::
+Layers (see docs/ARCHITECTURE.md)::
 
     server (F) / chat cache (E) / mcp (H)
-        -> ChatBackend      (implemented by lane C: qwen_proxy.client.QwenClient)
-            -> Transport    (BrowserTransport, lane B; HttpTransport, lane C + lane A)
+        -> ChatBackend      (qwen_proxy.client.QwenClient)
+            -> Transport    (browser.BrowserTransport; http_transport.HttpTransport + waf)
 
 Errors are raised, never returned, using :mod:`qwen_proxy.errors`. The one
 exception is :class:`ErrorEvent`, which carries an error in-band after a stream
@@ -314,10 +313,10 @@ class SpeechResult:
 class Transport(Protocol):
     """How bytes reach chat.qwen.ai. Two implementations:
 
-    * ``BrowserTransport`` (lane B, default): in-page ``fetch()`` in a real chat.qwen.ai
+    * ``BrowserTransport`` (default): in-page ``fetch()`` in a real chat.qwen.ai
       tab over CDP; Qwen's own page signs requests and holds the cookies.
-    * ``HttpTransport`` (lane C, ``QWEN_BROWSER=0``): aiohttp with locally forged
-      WAF headers/cookies from lane A.
+    * ``HttpTransport`` (``QWEN_BROWSER=0``): aiohttp with locally forged
+      WAF headers/cookies from :mod:`qwen_proxy.waf`.
 
     Uploads (STS + OSS PUT) and TTS go through the SAME transport as chat, so in
     browser mode they run in the page too (spec §15).
@@ -405,14 +404,14 @@ class Transport(Protocol):
 
 @runtime_checkable
 class ChatBackend(Protocol):
-    """The Qwen client as the server, chat cache and tests see it (lane C implements it)."""
+    """The Qwen client as the server, chat cache and tests see it (``client.QwenClient`` implements it)."""
 
     def create_chat(self, request: ChatRequest) -> AsyncIterator[StreamEvent]:
         """Run one turn and yield events, ending with DoneEvent (or raising).
 
         Errors before any event are RAISED (so the server can return an HTTP status).
         Implements the 429 retry of spec §2.6. A 401 is raised as AuthError; the
-        caller (server, with lane E's key store) refreshes and retries once.
+        caller (the server, with ``apikey.KEYS``) refreshes and retries once.
         """
         ...
 
