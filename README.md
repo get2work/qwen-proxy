@@ -9,7 +9,7 @@ By default every request runs inside a real Chrome tab on chat.qwen.ai that qwen
 - **[Images, video and speech](#images-video-and-speech):** text-to-image, image edits, text-to-video and text-to-speech on OpenAI-style endpoints.
 - **[Chat reuse](#chat-reuse):** a follow-up turn continues the same Qwen chat instead of resending the whole history.
 - **[Backup models and refusals](#backup-models-and-refusals):** a failed or refused turn goes to another model before anything reaches your client, in the same Qwen chat.
-- **[Chat titles and cleanup](#chat-titles-and-cleanup):** new chats get readable titles, and `qwen-proxy chats prune` deletes old ones that qwen-proxy created.
+- **[Chat titles and cleanup](#chat-titles-and-cleanup):** new chats are titled after what you asked, and `qwen-proxy chats prune` deletes old ones that qwen-proxy created.
 - **[Qwen Projects](#qwen-projects):** file chats under a project, chosen per request by header, `model@project` or the system prompt's project folder.
 - **[MCP](#mcp) both ways:** `qwen-proxy-mcp` lets other agents ask Qwen, and Qwen can use the tools of your MCP servers.
 - **[Login options](#login-and-tokens):** your Chrome login, a Qwen API key, or a browser-less mode.
@@ -248,6 +248,8 @@ Precedence, highest first: command-line flags > environment variables > `.env` >
 | `QWEN_REUSE_CHATS` | `1` | [Chat reuse](#chat-reuse); `0` sends every request to a new chat |
 | `QWEN_REUSE_MAX_CHARS` | `800000` | Start a new chat once a reused one would grow past this many characters. Each model is also capped by its [context window](#models) |
 | `QWEN_PROXY_CHAT_TITLE` | `{project}{first}` | [Title](#chat-titles-and-cleanup) of each new chat; `0` keeps Qwen's own title |
+| `QWEN_PROXY_TITLE_SKIP` | none | Extra lines or `[headers]` a harness writes into messages, as regular expressions separated by `;;`, case-insensitive: skipped in [titles](#chat-titles-and-cleanup) (and moved to the background with `QWEN_PROXY_PROMPT_STYLE=user`) |
+| `QWEN_PROXY_PROMPT_STYLE` | `labeled` | How the history is written to Qwen: `labeled` (`[System]` / `[User]` / `[Assistant]` blocks) or `user` (like a person typing). See [Prompt style](#prompt-style) |
 | `QWEN_PROXY_VIDEO_TIMEOUT` | `600` | Seconds to wait for a [video](#video) to render |
 | `QWEN_PROXY_FALLBACK_MODELS` | none | [Backup models](#backup-models-and-refusals): `qwen3.7-max,qwen3.8-max` for every model, or rules per base model `qwen4-max=qwen3.7-max,qwen3.8-max;*=qwen3.8-max` (`model=` alone: no backups for it) |
 | `QWEN_PROXY_FALLBACK_ON` | `unavailable,rate_limit,upstream,refusal` | When to move to a backup model; `off` = never |
@@ -448,16 +450,34 @@ Every chat response also carries two extra fields, `conversation_id` and `parent
 
 Every request that starts a Qwen chat leaves it in your chat.qwen.ai history. qwen-proxy records each chat it creates in `~/.qwen-proxy/chats.json` (next to `config.env`, so `QWEN_PROXY_CONFIG` moves it too): the chat id, the login, the project, the model, the title, and when it was created and last used. Chats you start in the web app are never recorded, so the commands below never touch them.
 
-**Titles.** After a new chat's first reply, qwen-proxy renames it in the background, so the reply is not delayed and a failed rename only logs a warning. The title comes from `QWEN_PROXY_CHAT_TITLE`, default `{project}{first}`:
+**Titles.** Every chat qwen-proxy creates is renamed once, in the background, so the reply is not delayed: after its first reply, or, for a chat a request left behind (a refusal sent again in a new chat, a rejected turn moved, a failed turn, the chat limit), when the request ends. A failed rename only logs a warning with Qwen's status. The title comes from `QWEN_PROXY_CHAT_TITLE`, default `{project}{first}`:
 
 | Placeholder | Becomes |
 |---|---|
 | `{project}` | The Qwen project's name followed by `: `, or nothing without a project |
-| `{first}` | The first line of the first user message, whitespace collapsed. Never the system prompt. For images and video, the prompt; for speech, the text |
+| `{first}` | What you asked: one sentence of the newest user message that has words of yours (see below). Never the system prompt. For images and video, the prompt; for speech, the text |
 | `{model}` | The model id, such as `qwen4-max` |
 | `{date}`, `{time}` | Local date (`2026-12-17`) and time (`14:05`) |
 
-So a chat in the project `my-app` that starts with "Fix the failing build" is titled `my-app: Fix the failing build`. Titles are cut to 100 characters, the web app's limit. A continued chat and a turn that only answers tool results are not renamed. `QWEN_PROXY_CHAT_TITLE=0` turns renaming off and leaves Qwen's own title.
+So a chat in the project `my-app` that starts with "Fix the failing build" is titled `my-app: Fix the failing build`. Titles are cut at a word to 100 characters, the web app's limit. A continued chat is not renamed again. `QWEN_PROXY_CHAT_TITLE=0` turns renaming off and leaves Qwen's own title.
+
+Agent harnesses such as Enma Studio write context into the user's message. `{first}` skips it:
+
+- bracketed headers such as `[Project context updated - written by Enma ...]`, `[Standing brief for this project]`, `[Automatic note from the harness - not from the user]`, `[clock]`, `[git]`, `[agents]` (and any `[...]` header of three words or more, or alone on its line), together with the block each one introduces: the rest of its line, the next paragraph, and any headings, lists, tables, code fences and XML-tagged blocks after it. `[Mid-run message from the user]` only loses its header;
+- XML-tagged context such as `<project-guides>...</project-guides>`, and lines that are only metadata (`Local time on this machine: ...`, a bare timestamp or path);
+- anything matching `QWEN_PROXY_TITLE_SKIP`, e.g. `^Build: \d+$;;^\[ticket\]`.
+
+Of what is left, code fences and markdown are removed and the sentence that reads like a request wins (it ends with `?`, or starts like `Fix`, `Add`, `Can you`, `Please`, `请`...), else the first one. When the newest message has nothing of yours (a harness note, tool results), the one before it is used. With nothing at all, the title is `my-app: chat at 14:05`.
+
+To fix chats titled before this (`Untitled chat`, or named after a `[header]`):
+
+```powershell
+qwen-proxy chats retitle --dry-run          # the new titles, nothing renamed
+qwen-proxy chats retitle                    # rename them, after a y/N prompt
+qwen-proxy chats retitle --older-than 1d --yes
+```
+
+`retitle` works only on recorded chats of the current login whose title is empty, `Untitled chat` or starts with `[`, renames them a second apart, and needs `--yes` without a terminal. The record keeps the cleaned request of each new chat (at most 200 characters) for this; records written before that are skipped and counted.
 
 **Cleanup.** Nothing is ever deleted automatically. List and delete old chats yourself:
 
@@ -470,11 +490,22 @@ qwen-proxy chats prune --older-than 12h --project my-app --yes
 qwen-proxy chats forget <id>                # drop a chat from the record, keep it on chat.qwen.ai
 ```
 
+`qwen-proxy chats retitle` (above) renames chats instead of deleting them.
+
 - `prune` selects only recorded chats of the current login (`QWEN_API_KEY` when set, else the browser's login) whose last use is older than `--older-than` (default `7d`; `d`, `h` and `m` work; an empty or unitless age is an error, and `0m` selects every recorded chat). It never lists your account's chats to delete them.
 - It shows the chats and asks `Delete N chats? [y/N]`. `--yes` skips the question; without a terminal (a script, a pipe) it refuses unless `--yes` is given.
 - It deletes up to 200 chats per request. Qwen's batch delete stops at the first chat that is already gone, so prune then checks the chats in order, skips the gone ones and sends the batch once more. If that also fails, it deletes the chats one at a time, a second apart. A chat that is already gone counts as deleted. Deleted chats leave the record.
 - It uses the same browser (or API key) as the server, so it works while the server runs. Chats the server is still continuing were used recently, so the age filter skips them.
 - `forget` takes a chat id or a unique start of one, as shown by `list`.
+
+## Prompt style
+
+Qwen's web chat takes one user message per turn, so qwen-proxy writes the conversation into it. `QWEN_PROXY_PROMPT_STYLE` chooses how:
+
+- `labeled` (default): `[System]`, `[User]` and `[Assistant]` blocks, tool results headed `[Tool response: NAME (id=...)]`.
+- `user`: the first message of a new chat reads like a person typing: a short framing line, then `Background for this conversation:` with the tool instructions, the system prompt and the context blocks a harness put into your messages (their `[...]` headers removed, their content kept, as for [titles](#chat-titles-and-cleanup)), then earlier turns as `Earlier, I asked: ...` / `You answered: ...` / `Result of NAME (id=...): ...`, and your request last. A continued chat gets only the new messages, as plain text, with any context blocks under `Background for this message:`.
+
+You might try `user` because it may reduce `qwen4-max` treating the tool instructions as a prompt injection; that is not measured. The tool definitions and the call format are the same in both styles. The setting is read per request and can be changed on the dashboard; the style is part of the [chat reuse](#chat-reuse) key, so a change starts new chats rather than mixing styles in one.
 
 ## Tool calling
 
@@ -675,6 +706,7 @@ qwen-proxy mcp [--mcp-config PATH] {list | add NAME [options] [--auto-approve TO
                                     | import claude [NAMES...] [--all] [--project DIR] [--dry-run]}
 qwen-proxy chats {list [--older-than AGE] [--project NAME] [--all]
                   | prune [--older-than AGE] [--project NAME] [--dry-run] [--yes] [--browser PATH]
+                  | retitle [--older-than AGE] [--dry-run] [--yes] [--browser PATH]
                   | forget ID... | path}
 qwen-proxy doctor [--browser PATH]
 qwen-proxy usage [--json] [--browser PATH] [reset [GRANT_ID] [--yes]]

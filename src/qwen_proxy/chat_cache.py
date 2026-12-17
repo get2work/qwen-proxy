@@ -227,7 +227,8 @@ class ChatCache:
 
     def _plan(self, request: ChatRequest) -> _Plan:
         turns = [m for m in request.messages if m.get("role") not in _SYSTEM_ROLES]
-        chains, chain = [], ""
+        # The prompt style is part of the key, so one chat never mixes styles; labeled keys are as before it existed.
+        chains, chain = [], _style_seed(request.prompt_style)
         for message in turns:
             chain = _link(chain, message_key(message))
             chains.append(chain)
@@ -354,6 +355,8 @@ class ChatCache:
         chat when Qwen rejects it, and the reply is then cached under that chat. The rejected chat is
         forgotten at once (``on_leave``), so a failed move does not leave later turns pointed at it.
         """
+        from .payload import prompt_style
+
         if not self._eligible(request):
             if request.conversation_id:
                 log.info("Chat reuse: client chose chat %s", request.conversation_id)
@@ -366,6 +369,7 @@ class ChatCache:
             finally:
                 await _aclose(events)
             return
+        request = dataclasses.replace(request, prompt_style=prompt_style(request))  # one style for the whole turn
         plan = self._plan(request)
         record = plan.record
         if record is not None and plan.suffix is not None:
@@ -421,6 +425,10 @@ class ChatCache:
             "new": self.new,
             "last_reason": self.last_reason,
         }
+
+
+def _style_seed(style: str | None) -> str:
+    return "" if style in (None, "labeled") else f"prompt-style:{style}"
 
 
 def _note_chat(chat: str, chat_id: str | None) -> None:

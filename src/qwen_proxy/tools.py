@@ -98,8 +98,9 @@ def _schemas(tools: list[OpenAITool]) -> dict[str, dict[str, Any] | None]:
     return out
 
 
-def tool_prompt(tools: list[OpenAITool]) -> str:
-    """The system prompt that teaches the model the call format and lists the tools."""
+def tool_prompt(tools: list[OpenAITool], *, results: str = "headed [Tool response: NAME (id=...)]") -> str:
+    """The system prompt that teaches the model the call format and lists the tools. ``results`` says how a
+    tool result is headed (QWEN_PROXY_PROMPT_STYLE=user writes it as "Result of NAME (id=...):")."""
     names = tool_names(tools)
     schemas = _schemas(tools)
     # Declarative, like an API reference: qwen4-max called imperative wording "prompt injection" and skipped the call.
@@ -107,8 +108,8 @@ def tool_prompt(tools: list[OpenAITool]) -> str:
         "Tool interface of this conversation: the calling application provides the functions listed "
         "below and runs them on its side. They are separate from the assistant's built-in tools, so a "
         "call is written in the reply text as a JSON object of this form: " + _FORMAT,
-        "A reply may contain any number of calls. Each result arrives in a later message headed "
-        "[Tool response: NAME (id=...)]. A reply that needs no function is plain text (Markdown is fine).",
+        f"A reply may contain any number of calls. Each result arrives in a later message {results}. "
+        "A reply that needs no function is plain text (Markdown is fine).",
         "",
         "Available tools: " + ", ".join(names),
     ]

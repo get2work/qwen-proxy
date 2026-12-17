@@ -239,9 +239,10 @@ def test_a_plain_rate_limit_still_moves_to_the_backup():
 
 @pytest.mark.parametrize("status_error", [browser_status_error, http_status_error])
 def test_an_http_error_body_with_quota_exhausted_is_the_chat_limit(status_error):
-    text = json.dumps({"success": False, "data": {"code": "quota_exhausted", "details": "x", "recovery_time": 1}})
+    text = json.dumps({"success": False, "data": {"code": "quota_exhausted", "details": "x", "recovery_time": 90}})
+    before = time.time()
     error = status_error(429, "application/json", text)
-    assert isinstance(error, QuotaExhausted) and error.recovers_at == 0.001
+    assert isinstance(error, QuotaExhausted) and before + 90 <= error.recovers_at <= time.time() + 90  # seconds from now
     assert type(status_error(429, "application/json", '{"code": "RateLimited"}')) is RateLimited
 
 

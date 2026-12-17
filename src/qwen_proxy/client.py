@@ -244,6 +244,7 @@ class QwenClient:
         whole = None if request.followup else target.request
         rate_sends = refusals = 0
         moved_turn = moved_branch = shown = reasoned = False
+        untitled: dict[str, tuple[ChatRequest, str]] = {}  # chats this request made, not yet titled
         slot = TURNS.slot()
         await slot.acquire()
         try:
@@ -269,7 +270,8 @@ class QwenClient:
                             project_id=request.project_id,
                         )
                         target.created = True
-                        self._record_chat(target.attempt(model), target.chat_id)
+                        made = target.attempt(model)
+                        untitled[target.chat_id] = (made, self._record_chat(made, target.chat_id))
                     attempt = target.attempt(model)
                     undo = self._undo(target, can_leave)
                     # The last send allowed returns even a refusal: there is nothing to send it to.
@@ -281,7 +283,8 @@ class QwenClient:
                         async for event in turn:
                             if isinstance(event, DoneEvent):
                                 # Before the yield: a consumer may close this generator as soon as it has the DoneEvent.
-                                self._turn_done(attempt, event, new_chat=target.created)
+                                self._turn_done(event)
+                                self._title_once(untitled, event.conversation_id)
                                 _note_chat_ok()
                                 if target.action == "edit":
                                     REFUSALS.branch_accepted()
@@ -363,6 +366,9 @@ class QwenClient:
                     target = _Target(whole, None, None)
         finally:
             slot.release()
+            for chat_id in list(untitled):
+                # Left after a refusal, a rejection or a failure: it stays in the user's history, so it gets a title.
+                self._title_once(untitled, chat_id)
 
     def _undo(self, target: _Target, can_leave: bool) -> str | None:
         """How a turn is sent again: ``again`` (no chat yet), ``branch`` (edit in the same chat), ``new_chat``, or None."""
@@ -385,51 +391,65 @@ class QwenClient:
 
     # -- the chat record and titles -------------------------------------------
 
-    def _record_chat(self, request: ChatRequest, chat_id: str) -> None:
+    def _record_chat(self, request: ChatRequest, chat_id: str) -> str:
+        """Record a chat this request created; returns its title source (``chat_log.title_source``)."""
         from .chat_log import CHATS, ChatRecord
-        from .projects import PROJECTS
 
         _note_chat("new", chat_id)
         now = time.time()
+        source = ""
         try:
-            CHATS.add(ChatRecord(chat_id, request.account, request.project_id, PROJECTS.name_of(request.project_id),
-                                 None, request.model, now, now))
+            source = self._title_source(request)
+            CHATS.add(ChatRecord(chat_id, request.account, request.project_id, _project_name(request.project_id),
+                                 None, request.model, now, now, source))
         except Exception as exc:  # the record is bookkeeping; the turn goes on
             logger.warning("Could not record chat %s: %s", chat_id, exc)
+        return source
 
-    def _turn_done(self, request: ChatRequest, done: DoneEvent, *, new_chat: bool) -> None:
+    def _title_source(self, request: ChatRequest) -> str:
+        from .chat_log import SOURCE_MAX, first_line, title_source
+        from .context_blocks import skip_patterns
+
+        if request.title_text:
+            return (first_line(request.title_text) or "")[:SOURCE_MAX]
+        return title_source(request.messages, skip_patterns(getattr(self.settings, "title_skip", "")))
+
+    def _turn_done(self, done: DoneEvent) -> None:
         from .chat_log import CHATS
 
         try:
             CHATS.touch(done.conversation_id)
-            title = self._title(request) if new_chat else None
         except Exception as exc:
             logger.warning("Could not update the record of chat %s: %s", done.conversation_id, exc)
+
+    def _title_once(self, untitled: dict[str, tuple[ChatRequest, str]], chat_id: str) -> None:
+        """Rename a chat this request created, in the background, once: after its first turn, or when it is left."""
+        from .chat_log import chat_title
+
+        if chat_id not in untitled:
             return
-        if title:
-            task = asyncio.ensure_future(self._set_title(done.conversation_id, title, request.token))
-            self._background.add(task)
-            task.add_done_callback(self._background.discard)
-
-    def _title(self, request: ChatRequest) -> str | None:
-        from .chat_log import build_title, first_line, title_source
-        from .projects import PROJECTS
-
-        first = first_line(request.title_text) if request.title_text else title_source(request.messages)
-        if not first:
-            return None
-        return build_title(getattr(self.settings, "chat_title", None), first=first,
-                           project=PROJECTS.name_of(request.project_id), model=request.model)
+        request, source = untitled.pop(chat_id)
+        try:
+            title = chat_title(getattr(self.settings, "chat_title", None), source=source,
+                               project=_project_name(request.project_id), model=request.model)
+            if title:
+                task = asyncio.ensure_future(self._set_title(chat_id, title, request.token))
+                self._background.add(task)
+                task.add_done_callback(self._background.discard)
+        except Exception as exc:  # e.g. the loop is closing: the title is cosmetic
+            logger.warning("Could not set the title of chat %s: %s", chat_id, exc)
 
     async def _set_title(self, chat_id: str, title: str, token: str | None) -> None:
-        """Rename a new chat after its first turn; runs in the background and never fails the request."""
+        """Rename a new chat; runs in the background and never fails the request."""
         from .chat_log import CHATS
         from .chats import rename_chat
 
         try:
             await rename_chat(self._transport, chat_id, title, token=token)
         except Exception as exc:
-            logger.warning("Could not set the title of chat %s: %s", chat_id, getattr(exc, "message", None) or exc)
+            status = getattr(exc, "status", None)
+            logger.warning("Could not set the title of chat %s (status %s): %s", chat_id,
+                           status if status is not None else "none", getattr(exc, "message", None) or exc)
             return
         CHATS.set_title(chat_id, title)
         logger.debug("Titled chat %s: %s", chat_id, title)
@@ -757,6 +777,12 @@ def _is_large_result(message: Message) -> bool:
         and isinstance(message.get("content"), str)
         and len(message["content"]) > LARGE_RESULT_CHARS
     )
+
+
+def _project_name(project_id: str | None) -> str | None:
+    from .projects import PROJECTS
+
+    return PROJECTS.name_of(project_id)
 
 
 def _note_switch(from_model: str, to_model: str, reason: str) -> None:

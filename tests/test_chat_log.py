@@ -131,25 +131,26 @@ def test_renaming_can_be_turned_off(template):
     assert build_title(template, first="hello", project="app", model="m") is None
 
 
-def test_title_source_is_the_first_user_line_never_the_system_prompt():
+def test_title_source_is_the_newest_user_request_never_the_system_prompt():
     messages = [
         {"role": "system", "content": "SECRET=abc123\nYou are helpful."},
         {"role": "user", "content": "\n\n  Refactor   the\tparser  \nsecond line"},
         {"role": "assistant", "content": "ok"},
-        {"role": "user", "content": "later"},
+        {"role": "user", "content": "Now  rename\tthe module"},
     ]
-    assert title_source(messages) == "Refactor the parser"
+    assert title_source(messages) == "Now rename the module"
+    assert title_source(messages[:2]) == "Refactor the parser"
     parts = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:x"}},
                                           {"type": "text", "text": "What is this?"}]}]
     assert title_source(parts) == "What is this?"
 
 
-def test_a_tool_result_turn_gets_no_title():
+def test_a_tool_result_turn_is_titled_from_the_request_before_it():
     messages = [{"role": "user", "content": "weather?"},
                 {"role": "assistant", "content": None, "tool_calls": [{"id": "1", "function": {"name": "f"}}]},
                 {"role": "tool", "tool_call_id": "1", "content": "sunny"}]
-    assert title_source(messages) is None
-    assert title_source([{"role": "system", "content": "only a system prompt"}]) is None
+    assert title_source(messages) == "weather?"
+    assert title_source([{"role": "system", "content": "only a system prompt"}]) == ""
 
 
 @pytest.mark.parametrize(("text", "seconds"), [("7d", 604800), ("12h", 43200), ("30m", 1800), ("1d12h", 129600), (" 0m ", 0)])

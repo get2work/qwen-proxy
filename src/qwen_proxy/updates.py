@@ -254,7 +254,10 @@ class UpdateState:
         self.checked_mono = self._clock()
         self.checked_at = self._wall()
         try:
-            repo = parse_repo(settings.update_repo)
+            try:
+                repo = parse_repo(settings.update_repo)
+            except ValueError as exc:
+                raise _Quiet(f"invalid QWEN_PROXY_UPDATE_REPO: {exc}") from None
             mine = self._installed()
             status, body = await self._get(f"{API}/repos/{repo}/commits/main")
             if status != 200 or not isinstance(body, dict) or not isinstance(body.get("sha"), str):

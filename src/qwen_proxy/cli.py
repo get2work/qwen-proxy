@@ -146,7 +146,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mimp.add_argument("--dry-run", action="store_true")
 
     chats = sub.add_parser("chats", help="list or delete the Qwen chats qwen-proxy created (chats.json)")
-    chsub = chats.add_subparsers(dest="action", metavar="{list,prune,forget,path}", required=True)
+    chsub = chats.add_subparsers(dest="action", metavar="{list,prune,retitle,forget,path}", required=True)
     chlist = chsub.add_parser("list", help="recorded chats of the current login, least recently used first")
     chlist.add_argument("--older-than", metavar="AGE", help="only chats unused for AGE: 7d, 12h, 30m")
     chlist.add_argument("--project", metavar="NAME", help="only chats in this Qwen project (name or id)")
@@ -157,6 +157,12 @@ def _build_parser() -> argparse.ArgumentParser:
     chprune.add_argument("--dry-run", action="store_true", help="show what would be deleted")
     chprune.add_argument("--yes", "-y", action="store_true", help="delete without asking")
     _add_browser_flag(chprune)
+    chretitle = chsub.add_parser("retitle", help="title again recorded chats of the current login that are untitled "
+                                 "or named after a [harness header]")
+    chretitle.add_argument("--older-than", metavar="AGE", help="only chats unused for AGE: 7d, 12h, 30m")
+    chretitle.add_argument("--dry-run", action="store_true", help="show the new titles, rename nothing")
+    chretitle.add_argument("--yes", "-y", action="store_true", help="rename without asking")
+    _add_browser_flag(chretitle)
     chforget = chsub.add_parser("forget", help="drop chats from the record without deleting them on Qwen")
     chforget.add_argument("ids", nargs="+", metavar="ID", help="chat id, or a unique start of one")
     chsub.add_parser("path", help="print the chats.json path")
@@ -590,7 +596,7 @@ def _select_chats(args: argparse.Namespace, account: str | None) -> list:
             older = parse_age(args.older_than)
         except ValueError as exc:
             raise UsageError(f"--older-than: {exc}") from None
-    return select(CHATS.records(), account=account, older_than=older, project=args.project,
+    return select(CHATS.records(), account=account, older_than=older, project=getattr(args, "project", None),
                   every=getattr(args, "all", False))
 
 
@@ -605,6 +611,8 @@ def _chats(args: argparse.Namespace) -> int:
     settings = settings_from_args(args)
     set_settings(settings)
     account, key = _login_of(settings)
+    if args.action == "retitle":
+        return _chats_retitle(args, settings, key, _select_chats(args, account))
     chats = _select_chats(args, account)
     now = time.time()
     whose = "every login" if getattr(args, "all", False) else ("the browser login" if account is None else "QWEN_API_KEY")
@@ -673,6 +681,73 @@ async def _delete_recorded(settings: Settings, key: str | None, ids: list[str]):
     try:
         token = (await KEYS.access_token(key, transport)).access if key else None
         return await delete_chats(transport, ids, token=token)
+    finally:
+        await transport.close()
+
+
+def _chats_retitle(args: argparse.Namespace, settings: Settings, key: str | None, chats: list) -> int:
+    from .chat_log import CHATS, chat_title, needs_title
+    from .contracts import is_chat_uuid
+
+    if chat_title(settings.chat_title, source="x", project=None, model="") is None:
+        _err("QWEN_PROXY_CHAT_TITLE is off: there is no title to set")
+        return 1
+    candidates = [r for r in chats if needs_title(r) and is_chat_uuid(r.id)]
+    old = [r for r in candidates if r.title_source is None]
+    titles = {r.id: chat_title(settings.chat_title, source=r.title_source, project=r.project, model=r.model,
+                               now=r.created) for r in candidates if r.title_source is not None}
+    titles = {chat_id: title for chat_id, title in titles.items() if title}
+    now = time.time()
+    for record in candidates:
+        if record.id in titles:
+            print(f"{_chat_line(record, now)}  ->  {titles[record.id]}")
+    print(f"{len(titles)} chat(s) to title again")
+    if old:
+        print(f"skipped {len(old)} older record(s) that do not keep what was asked (made before titles were "
+              "recorded); rename them on chat.qwen.ai")
+    if not titles:
+        return 0
+    if args.dry_run:
+        print("dry run: nothing was renamed")
+        return 0
+    if not settings.browser and not key:
+        _err("error: QWEN_BROWSER=0 needs QWEN_API_KEY to rename chats")
+        return 1
+    if not args.yes:
+        if not _isatty():
+            _err("not a terminal: pass --yes to rename without a prompt")
+            return 2
+        if input(f"Rename {len(titles)} chats? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("nothing was renamed")
+            return 0
+    from .errors import QwenError
+
+    try:
+        report = asyncio.run(_rename_recorded(settings, key, titles))
+    except QwenError as exc:
+        _err(f"error: {exc.message}")
+        return 1
+    for chat_id in report.renamed:
+        CHATS.set_title(chat_id, titles[chat_id])
+    CHATS.flush_quietly()
+    print(f"renamed {len(report.renamed)}, failed {len(report.failed)}"
+          + (f", not tried {len(titles) - len(report.renamed) - len(report.failed)}" if report.stopped else ""))
+    for chat_id, why in report.failed.items():
+        _err(f"  {chat_id}: {why}")
+    if report.stopped:
+        _err(f"stopped: {report.stopped}")
+    return 1 if report.failed or report.stopped else 0
+
+
+async def _rename_recorded(settings: Settings, key: str | None, titles: dict[str, str]):
+    from .apikey import KEYS
+    from .chats import rename_chats
+    from .client import make_transport
+
+    transport = make_transport(settings)
+    try:
+        token = (await KEYS.access_token(key, transport)).access if key else None
+        return await rename_chats(transport, titles, token=token)
     finally:
         await transport.close()
 

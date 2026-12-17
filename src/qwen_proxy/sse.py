@@ -104,10 +104,25 @@ def raise_for_chunk(chunk: dict) -> None:
         _raise_rejection(data.get("code"), data.get("details") or data.get("message") or str(chunk)[:300])
 
 
+def recovery_epoch(value: Any, now: float | None = None) -> float | None:
+    """Epoch seconds of Qwen's ``recovery_time``: epoch ms (its usual form), epoch seconds (10^9..10^11) or, when
+    smaller, seconds from now. None when missing; a time in the past becomes an hour from now."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+        return None
+    now = time.time() if now is None else now
+    if value >= 1e11:
+        at = value / 1000
+    elif value >= 1e9:
+        at = float(value)
+    else:
+        at = now + value
+    return at if at > now else now + 3600
+
+
 def quota_error(said: Any, recovery_ms: Any) -> QuotaExhausted:
     """The error for Qwen's chat limit: ``said`` is Qwen's text (``{time}`` stands for the recovery time, as
-    chat.qwen.ai FE 0.3.65 fills it in) and ``recovery_ms`` its ``recovery_time`` (epoch ms, or missing)."""
-    recovers_at = recovery_ms / 1000 if isinstance(recovery_ms, (int, float)) and recovery_ms > 0 else None
+    chat.qwen.ai FE 0.3.65 fills it in) and ``recovery_ms`` its ``recovery_time`` (see :func:`recovery_epoch`)."""
+    recovers_at = recovery_epoch(recovery_ms)
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(recovers_at)) if recovers_at else None
     text = said.strip() if isinstance(said, str) else ""
     text = text.replace("{time}", when or "later") if text else ""
@@ -289,7 +304,7 @@ class ChunkDecoder:
         phase = delta.get("phase")
         content = delta.get("content")
         extra = delta.get("extra") or {}
-        if isinstance(extra.get("update_member"), bool) and phase in (None, "answer") and not self.events:
+        if extra.get("update_member") is True and phase in (None, "answer") and not self.events:
             # chat.qwen.ai shows such an answer as "Conversation limit reached" (its quota_exhausted).
             raise quota_error(content, extra.get("recovery_time"))
         events: list[StreamEvent] = []

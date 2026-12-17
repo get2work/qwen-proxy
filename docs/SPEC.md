@@ -96,6 +96,14 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
 
   A follow-up (`followup=True`) merges only the new messages, without the tool prompt. [T] test_tool_handling::test_developer_content_blocks…, test_chat_reuse.
 
+  As built, that is `QWEN_PROXY_PROMPT_STYLE=labeled` (the default; byte-identical to before the setting, [T] test_prompt_style goldens from `tests/fixtures/prompt_golden.json`). With `user` (`user_style.render_user`, read per request; `ChatRequest.prompt_style` pins it, and the chat cache pins it for a turn) the first message of a new chat reads like a person typing:
+  1. a framing line (only when something comes before the request);
+  2. `Background for this conversation:` then the tool prompt (its result sentence says `starting with "Result of NAME (id=...):"`), the system/developer text and every harness block of the user messages (`context_blocks.split_text`: the `[...]` header lines go, their content stays);
+  3. earlier turns as `Earlier, I asked: …` / `You answered: …` (calls as the same `{"tool_calls": [...]}` JSON) / `Result of NAME (id=ID): …`;
+  4. the messages after the last assistant turn, last; then the unchanged format reminder.
+
+  A follow-up is its new messages as plain text: harness blocks under `Background for this message:`, tool results as `Result of NAME (id=ID): …`. Nothing but header lines is ever dropped. [T] test_prompt_style.
+
 ### 2.5 SSE response format (`_events_from_chunk`, `_consume_sse`)
 - Framing: `data:` lines, blank-line separated, multi-line data joined with `\n`, `[DONE]` ends the stream, invalid JSON is skipped, CRLF is tolerated. A non-SSE JSON body (an upstream rejection) is parsed as one chunk. [T] test_sse_stream; test_v2_protocol.
 - Errors: a chunk with `error:{code,details}`, or `success:false, data:{code,details|message}`, raises. `Not_Found` with "model" in the details means the model is unavailable (HTTP 404 `model_not_found`). An empty reply (no events at all) is an error ("check the browser window for a captcha").
@@ -241,6 +249,7 @@ OpenAI clients resend the whole history each turn. When a request continues a co
   - For assistant messages it is `[role, content, [[name, canonical args]...]]`.
   - Ids and `name` are ignored.
   - System/developer messages form a separate chain keyed with their position (`turns:key`).
+  - As built: the chain starts from `""` for the `labeled` prompt style (so its keys are what they were before the setting) and from `prompt-style:<style>` otherwise, so one Qwen chat never mixes styles; changing `QWEN_PROXY_PROMPT_STYLE` starts new chats.
 - **Match**: scan assistant messages from the end; the longest cached prefix wins. Then check in order:
   1. `model|chat_type` → "model changed"
   2. account = sha256 of the token → "login changed"
@@ -366,6 +375,7 @@ qwen-proxy mcp [--mcp-config PATH] list | add NAME [--env K=V]... [--timeout S] 
               | remove NAME | enable NAME | disable NAME | tools NAME [--timeout 20] | path
               | import claude [NAMES...] [--all] [--project DIR]... [--dry-run]
 qwen-proxy warmup          # open Chrome on 9222 with the profile, at https://chat.qwen.ai/, for login/captcha
+qwen-proxy chats list | prune | retitle [--older-than AGE] [--dry-run] [--yes] | forget ID... | path
 ```
 - Headless is the only mode: run uvicorn on the main thread; Ctrl+C stops it. Lifespan shutdown closes the browser transport (and a Chrome we launched).
 - Print a banner with the base URL, the endpoints and the default model.
@@ -384,6 +394,10 @@ qwen-proxy warmup          # open Chrome on 9222 with the profile, at https://ch
   - In a TTY the user picks by number or name, and `all` takes every new one. Without a TTY: name the servers or pass `--all`; otherwise exit 2, or 0 with `--dry-run`.
   - Values are copied verbatim (`${VAR}` included). Claude's autoApprove/alwaysAllow are NOT copied.
   - The first importable candidate per name wins, re-checked against the file.
+- **Chat titles** (as built; `client._title_once`, `chat_log.title_source` / `chat_title`, `context_blocks`) [T] test_chat_title_sources, test_chat_titles:
+  - Every chat the client creates is renamed exactly once (`POST /api/v2/chats/{id}` `{"title"}`; success is `{success:true, data:{status:true}}`, and `data.status:false` counts as a failure): after its first turn, or, for a chat the request leaves (a refusal re-sent in a new chat, a rejected turn moved, a failure, the chat limit), when the request ends. A failed rename is a WARNING with the status; the request never fails for it.
+  - `{first}` is a sentence of the newest user message with words of the person's own (older ones when the newest has none; never a system prompt): `context_blocks.split_text` takes out bracketed harness headers with the block each introduces (`MACHINE_HEADERS`, any header of 3+ words, a bare `[tag]` line; `USER_HEADERS` such as `[Mid-run message from the user]` lose only the header), context XML elements and metadata lines (`METADATA_LINES`), plus `QWEN_PROXY_TITLE_SKIP` regexes (`;;`, case-insensitive). `request_sentence` strips fences and markdown and prefers, from the last paragraph back, a sentence ending in `?` or starting like a request (`REQUEST_STARTS`, Chinese markers). Titles are cut at a word to 100 characters. Nothing usable: `<project>: chat at HH:MM`.
+  - The record (`chats.json`) keeps that sentence as `title_source` (at most 200 characters). `chats retitle` re-titles recorded chats of the current login whose title is empty, `Untitled chat` or starts with `[`, a second apart, after a y/N prompt (`--yes`; no terminal and no `--yes` = exit 2); records without `title_source` are skipped and counted.
 - **Dropped from qwen-portal**: the TUI, the line REPL (`-i/--plain`), `--menu` and the agent launchers (`--gemini --cursor --qwen --opencode --aider --openai`), and `--no-server`.
 
 ## 9. MCP client + agent loop (`agent.py`) [T] test_agent, test_mcp_server

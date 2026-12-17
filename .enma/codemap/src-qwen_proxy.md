@@ -17,6 +17,20 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/client.py"
+symbol: "_title_once"
+ordinal: 0
+kind: "how"
+text: "Each chat create_chat creates goes into the local `untitled` dict with its title source (computed and stored in chats.json by _record_chat). It is titled (background _set_title) once: on its DoneEvent, or in create_chat's finally for chats left behind (refusal in a new chat, rejected-turn move, failures, chat limit). Before 2026-12-17 only the DoneEvent path titled, and tool-result first turns were skipped: the cause of 'Untitled chat'. _set_title logs WARNING with exc.status; chats.rename_chat treats data.status false as failure."
+evidence: "`request, source = untitled.pop(chat_id)`"
+hash: "span2:11e26b3822793348"
+quote: "quote:66f074f838519aef"
+written: "2026-12-17"
+commit: "4947217"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/concurrency.py"
 symbol: "pace"
 ordinal: 1
@@ -27,6 +41,20 @@ hash: "span2:5ed2bedd3fa7c501"
 quote: "quote:508676f348019649"
 written: "2026-12-17"
 commit: "acef810"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/context_blocks.py"
+symbol: "split_text"
+ordinal: 0
+kind: "how"
+text: "Splits one user message into the person's request and harness Blocks. _units tokenizes into header lines ([...] at line start, not a link), fences, multi-line XML elements, paragraphs. A machine header (MACHINE_HEADERS prefix match, >=3 words, a bare [tag] line, or a QWEN_PROXY_TITLE_SKIP hit) takes its line rest (chained [..] [..] headers stripped), the next unit, then every block-shaped unit (fence/xml/heading/list/table/indented/metadata); the first plain paragraph ends it. USER_HEADERS ([Mid-run message from the user]) drop only the header. Outside blocks, context XML tags (CONTEXT_TAGS or a name with -/_) and METADATA_LINES go to background. Only header lines are ever dropped. Used by chat_log.title_source (titles) and user_style.render_user (QWEN_PROXY_PROMPT_STYLE=user)."
+evidence: "`if current is not None and (take_next or _block_shaped(unit, skip)):`"
+hash: "span2:78b6e3cf84816374"
+quote: "quote:8b677f90b9509121"
+written: "2026-12-17"
+commit: "4947217"
 by: "coder"
 ---
 

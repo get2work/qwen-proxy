@@ -1,6 +1,6 @@
 """Qwen request bodies and prompt construction (spec §2.4).
 
-Public API: feature_config, build_prompt, completion_payload, tts_payload, new_chat_body.
+Public API: feature_config, build_prompt, prompt_style, completion_payload, tts_payload, new_chat_body.
 """
 
 from __future__ import annotations
@@ -41,8 +41,8 @@ def build_prompt(request: ChatRequest) -> str:
     """The single user text Qwen receives for ``request``.
 
     A new chat gets the tool prompt injected and its whole history merged; a
-    follow-up merges only its new messages. With tools, the format reminder is
-    appended either way. A lone user message in image/video mode is sent as is:
+    follow-up merges only its new messages, in the :func:`prompt_style` (``user``:
+    ``user_style.render_user``). With tools, the format reminder is appended either way. A lone user message in image/video mode is sent as is:
     Qwen hands the text to the image model verbatim.
     """
     from . import tools as tool_text
@@ -52,12 +52,31 @@ def build_prompt(request: ChatRequest) -> str:
         [only] = messages
         if isinstance(only, dict) and only.get("role") == "user":
             return tool_text.content_text(only.get("content"))
-    if request.tools and not request.followup:
-        messages = tool_text.inject_tools(messages, request.tools)
-    prompt = tool_text.render_history(tool_text.preprocess(messages))
+    if prompt_style(request) == "user":
+        from .context_blocks import skip_patterns
+        from .settings import get_settings
+        from .user_style import render_user
+
+        prompt = render_user(messages, None if request.followup else request.tools, followup=request.followup,
+                             skip=skip_patterns(get_settings().title_skip))
+    else:
+        if request.tools and not request.followup:
+            messages = tool_text.inject_tools(messages, request.tools)
+        prompt = tool_text.render_history(tool_text.preprocess(messages))
     if request.tools:
         prompt = f"{prompt}\n\n{tool_text.tool_reminder(request.tools)}"
     return prompt
+
+
+def prompt_style(request: ChatRequest) -> str:
+    """``labeled`` or ``user``: the request's own (the chat cache pins it), else QWEN_PROXY_PROMPT_STYLE now."""
+    from .context_blocks import parse_style
+    from .settings import get_settings
+
+    try:
+        return parse_style(request.prompt_style or get_settings().prompt_style)
+    except ValueError:  # refused when the server starts; labeled is today's behaviour
+        return "labeled"
 
 
 def new_chat_body(*, model: str, chat_type: str, chat_mode: ChatMode, project_id: str | None) -> JsonDict:
