@@ -329,6 +329,8 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 | QWEN_PROJECT_HEADER, QWEN_PROJECT_FROM_PROMPT | bool | 0 |
 | QWEN_PROJECT_MAP | map | |
 | QWEN_PROJECTS_ALLOWED | list | |
+| QWEN_PROXY_LIST_PROJECT_MODELS | bool | 1 |
+| QWEN_PROXY_UI | bool | 1 |
 | QWEN_REUSE_CHATS | bool | 1 |
 | QWEN_REUSE_MAX_CHARS | int | 400000 |
 | QWEN_PROXY_CAPTCHA_SOUND / _FOCUS | bool | 1 |
@@ -344,7 +346,7 @@ OpenAI clients resend the whole history each turn. When a request continues a co
   - Keys are uppercased and must match `[A-Z_][A-Z0-9_]*`. Values are one line.
   - Unknown keys are refused without `--force`.
   - bool accepts 1/0/true/false/yes/no/on/off and is stored as 1/0. int must parse. A map item needs `=`.
-  - As built: `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_REFUSAL_RETRIES` and `QWEN_PROXY_REFUSAL_UNDO` are soft: a value that does not parse, or a negative number, is logged at WARNING when settings load and the default is used; `config set` still refuses it.
+  - As built: `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL` (decimal seconds, 0-3600, default 1.0), `QWEN_PROXY_MAX_PER_MINUTE` (default 0 = no cap), `QWEN_PROXY_REFUSAL_RETRIES` and `QWEN_PROXY_REFUSAL_UNDO` are soft: a value that does not parse, or a negative number, is logged at WARNING when settings load and the default is used; `config set` still refuses it.
 - **Storage**: `KEY='value'`, single-quoted, dotenv-compatible: `\` is doubled only before `\`, `'` or the end of the value, and `'` is escaped. Rewrite in place, keep other lines, header comment on create.
 - **Masking**: secrets (setting kind secret, or a key matching KEY|TOKEN|SECRET|PASSWORD) show as `***` plus the last 4 chars when longer than 12, else `***`.
 - **Live apply** (used by a settings UI): project keys and QWEN_API_KEY update the settings object. Reuse/captcha/dump keys are read from os.environ at use time. Others need a restart.

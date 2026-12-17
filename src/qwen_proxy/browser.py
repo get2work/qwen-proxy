@@ -298,6 +298,19 @@ class BrowserTransport:
             self._page = page
             return page
 
+    async def focus(self) -> bool:
+        """Bring the browser window with the Qwen tab to the front (the dashboard's captcha button).
+
+        False when no tab is open: this never launches a browser.
+        """
+        page = self._page
+        if page is None or page.closed:
+            return False
+        from .notify import focus_chrome
+
+        await focus_chrome(page)
+        return True
+
     async def _drop_page(self) -> None:
         page, self._page = self._page, None
         if page is not None:

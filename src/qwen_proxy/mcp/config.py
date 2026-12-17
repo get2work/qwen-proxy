@@ -1,10 +1,10 @@
 """Mcp.json reading/writing and `mcp import claude` (spec §8, §9).
 
-Public API: ServerEntry, config_path, load_servers, save_server, remove_server, set_disabled,
-expand_vars, is_self_command, ImportCandidate, claude_candidates, merge_candidates.
-Extra public helpers (for the CLI's ``mcp`` subcommand): validate, entry_from_json, log_path_for,
-mask_arg, mask_url, describe_target, list_lines, candidate_line, select_candidates,
-probe_tools, tool_lines.
+Public API: ServerEntry, config_path, server_names, load_servers, save_server, replace_server, remove_server, set_disabled,
+set_auto_approve, set_allowed_tools, expand_vars, is_self_command, ImportCandidate, claude_candidates, merge_candidates.
+Extra public helpers (for the CLI's ``mcp`` subcommand and the dashboard): validate, field_problems, entry_from_json,
+log_path_for, is_mask, mask_arg, masked_args, unmask_args, mask_url, unmask_url, describe_target, list_lines, candidate_line,
+select_candidates, probe_tools, tool_lines.
 
 The file format is Claude Code's: ``{"mcpServers": {NAME: {...}}}``. Saves rewrite only the
 keys this module manages and keep everything else, in the entry and at the top level.
@@ -18,11 +18,11 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from ..errors import ConfigError
 from ..settings import get_settings
@@ -167,35 +167,43 @@ def entry_from_json(name: str, raw: Any, *, approvals: bool = True) -> ServerEnt
     return entry
 
 
-def validate(entry: ServerEntry) -> None:
-    """Raise ConfigError when the entry cannot be run or saved as given."""
+def field_problems(entry: ServerEntry) -> dict[str, str]:
+    """What is wrong with the entry, by field (``name``, ``command``, ``url``, ...), in check order."""
+    problems: dict[str, str] = {}
     name = entry.name
     if not name or not _NAME_RE.fullmatch(name):
-        raise ConfigError(f"bad server name {name!r}: use letters, digits, '_', '-' or '.'")
+        problems["name"] = f"bad server name {name!r}: use letters, digits, '_', '-' or '.'"
     if entry.transport == "stdio":
         if not entry.command or not isinstance(entry.command, str):
-            raise ConfigError(f"{name}: a stdio server needs a command")
+            problems["command"] = f"{name}: a stdio server needs a command"
         if entry.url:
-            raise ConfigError(f"{name}: a stdio server cannot have a url")
+            problems["url"] = f"{name}: a stdio server cannot have a url"
         if entry.headers:
-            raise ConfigError(f"{name}: headers apply only to http/sse servers")
+            problems["headers"] = f"{name}: headers apply only to http/sse servers"
     elif entry.transport in ("http", "sse"):
         if entry.command:
-            raise ConfigError(f"{name}: --{entry.transport} needs a url, not a command")
+            problems["command"] = f"{name}: --{entry.transport} needs a url, not a command"
         if not entry.url or not isinstance(entry.url, str):
-            raise ConfigError(f"{name}: an {entry.transport} server needs a url")
-        if urlsplit(entry.url).scheme not in ("http", "https") and "${" not in entry.url:
-            raise ConfigError(f"{name}: url must start with http:// or https://")
+            problems["url"] = f"{name}: an {entry.transport} server needs a url"
+        elif urlsplit(entry.url).scheme not in ("http", "https") and "${" not in entry.url:
+            problems["url"] = f"{name}: url must start with http:// or https://"
         if entry.cwd or entry.args:
-            raise ConfigError(f"{name}: cwd and args apply only to stdio servers")
+            problems["args"] = f"{name}: cwd and args apply only to stdio servers"
     else:
-        raise ConfigError(f"{name}: unknown transport {entry.transport!r}")
+        problems["transport"] = f"{name}: unknown transport {entry.transport!r}"
     if not isinstance(entry.timeout, (int, float)) or isinstance(entry.timeout, bool) or entry.timeout <= 0:
-        raise ConfigError(f"{name}: timeout must be a positive number of seconds")
+        problems["timeout"] = f"{name}: timeout must be a positive number of seconds"
     for key, value in (("env", entry.env), ("headers", entry.headers)):
-        for k, v in value.items():
-            if not k or not isinstance(v, str):
-                raise ConfigError(f"{name}: {key} needs KEY=VALUE strings")
+        if any(not k or not isinstance(v, str) for k, v in value.items()):
+            problems.setdefault(key, f"{name}: {key} needs KEY=VALUE strings")
+    return problems
+
+
+def validate(entry: ServerEntry) -> None:
+    """Raise ConfigError (the first of :func:`field_problems`) when the entry cannot be run or saved as given."""
+    problems = field_problems(entry)
+    if problems:
+        raise ConfigError(next(iter(problems.values())))
 
 
 def _read_doc(path: Path) -> dict[str, Any]:
@@ -214,6 +222,11 @@ def _read_doc(path: Path) -> dict[str, Any]:
     if not isinstance(doc, dict) or not isinstance(doc.get("mcpServers"), dict):
         raise ConfigError(f'{path}: needs an "mcpServers" object')
     return doc
+
+
+def server_names(path: Path) -> list[str]:
+    """Every server name in ``path``, valid entries or not (no file = none). ConfigError on a bad file."""
+    return list(_read_doc(path)["mcpServers"])
 
 
 def load_servers(path: Path, *, errors: list[str] | None = None) -> list[ServerEntry]:
@@ -308,6 +321,26 @@ def save_server(path: Path, entry: ServerEntry) -> None:
     _write_doc(path, doc)
 
 
+def replace_server(path: Path, old_name: str, entry: ServerEntry) -> bool:
+    """Replace server ``old_name`` by ``entry`` (which may have a new name) in one atomic write.
+
+    The old entry's unknown keys and its place in the file are kept. False when ``old_name`` is not there;
+    ConfigError when ``entry`` is invalid or its new name is taken by another server.
+    """
+    validate(entry)
+    doc = _read_doc(path)
+    servers = doc["mcpServers"]
+    old = servers.get(old_name)
+    if old_name not in servers:
+        return False
+    if entry.name != old_name and entry.name in servers:
+        raise ConfigError(f"{entry.name}: a server with this name exists already")
+    raw = _entry_json(entry, old if isinstance(old, dict) else None)
+    doc["mcpServers"] = {(entry.name if k == old_name else k): (raw if k == old_name else v) for k, v in servers.items()}
+    _write_doc(path, doc)
+    return True
+
+
 def remove_server(path: Path, name: str) -> bool:
     """Remove ``name``; False if it was not there."""
     if not path.exists():
@@ -353,6 +386,40 @@ def set_auto_approve(path: Path, name: str, tools: Sequence[str], approve: bool)
         raw["autoApprove"] = current
     else:
         raw.pop("autoApprove", None)
+    _write_doc(path, doc)
+    return current
+
+
+def set_allowed_tools(
+    path: Path, name: str, changes: Mapping[str, bool], every: Sequence[str] | None = None,
+) -> list[str] | None | bool:
+    """Allow (True) or block (False) tools of ``name`` through its allowedTools, in place.
+
+    Without an allowedTools list every tool is allowed, so blocking one needs ``every``, all the
+    server's tool names, to write the list. Returns the new list (None: still every tool), or False
+    when there is no such server. Raises ConfigError when ``every`` is needed and missing.
+    """
+    if not path.exists():
+        return False
+    doc = _read_doc(path)
+    raw = doc["mcpServers"].get(name)
+    if not isinstance(raw, dict):
+        return False
+    current = raw.get("allowedTools")
+    if current is None:
+        if all(changes.values()):
+            return None
+        if every is None:
+            raise ConfigError(f"{name}: list the server's tools first; blocking one writes an allowedTools list")
+        current = list(every)
+    else:
+        current = _str_list(name, "allowedTools", current)
+    for tool, allowed in changes.items():
+        if allowed and tool not in current:
+            current.append(tool)
+        elif not allowed:
+            current = [t for t in current if t != tool]
+    raw["allowedTools"] = current
     _write_doc(path, doc)
     return current
 
@@ -501,59 +568,206 @@ _SECRET_WORD = re.compile(
 _SECRET_VALUE = re.compile(
     r"^(sk-|sk_|pk_|rk_|ghp_|gho_|ghu_|ghs_|github_pat_|glpat-|xox[abpr]-|AKIA|ASIA|eyJ|AIza|hf_|npm_)"
 )
+# A URL path segment named like this hides the one after it; a long letters-and-digits segment is itself a token.
+_SECRET_SEGMENT = re.compile(
+    r"(api|access|auth|bearer|private|secret|session)?[-_]?(key|token|secret|passw(or)?d|pwd|sig|signature)s?", re.I
+)
+_TOKEN_TEXT = re.compile(r"[A-Za-z0-9_.~+=%-]{16,}")
+_MASK_FORM = re.compile(r"\*\*\*(?:.{4})?", re.S)
+
+# fn(piece, secret, slot) -> the text to put in its place. ``slot`` names where the piece sits (("path", 2),
+# ("query", "key"), ("value", "API_KEY"), ...), so a mask can be matched to the stored piece at the same place.
+PieceFn = Callable[[str, bool, tuple], str]
 
 
 def _mask_value(value: str) -> str:
     return "***" + value[-4:] if len(value) > 12 else "***"
 
 
-def mask_url(url: str) -> str:
-    """The URL with a userinfo password and every query value masked."""
+def is_mask(value: str) -> bool:
+    """True when ``value`` has the exact form the listings show for a hidden secret: ``***`` or ``***`` + 4 characters."""
+    return _MASK_FORM.fullmatch(value) is not None
+
+
+def _masker(piece: str, secret: bool, _slot: tuple = ()) -> str:
+    return _mask_value(piece) if secret and piece else piece
+
+
+def _looks_token(text: str) -> bool:
+    return (_TOKEN_TEXT.fullmatch(text) is not None and sum(c.isdigit() for c in text) >= 2
+            and sum(c.isalpha() for c in text) >= 2)
+
+
+def _map_url(url: str, fn: PieceFn) -> str | None:
+    """``url`` with every piece that can hold a secret (userinfo, path segments, query values, fragment) replaced by
+    ``fn(piece, secret, slot)``; ``secret`` says whether the listings mask it. None when ``url`` is not an absolute URL."""
     try:
         parts = urlsplit(url)
     except ValueError:
-        return url
+        return None
     if not parts.scheme or not parts.netloc:
-        return url
+        return None
     netloc = parts.netloc
     if "@" in netloc:
         userinfo, host = netloc.rsplit("@", 1)
-        user = userinfo.split(":", 1)[0]
-        netloc = f"{user}:***@{host}" if ":" in userinfo else f"***@{host}"
-    query = parts.query
-    if query:
-        pairs = parse_qsl(query, keep_blank_values=True)
-        query = urlencode([(k, _mask_value(v) if v else v) for k, v in pairs], safe="*")
-    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+        if ":" in userinfo:
+            user, password = userinfo.split(":", 1)
+            netloc = f"{user}:{fn(password, bool(password), ('user',))}@{host}"
+        else:
+            netloc = f"{fn(userinfo, bool(userinfo), ('user',))}@{host}"
+    segments = parts.path.split("/")
+    path = "/".join(
+        fn(seg, bool(seg) and (_looks_token(seg) or (i > 0 and _SECRET_SEGMENT.fullmatch(segments[i - 1]) is not None)),
+           ("path", i))
+        for i, seg in enumerate(segments)
+    )
+    query = []
+    for i, item in enumerate(parts.query.split("&") if parts.query else []):
+        if "=" in item:
+            key, value = item.split("=", 1)
+            query.append(f"{key}={fn(value, bool(value), ('query', key))}")
+        else:
+            query.append(fn(item, _looks_token(item), ("query", i)))
+    fragment = fn(parts.fragment, bool(parts.fragment), ("fragment",))
+    return urlunsplit((parts.scheme, netloc, path, "&".join(query), fragment))
+
+
+def mask_url(url: str) -> str:
+    """The URL with the userinfo password (or a bare userinfo), token-like path segments and those after a
+    segment named like key/token/secret, every query value and the fragment masked."""
+    masked = _map_url(url, _masker)
+    return url if masked is None else masked
+
+
+def _map_arg(arg: str, previous: str | None, fn: PieceFn) -> str:
+    if "://" in arg:
+        mapped = _map_url(arg, fn)
+        return arg if mapped is None else mapped
+    if previous is not None and previous.startswith("-") and "=" not in previous and _SECRET_WORD.search(previous):
+        return fn(arg, True, ("arg",))
+    if "=" in arg:
+        key, value = arg.split("=", 1)
+        if value and _SECRET_WORD.search(key):
+            return f"{key}={fn(value, True, ('value', key))}"
+        if "://" in value:
+            mapped = _map_url(value, fn)
+            return arg if mapped is None else f"{key}={mapped}"
+    if _SECRET_VALUE.match(arg):
+        return fn(arg, True, ("arg",))
+    return arg
 
 
 def mask_arg(arg: str, previous: str | None = None) -> str:
     """Mask one argument when it looks secret (see :func:`describe_target`)."""
+    return _map_arg(arg, previous, lambda piece, secret, _slot: "***" if secret and not piece else _masker(piece, secret))
+
+
+def masked_args(args: Sequence[str]) -> list[str]:
+    """Every argument through :func:`mask_arg`, each judged with the one before it."""
+    return [mask_arg(arg, args[i - 1] if i else None) for i, arg in enumerate(args)]
+
+
+class _Secrets:
+    """Stored secret pieces by the mask the listings show for them, and by where they sit."""
+
+    def __init__(self) -> None:
+        self._by_mask: dict[str, list[str]] = {}
+        self._by_slot: dict[tuple, list[str]] = {}
+
+    def collect(self, piece: str, secret: bool, slot: tuple) -> str:
+        if secret and piece:
+            for table, key in ((self._by_mask, _mask_value(piece)), (self._by_slot, slot)):
+                values = table.setdefault(key, [])
+                if piece not in values:
+                    values.append(piece)
+        return piece
+
+    def unmask(self, piece: str, _secret: bool = False, slot: tuple = ()) -> str:
+        """The stored piece a mask stands for: the one at the same place, else the only one with this mask.
+        ValueError when none, or several and none at this place (it would be a guess)."""
+        if not is_mask(piece):
+            return piece
+        values = self._by_mask.get(piece, [])
+        here = [v for v in self._by_slot.get(slot, []) if v in values]
+        if here:
+            return here[0]
+        if len(values) == 1:
+            return values[0]
+        raise ValueError(piece)
+
+
+def _unmask_arg(arg: str, secrets: _Secrets) -> str:
+    if is_mask(arg):
+        return secrets.unmask(arg)
     if "://" in arg:
-        return mask_url(arg)
-    if previous is not None and previous.startswith("-") and "=" not in previous and _SECRET_WORD.search(previous):
-        return _mask_value(arg)
+        mapped = _map_url(arg, secrets.unmask)
+        return arg if mapped is None else mapped
     if "=" in arg:
         key, value = arg.split("=", 1)
-        if value and _SECRET_WORD.search(key):
-            return f"{key}={_mask_value(value)}"
+        if is_mask(value):
+            return f"{key}={secrets.unmask(value, slot=('value', key))}"
         if "://" in value:
-            return f"{key}={mask_url(value)}"
-    if _SECRET_VALUE.match(arg):
-        return _mask_value(arg)
+            mapped = _map_url(value, secrets.unmask)
+            return arg if mapped is None else f"{key}={mapped}"
     return arg
+
+
+def unmask_args(new: Sequence[str], old: Sequence[str]) -> list[str]:
+    """``new`` (from an edit form that was shown :func:`masked_args` of ``old``) with every mask put back to the stored
+    secret it stands for, wherever it now is. A masked argument is matched to a stored one shown the same way: the
+    one after the same flag, else the one at the same index, else the only one; then each masked piece (a whole
+    argument, a ``KEY=`` value, a URL part) to the stored piece whose mask equals it, preferring the same place.
+
+    Raises ValueError ``(index, mask)`` for a mask no stored secret matches, or that several match and nothing
+    tells apart: a mask must never be saved as a value. A value stored in ``old`` as it is stays, mask-like or not.
+    """
+    shown = masked_args(old)
+    pieces = _Secrets()
+    for j, arg in enumerate(old):
+        _map_arg(arg, old[j - 1] if j else None, pieces.collect)
+    stored = set(old)
+    result = []
+    for i, arg in enumerate(new):
+        if arg in stored:
+            result.append(arg)
+            continue
+        same = [j for j in range(len(old)) if shown[j] == arg != old[j]]
+        after = [j for j in same if i and j and old[j - 1] == new[i - 1]]
+        distinct = list(dict.fromkeys(old[j] for j in same))
+        if after:
+            found = old[after[0]]
+        elif i in same:
+            found = old[i]
+        elif len(distinct) == 1:
+            found = distinct[0]
+        else:
+            try:
+                found = _unmask_arg(arg, pieces)
+            except ValueError as exc:
+                raise ValueError(i, str(exc)) from None
+        result.append(found)
+    return result
+
+
+def unmask_url(new: str, old: str | None) -> str:
+    """``new`` with each masked piece put back to the piece of the stored ``old`` URL it stands for (see
+    :func:`unmask_args`). Raises ValueError ``(mask)`` for a mask that matches nothing stored, or is ambiguous."""
+    if old and new in (old, mask_url(old)):
+        return old
+    secrets = _Secrets()
+    if old:
+        _map_url(old, secrets.collect)
+    mapped = _map_url(new, secrets.unmask)
+    if mapped is None:
+        return secrets.unmask(new)
+    return mapped
 
 
 def describe_target(entry: ServerEntry) -> str:
     """Command line or URL for display, with secret-looking args and URL query values masked."""
     if entry.transport != "stdio":
         return mask_url(entry.url or "")
-    parts = [entry.command or ""]
-    previous = None
-    for arg in entry.args:
-        parts.append(mask_arg(arg, previous))
-        previous = arg
-    return " ".join(_quote(p) for p in parts)
+    return " ".join(_quote(p) for p in [entry.command or "", *masked_args(entry.args)])
 
 
 def _quote(text: str) -> str:

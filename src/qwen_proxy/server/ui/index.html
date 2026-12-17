@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<title>qwen-proxy</title>
+<link rel="icon" href="/ui/assets/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/ui/assets/themes.css">
+<link rel="stylesheet" href="/ui/assets/app.css">
+<script src="/ui/assets/theme-boot.js"></script>
+<script type="module" src="/ui/assets/app.js"></script>
+</head>
+<body>
+<div class="app">
+  <header class="side">
+    <div class="brand">
+      <span class="brand-name"><span class="brand-mark" aria-hidden="true">Q</span>qwen-proxy</span>
+      <span class="brand-sub">dashboard <span id="version" class="mono"></span></span>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="Dashboard sections" aria-orientation="vertical">
+      <button class="tab" type="button" role="tab" id="tab-status" aria-controls="panel-status" aria-selected="true">Status<span id="status-count" class="tab-count" hidden><span class="visually-hidden"> (</span><span id="status-count-n"></span><span id="status-count-text" class="visually-hidden"></span></span></button>
+      <button class="tab" type="button" role="tab" id="tab-requests" aria-controls="panel-requests" aria-selected="false" tabindex="-1">Requests</button>
+      <button class="tab" type="button" role="tab" id="tab-logs" aria-controls="panel-logs" aria-selected="false" tabindex="-1">Logs</button>
+      <button class="tab" type="button" role="tab" id="tab-projects" aria-controls="panel-projects" aria-selected="false" tabindex="-1">Projects</button>
+      <button class="tab" type="button" role="tab" id="tab-chats" aria-controls="panel-chats" aria-selected="false" tabindex="-1">Chats</button>
+      <button class="tab" type="button" role="tab" id="tab-mcp" aria-controls="panel-mcp" aria-selected="false" tabindex="-1">MCP</button>
+      <button class="tab" type="button" role="tab" id="tab-settings" aria-controls="panel-settings" aria-selected="false" tabindex="-1">Settings</button>
+      <button class="tab" type="button" role="tab" id="tab-models" aria-controls="panel-models" aria-selected="false" tabindex="-1">Models</button>
+    </nav>
+    <button id="theme-button" class="theme-button" type="button" aria-haspopup="dialog"><span class="theme-swatch" aria-hidden="true"></span><span class="theme-label">Theme</span><span id="theme-name" class="theme-name"></span></button>
+    <div id="conn" class="conn" role="status"><span class="dot" aria-hidden="true"></span><span id="conn-text">Connecting</span></div>
+  </header>
+
+  <div class="content">
+    <div id="banner-captcha" aria-live="assertive"></div>
+    <div id="banner-offline" aria-live="assertive"></div>
+    <main>
+      <section class="panel" id="panel-status" role="tabpanel" aria-labelledby="tab-status" tabindex="0"></section>
+      <section class="panel" id="panel-requests" role="tabpanel" aria-labelledby="tab-requests" tabindex="0" hidden></section>
+      <section class="panel" id="panel-logs" role="tabpanel" aria-labelledby="tab-logs" tabindex="0" hidden></section>
+      <section class="panel" id="panel-projects" role="tabpanel" aria-labelledby="tab-projects" tabindex="0" hidden></section>
+      <section class="panel" id="panel-chats" role="tabpanel" aria-labelledby="tab-chats" tabindex="0" hidden></section>
+      <section class="panel" id="panel-mcp" role="tabpanel" aria-labelledby="tab-mcp" tabindex="0" hidden></section>
+      <section class="panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" tabindex="0" hidden></section>
+      <section class="panel" id="panel-models" role="tabpanel" aria-labelledby="tab-models" tabindex="0" hidden></section>
+      <noscript><p>The qwen-proxy dashboard needs JavaScript.</p></noscript>
+    </main>
+  </div>
+</div>
+</body>
+</html>

@@ -2,7 +2,7 @@
 ``qwen-proxy doctor``, never changed.
 
 Public API: SETTINGS_PATH, CONFIG_PATH, CHECK_EVERY, MEMORY_WARNING, TOOLS_WARNING, AccountState, ACCOUNT,
-read_switches, read_tools, is_allowed_tool.
+read_switches, read_tools, is_allowed_tool, Finding, findings.
 
 chat.qwen.ai (FE 0.3.65) reads ``GET /api/v2/users/user/settings``. Its ``data.memory.enable_memory``
 is "Reference saved memories" (``enable_history_memory``, "Reference chat history", only counts
@@ -21,13 +21,14 @@ import logging
 import re
 import time
 from collections.abc import Callable, Mapping
-from typing import Any
+from dataclasses import asdict, dataclass
+from typing import Any, Literal
 
 from .contracts import Transport
 
 __all__ = [
     "SETTINGS_PATH", "CONFIG_PATH", "CHECK_EVERY", "MEMORY_WARNING", "TOOLS_WARNING", "AccountState", "ACCOUNT",
-    "read_switches", "read_tools", "is_allowed_tool",
+    "read_switches", "read_tools", "is_allowed_tool", "Finding", "findings",
 ]
 
 log = logging.getLogger(__name__)
@@ -157,9 +158,58 @@ class AccountState:
 
     def clear(self) -> None:
         self.memory = self.custom_instruction = "unknown"
+        self.logged_in: bool | None = None  # the server's own login, as last seen (None = not checked)
         self.checked: float | None = None
         self._tools: list[tuple[str, str]] | None = None
         self._warned_tools: list[str] = []
 
 
 ACCOUNT = AccountState()
+
+
+FindingState = Literal["ok", "warn", "bad", "unknown"]
+_WHERE = "chat.qwen.ai → Settings → Personalization"
+_VERDICT: dict[str, FindingState] = {"on": "bad", "off": "ok", "unknown": "unknown"}
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One row of ``qwen-proxy doctor`` and of the dashboard's status. ``text`` is the doctor line."""
+
+    id: str
+    label: str
+    state: FindingState
+    detail: str
+    fix: str | None
+    text: str
+
+    def as_dict(self) -> dict[str, Any]:
+        row = asdict(self)
+        del row["text"]
+        return row
+
+
+def findings(account: AccountState) -> list[Finding]:
+    """The account settings qwen-proxy recommends, as read last: memory, custom instruction, built-in tools."""
+    memory_fix = f"turn off Memory at {_WHERE}"
+    custom_fix = f"turn off 'Enable in new chat' at {_WHERE} → Customize Qwen"
+    rows = [
+        Finding("memory", "Account memory", _VERDICT[account.memory], account.memory,
+                memory_fix if account.memory == "on" else None,
+                f"account memory: {account.memory}" + (f" ({memory_fix})" if account.memory == "on" else "")),
+        Finding("custom_instruction", "Custom instruction for new chats", _VERDICT[account.custom_instruction],
+                account.custom_instruction, custom_fix if account.custom_instruction == "on" else None,
+                f"custom instruction for new chats: {account.custom_instruction}"
+                + (f" ({custom_fix})" if account.custom_instruction == "on" else "")),
+    ]
+    tools, risky = account.tools_on, account.risky_tools
+    if tools is None:
+        rows.append(Finding("tools", "Built-in tools", "unknown", "unknown", None, "built-in tools: unknown"))
+    elif risky:
+        fix = f"turn them off at {_WHERE} → Advanced"
+        rows.append(Finding("tools", "Built-in tools", "bad", "on: " + ", ".join(risky), fix,
+                            f"built-in tools on: {', '.join(risky)} ({fix})"))
+    else:
+        detail = ", ".join(tools) + " (allowed)" if tools else "off"
+        rows.append(Finding("tools", "Built-in tools", "ok", detail, None, f"built-in tools: {detail}"))
+    return rows

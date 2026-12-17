@@ -1,6 +1,7 @@
 """Model catalog fallback and the model-id grammar; pure (spec §2.10, §3.2).
 
-Public API: DEFAULT_MODEL, FALLBACK_MODELS, VARIANT_SUFFIXES, ModelRef, parse_model_id, expand_variants.
+Public API: DEFAULT_MODEL, FALLBACK_MODELS, VARIANT_SUFFIXES, ModelRef, parse_model_id, expand_variants,
+project_variants.
 
 Model ids follow ``base[-suffix...][@project]``: ``-thinking`` raises the reasoning
 effort to ``high``, the other suffixes pick a Qwen chat type, and ``@project``
@@ -22,6 +23,7 @@ __all__ = [
     "ModelRef",
     "parse_model_id",
     "expand_variants",
+    "project_variants",
 ]
 
 # Served by /v1/models when the live catalog cannot be read (data from spec §2.10).
@@ -110,4 +112,18 @@ def expand_variants(base_ids: Iterable[str]) -> list[str]:
     for base in base_ids:
         for model_id in (base, *(base + suffix for suffix in VARIANT_SUFFIXES)):
             seen.setdefault(model_id, None)
+    return list(seen)
+
+
+def project_variants(base_ids: Iterable[str], projects: Iterable[str]) -> list[str]:
+    """``base@project`` and ``base-thinking@project`` for every base id and project name, without duplicates.
+
+    Only these two: every variant times every project would multiply the model list.
+    """
+    names = list(dict.fromkeys(p.strip() for p in projects if p and p.strip()))
+    seen: dict[str, None] = {}
+    for base in base_ids:
+        for name in names:
+            seen.setdefault(f"{base}@{name}", None)
+            seen.setdefault(f"{base}{_THINKING}@{name}", None)
     return list(seen)

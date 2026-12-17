@@ -25,11 +25,13 @@ Nothing here mutates ``os.environ``.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 from dotenv import dotenv_values
@@ -60,9 +62,10 @@ __all__ = [
     "legacy_env_vars",
     "check_value",
     "check_settings",
+    "display_url",
 ]
 
-Kind = Literal["str", "secret", "int", "bool", "list", "map", "path"]
+Kind = Literal["str", "secret", "int", "float", "bool", "list", "map", "path"]
 Source = Literal["flag", "env", ".env", "config", "default"]
 SOURCES: tuple[Source, ...] = ("flag", "env", ".env", "config", "default")
 
@@ -141,9 +144,25 @@ def _check_not_negative(value: int) -> None:
         raise ValueError("must be 0 (unlimited) or more")
 
 
+def _check_interval(value: float) -> None:
+    if not 0 <= value <= 3600:
+        raise ValueError("must be from 0 (off) to 3600 seconds")
+
+
 def _check_retries(value: int) -> None:
     if value < 0:
         raise ValueError("must be 0 (off) or more; at most 3 are used")
+
+
+def _check_project_names(value: str | tuple[str, ...] | Mapping[str, str] | None) -> None:
+    from .projects import check_project_name
+
+    if value is None:
+        return
+    names = value.values() if isinstance(value, Mapping) else [value] if isinstance(value, str) else value
+    for name in names:
+        if name:
+            check_project_name(name)
 
 
 SETTINGS: tuple[SettingSpec, ...] = (
@@ -157,16 +176,21 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 help="extra Host header values the server answers ('name' or 'name:port'; '*' = any)"),
     SettingSpec("QWEN_PROXY_ALLOWED_ORIGINS", "list", "allowed_origins", (),
                 help="web page origins allowed to call the server besides loopback ('*' = any)"),
+    SettingSpec("QWEN_PROXY_UI", "bool", "ui", True, "web dashboard at /ui (0 = off)"),
     SettingSpec("QWEN_BROWSER", "bool", "browser", True, "1 = browser transport, 0 = plain HTTP (needs QWEN_API_KEY)"),
     SettingSpec("QWEN_BROWSER_HEADLESS", "bool", "browser_headless", False, "headless browser (captchas cannot be solved)"),
     SettingSpec("QWEN_PROXY_DUMP_SSE", "path", "dump_sse", help="folder to dump raw SSE streams to (secrets redacted)"),
-    SettingSpec("QWEN_PROJECT", "str", "project", help="default Qwen project name, created if missing"),
+    SettingSpec("QWEN_PROJECT", "str", "project", help="default Qwen project name, created if missing",
+                check=_check_project_names),
     SettingSpec("QWEN_PROJECT_ID", "str", "project_id", help="pinned existing project id; beats QWEN_PROJECT"),
     SettingSpec("QWEN_PROJECT_HEADER", "bool", "project_header", False, "allow X-Qwen-Project and model@project"),
     SettingSpec("QWEN_PROJECT_FROM_PROMPT", "bool", "project_from_prompt", False, "read 'project directory:' from the system prompt"),
     SettingSpec("QWEN_PROJECT_MAP", "map", "project_map", help="'DIR=NAME;DIR=NAME' directory to project name",
-                default_factory=dict),
-    SettingSpec("QWEN_PROJECTS_ALLOWED", "list", "projects_allowed", (), help="project names that header/suffix/prompt may create"),
+                default_factory=dict, check=_check_project_names, off=MappingProxyType({})),
+    SettingSpec("QWEN_PROJECTS_ALLOWED", "list", "projects_allowed", (), help="project names that header/suffix/prompt may create",
+                check=_check_project_names, off=()),
+    SettingSpec("QWEN_PROXY_LIST_PROJECT_MODELS", "bool", "list_project_models", True,
+                "with QWEN_PROJECT_HEADER, /v1/models also lists model@project for the known project names"),
     SettingSpec("QWEN_REUSE_CHATS", "bool", "reuse_chats", True, "continue Qwen chats instead of resending history"),
     SettingSpec("QWEN_REUSE_MAX_CHARS", "int", "reuse_max_chars", 800_000,
                 "largest chat that is reused (each model is also capped by its context window)"),
@@ -192,6 +216,12 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 "context window overrides, e.g. 'qwen4-max=962000;*=200000'", check=_check_context_length, off=""),
     SettingSpec("QWEN_PROXY_MAX_CONCURRENT", "int", "max_concurrent", 4,
                 "chat turns sent to Qwen at once; more wait in order (0 = unlimited)", check=_check_not_negative, off=4,
+                soft=True),
+    SettingSpec("QWEN_PROXY_MIN_INTERVAL", "float", "min_interval", 1.0,
+                "least seconds between the starts of two sends to Qwen; later ones wait in order (0 = off)",
+                check=_check_interval, off=1.0, soft=True),
+    SettingSpec("QWEN_PROXY_MAX_PER_MINUTE", "int", "max_per_minute", 0,
+                "most sends to Qwen started in any 60 s; more wait (0 = no cap)", check=_check_not_negative, off=0,
                 soft=True),
     SettingSpec("QWEN_PROXY_CAPTCHA_SOUND", "bool", "captcha_sound", True, "beep while a captcha waits"),
     SettingSpec("QWEN_PROXY_CAPTCHA_FOCUS", "bool", "captcha_focus", True, "bring the browser to the front for a captcha"),
@@ -234,6 +264,7 @@ class Settings:
     public_url: str | None = None
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
+    ui: bool = True
     browser: bool = True
     browser_headless: bool = False
     dump_sse: Path | None = None
@@ -243,6 +274,7 @@ class Settings:
     project_from_prompt: bool = False
     project_map: dict[str, str] = field(default_factory=dict)
     projects_allowed: tuple[str, ...] = ()
+    list_project_models: bool = True
     reuse_chats: bool = True
     reuse_max_chars: int = 800_000
     chat_title: str = "{project}{first}"
@@ -256,6 +288,8 @@ class Settings:
     fallback_on: str = "unavailable,rate_limit,upstream,refusal"
     context_length: str = ""
     max_concurrent: int = 4
+    min_interval: float = 1.0
+    max_per_minute: int = 0
     captcha_sound: bool = True
     captcha_focus: bool = True
     mcp_config: Path = field(default_factory=lambda: config_dir() / "mcp.json")
@@ -326,6 +360,14 @@ def parse_value(spec: SettingSpec, raw: str) -> Any:
             return int(value)
         except ValueError:
             raise ConfigError(f"{spec.key}: expected an integer, got {raw!r}") from None
+    if spec.kind == "float":
+        try:
+            number = float(value)
+        except ValueError:
+            number = math.nan
+        if not math.isfinite(number):
+            raise ConfigError(f"{spec.key}: expected a number, got {raw!r}")
+        return number
     if spec.kind == "list":
         return tuple(part.strip() for part in value.split(",") if part.strip())
     if spec.kind == "map":
@@ -517,6 +559,18 @@ def check_settings(settings: Settings) -> list[str]:
             problems.append(f"{exc} ({settings.source_of(spec.key)}); using {format_value(spec, spec.off) or 'nothing'} "
                             "until it is fixed")
     return problems
+
+
+def display_url(settings: Settings) -> str:
+    """The server's base URL for people: QWEN_PUBLIC_URL, else ``http://host:port`` (a wildcard host as 127.0.0.1)."""
+    if settings.public_url:
+        return settings.public_url.rstrip("/")
+    host = settings.host
+    if host in ("", "0.0.0.0", "::"):
+        host = "127.0.0.1"
+    elif ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{settings.port}"
 
 
 def legacy_env_vars(environ: Mapping[str, str] | None = None) -> list[tuple[str, str]]:

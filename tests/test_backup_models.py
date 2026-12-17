@@ -318,7 +318,8 @@ def test_health_has_the_new_parts(settings):
     assert health["account"] == {"memory": "unknown", "custom_instruction": "unknown", "tools_on": None}
     assert health["fallback"] == {"by_reason": {"unavailable": 0, "rate_limit": 0, "upstream": 0, "refusal": 0},
                                   "retries": 0, "last": None}
-    assert health["concurrency"] == {"limit": 4, "active": 0, "queued": 0, "peak": 0}
+    assert health["concurrency"] == {"limit": 4, "active": 0, "queued": 0, "peak": 0, "min_interval": 0.0,
+                                     "per_minute": {"limit": 0, "used": 0}, "waited_ms_avg": 0}
     assert health["models"]["largest"] == {"id": "qwen4-max", "context": 1_000_000}
 
 

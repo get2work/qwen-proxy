@@ -13,6 +13,7 @@ By default every request runs inside a real Chrome tab on chat.qwen.ai that qwen
 - **[Qwen Projects](#qwen-projects):** file chats under a project, chosen per request by header, `model@project` or the system prompt's project folder.
 - **[MCP](#mcp) both ways:** `qwen-proxy-mcp` lets other agents ask Qwen, and Qwen can use the tools of your MCP servers.
 - **[Login options](#login-and-tokens):** your Chrome login, a Qwen API key, or a browser-less mode.
+- **[Dashboard](#dashboard)** at `http://127.0.0.1:8090/ui`: status, requests, logs, chats, MCP servers, settings and models.
 - **[Local only by default](#security):** binds to `127.0.0.1` and refuses requests from web pages and foreign hosts.
 
 ## Disclaimer
@@ -181,6 +182,24 @@ claude mcp remove qwen
 claude mcp add qwen -- qwen-proxy-mcp --start-server
 ```
 
+## Dashboard
+
+While the server runs, open `http://127.0.0.1:8090/ui` (the start log prints the address).
+
+**What it shows:** the server and account checks, the last 200 requests (model, project, chat, status, time waited and duration, never their text), the last 2000 log lines live with keys and tokens masked, the projects, the chats qwen-proxy created, the MCP servers, the settings and the models. A captcha banner has a button that brings the browser window forward.
+
+**What it can change:**
+- Settings, saved to `~/.qwen-proxy/config.env` with the same checks as `config set`. Most apply at once; the page says when one needs a restart or is overridden by the environment, a `.env` file or a flag. Settings that decide who can reach the server or which program, profile, folder or config it uses are shown read-only ("change this with `qwen-proxy config set`"): `QWEN_HOST`, `QWEN_PUBLIC_URL`, `QWEN_PROXY_ALLOWED_HOSTS`, `QWEN_PROXY_ALLOWED_ORIGINS`, `QWEN_PROXY_UI`, `QWEN_PROXY_BROWSER_PATH`, `QWEN_CHROME`, `QWEN_BROWSER_PROFILE`, `QWEN_PROXY_MCP_CONFIG`, `QWEN_PROXY_URL` and `QWEN_PROXY_DUMP_SSE`.
+- Projects: add a name (with an optional folder for `QWEN_PROJECT_MAP` and "make default"), or remove one. This only edits `QWEN_PROJECTS_ALLOWED`, `QWEN_PROJECT_MAP` and `QWEN_PROJECT`; the Qwen project is created on first use and is never deleted from here. With `QWEN_PROJECT_HEADER=1` the page lists the `model@project` ids to paste into a client.
+- MCP servers: add, edit and delete them (delete asks you to type the name), import them from Claude Code, switch them or their tools on and off, and auto-approve tools. A new or imported server has no auto-approved tools, and one that would run `qwen-proxy-mcp` itself is refused. Values of `env` and `headers` are never shown again; leave them as `***` to keep them. Secret-looking arguments and URL parts (query values, token-like path segments, the fragment, a password) are shown masked, as `***` plus at most their last 4 characters; a masked value you leave in the form keeps the stored secret, also when you add or move lines around it. A masked value that matches no stored secret is refused ("re-enter the secret value"), so a mask is never saved in place of a secret.
+- Chats qwen-proxy created: prune (you type `DELETE <n>`) or forget them.
+
+**What it cannot do:** show a key, token or any other secret; send a chat; change your Qwen account or its settings; stop or restart the server; run a command.
+
+**Security.** The page is plain local files with a strict Content-Security-Policy, loads nothing from elsewhere and cannot be framed, and like the API it is refused to foreign `Host` names and web pages (it gets no CORS). Reading never starts anything: no `GET` under `/ui/api` starts an MCP server, calls Qwen or changes a file, and one sent by another site's page (`Sec-Fetch-Site` other than `same-origin` or `none`) is refused, so a link or image elsewhere cannot even read it. Everything else (every change, listing an MCP server's tools, which starts it, and listing Claude Code's servers) is a `POST`, `PUT` or `DELETE` that needs a session token only the page's own origin can fetch AND the browser's `Sec-Fetch-Site: same-origin`, so scripts and other tools cannot make changes by accident. Every MCP server added, edited, deleted or imported is logged at WARNING with its masked command line. Anyone who can reach the port can still use the dashboard, as they can use the API: keep the server on loopback.
+
+`QWEN_PROXY_UI=0` or `qwen-proxy --no-ui` turns it off: everything under `/ui` is then 404. The API the page uses is described in [docs/DASHBOARD.md](docs/DASHBOARD.md).
+
 ## Configuration
 
 Every setting is a variable such as `QWEN_PORT`. There are three ways to set one:
@@ -196,7 +215,7 @@ Every setting is a variable such as `QWEN_PORT`. There are three ways to set one
    ```
 
    Unknown keys are refused; `--force` stores them anyway. On/off settings take `1/0`, `true/false`, `yes/no` or `on/off`. Windows paths need no escaping: `qwen-proxy config set QWEN_PROJECT_MAP "D:\code\my-app=my-app"`. A change applies the next time qwen-proxy starts. To use another file, set the environment variable `QWEN_PROXY_CONFIG` to its path.
-2. **Command-line flags** of `qwen-proxy serve` for this run only: `--browser`, `--host`, `--port`, `--no-captcha-sound`, `--no-captcha-focus`, `--fallback-models` and the project flags (see [CLI](#cli)).
+2. **Command-line flags** of `qwen-proxy serve` for this run only: `--browser`, `--host`, `--port`, `--no-captcha-sound`, `--no-captcha-focus`, `--fallback-models`, `--no-ui` and the project flags (see [CLI](#cli)).
 3. **Environment variables, or a `.env` file** in the directory you start qwen-proxy from or one of its parents. In `.env`, put Windows paths in single quotes or use forward slashes: python-dotenv expands escapes such as `\n` inside double quotes.
 
 Precedence, highest first: command-line flags > environment variables > `.env` > `~/.qwen-proxy/config.env` > built-in defaults. `config set` and `config unset` tell you when a higher source hides the stored value.
@@ -211,6 +230,7 @@ Precedence, highest first: command-line flags > environment variables > `.env` >
 | `QWEN_PUBLIC_URL` | none | Base URL shown in the banner when the server sits behind another proxy; its host is also allowed |
 | `QWEN_PROXY_ALLOWED_HOSTS` | none | Extra `Host` header values the server answers, comma-separated (`name` or `name:port`; `*` = any) |
 | `QWEN_PROXY_ALLOWED_ORIGINS` | none | Web page origins allowed besides loopback, comma-separated (`*` = any) |
+| `QWEN_PROXY_UI` | `1` | The [dashboard](#dashboard) at `/ui`; `0` = off |
 | `QWEN_BROWSER` | `1` | `1` = requests run in Chrome; `0` = [browser-less mode](#browser-less-mode) |
 | `QWEN_BROWSER_HEADLESS` | `0` | Launch Chrome headless. Captchas cannot be solved then |
 | `QWEN_PROXY_BROWSER_PATH` | auto | Browser to launch: `chrome`, `edge`, `brave`, `chromium` or the path of a Chromium-based executable |
@@ -223,6 +243,7 @@ Precedence, highest first: command-line flags > environment variables > `.env` >
 | `QWEN_PROJECT_FROM_PROMPT` | `0` | Take the project from the system prompt's `project directory:` line |
 | `QWEN_PROJECT_MAP` | none | `DIR=NAME;DIR=NAME`: project name for a prompt directory |
 | `QWEN_PROJECTS_ALLOWED` | none | Comma-separated project names that header, suffix and prompt may create |
+| `QWEN_PROXY_LIST_PROJECT_MODELS` | `1` | With `QWEN_PROJECT_HEADER=1`, `/v1/models` also lists `model@project` and `model-thinking@project` for every name in `QWEN_PROJECTS_ALLOWED`, `QWEN_PROJECT_MAP` and `QWEN_PROJECT` |
 | `QWEN_REUSE_CHATS` | `1` | [Chat reuse](#chat-reuse); `0` sends every request to a new chat |
 | `QWEN_REUSE_MAX_CHARS` | `800000` | Start a new chat once a reused one would grow past this many characters. Each model is also capped by its [context window](#models) |
 | `QWEN_PROXY_CHAT_TITLE` | `{project}{first}` | [Title](#chat-titles-and-cleanup) of each new chat; `0` keeps Qwen's own title |
@@ -235,6 +256,8 @@ Precedence, highest first: command-line flags > environment variables > `.env` >
 | `QWEN_PROXY_REFUSAL_UNDO` | `1` | Send a refused or failed turn again as an edit in the same Qwen chat; `0` = always in a new chat with the whole history |
 | `QWEN_PROXY_CONTEXT_LENGTH` | none | Context window overrides for `/v1/models`, `model=tokens` pairs: `qwen4-max=962000;*=200000` (`k` and `m` work; `*` = models with no known window) |
 | `QWEN_PROXY_MAX_CONCURRENT` | `4` | Chat, image and video turns sent to Qwen at once; more wait in order (`0` = unlimited). See [Running several agents at once](#running-several-agents-at-once) |
+| `QWEN_PROXY_MIN_INTERVAL` | `1.0` | Least seconds between the starts of two sends to Qwen, re-sends included; later ones wait in order (`0` = off) |
+| `QWEN_PROXY_MAX_PER_MINUTE` | `0` | Most sends to Qwen started in any 60 seconds; more wait (`0` = no cap) |
 | `QWEN_PROXY_BACKOFF` | `5` | After a [captcha](#captchas), or when the tab reloaded under two requests within 5 minutes: seconds between Qwen requests for the next 5 minutes (`0` = off) |
 | `QWEN_PROXY_CAPTCHA_SOUND` | `1` | Beep while a [captcha](#captchas) waits |
 | `QWEN_PROXY_CAPTCHA_FOCUS` | `1` | Bring the browser window to the front for a captcha |
@@ -244,7 +267,7 @@ Precedence, highest first: command-line flags > environment variables > `.env` >
 | `QWEN_PROXY_MCP_TIMEOUT` | `300` | Seconds `qwen-proxy-mcp` waits for one reply |
 | `QWEN_PROXY_MCP_LOG_LEVEL` | `INFO` | Log level of `qwen-proxy-mcp` (logs go to stderr) |
 
-`config set` refuses a value a setting cannot use. A bad value that reaches the server another way does not stop it: a bad backup-model, refusal or context-length setting turns that feature off with an error in the log, and a bad `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_REFUSAL_RETRIES` or `QWEN_PROXY_REFUSAL_UNDO` (a word, or a negative number) is logged as a warning and the default is used.
+`config set` refuses a value a setting cannot use. Project names (in `QWEN_PROJECT`, `QWEN_PROJECTS_ALLOWED` and the names of `QWEN_PROJECT_MAP`) cannot contain `= ; , @ / \ ? # %`, `..`, control characters or spaces at either end. A bad value that reaches the server another way does not stop it: a bad backup-model, refusal, context-length or project-name setting turns that feature off with an error in the log, and a bad `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL`, `QWEN_PROXY_MAX_PER_MINUTE`, `QWEN_PROXY_REFUSAL_RETRIES` or `QWEN_PROXY_REFUSAL_UNDO` (a word, or a negative number) is logged as a warning and the default is used.
 
 ## Recommended Qwen account settings
 
@@ -452,7 +475,11 @@ qwen-proxy config set QWEN_PROXY_FALLBACK_MODELS "qwen3.7-max,qwen3.8-max"
 
 ## Running several agents at once
 
-Several agents can use one qwen-proxy at the same time. Each conversation gets its own Qwen chat. At most `QWEN_PROXY_MAX_CONCURRENT` turns (default 4) are sent to Qwen at once; the others wait in order, and a waiting stream already receives its role chunk and `: keep-alive` comments. A client that disconnects while it waits leaves the queue. `/health` shows `concurrency: {limit, active, queued, peak}`. In a live test, 4 and 6 parallel chats worked with the default limit of 4. Beyond that the ceiling is Qwen's rate limiting and captchas, which have not been tested; lower the limit if captchas appear.
+Several agents can use one qwen-proxy at the same time. Each conversation gets its own Qwen chat. At most `QWEN_PROXY_MAX_CONCURRENT` turns (default 4) are sent to Qwen at once; the others wait in order, and a waiting stream already receives its role chunk and `: keep-alive` comments. A client that disconnects while it waits leaves the queue.
+
+Sends are also paced, so a burst from several agents does not reach Qwen all at once: two sends start at least `QWEN_PROXY_MIN_INTERVAL` seconds apart (default 1.0), and with `QWEN_PROXY_MAX_PER_MINUTE` no more than that many start in any 60 seconds. Every send counts, including the re-sends after a 429, to a backup model or after a refusal, so a retry storm is paced too; video polling, `/health`, `/v1/models`, chat titles and the dashboard are not. Waiting requests keep their order and are never refused, and a waiting stream keeps receiving keep-alives. Because a paced re-send of a stream can start after the stream has begun, its `X-Qwen-Model` header may name the first model; `qwen_model` in the last chunk is the model that answered. This pacing comes before the reactive `QWEN_PROXY_BACKOFF` after a captcha, which still applies.
+
+`/health` shows `concurrency: {limit, active, queued, peak, min_interval, per_minute: {limit, used}, waited_ms_avg}`, and each request on the [dashboard](#dashboard) shows how long it waited. In a live test, 4 and 6 parallel chats worked with the default limit of 4 (before pacing existed). Beyond that the ceiling is Qwen's rate limiting and captchas, which have not been tested; lower the limits or raise the interval if captchas appear.
 
 ## Images, video and speech
 
@@ -578,7 +605,8 @@ Approved tools run with your user permissions, so approve only what you would ru
 - **Loopback only by default.** The server binds to `127.0.0.1`. Anyone who can reach it uses your Qwen account, and it has no password of its own.
 - **Host check.** A request whose `Host` header is not a loopback name (`localhost`, `127.0.0.1`, `[::1]`) with the server's port is refused with 403 `forbidden_host`. This stops DNS rebinding.
 - **Origin check.** A request that carries an `Origin` header (which browsers add for web pages) is refused with 403 `forbidden_origin` unless the origin is loopback or listed in `QWEN_PROXY_ALLOWED_ORIGINS`. API clients such as curl, the OpenAI SDK and Enma Studio send no `Origin`.
-- **CORS for allowed origins only.** Origins listed in `QWEN_PROXY_ALLOWED_ORIGINS` get CORS: their preflight `OPTIONS` requests are answered and responses carry `Access-Control-Allow-Origin`, so a web page you trust can call the API. Other origins get no CORS headers.
+- **CORS for allowed origins only.** Origins listed in `QWEN_PROXY_ALLOWED_ORIGINS` get CORS: their preflight `OPTIONS` requests are answered and responses carry `Access-Control-Allow-Origin`, so a web page you trust can call the API. Other origins get no CORS headers. The dashboard (`/ui`) never gets CORS.
+- **Dashboard changes need its session token and its own page.** Every change made through `/ui/api` needs the `X-QP-Token` header, which `/ui/api/session` gives only to the dashboard page's own origin, and `Sec-Fetch-Site: same-origin`; reads sent by another site's page are refused, and settings that widen access or choose a program are read-only there. The page sends a strict Content-Security-Policy and cannot be framed.
 - **JSON only.** JSON endpoints refuse any other `Content-Type` with 415 `unsupported_media_type`, so a web page cannot post a form or plain text to them. The only multipart endpoint is `/v1/images/edits`.
 - **No local file paths.** Images are accepted as uploads, `data:` URLs or http(s) URLs, never as paths on your disk. An http(s) URL is downloaded only from public addresses, up to 64 MB. In browser mode the download runs in the chat.qwen.ai tab and does not follow redirects, since their targets cannot be checked there: pass the final URL. In browser-less mode each redirect is checked like the first URL.
 - **Chats are deleted only on request.** `qwen-proxy chats prune` deletes only chats in `chats.json` for the current login, and qwen-proxy refuses to send `DELETE /api/v2/chats/`, which would delete every chat of the account. Only plain chat ids (8-64 of `A-Z a-z 0-9 _ -`) are put into a URL, and both transports check every DELETE after URL normalisation (`%2e`, `.`, `..`, whitespace).
@@ -600,7 +628,7 @@ qwen-proxy --host 0.0.0.0
 qwen-proxy [serve] [--browser PATH] [--host HOST] [--port PORT] [--log-level LEVEL]
                    [--no-captcha-sound] [--no-captcha-focus]
                    [--project NAME] [--project-id ID] [--[no-]project-from-prompt] [--[no-]project-header]
-                   [--projects-allowed A,B] [--project-map 'DIR=NAME;...'] [--fallback-models 'A,B']
+                   [--projects-allowed A,B] [--project-map 'DIR=NAME;...'] [--fallback-models 'A,B'] [--no-ui]
 qwen-proxy warmup [--browser PATH]
 qwen-proxy config {set KEY VALUE [--force] | unset KEY | list [--all] | path | import-portal [--dry-run] [--overwrite]}
 qwen-proxy mcp [--mcp-config PATH] {list | add NAME [options] [--auto-approve TOOL]... (-- CMD ARGS... | --url URL)
@@ -632,6 +660,7 @@ qwen-proxy-mcp [--url URL] [--model MODEL] [--timeout S] [--start-server] [--log
 | `--projects-allowed A,B` | `QWEN_PROJECTS_ALLOWED` |
 | `--project-map 'DIR=NAME;...'` | `QWEN_PROJECT_MAP`. Quote it in PowerShell, where `;` separates commands |
 | `--fallback-models 'A,B'` | `QWEN_PROXY_FALLBACK_MODELS` for this run: [backup models](#backup-models-and-refusals) for every model, or `'model=a,b;*=c'`. A value that does not parse stops the start with an error |
+| `--no-ui` | No [dashboard](#dashboard) for this run (`QWEN_PROXY_UI=0`) |
 
 ### Endpoints
 

@@ -38,6 +38,10 @@ version = { attr = "qwen_proxy.__version__" }
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+# The dashboard page: plain files, no build step (server/dashboard.py serves them).
+"qwen_proxy.server" = ["ui/*.html", "ui/assets/*.css", "ui/assets/*.js", "ui/assets/*.svg"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

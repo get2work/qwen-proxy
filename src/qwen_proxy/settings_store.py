@@ -1,6 +1,6 @@
 """Config.env editing, quoting, masking and listing (spec §7).
 
-Public API: quote_value, mask, set_value, unset_value, list_lines.
+Public API: quote_value, mask, set_value, set_values, unset_value, list_lines.
 
 Values are stored as ``KEY='value'`` so python-dotenv reads them back exactly
 (Windows paths, quotes and a trailing backslash included). The file is rewritten
@@ -156,6 +156,20 @@ def set_value(key: str, value: str, *, force: bool = False, path: Path | None = 
     target = path if path is not None else config_file_path()
     _rewrite(target, {key: stored})
     return _override_note(key, target)
+
+
+def set_values(updates: Mapping[str, str | None], *, path: Path | None = None) -> list[str]:
+    """Store (str) or remove (None) several known settings in one write, after every value is validated
+    as ``set_value`` does; nothing is written when one is bad. Returns the override notes."""
+    target = path if path is not None else config_file_path()
+    stored: dict[str, str | None] = {}
+    for key, value in updates.items():
+        key = _normalize_key(key)
+        stored[key] = None if value is None else _stored_form(key, value, force=False)
+    if not stored or (not target.is_file() and all(v is None for v in stored.values())):
+        return []
+    _rewrite(target, stored)
+    return [note for key in stored if (note := _override_note(key, target))]
 
 
 def unset_value(key: str, *, path: Path | None = None) -> bool:

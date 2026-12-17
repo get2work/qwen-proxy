@@ -1,0 +1,289 @@
+// Logs tab: SSE live tail with polling as the fallback. The DOM holds at most MAX_DOM lines.
+
+import { get, query, streamUrl } from "./api.js";
+import { el, setText, stateBox, fmtTime, fmtFull, fmtInt, plural, fill } from "./dom.js";
+
+const MAX_BUFFER = 4000;
+const MAX_DOM = 1000;
+const PAGE = 500;
+const POLL_MS = 2000;
+const STREAM_RETRY_MS = 30000;
+const RANK = { DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40, CRITICAL: 50 };
+
+export function createLogs(panel) {
+  const level = el("select", { class: "select", "aria-label": "Lowest level shown", onchange: rebuild },
+    el("option", { value: "DEBUG", text: "All levels" }),
+    el("option", { value: "INFO", text: "Info and above", selected: true }),
+    el("option", { value: "WARNING", text: "Warnings and errors" }),
+    el("option", { value: "ERROR", text: "Errors only" }));
+  const filter = el("input", { class: "input input-search", type: "search", placeholder: "Filter text", "aria-label": "Filter log lines", oninput: debounce(rebuild, 150) });
+  const pause = el("button", { class: "btn", type: "button", "aria-pressed": "false", text: "Pause", onclick: togglePause });
+  const mode = el("span", { "aria-live": "polite" });
+  const counts = el("span");
+  const dropped = el("span", { class: "inline-error", hidden: true });
+  const state = stateBox();
+  const view = el("div", { class: "log-view", role: "log", "aria-live": "off", "aria-label": "Proxy log, newest at the bottom", tabindex: "0", hidden: true });
+  const jump = el("button", { class: "btn btn-primary jump", type: "button", text: "Jump to newest", hidden: true, onclick: jumpToNewest });
+
+  panel.append(
+    el("div", { class: "panel-head" }, el("h2", { text: "Logs" }), el("span", { class: "spacer" }),
+      el("div", { class: "toolbar" }, level, filter, pause)),
+    state.node,
+    el("div", { class: "log-wrap" }, view, jump),
+    el("div", { class: "log-status" }, mode, counts, dropped),
+  );
+
+  let buffer = [];
+  let lastSeq = -1;
+  let queue = [];
+  let frame = 0;
+  let paused = false;
+  let follow = true;
+  let pending = 0;
+  let droppedTotal = 0;
+  let visible = false;
+  let loaded = false;
+  let source = null;
+  let pollTimer = null;
+  let retryTimer = null;
+
+  view.addEventListener("scroll", () => {
+    const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 30;
+    if (!paused) follow = atBottom;
+    jump.hidden = follow && !paused;
+  });
+
+  function matches(line) {
+    if ((RANK[line.level] ?? 20) < RANK[level.value]) return false;
+    const text = filter.value.trim().toLowerCase();
+    return !text || `${line.message} ${line.logger}`.toLowerCase().includes(text);
+  }
+
+  function lineNode(line) {
+    const name = String(line.level ?? "INFO").toUpperCase();
+    return el("div", { class: `log-line log-${RANK[name] ? name : "INFO"}` },
+      el("span", { class: "log-time", title: fmtFull(line.t), text: fmtTime(line.t) }),
+      el("span", { class: "log-level", text: name }),
+      el("span", { class: "log-logger", title: line.logger ?? "", text: line.logger ?? "" }),
+      el("span", { class: "log-msg", text: line.message ?? "" }));
+  }
+
+  function scrollToBottom() {
+    view.scrollTop = view.scrollHeight;
+  }
+
+  function trim() {
+    const excess = view.childElementCount - MAX_DOM;
+    if (excess <= 0) return;
+    const before = view.scrollHeight;
+    for (let i = 0; i < excess; i++) view.firstElementChild.remove();
+    // Keep what the reader is looking at in place when lines leave the top.
+    if (!follow) view.scrollTop -= before - view.scrollHeight;
+  }
+
+  function updateCounts() {
+    const shown = view.childElementCount;
+    setText(counts, `Showing ${fmtInt(shown)} of ${plural(buffer.length, "line")}${shown >= MAX_DOM ? " (newest 1,000 that match)" : ""}`);
+    if (paused) setText(mode, pending ? `Paused, ${plural(pending, "new line")}` : "Paused");
+    view.hidden = !loaded;
+  }
+
+  function flush() {
+    frame = 0;
+    if (!queue.length) return;
+    const fragment = document.createDocumentFragment();
+    for (const line of queue.slice(-MAX_DOM)) fragment.append(lineNode(line));
+    queue = [];
+    view.append(fragment);
+    trim();
+    if (follow) scrollToBottom();
+    updateCounts();
+  }
+
+  function ingest(lines) {
+    let added = 0;
+    for (const line of lines) {
+      const seq = line.seq === null || line.seq === undefined ? NaN : Number(line.seq);
+      if (Number.isFinite(seq)) {
+        if (seq <= lastSeq) continue;
+        lastSeq = seq;
+      }
+      buffer.push(line);
+      added++;
+      if (!matches(line)) continue;
+      if (paused) pending++;
+      else queue.push(line);
+    }
+    if (buffer.length > MAX_BUFFER) buffer = buffer.slice(-MAX_BUFFER);
+    if (added && !loaded) {
+      loaded = true;
+      state.hide();
+    }
+    if (queue.length && !frame) frame = requestAnimationFrame(flush);
+    else if (added) updateCounts();
+  }
+
+  function rebuild() {
+    queue = [];
+    pending = 0;
+    const fragment = document.createDocumentFragment();
+    const shown = [];
+    for (let i = buffer.length - 1; i >= 0 && shown.length < MAX_DOM; i--) {
+      if (matches(buffer[i])) shown.push(buffer[i]);
+    }
+    for (let i = shown.length - 1; i >= 0; i--) fragment.append(lineNode(shown[i]));
+    fill(view, fragment);
+    follow = true;
+    jump.hidden = !paused;
+    updateCounts();
+    scrollToBottom();
+  }
+
+  function togglePause() {
+    paused = !paused;
+    pause.setAttribute("aria-pressed", String(paused));
+    setText(pause, paused ? "Resume" : "Pause");
+    if (paused) {
+      jump.hidden = false;
+      updateCounts();
+    } else {
+      rebuild();
+      setModeText();
+    }
+  }
+
+  function jumpToNewest() {
+    if (paused) {
+      togglePause();
+    } else {
+      follow = true;
+      scrollToBottom();
+      jump.hidden = true;
+    }
+    view.focus();
+  }
+
+  let currentMode = "idle";
+  function setMode(value) {
+    currentMode = value;
+    setModeText();
+  }
+
+  function setModeText() {
+    if (paused) return updateCounts();
+    setText(mode, {
+      idle: "Not connected",
+      stream: "Live",
+      poll: "Polling every 2 s (live stream unavailable)",
+      offline: "Disconnected, retrying",
+    }[currentMode]);
+  }
+
+  async function backfill() {
+    for (let page = 0; page < Math.ceil(MAX_BUFFER / PAGE); page++) {
+      const first = lastSeq < 0;
+      const data = await get(`/logs${query({ after: lastSeq >= 0 ? lastSeq : null, limit: PAGE })}`);
+      const lines = Array.isArray(data.lines) ? data.lines : [];
+      // The server restarted: its numbering began again at 1, below what this page has seen.
+      const restarted = !first && ((lines.length && Number(lines[0].seq) <= lastSeq) || (!lines.length && Number(data.next) < lastSeq));
+      if (restarted) {
+        lastSeq = lines.length ? -1 : Number(data.next);
+        ingest([{ seq: null, t: new Date().toISOString(), level: "WARNING", logger: "dashboard", message: "qwen-proxy restarted; the lines below are from the new process" }]);
+      }
+      // On the first read, lines the ring buffer lost before this page opened are not news.
+      if (data.dropped && !first && !restarted) {
+        droppedTotal += Number(data.dropped) || 0;
+        dropped.hidden = false;
+        setText(dropped, `${plural(droppedTotal, "line")} left the server's buffer before they could be shown`);
+      }
+      ingest(lines);
+      if (lines.length < PAGE) break;
+    }
+    if (!loaded) {
+      loaded = true;
+      state.empty("No log lines yet", "Lines appear here as qwen-proxy logs them.");
+      updateCounts();
+    }
+  }
+
+  function stopAll() {
+    source?.close();
+    source = null;
+    clearTimeout(pollTimer);
+    clearTimeout(retryTimer);
+    pollTimer = retryTimer = null;
+  }
+
+  function startStream() {
+    stopAll();
+    if (!visible || typeof EventSource !== "function") return startPolling();
+    const stream = new EventSource(streamUrl(`/logs/stream${query({ after: lastSeq >= 0 ? lastSeq : null })}`));
+    source = stream;
+    stream.onopen = () => setMode("stream");
+    stream.onmessage = (event) => {
+      try {
+        const line = JSON.parse(event.data);
+        if (line && typeof line === "object") ingest([line]);
+      } catch {
+        // a keep-alive or a malformed event: nothing to show
+      }
+    };
+    stream.onerror = () => {
+      if (source !== stream) return;
+      // Our own fallback instead of EventSource's reconnect, which would replay from the first `after`.
+      startPolling();
+    };
+  }
+
+  function startPolling() {
+    stopAll();
+    if (!visible) return;
+    setMode("poll");
+    const tick = async () => {
+      try {
+        await backfill();
+        setMode("poll");
+      } catch {
+        setMode("offline");
+      }
+      if (visible && currentMode !== "stream") pollTimer = setTimeout(tick, POLL_MS);
+    };
+    pollTimer = setTimeout(tick, POLL_MS);
+    if (typeof EventSource === "function") retryTimer = setTimeout(startStream, STREAM_RETRY_MS);
+  }
+
+  async function show() {
+    visible = true;
+    if (!loaded) state.loading("Loading the log");
+    try {
+      await backfill();
+    } catch (error) {
+      if (!visible) return;
+      if (!loaded) {
+        state.error(error.message, () => {
+          hide();
+          show();
+        });
+        return;
+      }
+      setMode("offline");
+    }
+    if (visible) startStream();
+  }
+
+  function hide() {
+    visible = false;
+    stopAll();
+    setMode("idle");
+  }
+
+  return { show, hide };
+}
+
+function debounce(fn, ms) {
+  let timer = null;
+  return () => {
+    clearTimeout(timer);
+    timer = setTimeout(fn, ms);
+  };
+}

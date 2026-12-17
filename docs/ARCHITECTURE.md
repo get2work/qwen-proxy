@@ -45,6 +45,8 @@ only after output has started. Settings are read at use time with `settings.get_
 | `warmup.py` | Opens the DevTools Chrome at chat.qwen.ai to log in or finish a captcha. |
 | `server/app.py` | FastAPI app: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/embeddings`, images, video, `/v1/audio/speech`, `/v1/audio/voices`, `/health` (§3). `create_app(backend_factory=)` for tests. |
 | `server/errors.py` | OpenAI-shaped error bodies and the SSE error frame. |
+| `server/dashboard.py` | The dashboard: `ui/` page files (extension allowlist, CSP and no-store headers via `UiHeaders`) and `/ui/api`. Writes need `X-QP-Token` (from `/ui/api/session`, same origin only) and reuse the CLI's functions (`settings_store`, `chats.delete_chats`, `mcp.config`); adding/editing MCP servers and projects also needs `Sec-Fetch-Site: same-origin`. `QWEN_PROXY_UI=0` makes every `/ui` path 404. API: [DASHBOARD.md](DASHBOARD.md). |
+| `server/eventlog.py` | In-memory log ring (2000 lines, `mask`ed) and request summaries (200, `RequestRecorder` middleware on `/v1/*`); lanes add to the current summary with `note()` (a context variable). |
 | `server/guard.py` | `RequestGuard` middleware: 403 for a non-loopback `Host` or a foreign `Origin` (QWEN_PROXY_ALLOWED_HOSTS / _ORIGINS, QWEN_PUBLIC_URL). |
 | `models.py` | Model-id grammar `base[-suffix…][@project]` (`parse_model_id`), fallback catalog, `/v1/models` variants. |
 | `apikey.py` | API-key forms, `account_id` (sha256 of the key), `KEYS` token store with refresh, `pick_key`. |
@@ -54,7 +56,7 @@ only after output has started. Settings are read at use time with `settings.get_
 | `fallback.py` | Pure: backup-model rules (`QWEN_PROXY_FALLBACK_MODELS`), `plan()` (the attempts of one request), `reason_for()` (which errors fall back), `is_rejection()` / `is_client_rejection()`, `SendBudget` (`MAX_SENDS` = 8), `FALLBACKS` counters. |
 | `refusals.py` | Pure: refusal detection on the opening of an answer (`decide_early`) and on a whole reply, `QWEN_PROXY_REFUSAL_PATTERNS`. |
 | `model_info.py` | Context windows and output limits: the live `/api/v2/models/` entry (`LIVE`), a built-in table, overrides; model cards for `/v1/models`; `reuse_limit` for chat reuse. |
-| `concurrency.py` | `TURNS`: FIFO limit of chat turns sent to Qwen at once (`QWEN_PROXY_MAX_CONCURRENT`). |
+| `concurrency.py` | `TURNS`: the one gate before Qwen. FIFO limit of chat turns at once (`QWEN_PROXY_MAX_CONCURRENT`), and `pace()` before every send, re-sends included (`QWEN_PROXY_MIN_INTERVAL` between starts, `QWEN_PROXY_MAX_PER_MINUTE` in a sliding 60 s window). |
 | `account.py` | `ACCOUNT`: the account's memory and custom-instruction switches, read (GET only) at start and hourly for `/health.account` and a warning. |
 | `chat_log.py` | `CHATS`: `~/.qwen-proxy/chats.json`, the chats qwen-proxy created (debounced, merge-on-write, corrupt file moved aside, 5000 max); `build_title` for `QWEN_PROXY_CHAT_TITLE`. |
 | `chats.py` | Qwen chat endpoints: rename, delete one, `batch_delete` in chunks of 200; on Not_Found it skips the leading gone chats (GET) and sends the batch once more, then falls back to single deletes `PAUSE` (1 s) apart (`chats prune`). `DELETE /api/v2/chats/` deletes every chat; `contracts.refuse_delete_all` stops it in both transports. |
@@ -116,7 +118,8 @@ caller, each failed or refused attempt goes on as `fallback.plan` allows:
   a video is never sent twice.
 - The turn holds a `concurrency.TURNS` slot from its first send to its end (a video gives it
   back before polling); the cache closes the backend's generator when its consumer stops, so
-  the slot frees at once.
+  the slot frees at once. Every send in the loop first waits `TURNS.pace()`, so re-sends are paced
+  like first sends.
 
 The response's `model` stays the requested one; `X-Qwen-Model` and `qwen_model` name the model
 that answered (`ChatRequest.on_model`). The cache keys a reply under the requested model, so

@@ -64,9 +64,12 @@ from ..errors import (
     UnsupportedMediaType,
     classify,
 )
-from ..models import DEFAULT_MODEL, FALLBACK_MODELS, ModelRef, expand_variants, parse_model_id
-from ..settings import check_settings, get_settings
+from ..models import DEFAULT_MODEL, FALLBACK_MODELS, ModelRef, expand_variants, parse_model_id, project_variants
+from ..settings import check_settings, display_url, get_settings
+from . import eventlog
+from .dashboard import install_dashboard
 from .errors import install_handlers, sse_error_frame
+from .eventlog import note
 from .guard import RequestGuard
 
 __all__ = ["create_app", "app"]
@@ -274,9 +277,16 @@ async def _resolve_project(
     if project is None:
         return None
     # PROJECTS.ensure itself falls back to the default project when a prompt-derived name is unusable.
-    return await _with_refresh(
+    project_id = await _with_refresh(
         login, backend, lambda token: PROJECTS.ensure(project, backend.transport, token=token, account=login.account),
     )
+    if project_id is not None:
+        try:
+            name = PROJECTS.name_of(project_id)
+        except Exception:  # the dashboard's summary is bookkeeping; it never fails a request
+            name = None
+        note(project=name or project.name or project_id, project_source=project.source)
+    return project_id
 
 
 # ---------------------------------------------------------------------------
@@ -308,6 +318,10 @@ async def _turn_events(
         try:
             async for event in events:
                 yielded = True
+                if isinstance(event, UsageEvent):
+                    note(tokens={"prompt": event.input_tokens, "completion": event.output_tokens})
+                elif isinstance(event, DoneEvent):
+                    note(chat_id=event.conversation_id)
                 yield event
             return
         except KeyExpired:
@@ -436,9 +450,11 @@ class _Answering:
 
     def __init__(self, model: str) -> None:
         self.model = model
+        note(model_used=model)
 
     def __call__(self, model: str) -> None:
         self.model = model
+        note(model_used=model)
 
     def header(self, done: DoneEvent | None = None) -> dict[str, str]:
         return {"X-Qwen-Model": (done.model if done is not None and done.model else None) or self.model}
@@ -639,13 +655,50 @@ def _account_health() -> dict[str, Any]:
     return ACCOUNT.health()
 
 
-def _model_cards(ids: list[str]) -> list[dict[str, Any]]:
+def _model_cards(ids: list[str], *, with_projects: bool = False) -> list[dict[str, Any]]:
     from ..model_info import LIVE, model_card, overrides_from
+    from ..projects import configured_names
 
-    overrides = overrides_from(get_settings())
+    settings = get_settings()
+    overrides = overrides_from(settings)
     created = int(time.time())
-    return [model_card(model_id, LIVE.entry(model_id), overrides=overrides, created=created)
-            for model_id in expand_variants(ids)]
+    listed = expand_variants(ids)
+    if with_projects and settings.project_header and settings.list_project_models:
+        # Clients such as Enma Studio offer only listed ids, so model@project must be listed to be usable.
+        listed += project_variants(ids, configured_names(settings))
+    return [model_card(model_id, LIVE.entry(model_id), overrides=overrides, created=created) for model_id in listed]
+
+
+def health_body() -> dict[str, Any]:
+    """What ``/health`` returns (the dashboard's status shows the same object)."""
+    settings = get_settings()
+    return {
+        "status": "ok",
+        "service": "qwen-proxy",
+        "captcha": _health_part("captcha", _captcha_snapshot, {
+            "pending": False, "since": None, "waited": 0.0, "remaining": 0.0, "count": 0, "last_outcome": None,
+        }),
+        "chat_reuse": _health_part("chat_reuse", _cache_health, {
+            "enabled": settings.reuse_chats, "cached_chats": 0, "reused": 0, "new": 0, "last_reason": None,
+        }),
+        "project": _health_part("project", _project_health, {
+            "name": settings.project, "id": settings.project_id, "warning": None, "last": None,
+        }),
+        "refusals": _health_part("refusals", _refusal_health, {
+            "seen": 0, "tool": 0, "text": 0, "retried": 0, "recovered": 0, "undo_in_chat": True,
+            "branch_rejected": 0, "undo_back_in": None,
+        }),
+        "fallback": _health_part("fallback", _fallback_health, {"by_reason": {}, "retries": 0, "last": None}),
+        "models": _health_part("models", _models_health, {"largest": None}),
+        "concurrency": _health_part("concurrency", _concurrency_health, {
+            "limit": settings.max_concurrent, "active": 0, "queued": 0, "peak": 0,
+            "min_interval": settings.min_interval, "per_minute": {"limit": settings.max_per_minute, "used": 0},
+            "waited_ms_avg": 0,
+        }),
+        "account": _health_part("account", _account_health, {
+            "memory": "unknown", "custom_instruction": "unknown", "tools_on": None,
+        }),
+    }
 
 
 async def _default_backend() -> ChatBackend:
@@ -669,6 +722,9 @@ async def _start_browser() -> None:
     except Exception as exc:  # serving goes on; the first request tries again
         log.error("could not start the browser: %s; it is tried again on the first request", exc)
         return
+    from ..account import ACCOUNT
+
+    ACCOUNT.logged_in = logged_in
     if not logged_in:
         log.warning("not logged in: open the browser window and sign in; requests run as guest until then")
         return
@@ -698,8 +754,10 @@ async def _watch_account() -> None:
         await asyncio.sleep(CHECK_EVERY)
         try:
             transport = (await _default_backend()).transport
-            if transport.kind == "browser" and await transport.logged_in():
-                await ACCOUNT.check(transport, force=True)  # the loop keeps the hour; a sleep may wake a hair early
+            if transport.kind == "browser":
+                ACCOUNT.logged_in = await transport.logged_in()
+                if ACCOUNT.logged_in:
+                    await ACCOUNT.check(transport, force=True)  # the loop keeps the hour; a sleep may wake a hair early
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # the next hour tries again
@@ -720,11 +778,24 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        for problem in check_settings(get_settings()):
+        settings = get_settings()
+        if settings.ui:
+            eventlog.install()
+            eventlog.set_secrets([settings.api_key, settings.token])
+        for problem in check_settings(settings):
             log.error("bad setting %s", problem)
+        if settings.ui:
+            log.info("dashboard: %s/ui", display_url(settings))
         # In the background, so the server answers at once; a request meanwhile waits for the same browser.
         starting = asyncio.ensure_future(_background()) if backend_factory is None else None
-        yield
+        try:
+            yield
+        finally:
+            if settings.ui:
+                eventlog.uninstall()
+            await shutdown(app, starting)
+
+    async def shutdown(app: FastAPI, starting: asyncio.Future[None] | None) -> None:
         if starting is not None and not starting.done():
             starting.cancel()
             with contextlib.suppress(BaseException):
@@ -745,6 +816,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
     app = FastAPI(title="qwen-proxy", lifespan=lifespan)
     app.state.backend = None
     install_handlers(app)
+    app.add_middleware(eventlog.RequestRecorder)
     app.add_middleware(RequestGuard)
 
     async def get_backend() -> ChatBackend:
@@ -753,34 +825,11 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         app.state.backend = backend
         return backend
 
+    install_dashboard(app, get_backend)  # after the guard: its headers also go on the guard's own refusals
+
     @app.api_route("/health", methods=["GET", "HEAD"])
     async def health() -> dict[str, Any]:
-        settings = get_settings()
-        return {
-            "status": "ok",
-            "service": "qwen-proxy",
-            "captcha": _health_part("captcha", _captcha_snapshot, {
-                "pending": False, "since": None, "waited": 0.0, "remaining": 0.0, "count": 0, "last_outcome": None,
-            }),
-            "chat_reuse": _health_part("chat_reuse", _cache_health, {
-                "enabled": settings.reuse_chats, "cached_chats": 0, "reused": 0, "new": 0, "last_reason": None,
-            }),
-            "project": _health_part("project", _project_health, {
-                "name": settings.project, "id": settings.project_id, "warning": None, "last": None,
-            }),
-            "refusals": _health_part("refusals", _refusal_health, {
-                "seen": 0, "tool": 0, "text": 0, "retried": 0, "recovered": 0, "undo_in_chat": True,
-                "branch_rejected": 0, "undo_back_in": None,
-            }),
-            "fallback": _health_part("fallback", _fallback_health, {"by_reason": {}, "retries": 0, "last": None}),
-            "models": _health_part("models", _models_health, {"largest": None}),
-            "concurrency": _health_part("concurrency", _concurrency_health, {
-                "limit": settings.max_concurrent, "active": 0, "queued": 0, "peak": 0,
-            }),
-            "account": _health_part("account", _account_health, {
-                "memory": "unknown", "custom_instruction": "unknown", "tools_on": None,
-            }),
-        }
+        return health_body()
 
     async def model_ids(request: Request) -> list[str]:
         """Live base model ids, or the built-in list when they cannot be read."""
@@ -809,7 +858,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
     @app.get("/v1/models")
     async def list_models(request: Request) -> dict[str, Any]:
-        return {"object": "list", "data": _model_cards(await model_ids(request))}
+        return {"object": "list", "data": _model_cards(await model_ids(request), with_projects=True)}
 
     @app.get("/v1/models/{model_id:path}")
     async def get_model(request: Request, model_id: str) -> dict[str, Any]:
@@ -829,6 +878,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         ref = parse_model_id(model)
         messages = _messages(body)
         stream = _flag(body, "stream")
+        note(model=model, stream=stream)
         files = _files(body)
         tools = body.get("tools") or None
         if tools is not None and not isinstance(tools, list):
@@ -881,6 +931,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         model = _opt_str(body, "model") or DEFAULT_MODEL
         ref = parse_model_id(model)
         stream = _flag(body, "stream")
+        note(model=model, stream=stream)
         messages: list[Message] = [{"role": "user", "content": prompt}]
 
         backend = await get_backend()
@@ -930,6 +981,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         """One image/video turn; returns ``{created, data: [{url}]}``."""
         ref = parse_model_id(_media_model(model))
+        note(model=model or ref.base, model_used=ref.base)
         messages: list[Message] = [{"role": "user", "content": prompt}]
         backend = await get_backend()
         login = await _login(request, token, backend)
@@ -1010,6 +1062,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         if audio_format not in ("wav", "pcm"):
             raise InvalidRequest("response_format must be wav or pcm")
         ref = parse_model_id(_media_model(_opt_str(body, "model")))
+        note(model=_opt_str(body, "model") or ref.base, model_used=ref.base)
         messages: list[Message] = [{"role": "user", "content": text}]
         backend = await get_backend()
         login = await _login(request, body.get("token"), backend)

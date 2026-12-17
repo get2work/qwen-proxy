@@ -1,6 +1,6 @@
 """The record of Qwen chats this proxy created: ``~/.qwen-proxy/chats.json``.
 
-Public API: ChatRecord, ChatLog, CHATS, chats_path, build_title, title_source, parse_age.
+Public API: ChatRecord, ChatLog, CHATS, chats_path, build_title, title_source, parse_age, select.
 
 Every chat the client creates is added here (id, login, project, model, times);
 ``last_used`` is touched when a later turn continues it. ``qwen-proxy chats``
@@ -32,7 +32,8 @@ from .contracts import is_chat_id, is_chat_uuid
 from .settings import config_dir, config_file_path
 
 __all__ = [
-    "ChatRecord", "ChatLog", "CHATS", "chats_path", "build_title", "first_line", "title_source", "parse_age", "TITLE_MAX",
+    "ChatRecord", "ChatLog", "CHATS", "chats_path", "build_title", "first_line", "title_source", "parse_age", "select",
+    "TITLE_MAX",
 ]
 
 log = logging.getLogger(__name__)
@@ -392,3 +393,18 @@ def parse_age(text: str) -> float:
     if any(len(n) > _AGE_DIGITS for n, _ in parts):
         raise ValueError(f"age {text[:20]!r}...: a number has more than {_AGE_DIGITS} digits")
     return float(sum(int(n) * _AGE_UNITS[unit] for n, unit in parts))
+
+
+def select(
+    records: Iterable[ChatRecord], *, account: str | None, older_than: float | None = None, project: str | None = None,
+    every: bool = False, now: float | None = None,
+) -> list[ChatRecord]:
+    """The records of login ``account`` (every login with ``every``), unused for ``older_than`` seconds or more,
+    in ``project`` (name or id) when given."""
+    now = time.time() if now is None else now
+    return [
+        r for r in records
+        if (every or r.account == account)
+        and (older_than is None or now - r.last_used >= older_than)
+        and (not project or project in (r.project, r.project_id))
+    ]
