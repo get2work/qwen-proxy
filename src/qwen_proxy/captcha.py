@@ -123,8 +123,9 @@ async def _alert_loop() -> None:
 
 async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: float = 180) -> None:
     """Wait for a person to solve the captcha in Chrome. Raises CaptchaRequired when none appears or time runs out."""
-    from . import notify
+    from . import notify, timing
 
+    started = timing.clock()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + appear_timeout
     kind = await visible_captcha(page)
@@ -156,3 +157,4 @@ async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: f
         if alerts is not None:
             alerts.cancel()
         CAPTCHA.end(outcome)
+        timing.note_captcha(started)  # from the challenge on; a challenge that never showed a captcha is not counted

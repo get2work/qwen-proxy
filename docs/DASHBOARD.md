@@ -45,7 +45,29 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
 - `GET /ui/api/logs/stream?after=` → SSE, one line object per `data:` event, `: keep-alive` after 15 s of
   silence. It ends when the client leaves and when the server stops (also on Ctrl+C while the page is open).
 - `GET /ui/api/requests?limit=(1-200)` → `{"requests": [...]}` newest first, fields as in the contract plus
-  `"queued_ms"` **(addition)**: time spent waiting for a concurrency slot and for send pacing.
+  `"queued_ms"` **(addition)**: time spent waiting for a concurrency slot and for send pacing, summed over every
+  send of the request (re-sends and the re-run after a 401 included), and `"timing"` **(addition)**: null for a
+  request that sent no chat turn to Qwen, else, in ms on a monotonic clock (`qwen_proxy/timing.py`, measured in
+  `QwenClient` where the upstream chunks are decoded, not after the server's holds):
+
+  | field | what |
+  |---|---|
+  | `total_ms` | the request's whole duration (`duration_ms`) |
+  | `queued_ms` | as above |
+  | `retry_ms` | attempts that did not answer (429 re-sends, backup models, refusal re-sends, the run before a 401 re-run) and the waits between them, pacing excluded |
+  | `attempts` | sends of the turn to Qwen |
+  | `first_byte_ms` | the answering attempt: from its completion request to Qwen's first SSE data line |
+  | `thinking_ms` | first reasoning event to the first answer event; 0 without reasoning |
+  | `answer_ms` | first content, tool call (Qwen's own `function_call` included), or image/video generation chunk to the end of the stream; for a video, the task polling too |
+  | `captcha_ms` | time spent in `captcha.wait_for_human` during this request; it is inside the phase it interrupted, not added to the others |
+  | `reasoning_chars`, `answer_chars` | characters decoded (counts only, never text) |
+
+  What no field covers (creating a new chat, uploads, the proxy's own work) is `total_ms` minus the others; the page
+  shows it as "other". Each finished chat request also logs one INFO line, e.g.
+  `timing qwen4-max@rt_sp: total 35.2s = wait 0.0 + first byte 4.1 + thinking 18.7 + answer 12.4 (attempts 1, captcha 0.0)`
+  (`+ retry N` joins the sum when an earlier attempt failed). `/health.timing` is
+  `{"requests", "total", "first_byte", "thinking", "answer", "wait"}`: medians in ms over the latest 50 requests with a
+  `timing` (failed ones included), null before the first.
 - `GET /ui/api/projects` →
   `{"default", "allowed", "map", "from_prompt", "header", "known", "last", "warning", "models": [str], "restart": bool, "entries": [...], "note": str|null}`.
   `entries` cover every configured name (allowed, mapped, default), each

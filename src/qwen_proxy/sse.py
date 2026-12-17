@@ -216,7 +216,8 @@ class ChunkDecoder:
     Qwen's own function calling is recorded, not emitted: ``function_calls`` holds
     ``[name, arguments]`` as streamed, and ``function_results`` the names Qwen then
     tried to run itself (its ``role: function`` answer is dropped). ``video_task`` is
-    the task id of a video still rendering when the stream ends.
+    the task id of a video still rendering when the stream ends; ``generating`` is
+    True once an image or video phase started.
     """
 
     def __init__(self, *, media_kind: MediaKind = "image") -> None:
@@ -237,6 +238,7 @@ class ChunkDecoder:
         self._call_open = False
         self._call_key: tuple[Any, Any] = (None, None)
         self.video_task: str | None = None
+        self.generating = False  # an image or video phase started
 
     @property
     def reusable(self) -> bool:
@@ -341,6 +343,7 @@ class ChunkDecoder:
 
     def _media_events(self, delta: dict, extra: dict) -> list[StreamEvent]:
         # A finished image can arrive as ONE chunk; its URL is in content and in the tool result.
+        self.generating = True
         status = delta.get("status")
         content = str(delta.get("content") or "").strip()
         urls = [content] if content and (status == "typing" or _is_url(content)) else []

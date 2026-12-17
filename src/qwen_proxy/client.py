@@ -15,7 +15,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
-from . import fallback
+from . import fallback, timing as timings
 from .concurrency import TURNS
 
 from .contracts import (
@@ -83,6 +83,7 @@ class _TurnInfo:
     refused: str | None = None      # "tool" or "text"
     output: bool = False            # content, tool calls or media reached the caller
     release: Callable[[], None] | None = None  # gives the concurrency slot back (before a video is polled)
+    timing: timings.Timing = dataclasses.field(default_factory=timings.Timing)
 
 
 @dataclasses.dataclass
@@ -245,19 +246,25 @@ class QwenClient:
         rate_sends = refusals = 0
         moved_turn = moved_branch = shown = reasoned = False
         untitled: dict[str, tuple[ChatRequest, str]] = {}  # chats this request made, not yet titled
+        timing = timings.current()
+        timing.failed()  # a re-run (after a 401): the first run's attempt did not answer
+        queued = timing.queued  # ...and its wait counts too
         slot = TURNS.slot()
         await slot.acquire()
         try:
             while True:
+                timing.failed()
                 if not budget.take():
                     # Only a re-run (the server's after a 401) starts with nothing left.
                     failure = budget.last_error or QwenError(f"no sends left after {budget.limit} to Qwen")
                     logger.warning("Gave up after %d sends to Qwen for one request: %s", budget.limit, failure.message)
                     raise failure
                 await slot.pace()  # every send, re-sends included, goes through the same pacing
-                _note_queued(slot.waited)
+                timing.queued = queued + slot.waited
+                _note_queued(timing.queued)
+                timing.attempt()
                 model = plan.current
-                info = _TurnInfo(detect=detect, patterns=patterns, release=slot.release)
+                info = _TurnInfo(detect=detect, patterns=patterns, release=slot.release, timing=timing)
                 streamed = False
                 undo: str | None = None
                 error: QwenError | None = None
@@ -474,10 +481,14 @@ class QwenClient:
         opening: list[ContentEvent] | None = [] if info.may_retry and info.detect == "all" and not hold_content else None
         folder = self.settings.dump_sse
         dump = SseDump(folder) if folder else None
+        timing = info.timing
+        timing.send()
         raw = self._transport.stream(completion_path(chat_id), payload, token=request.token)
         try:
             async for chunk in iter_sse_json(_teed(raw, dump)):
-                for event in decoder.feed(chunk):
+                events = decoder.feed(chunk)
+                timing.chunk(events, decoder.function_calls or decoder.generating)
+                for event in events:
                     if isinstance(event, ReasoningEvent):
                         reasoning.append(event.text)
                         if hold_content and info.may_retry:
@@ -523,6 +534,7 @@ class QwenClient:
                 yield ErrorEvent(error)
                 return
         finally:
+            timing.end()
             await _aclose(raw)
             if dump is not None:
                 dump.close()
@@ -548,6 +560,8 @@ class QwenClient:
                 error = exc if isinstance(exc, QwenError) else UpstreamTimeout(str(exc) or "task poll timed out")
                 yield ErrorEvent(error)
                 return
+            finally:
+                timing.end()  # polling for the video is part of its generation
         calls: list[ToolCall] = []
         content = ""
         if hold_content:
@@ -812,7 +826,7 @@ def _note_chat_ok() -> None:
 def _note_queued(seconds: float) -> None:
     from .server.eventlog import note
 
-    note(queued_ms=int(seconds * 1000))
+    note(queued_ms=round(seconds * 1000))
 
 
 # ---------------------------------------------------------------------------

@@ -1,13 +1,14 @@
 """In-memory server logs and request summaries for the dashboard (``/ui/api/logs``, ``/ui/api/requests``).
 
 Public API: LogLine, LogBuffer, LOGS, RequestSummary, RequestLog, REQUESTS, RequestRecorder, install, uninstall,
-stopping, mask, set_secrets, note, note_switch, note_error.
+stopping, mask, set_secrets, note, note_switch, note_error, timing_line, timing_health.
 
 :func:`install` (at server start) adds a logging handler that keeps the last :data:`MAX_LINES` lines,
 numbered, with secrets masked (:func:`mask`: ``sse.redact`` plus the configured API keys).
 :class:`RequestRecorder` keeps one :class:`RequestSummary` per ``/v1/*`` request; the code that serves it
 fills in what it knows through :func:`note` (a context variable, so it reaches the tasks the request starts).
-A summary holds ids, models, statuses and counts, never prompt or reply text.
+A summary holds ids, models, statuses, times and counts, never prompt or reply text. A chat request's
+``timing`` (:mod:`qwen_proxy.timing`) is logged at INFO when the request ends (:func:`timing_line`).
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import contextvars
 import logging
 import re
 import signal
+import statistics
 import threading
 import time
 import uuid
@@ -28,16 +30,21 @@ from typing import Any
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .. import timing as timings
 from ..errors import EmptyReply, classify
 from ..sse import redact
 
 __all__ = [
     "MAX_LINES", "MAX_REQUESTS", "LogLine", "LogBuffer", "LOGS", "RequestSummary", "RequestLog", "REQUESTS",
     "RequestRecorder", "install", "uninstall", "stopping", "mask", "set_secrets", "note", "note_switch", "note_error",
+    "timing_line", "timing_health",
 ]
+
+log = logging.getLogger(__name__)
 
 MAX_LINES = 2000
 MAX_REQUESTS = 200
+HEALTH_TIMINGS = 50  # /health.timing: medians over this many of the latest chat requests
 _ERROR_CHARS = 300
 _EXTRA = (
     (re.compile(r"(?i)\b((?:authorization|x-api-key|x-qp-token)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;]+"), r"\1[redacted]"),
@@ -258,10 +265,17 @@ class RequestSummary:
     switches: list[dict[str, str]] = field(default_factory=list)
     error: str | None = None
     started: float = field(default_factory=time.monotonic, repr=False)
+    timing: timings.Timing = field(default_factory=timings.Timing, repr=False)
+
+    @property
+    def chat_timing(self) -> dict[str, int] | None:
+        """The timing object, for requests that sent a chat turn to Qwen; None for the rest."""
+        return self.timing.as_dict(self.duration_ms) if self.timing.attempts else None
 
     def as_dict(self) -> dict[str, Any]:
         row = asdict(self)
         del row["started"]
+        row["timing"] = self.chat_timing
         return row
 
 
@@ -311,6 +325,30 @@ def note_error(exc: BaseException) -> None:
         summary.error = _error_text(exc)
 
 
+def timing_line(summary: RequestSummary) -> str | None:
+    """``timing MODEL@PROJECT: total 35.2s = wait 0.0 + first byte 4.1 + thinking 18.7 + answer 12.4 (attempts 1,
+    captcha 0.0)``; ``retry`` joins the sum when an earlier attempt failed. None for a request that sent no chat turn."""
+    times = summary.chat_timing
+    if times is None:
+        return None
+    s = {key: times[key] / 1000 for key in times if key.endswith("_ms")}
+    model = summary.model_used or summary.model or "?"
+    where = f"{model}@{summary.project}" if summary.project else model
+    retry = f" + retry {s['retry_ms']:.1f}" if times["retry_ms"] else ""
+    return (f"timing {where}: total {s['total_ms']:.1f}s = wait {s['queued_ms']:.1f}{retry} + first byte "
+            f"{s['first_byte_ms']:.1f} + thinking {s['thinking_ms']:.1f} + answer {s['answer_ms']:.1f} "
+            f"(attempts {times['attempts']}, captcha {s['captcha_ms']:.1f})")
+
+
+def timing_health(limit: int = HEALTH_TIMINGS) -> dict[str, Any]:
+    """``/health.timing``: medians in ms over the latest ``limit`` chat requests (None when there is none yet)."""
+    rows = [t for t in (s.chat_timing for s in REQUESTS.recent()) if t is not None][:limit]
+    keys = {"total": "total_ms", "first_byte": "first_byte_ms", "thinking": "thinking_ms", "answer": "answer_ms",
+            "wait": "queued_ms"}
+    medians = {name: round(statistics.median(r[key] for r in rows)) if rows else None for name, key in keys.items()}
+    return {"requests": len(rows), **medians}
+
+
 def _error_text(exc: BaseException) -> str:
     info = classify(exc)
     message = info.message
@@ -341,6 +379,9 @@ class RequestRecorder:
             if summary.chat is None:
                 summary.chat = "new" if summary.chat_id else "none"
             REQUESTS.add(summary)
+            line = timing_line(summary)
+            if line is not None:
+                log.info("%s", line)
 
         async def recording(message: Message) -> None:
             if message["type"] == "http.response.start":
@@ -350,6 +391,7 @@ class RequestRecorder:
                 keep()
 
         token = _CURRENT.set(summary)
+        timed = timings.CURRENT.set(summary.timing)
         try:
             await self.app(scope, receive, recording)
         except asyncio.CancelledError:
@@ -361,5 +403,6 @@ class RequestRecorder:
             summary.error = summary.error or _error_text(exc)
             raise
         finally:
+            timings.CURRENT.reset(timed)
             _CURRENT.reset(token)
             keep()

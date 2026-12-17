@@ -21,10 +21,10 @@ file: "src/qwen_proxy/server/eventlog.py"
 symbol: "RequestRecorder"
 ordinal: 0
 kind: "how"
-text: "Dashboard request summaries: RequestRecorder (middleware, /v1/* only) sets a ContextVar summary; lanes fill it via eventlog.note()/note_switch()/note_error(): app.py (_resolve_project, _turn_events Usage/Done, _Answering), chat_cache._note_chat (new/reused), client._note_chat/_note_switch, server/errors._report (error). Kept when the final body is sent. Never put prompt/reply text in a note; EmptyReply messages are cut at the first ': '."
-hash: "span2:4ffe687d5d4ea361"
+text: "Dashboard request summaries: RequestRecorder (middleware, /v1/* only) sets a ContextVar summary AND timing.CURRENT = summary.timing; lanes fill it via eventlog.note()/note_switch()/note_error(): app.py (_resolve_project, _turn_events Usage/Done, _Answering), chat_cache._note_chat (new/reused), client._note_chat/_note_switch/_note_queued, server/errors._report (error); QwenClient fills summary.timing directly (qwen_proxy/timing.py). Kept when the final body is sent; keep() then logs timing_line() at INFO for chat requests. timing_health() (/health.timing) takes medians over the latest 50 summaries with a timing, from REQUESTS. Never put prompt/reply text in a note; EmptyReply messages are cut at the first ': '."
+hash: "span2:028006d9806b5cd4"
 written: "2026-12-17"
-commit: "acef810"
+commit: "7781ded"
 by: "coder"
 ---
 
