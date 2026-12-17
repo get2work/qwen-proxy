@@ -731,6 +731,28 @@ td.cell-expand { width: 30px; padding-right: 0; }
 
 .table-foot { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 6px 2px; color: var(--dim); font-size: var(--fs-small); }
 
+/* ---- request timing: a stacked bar per row. SVG rects: their widths are attributes, which the CSP allows.
+   Qwen working is the theme's two accents; waiting on Qwen a neutral grey; the proxy's own wait is hollow, so it
+   differs by shape whatever the accent is (a custom one included). Retry is --warn, or --bad where accent2 is
+   that same yellow. ---- */
+:root { --seg-retry: var(--warn); --seg-first: color-mix(in srgb, var(--dim) 80%, var(--bg2)); }
+:root[data-theme="Basalt"], :root[data-theme="Cinder"] { --seg-retry: var(--bad); }
+.seg-track { fill: var(--bg); background: var(--bg); }
+rect.seg-wait { fill: none; stroke: var(--dim); stroke-width: 1.5px; vector-effect: non-scaling-stroke; }
+.swatch.seg-wait { border: 1.5px solid var(--dim); }
+.seg-retry { fill: var(--seg-retry); background: var(--seg-retry); }
+.seg-first-byte { fill: var(--seg-first); background: var(--seg-first); }
+.seg-thinking { fill: var(--accent2); background: var(--accent2); }
+.seg-answer { fill: var(--accent); background: var(--accent); }
+.tbar { display: block; width: 84px; height: 6px; margin: 3px 0 1px auto; border-radius: 2px; overflow: hidden; }
+.tbar-wide { width: min(100%, 420px); height: 8px; margin: 3px 0 6px; }
+.timing-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 0 2px 8px; color: var(--dim); font-size: var(--fs-small); }
+.tlegend { display: inline-flex; flex-wrap: wrap; gap: 4px 12px; }
+.tlegend-item, .tnumbers li { display: inline-flex; align-items: center; gap: 5px; }
+.swatch { display: inline-block; flex: none; width: 10px; height: 10px; border-radius: 2px; }
+.swatch.seg-track { border: 1px solid var(--border-hi); }
+.tnumbers { display: flex; flex-wrap: wrap; gap: 2px 14px; margin: 0; padding: 0; list-style: none; }
+
 /* ---- logs ---- */
 
 .log-view {

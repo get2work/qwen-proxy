@@ -4,6 +4,21 @@ Written through codemap_write. One entry per --- block; values are JSON. Freshne
 
 ---
 file: "src/qwen_proxy/browser.py"
+symbol: "_headers"
+ordinal: 0
+kind: "how"
+text: "In browser mode we only send content-type/source/version/Authorization: the bx-* WAF headers come from Aliyun baxiaCommon 2.5.38, which the Qwen SPA loads and which REPLACES window.fetch (initFetch -> preRequest -> addNCParamToRequest) and appends bx-ua (+bx-umidtoken when needUmidToken) as headers for URLs matching its checkApiPath list (main.js Im: /api/v2/chat/completions, /api/v2/chats, /api/v2/files/getstsToken ...). So our in-page fetch is signed for free - but only as well as the uab module is warmed: preRequest waits only awscTimeout+200 ms for AWSC, then sends a 'default_not_loaded' UA, and the uab token is built from mouse/keystroke/focus logs (MaxMTLog/MaxKSLog/MaxFocusLog in initPostAWSC). The page's own gate before such calls is Fm()/Pm() (window.AWSC.configFYEx && window.baxiaCommon && __baxia__.baxiaPromptInit && window.baxiaInitialized && getFYModule.getUidToken()); we never wait for it. Also: on a challenge baxia keeps our fetch promise pending (init.baxiaData.defer) and resolves it with the RESENT response after the captcha is solved - hence a parked stream can resume with no re-send from us."
+evidence: "`headers = {\"content-type\": \"application/json\", \"source\": \"web\", \"version\": self._version}`"
+see_also: "_scratch/waf_research/alicdn/baxia-2.5.38.js; D:\\code\\qwen-portal\\_scratch\\projects_research\\js\\main.js ~159535"
+hash: "span2:467d0258ccf7091c"
+quote: "quote:81cca22e8aa09949"
+written: "2026-12-17"
+commit: "7781ded"
+by: "researcher"
+---
+
+---
+file: "src/qwen_proxy/browser.py"
 symbol: "fetch_entitlement"
 ordinal: 0
 kind: "trap"
@@ -69,6 +84,19 @@ hash: "span2:947bd9f8da3381e2"
 quote: "quote:e7a1313c88b984e2"
 written: "2026-12-17"
 commit: "4bd6e9b"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/timing.py"
+symbol: "Timing"
+ordinal: 0
+kind: "how"
+text: "Per-request timing. RequestRecorder sets timing.CURRENT to summary.timing for every /v1/* request (a ContextVar, so _EventPump/_collect tasks see it). QwenClient.create_chat: timing.failed() before slot.acquire (a 401 re-run) and at each loop top (closes a failed attempt into retry), queued = base + slot.waited after each pace (limiter clock), attempt() resets the per-attempt stamps. _turn (via _TurnInfo.timing): send() before transport.stream, chunk(events, decoder.function_calls or decoder.generating) after every decoder.feed, end() in the stream finally and again after video polling. captcha.wait_for_human adds its wait via note_captcha (inside the phase it interrupted, not a separate segment). Stamps use the module attribute timing.clock (tests monkeypatch it); queued uses TURNS.clock. A summary's timing is shown/logged only when attempts > 0."
+see_also: "tests/test_request_timing.py; _scratch/timing/mutants.py (17/17 killed); docs/DASHBOARD.md requests timing table"
+hash: "span2:c460911411752672"
+written: "2026-12-17"
+commit: "7781ded"
 by: "coder"
 ---
 

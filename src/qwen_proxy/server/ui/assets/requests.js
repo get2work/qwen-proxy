@@ -17,6 +17,73 @@ const COLUMNS = [
 
 const CHAT = { new: ["new", "accent"], reused: ["reused", "ok"], none: ["none", "outline"] };
 
+// The timing segments, in time order; the colours are classes (seg-*) on theme variables, in app.css.
+const SEGMENTS = [
+  ["queued_ms", "wait", "Waiting in the proxy: a concurrency slot and send pacing"],
+  ["retry_ms", "retry", "Earlier attempts that did not answer (429s, backup models, refusals)"],
+  ["first_byte_ms", "first byte", "From the send to Qwen's first byte"],
+  ["thinking_ms", "thinking", "From the first reasoning to the first answer"],
+  ["answer_ms", "answer", "From the first answer (tool call, image or video) to the end"],
+];
+const SVG = "http://www.w3.org/2000/svg";
+
+function svg(tag, attrs = {}, ...children) {
+  const node = document.createElementNS(SVG, tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key === "text") node.textContent = String(value);
+    else node.setAttribute(key, String(value));
+  }
+  for (const child of children.flat()) if (child) node.append(child);
+  return node;
+}
+
+const segClass = (name) => `seg seg-${name.replace(" ", "-")}`;
+
+/** A stacked bar scaled to the request's total; what no segment covers (new chat, uploads, the proxy) stays empty. */
+function timingBar(timing, wide = false) {
+  const parts = SEGMENTS.map(([key, name]) => [name, Math.max(0, Number(timing[key]) || 0)]);
+  const total = Math.max(Number(timing.total_ms) || 0, parts.reduce((sum, [, ms]) => sum + ms, 0), 1);
+  let x = 0;
+  const rects = [];
+  for (const [name, ms] of parts) {
+    if (!ms) continue;
+    const width = (ms / total) * 1000;
+    // The hollow wait segment is drawn inside its share, so its outline is not clipped by the bar's edges.
+    const inset = name === "wait" && width > 16 ? 4 : 0;
+    rects.push(svg("rect", { class: segClass(name), x: (x + inset).toFixed(1), y: inset ? 0.15 : 0, width: (width - 2 * inset).toFixed(1), height: inset ? 0.7 : 1 },
+      svg("title", { text: `${name}: ${fmtDuration(ms)}` })));
+    x += width;
+  }
+  const label = parts.filter(([, ms]) => ms).map(([name, ms]) => `${name} ${fmtDuration(ms)}`).join(", ");
+  return svg("svg", { class: wide ? "tbar tbar-wide" : "tbar", viewBox: "0 0 1000 1", preserveAspectRatio: "none", role: "img", "aria-label": label || "no timing" },
+    svg("rect", { class: "seg-track", width: 1000, height: 1 }), rects);
+}
+
+function legend() {
+  return el("span", { class: "tlegend" }, SEGMENTS.map(([, name, title]) =>
+    el("span", { class: "tlegend-item", title }, el("span", { class: `swatch ${segClass(name)}`, "aria-hidden": "true" }), name)));
+}
+
+function timingDetail(timing) {
+  const parts = SEGMENTS.map(([key, name, title]) => [name, Number(timing[key]) || 0, title]);
+  const covered = parts.reduce((sum, [, ms]) => sum + ms, 0);
+  const other = Math.max(0, (Number(timing.total_ms) || 0) - covered);
+  return el("div", { class: "tdetail" },
+    timingBar(timing, true),
+    el("ul", { class: "tnumbers" },
+      parts.map(([name, ms, title]) => el("li", { title },
+        el("span", { class: `swatch ${segClass(name)}`, "aria-hidden": "true" }), `${name} `, el("span", { class: "mono", text: fmtDuration(ms) }))),
+      el("li", { title: "New chat, uploads and the proxy's own work: the part of the total no segment covers" },
+        el("span", { class: "swatch seg-track", "aria-hidden": "true" }), "other ", el("span", { class: "mono", text: fmtDuration(other) }))));
+}
+
+function median(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
 function statusKind(req) {
   if (req.error || req.status >= 400) return "bad";
   if (!req.status) return "accent";
@@ -39,6 +106,8 @@ export function createRequests(panel) {
       el("th", { class: cls, scope: "col" }, label || el("span", { class: "visually-hidden", text: "Details" }))))),
     tbody);
   const wrap = el("div", { class: "table-wrap", hidden: true }, table);
+  const summaryText = el("span");
+  const summary = el("div", { class: "timing-summary", hidden: true }, summaryText, legend());
   const foot = el("div", { class: "table-foot", hidden: true });
   const filteredEmpty = el("div", { class: "state", hidden: true, text: "No request matches the filter" });
 
@@ -49,7 +118,7 @@ export function createRequests(panel) {
       search,
       el("label", { class: "check" }, errorsOnly, "Errors only"),
       updated),
-    state.node, wrap, filteredEmpty, foot,
+    state.node, summary, wrap, filteredEmpty, foot,
   );
 
   const rows = new Map();
@@ -83,6 +152,7 @@ export function createRequests(panel) {
     c.error.hidden = !req.error;
 
     setText(c.duration, fmtDuration(req.duration_ms));
+    fill(c.timing, req.timing ? timingBar(req.timing) : null);
     fill(c.tokens, req.tokens ? tokensText(req.tokens) : none("n/a"));
     row.tr.classList.toggle("is-error", kind === "bad");
   }
@@ -99,8 +169,19 @@ export function createRequests(panel) {
       ["Streamed", req.stream ? "yes" : "no"],
       ["Status", req.status ? String(req.status) : "running"],
       ["Duration", fmtDuration(req.duration_ms) || none("n/a")],
-      ["Tokens", req.tokens ? `${fmtInt(req.tokens.prompt ?? 0)} prompt, ${fmtInt(req.tokens.completion ?? 0)} completion` : none("not reported")],
     ];
+    const t = req.timing;
+    if (t) {
+      items.push(
+        ["Time split", timingDetail(t)],
+        ["Attempts", t.retry_ms ? `${fmtInt(t.attempts)} (${fmtDuration(t.retry_ms)} before the one that counts)` : fmtInt(t.attempts)],
+        ["Captcha wait", t.captcha_ms ? `${fmtDuration(t.captcha_ms)} (inside the phase it interrupted)` : none()],
+        ["Characters", `${fmtInt(t.reasoning_chars)} reasoning, ${fmtInt(t.answer_chars)} answer`],
+      );
+    }
+    items.push(
+      ["Tokens", req.tokens ? `${fmtInt(req.tokens.prompt ?? 0)} prompt, ${fmtInt(req.tokens.completion ?? 0)} completion` : none("not reported")],
+    );
     if (Array.isArray(req.switches) && req.switches.length) {
       items.push(["Model switches", el("ul", { class: "dialog-list" },
         req.switches.map((s) => el("li", {}, el("span", { class: "mono", text: s.from }), " to ", el("span", { class: "mono", text: s.to }), ` (${s.reason})`)))]);
@@ -136,6 +217,7 @@ export function createRequests(panel) {
       status: el("span", { class: "badge" }),
       error: el("span", { class: "cell-err" }),
       duration: el("span", { class: "nowrap" }),
+      timing: el("span", { class: "cell-sub" }),
       tokens: el("span", { class: "nowrap" }),
     };
     const row = { key, data: req, cells, detail: null, json: "" };
@@ -152,7 +234,7 @@ export function createRequests(panel) {
       el("td", { class: "hide-narrow" }, cells.project),
       el("td", { class: "hide-medium" }, cells.chat),
       el("td", {}, cells.status, cells.error),
-      el("td", { class: "num hide-tiny" }, cells.duration),
+      el("td", { class: "num hide-tiny" }, cells.duration, cells.timing),
       el("td", { class: "num hide-medium" }, cells.tokens),
     );
     return row;
@@ -166,14 +248,27 @@ export function createRequests(panel) {
       .some((value) => value && String(value).toLowerCase().includes(text));
   }
 
+  function summarise(timings) {
+    summary.hidden = !timings.length;
+    if (!timings.length) return;
+    const share = median(timings.map((t) => (t.total_ms ? t.thinking_ms / t.total_ms : 0)));
+    const captchas = timings.filter((t) => t.captcha_ms > 0).length;
+    setText(summaryText, `${plural(timings.length, "chat request")} shown: median total ${fmtDuration(median(timings.map((t) => t.total_ms)))}, ` +
+      `first byte ${fmtDuration(median(timings.map((t) => t.first_byte_ms)))}, thinking ${Math.round(share * 100)}% of the total, ` +
+      `${fmtInt(captchas)} with a captcha wait`);
+  }
+
   function applyFilter() {
     let shown = 0;
+    const timings = [];
     for (const row of rows.values()) {
       const visible = matches(row.data);
       row.tr.hidden = !visible;
       if (row.detail) row.detail.hidden = !visible;
       shown += visible;
+      if (visible && row.data.timing) timings.push(row.data.timing);
     }
+    summarise(timings);
     filteredEmpty.hidden = !rows.size || shown > 0;
     const errors = [...rows.values()].filter((row) => statusKind(row.data) === "bad").length;
     setText(foot, `${plural(total, "request")} kept (the newest 200), ${plural(errors, "error")}${shown !== total ? `, ${fmtInt(shown)} shown` : ""}`);
@@ -222,6 +317,7 @@ export function createRequests(panel) {
       hasData = true;
       if (!list.length) {
         render([]);
+        summary.hidden = true;
         wrap.hidden = true;
         foot.hidden = true;
         state.empty("No requests yet", "Requests from your agents show up here as they arrive. Prompts and replies are never kept.");

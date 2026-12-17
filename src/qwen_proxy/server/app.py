@@ -719,6 +719,9 @@ def health_body() -> dict[str, Any]:
             "enabled": settings.update_check, "installed": None, "latest": None, "behind": None, "checked_at": None,
             "command": None,
         }),
+        "timing": _health_part("timing", eventlog.timing_health, {
+            "requests": 0, "total": None, "first_byte": None, "thinking": None, "answer": None, "wait": None,
+        }),
     }
 
 
