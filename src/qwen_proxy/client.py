@@ -61,6 +61,8 @@ MODELS_PATH = "/api/v2/models/"
 AUTHS_PATH = "/api/v1/auths/"
 TASK_STATUS_PATH = "/api/v1/tasks/status/"
 RATE_LIMIT_SENDS = 3
+BRANCH_REJECTIONS = 3        # edit-style branches in a row rejected as bad requests switch branching off...
+BRANCH_OFF_SECONDS = 600.0   # ...for this long, unless a branch is accepted meanwhile
 LARGE_RESULT_CHARS = 30_000
 LARGE_RESULT_PREVIEW = 2_000
 _TASK_DONE = ("success", "succeeded", "finished", "finish", "completed")
@@ -85,18 +87,44 @@ class _TurnInfo:
 @dataclasses.dataclass
 class RefusalStats:
     """``/health.refusals``: refusals seen (``tool``: the tool instructions rejected, ``text``: an ordinary
-    refusal), re-sends after one, re-sends that got past it, and whether an edit-style branch in the
-    same chat still works (False once Qwen rejected one: re-sends then go to a new chat)."""
+    refusal), re-sends after one, re-sends that got past it, and whether a re-send is an edit-style
+    branch in the same chat (``undo_in_chat``). Branching is off for :data:`BRANCH_OFF_SECONDS` after
+    :data:`BRANCH_REJECTIONS` branches in a row were rejected as bad requests (re-sends use a new chat
+    meanwhile); a passing failure (a 5xx, ``internal_error``) does not count, and any accepted branch
+    switches it back on."""
 
     seen: int = 0
     tool: int = 0
     text: int = 0
     retried: int = 0
     recovered: int = 0
-    undo_in_chat: bool = True
+    branch_rejected: int = 0        # bad-request rejections of a branch in a row
+    branch_off_until: float = 0.0   # time.monotonic() when branching comes back; 0 = on
+
+    @property
+    def undo_in_chat(self) -> bool:
+        if self.branch_off_until and time.monotonic() >= self.branch_off_until:
+            self.branch_rejected, self.branch_off_until = 0, 0.0
+            logger.info("Trying edit-style branches in the same chat again")
+        return not self.branch_off_until
+
+    def branch_accepted(self) -> None:
+        self.branch_rejected, self.branch_off_until = 0, 0.0
+
+    def branch_failed(self, exc: QwenError) -> None:
+        if not fallback.is_client_rejection(exc):
+            return
+        self.branch_rejected += 1
+        if self.branch_rejected >= BRANCH_REJECTIONS and not self.branch_off_until:
+            self.branch_off_until = time.monotonic() + BRANCH_OFF_SECONDS
+            logger.warning("Qwen rejected %d edit-style branches in a row (last: %s); re-sends use new chats for "
+                           "the next %g minutes", self.branch_rejected, exc.message, BRANCH_OFF_SECONDS / 60)
 
     def health(self) -> dict[str, Any]:
-        return dataclasses.asdict(self)
+        on = self.undo_in_chat
+        return {"seen": self.seen, "tool": self.tool, "text": self.text, "retried": self.retried,
+                "recovered": self.recovered, "undo_in_chat": on, "branch_rejected": self.branch_rejected,
+                "undo_back_in": None if on else max(0, round(self.branch_off_until - time.monotonic()))}
 
     def clear(self) -> None:
         for item in dataclasses.fields(self):
@@ -193,8 +221,11 @@ class QwenClient:
         failed or refused attempt is sent again as :func:`fallback.plan` allows: a 429 up to
         :data:`RATE_LIMIT_SENDS` times to the same model, then to the backup models; a refusal to the
         next backup, or to the same model (``QWEN_PROXY_REFUSAL_RETRIES``). A re-send into a chat that
-        exists is an edit-style branch under the same parent (``QWEN_PROXY_REFUSAL_UNDO``); a chat
-        that rejects a follow-up or a branch is left, once, for a new chat with the whole history.
+        exists is an edit-style branch under the same parent (``QWEN_PROXY_REFUSAL_UNDO``, while
+        :class:`RefusalStats` allows it). A turn that Qwen rejects in a chat that existed before the
+        request, and a rejected branch, each move the turn once to a new chat with the whole history;
+        ``request.on_leave`` names the chat left. At most ``fallback.MAX_SENDS`` sends go out per
+        request (``request.sends``, shared with the server's 401 re-run); then the last error stands.
         Image, video and TTS turns never go to another model or chat. The turn holds a
         ``concurrency.TURNS`` slot.
         """
@@ -205,19 +236,25 @@ class QwenClient:
         plan = fallback.plan(request.model, settings=settings, chat_type=request.chat_type if request.fallback else "tts",
                              stats=fallback.FALLBACKS)
         detect, patterns = _detection(settings)
+        budget = request.sends if request.sends is not None else fallback.SendBudget()
         target = _Target(await self._prepare(request), request.conversation_id, request.parent_id)
         # Moving to a new chat needs the whole history: a new-chat request has it, a cached follow-up carries it.
         can_leave = plan.text and (request.history is not None if request.followup else not request.conversation_id)
         whole = None if request.followup else target.request
         rate_sends = refusals = 0
-        left = shown = reasoned = False
+        moved_turn = moved_branch = shown = reasoned = False
         slot = TURNS.slot()
         await slot.acquire()
         try:
             while True:
+                if not budget.take():
+                    # Only a re-run (the server's after a 401) starts with nothing left.
+                    failure = budget.last_error or QwenError(f"no sends left after {budget.limit} to Qwen")
+                    logger.warning("Gave up after %d sends to Qwen for one request: %s", budget.limit, failure.message)
+                    raise failure
                 model = plan.current
                 info = _TurnInfo(detect=detect, patterns=patterns, release=slot.release)
-                created = streamed = False
+                streamed = False
                 undo: str | None = None
                 error: QwenError | None = None
                 if request.on_model is not None:
@@ -228,11 +265,12 @@ class QwenClient:
                             model=model, chat_type=request.chat_type, chat_mode=chat_mode, token=request.token,
                             project_id=request.project_id,
                         )
-                        target.created = created = True
+                        target.created = True
                         self._record_chat(target.attempt(model), target.chat_id)
                     attempt = target.attempt(model)
                     undo = self._undo(target, can_leave)
-                    info.may_retry = detect != "off" and undo is not None and plan.has_next("refusal")
+                    # The last send allowed returns even a refusal: there is nothing to send it to.
+                    info.may_retry = detect != "off" and undo is not None and plan.has_next("refusal") and budget.left > 0
                     streamed = True
                     turn = self._turn(attempt, chat_id=target.chat_id, prompt=build_prompt(attempt), chat_mode=chat_mode,
                                       info=info)
@@ -241,6 +279,8 @@ class QwenClient:
                             if isinstance(event, DoneEvent):
                                 # Before the yield: a consumer may close this generator as soon as it has the DoneEvent.
                                 self._turn_done(attempt, event, new_chat=target.created)
+                                if target.action == "edit":
+                                    REFUSALS.branch_accepted()
                                 if refusals and not info.refused:
                                     REFUSALS.recovered += 1
                             shown = True
@@ -253,9 +293,16 @@ class QwenClient:
                 except _Refused:
                     refusals += 1
                     reason: str | None = "refusal"
+                    if target.action == "edit":
+                        REFUSALS.branch_accepted()  # Qwen answered the branch, if only with another refusal
                 except QwenError as exc:
-                    error = exc
-                    if isinstance(exc, RateLimited):
+                    error = budget.last_error = exc
+                    rejected = streamed and fallback.is_rejection(exc)
+                    if rejected and target.action == "edit":
+                        REFUSALS.branch_failed(exc)
+                    if not budget.left:
+                        pass
+                    elif isinstance(exc, RateLimited):
                         rate_sends += 1
                         # A sent video request may already be charged, so it is never sent again.
                         if rate_sends < RATE_LIMIT_SENDS and not (streamed and request.chat_type == "t2v"):
@@ -263,25 +310,30 @@ class QwenClient:
                                            rate_sends + 1, RATE_LIMIT_SENDS)
                             await asyncio.sleep(self.retry_delay)
                             continue
-                    elif (streamed and not created and can_leave and not left and isinstance(exc, UpstreamRejected)
-                          and fallback.reason_for(exc) == "upstream"):
-                        left = True
+                    elif rejected and can_leave and (
+                        not moved_branch if target.action == "edit" else not (moved_turn or target.created)
+                    ):
                         if target.action == "edit":
-                            REFUSALS.undo_in_chat = False
-                            logger.warning("Qwen rejected the edit-style branch in chat %s (%s); sending the whole history "
-                                           "to %s in a new chat, and using new chats for re-sends from now on",
-                                           target.chat_id, exc.message, model)
+                            moved_branch = True
+                            logger.warning("Qwen rejected the edit-style branch in chat %s (%s); sending the whole "
+                                           "history to %s in a new chat", target.chat_id, exc.message, model)
                         else:
-                            logger.info("Qwen rejected the follow-up in chat %s (%s); sending the whole history in a "
-                                        "new chat", target.chat_id, exc.message)
+                            moved_turn = True
+                            logger.warning("Qwen rejected the turn in chat %s (%s); sending the whole history to %s "
+                                           "in a new chat", target.chat_id, exc.message, model)
+                        if request.on_leave is not None:
+                            request.on_leave(target.chat_id)
                         whole = whole or await self._whole(request)
                         target = _Target(whole, None, None)
                         continue
                     reason = fallback.reason_for(exc, output_started=info.output)
                     undo = self._undo(target, can_leave) if reason else None
-                next_model = plan.next(reason) if reason and undo else None
+                next_model = plan.next(reason) if reason and undo and budget.left else None
                 if next_model is None:
                     failure = error or QwenError("the reply was a refusal and could not be sent again")
+                    if not budget.left:
+                        logger.warning("Gave up after %d sends to Qwen for one request: %s", budget.limit,
+                                       failure.message)
                     if isinstance(failure, ModelUnavailable):
                         failure = ModelUnavailable(await self._model_message(model, request.token, failure),
                                                    details=failure.details)

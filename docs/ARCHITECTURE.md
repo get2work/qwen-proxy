@@ -50,7 +50,12 @@ only after output has started. Settings are read at use time with `settings.get_
 | `apikey.py` | API-key forms, `account_id` (sha256 of the key), `KEYS` token store with refresh, `pick_key`. |
 | `projects.py` | `project_from_request` (header > `@suffix` > prompt directory > default) and `PROJECTS` registry (find/create, 60 s re-check, prompt-name fallback to the default) (§6). |
 | `chat_cache.py` | `CACHE`: hash chain over messages; a request that extends a known conversation is posted as a follow-up into the same Qwen chat (§4). |
-| `client.py` | `QwenClient`: create chat, stream, decode, 429 retry, tool-call split, large tool results uploaded as files; `make_transport(settings)`, process-wide `get_backend`/`close_backend`. Records each chat it creates in `chat_log.CHATS` and renames it in a background task after the first reply. |
+| `client.py` | `QwenClient`: create chat, stream, decode, the attempt loop (below), tool-call split, large tool results uploaded as files; `make_transport(settings)`, process-wide `get_backend`/`close_backend`. Records each chat it creates in `chat_log.CHATS` and renames it in a background task after the first reply. `REFUSALS` holds the refusal counters and the branch switch. |
+| `fallback.py` | Pure: backup-model rules (`QWEN_PROXY_FALLBACK_MODELS`), `plan()` (the attempts of one request), `reason_for()` (which errors fall back), `is_rejection()` / `is_client_rejection()`, `SendBudget` (`MAX_SENDS` = 8), `FALLBACKS` counters. |
+| `refusals.py` | Pure: refusal detection on the opening of an answer (`decide_early`) and on a whole reply, `QWEN_PROXY_REFUSAL_PATTERNS`. |
+| `model_info.py` | Context windows and output limits: the live `/api/v2/models/` entry (`LIVE`), a built-in table, overrides; model cards for `/v1/models`; `reuse_limit` for chat reuse. |
+| `concurrency.py` | `TURNS`: FIFO limit of chat turns sent to Qwen at once (`QWEN_PROXY_MAX_CONCURRENT`). |
+| `account.py` | `ACCOUNT`: the account's memory and custom-instruction switches, read (GET only) at start and hourly for `/health.account` and a warning. |
 | `chat_log.py` | `CHATS`: `~/.qwen-proxy/chats.json`, the chats qwen-proxy created (debounced, merge-on-write, corrupt file moved aside, 5000 max); `build_title` for `QWEN_PROXY_CHAT_TITLE`. |
 | `chats.py` | Qwen chat endpoints: rename, delete one, `batch_delete` in chunks of 200; on Not_Found it skips the leading gone chats (GET) and sends the batch once more, then falls back to single deletes `PAUSE` (1 s) apart (`chats prune`). `DELETE /api/v2/chats/` deletes every chat; `contracts.refuse_delete_all` stops it in both transports. |
 | `payload.py` | Qwen request bodies; `build_prompt` (tools injected, history merged into one user text). |
@@ -84,6 +89,45 @@ only after output has started. Settings are read at use time with `settings.get_
 
 When the cache continues a chat it posts only the new messages; tool results get the name of
 the call they answer from the matched assistant message, because that message is not resent.
+
+## The attempt loop
+
+`QwenClient.create_chat` is the only place a turn is sent again; the server only re-runs it
+once after a 401, and the cache never retries. Until content, tool calls or media reach the
+caller, each failed or refused attempt goes on as `fallback.plan` allows:
+
+- **429**: the same chat and model up to 3 times, 2 s apart, then the next backup model.
+- **Other errors** (`fallback.reason_for`): the next backup model (`QWEN_PROXY_FALLBACK_ON`).
+- **Refusals**: `_turn` holds the opening of the answer (or, with tools, the whole reply and
+  its reasoning) and raises `_Refused`; the turn goes to the next backup, or to the same model
+  `QWEN_PROXY_REFUSAL_RETRIES` times.
+- **Where the re-send goes** (`_undo`): no chat yet: again; a chat exists: an edit-style branch
+  (`user_action: "edit"`, same parent) while `QWEN_PROXY_REFUSAL_UNDO` and
+  `REFUSALS.undo_in_chat` allow; otherwise a new chat with the whole history (`_whole`, from a
+  follow-up's `history`). `RefusalStats` switches branching off for 10 minutes after 3
+  bad-request rejections of a branch in a row (`fallback.is_client_rejection`); an accepted branch
+  switches it back on.
+- **Rejections** (`fallback.is_rejection`): a turn rejected in a chat that existed before the
+  request, and a rejected branch, each move the turn once to a new chat with the whole history.
+  `ChatRequest.on_leave` tells the cache, which forgets the rejected chat at once.
+- **Bounds**: at most `fallback.MAX_SENDS` (8) sends per request, counted in
+  `ChatRequest.sends` (a `SendBudget` the server creates, so the 401 re-run shares it). The last
+  allowed send returns even a refusal. Image, video and TTS turns never change model or chat, and
+  a video is never sent twice.
+- The turn holds a `concurrency.TURNS` slot from its first send to its end (a video gives it
+  back before polling); the cache closes the backend's generator when its consumer stops, so
+  the slot frees at once.
+
+The response's `model` stays the requested one; `X-Qwen-Model` and `qwen_model` name the model
+that answered (`ChatRequest.on_model`). The cache keys a reply under the requested model, so
+the next turn continues the same chat starting from the requested model again.
+
+## At start
+
+`server/app.py` `_background`: start or attach to the browser; when it is logged in, read the
+live model list (`model_info.LIVE`, so chat-reuse caps use Qwen's numbers) and the account
+settings (`account.ACCOUNT`), then read the account again every hour. All are GETs; a failure is
+only logged.
 
 ## Tests
 

@@ -293,6 +293,10 @@ async def _turn_events(
     backend: ChatBackend, login: _Login, request: ChatRequest, *, use_cache: bool,
 ) -> AsyncIterator[StreamEvent]:
     """The backend's events, with the once-per-request refresh retry before any output."""
+    from ..fallback import SendBudget
+
+    if request.sends is None:
+        request = replace(request, sends=SendBudget())  # the re-run after a 401 shares it
     yielded = False
     while True:
         if use_cache:
@@ -629,6 +633,12 @@ def _concurrency_health() -> dict[str, Any]:
     return TURNS.health()
 
 
+def _account_health() -> dict[str, Any]:
+    from ..account import ACCOUNT
+
+    return ACCOUNT.health()
+
+
 def _model_cards(ids: list[str]) -> list[dict[str, Any]]:
     from ..model_info import LIVE, model_card, overrides_from
 
@@ -645,9 +655,11 @@ async def _default_backend() -> ChatBackend:
 
 
 async def _start_browser() -> None:
-    """At startup: attach to or launch the browser and report the login. Sends nothing to Qwen's chat."""
+    """At startup: attach to or launch the browser and report the login; when logged in, read the live
+    model list and the account settings (GETs only). Sends nothing to Qwen's chat."""
     try:
-        transport = (await _default_backend()).transport
+        backend = await _default_backend()
+        transport = backend.transport
         if transport.kind != "browser":
             return
         await transport.start()
@@ -657,10 +669,46 @@ async def _start_browser() -> None:
     except Exception as exc:  # serving goes on; the first request tries again
         log.error("could not start the browser: %s; it is tried again on the first request", exc)
         return
-    if logged_in:
-        log.info("browser ready: logged in as user")
-    else:
+    if not logged_in:
         log.warning("not logged in: open the browser window and sign in; requests run as guest until then")
+        return
+    log.info("browser ready: logged in as user")
+    await _read_account(backend)
+
+
+async def _read_account(backend: ChatBackend) -> None:
+    """The live model list (context windows, so chat reuse caps are right from the first turn) and the
+    account's memory switches. A failure is only logged."""
+    from ..account import ACCOUNT
+
+    try:
+        await backend.fetch_models()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.warning("could not read the live model list at start: %s", classify(exc).message)
+    await ACCOUNT.check(backend.transport)
+
+
+async def _watch_account() -> None:
+    """After the start, every ``account.CHECK_EVERY`` s: read the account switches again while the browser is logged in."""
+    from ..account import ACCOUNT, CHECK_EVERY
+
+    while True:
+        await asyncio.sleep(CHECK_EVERY)
+        try:
+            transport = (await _default_backend()).transport
+            if transport.kind == "browser" and await transport.logged_in():
+                await ACCOUNT.check(transport, force=True)  # the loop keeps the hour; a sleep may wake a hair early
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # the next hour tries again
+            log.debug("account check skipped: %s", exc)
+
+
+async def _background() -> None:
+    await _start_browser()
+    await _watch_account()
 
 
 # ---------------------------------------------------------------------------
@@ -675,7 +723,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         for problem in check_settings(get_settings()):
             log.error("bad setting %s", problem)
         # In the background, so the server answers at once; a request meanwhile waits for the same browser.
-        starting = asyncio.ensure_future(_start_browser()) if backend_factory is None else None
+        starting = asyncio.ensure_future(_background()) if backend_factory is None else None
         yield
         if starting is not None and not starting.done():
             starting.cancel()
@@ -722,11 +770,15 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             }),
             "refusals": _health_part("refusals", _refusal_health, {
                 "seen": 0, "tool": 0, "text": 0, "retried": 0, "recovered": 0, "undo_in_chat": True,
+                "branch_rejected": 0, "undo_back_in": None,
             }),
             "fallback": _health_part("fallback", _fallback_health, {"by_reason": {}, "retries": 0, "last": None}),
             "models": _health_part("models", _models_health, {"largest": None}),
             "concurrency": _health_part("concurrency", _concurrency_health, {
                 "limit": settings.max_concurrent, "active": 0, "queued": 0, "peak": 0,
+            }),
+            "account": _health_part("account", _account_health, {
+                "memory": "unknown", "custom_instruction": "unknown", "tools_on": None,
             }),
         }
 
@@ -761,8 +813,11 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
     @app.get("/v1/models/{model_id:path}")
     async def get_model(request: Request, model_id: str) -> dict[str, Any]:
+        ref = parse_model_id(model_id)
+        if ref.project is not None and not ref.project:
+            raise ModelUnavailable(f"model {model_id!r} ends with '@' but names no project")
         ids = await model_ids(request)
-        base = parse_model_id(model_id).base.lower()
+        base = ref.base.lower()
         if not any(known.lower() == base for known in ids):
             raise ModelUnavailable(f"model {model_id!r} is not in Qwen's model list")
         return _model_cards([model_id])[0]

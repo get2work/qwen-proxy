@@ -90,6 +90,12 @@ def message_key(message: Message) -> str:
     return _canonical([role, _content_key(message.get("content"))])
 
 
+async def _aclose(events: object) -> None:
+    close = getattr(events, "aclose", None)
+    if close is not None:
+        await close()
+
+
 def _link(previous: str, key: str) -> str:
     return hashlib.sha256((previous + "\n" + key).encode("utf-8")).hexdigest()
 
@@ -300,40 +306,44 @@ class ChatCache:
         record = plan.record if reusing else None
         held: ToolCallsEvent | None = None
         text: list[str] = []
-        async for event in backend.create_chat(request):
-            if isinstance(event, ToolCallsEvent):
-                # Held until done: streaming clients stop reading at tool_calls, so store first.
-                held = event
-                continue
-            if isinstance(event, DoneEvent):
-                if event.reusable and event.conversation_id:
-                    reply: Message = {
-                        "role": "assistant",
-                        "content": "".join(text),
-                        "tool_calls": [c.to_openai() for c in held.calls] if held else [],
-                    }
-                    moved = record is not None and event.conversation_id != record.chat_id
-                    if moved:
-                        # The backend left a chat that rejected the follow-up for a new one with the whole history.
-                        log.info("Chat reuse: chat %s was left for chat %s", record.chat_id, event.conversation_id)
-                        self.last_reason = "follow-up rejected"
-                    self._store(plan, event, reply, previous=plan.key if reusing else None,
-                                record=None if moved else record)
-                elif reusing and plan.key:
-                    # The chat moved on without a reply we can key; its old parent is stale.
-                    self._records.pop(plan.key, None)
-                if record is not None:
-                    record.busy = False
-                if held is not None:
-                    yield held
-                    held = None
+        events = backend.create_chat(request)
+        try:
+            async for event in events:
+                if isinstance(event, ToolCallsEvent):
+                    # Held until done: streaming clients stop reading at tool_calls, so store first.
+                    held = event
+                    continue
+                if isinstance(event, DoneEvent):
+                    if event.reusable and event.conversation_id:
+                        reply: Message = {
+                            "role": "assistant",
+                            "content": "".join(text),
+                            "tool_calls": [c.to_openai() for c in held.calls] if held else [],
+                        }
+                        moved = record is not None and event.conversation_id != record.chat_id
+                        if moved:
+                            log.info("Chat reuse: chat %s was left for chat %s", record.chat_id, event.conversation_id)
+                            self.last_reason = "follow-up rejected"
+                        self._store(plan, event, reply, previous=plan.key if reusing else None,
+                                    record=None if moved else record)
+                    elif reusing and plan.key:
+                        # The chat moved on without a reply we can key; its old parent is stale.
+                        self._records.pop(plan.key, None)
+                    if record is not None:
+                        record.busy = False
+                    if held is not None:
+                        yield held
+                        held = None
+                    yield event
+                    continue
+                if isinstance(event, ContentEvent):
+                    text.append(event.text)
                 yield event
-                continue
-            if isinstance(event, ContentEvent):
-                text.append(event.text)
-            yield event
-        if held is not None:
-            yield held
+            if held is not None:
+                yield held
+        finally:
+            # A consumer that stops early must free the backend's concurrency slot now, not at GC.
+            await _aclose(events)
 
     async def chat(self, request: ChatRequest, backend: ChatBackend) -> AsyncIterator[StreamEvent]:
         """Run ``request`` through ``backend``, as a follow-up in a cached chat when possible.
@@ -341,41 +351,63 @@ class ChatCache:
         Requests the cache does not apply to (reuse disabled, a chat type other
         than t2t/search, files, an explicit conversation_id) pass straight through.
         A follow-up carries the whole conversation as ``history``: the backend moves it to a new
-        chat when Qwen rejects it, and the reply is then cached under that chat.
+        chat when Qwen rejects it, and the reply is then cached under that chat. The rejected chat is
+        forgotten at once (``on_leave``), so a failed move does not leave later turns pointed at it.
         """
         if not self._eligible(request):
             if request.conversation_id:
                 log.info("Chat reuse: client chose chat %s", request.conversation_id)
             else:
                 log.info("Chat reuse: new chat (%s)", self._ineligible_reason(request))
-            async for event in backend.create_chat(request):
-                yield event
+            events = backend.create_chat(request)
+            try:
+                async for event in events:
+                    yield event
+            finally:
+                await _aclose(events)
             return
         plan = self._plan(request)
         record = plan.record
         if record is not None and plan.suffix is not None:
+            key = plan.key
+
+            def left(chat_id: str) -> None:
+                # Qwen rejected the turn in this chat: never send another one there, whether or not the move works.
+                if chat_id == record.chat_id and self._records.get(key or "") is record:
+                    del self._records[key]
+                    log.info("Chat reuse: forgot chat %s, which Qwen rejected a turn in", chat_id)
+                self.last_reason = "follow-up rejected"
+
             followup = dataclasses.replace(
                 request, messages=list(plan.suffix), followup=True,
                 conversation_id=record.chat_id, parent_id=record.parent_id, history=list(request.messages),
+                on_leave=left,
             )
             log.info("Chat reuse: reused chat %s (%d new message(s))", record.chat_id, len(plan.suffix))
             record.busy = True
             record.used = self._clock()
             yielded = False
+            events = self._run(followup, backend, plan, reusing=True)
             try:
-                async for event in self._run(followup, backend, plan, reusing=True):
+                async for event in events:
                     if not yielded:
                         yielded = True
                         self.reused += 1
-                        self.last_reason = "reused"
+                        if self.last_reason != "follow-up rejected":
+                            self.last_reason = "reused"
                     yield event
             finally:
                 record.busy = False
+                await events.aclose()
             return
         self.new += 1
         log.info("Chat reuse: new chat (%s)", self.last_reason)
-        async for event in self._run(request, backend, plan, reusing=False):
-            yield event
+        events = self._run(request, backend, plan, reusing=False)
+        try:
+            async for event in events:
+                yield event
+        finally:
+            await events.aclose()
 
     def health(self) -> dict:
         """``/health.chat_reuse``: ``{enabled, cached_chats, reused, new, last_reason}``."""
@@ -391,11 +423,15 @@ class ChatCache:
 
 def _reuse_limit(model_id: str, settings: Any) -> tuple[int, str]:
     """QWEN_REUSE_MAX_CHARS, or the model's own cap (``model_info.reuse_limit``) when smaller; and why."""
-    from .model_info import LIVE, overrides_from, reuse_limit
+    from .model_info import LIVE, context_for, overrides_from, reuse_limit
 
     configured = settings.reuse_max_chars
-    cap = reuse_limit(model_id, LIVE.entry(model_id), overrides=overrides_from(settings))
+    overrides = overrides_from(settings)
+    entry = LIVE.entry(model_id)
+    cap = reuse_limit(model_id, entry, overrides=overrides)
     if cap < configured:
+        if context_for(model_id, entry, overrides=overrides).source == "default":
+            return cap, f"the cap for a model of unknown size, {model_id}"
         return cap, f"the context window of {model_id}"
     return configured, "QWEN_REUSE_MAX_CHARS"
 

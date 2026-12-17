@@ -62,7 +62,7 @@ On Windows, a `pip install --user` puts the `.exe` files in `%APPDATA%\Python\Py
    qwen-proxy warmup
    ```
 
-   This starts Chrome with DevTools on port 9222 and the profile `~/.qwen/browser-profile`, and opens chat.qwen.ai. Log in, finish any captcha, and leave the window open.
+   This starts Chrome with DevTools on port 9222 and the profile `~/.qwen/browser-profile`, and opens chat.qwen.ai. Log in, finish any captcha, and leave the window open. For use with agents, set up the account as in [Recommended Qwen account settings](#recommended-qwen-account-settings); `qwen-proxy doctor` checks it.
 
 2. Start the server:
 
@@ -128,6 +128,7 @@ Restart `qwen-proxy` after a `config set`.
 - Enma's system prompt for every chat and sub-agent names the project folder (`You work inside a single project directory: D:\code\my-app`). qwen-proxy reads that line and uses the Qwen Project `my-app`, creating it if the name is in `QWEN_PROJECTS_ALLOWED`. Details: [Project from the system prompt](#project-from-the-system-prompt).
 - Each Enma chat and sub-agent keeps its own Qwen chat through [chat reuse](#chat-reuse); later turns post only the new messages.
 - Keep the project's instruction and files empty on chat.qwen.ai, because Qwen applies them to every chat in the project.
+- Turn off account memory, custom instructions and the built-in tools as in [Recommended Qwen account settings](#recommended-qwen-account-settings), and run `qwen-proxy doctor` to check.
 
 After a request from Enma, check `/health`:
 
@@ -140,6 +141,7 @@ You should see:
 - `project.last.source` is `prompt` and `project.last.name` is the folder name (`my-app`).
 - `chat_reuse.enabled` is `true`, and from the second turn of a chat on, `chat_reuse.reused` grows and `chat_reuse.last_reason` is `reused`.
 - `captcha.pending` is `false`. If it is `true`, solve the captcha in the Chrome window.
+- `account.memory` and `account.custom_instruction` are `off`, and `account.tools_on` lists nothing but image generation or web search. Otherwise see [Recommended Qwen account settings](#recommended-qwen-account-settings).
 
 ## Coming from qwen-portal
 
@@ -194,7 +196,7 @@ Every setting is a variable such as `QWEN_PORT`. There are three ways to set one
    ```
 
    Unknown keys are refused; `--force` stores them anyway. On/off settings take `1/0`, `true/false`, `yes/no` or `on/off`. Windows paths need no escaping: `qwen-proxy config set QWEN_PROJECT_MAP "D:\code\my-app=my-app"`. A change applies the next time qwen-proxy starts. To use another file, set the environment variable `QWEN_PROXY_CONFIG` to its path.
-2. **Command-line flags** of `qwen-proxy serve` for this run only: `--browser`, `--host`, `--port`, `--no-captcha-sound`, `--no-captcha-focus` and the project flags (see [CLI](#cli)).
+2. **Command-line flags** of `qwen-proxy serve` for this run only: `--browser`, `--host`, `--port`, `--no-captcha-sound`, `--no-captcha-focus`, `--fallback-models` and the project flags (see [CLI](#cli)).
 3. **Environment variables, or a `.env` file** in the directory you start qwen-proxy from or one of its parents. In `.env`, put Windows paths in single quotes or use forward slashes: python-dotenv expands escapes such as `\n` inside double quotes.
 
 Precedence, highest first: command-line flags > environment variables > `.env` > `~/.qwen-proxy/config.env` > built-in defaults. `config set` and `config unset` tell you when a higher source hides the stored value.
@@ -241,6 +243,23 @@ Precedence, highest first: command-line flags > environment variables > `.env` >
 | `QWEN_PROXY_MCP_MODEL` | `qwen4-max` | Default model of `qwen-proxy-mcp` |
 | `QWEN_PROXY_MCP_TIMEOUT` | `300` | Seconds `qwen-proxy-mcp` waits for one reply |
 | `QWEN_PROXY_MCP_LOG_LEVEL` | `INFO` | Log level of `qwen-proxy-mcp` (logs go to stderr) |
+
+`config set` refuses a value a setting cannot use. A bad value that reaches the server another way does not stop it: a bad backup-model, refusal or context-length setting turns that feature off with an error in the log, and a bad `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_REFUSAL_RETRIES` or `QWEN_PROXY_REFUSAL_UNDO` (a word, or a negative number) is logged as a warning and the default is used.
+
+## Recommended Qwen account settings
+
+For use with agents, set these at chat.qwen.ai → Settings → Personalization. qwen-proxy does not change them for you; it reads them at start and every hour, warns in the log, and shows them in `/health` as `account: {memory, custom_instruction, tools_on}`. `qwen-proxy doctor` prints the same findings and exits with 1 when something differs from this list.
+
+- **Memory: "Reference saved memories" off, and "Reference the chat history" off.** Otherwise Qwen carries facts between unrelated chats: in testing it recalled code words and personal details from other chats inside brand-new ones. Also clear the stored memories under "Manage".
+- **Customize Qwen: "Enable in new chat" off.** A custom instruction is applied to every chat, qwen-proxy's included.
+- **Advanced (the built-in tools): off as a whole.** The built-in tools (code interpreter, web scraping, retrieve historical memory, update memory and others) compete with the tools your client sends. In testing, the model sometimes used its own tools, or ran ours on Qwen's side, instead of returning a tool call. "Retrieve historical memory" also reads other chats.
+- **Exceptions you may switch on yourself:** "Image generation" if you use `/v1/images/generations`, and "Web search" if you want the `-search` model variants to search. qwen-proxy does not warn about these two. Whether a `-search` request searches while "Web search" is off has not been tested.
+
+```powershell
+qwen-proxy doctor
+```
+
+`doctor` uses the same browser (or `QWEN_API_KEY`) as the server, so it works while the server runs, and sends only GET requests to Qwen. It reports the config file, the browser, the login, memory, the custom instruction and the built-in tools that are on.
 
 ## Login and tokens
 
@@ -357,8 +376,8 @@ Set `QWEN_PROJECT_FROM_PROMPT=1` and qwen-proxy looks for `project directory: <p
 OpenAI clients resend the whole conversation every turn. When a request continues a conversation qwen-proxy already answered (the same earlier messages, followed by the reply it returned), it posts only the new messages (a user message or tool results) into the same Qwen chat.
 
 - Applies to `/v1/chat/completions` in the normal and search modes, without `files` and without an explicit `conversation_id`.
-- A new chat starts when anything earlier differs: an edited or regenerated message, another model or suffix, other tools, system prompt, project or login, a chat still busy with another request, or a chat that would grow past `QWEN_REUSE_MAX_CHARS` (800000 characters) or the model's own cap: its context window less its answer length (32000 when unknown) and 82000 for the prompt, counting one character per token. That is about 115000 characters for `qwen3.5-omni-plus` and 17000 for a model whose window is unknown (131072). The log says when a chat is left for its size.
-- If Qwen refuses a follow-up before answering, the request is sent once more as a new chat with the full history.
+- A new chat starts when anything earlier differs: an edited or regenerated message, another model or suffix, other tools, system prompt, project or login, a chat still busy with another request, or a chat that would grow past `QWEN_REUSE_MAX_CHARS` (800000 characters) or the model's own cap. For a model whose context window is known, that cap is the window less its answer length (32000 when unknown) and 82000 tokens for the prompt, at two characters per token and never below 100000: about 229000 characters for `qwen3.5-omni-plus`. A model whose window is unknown is capped at 400000. The live model list is read when the server starts with a logged-in browser, so the caps use Qwen's own numbers from the first request. The log says when a chat is left for its size.
+- If Qwen rejects a follow-up before answering (any Qwen error except a login error, a captcha, a rate limit or an unknown model), the request is sent once more as a new chat with the full history. The rejected chat is forgotten at once, so even if that new chat fails too, the next request starts fresh instead of returning to it.
 - A reply from a [backup model](#backup-models-and-refusals) does not break reuse: the next request (same requested model) continues the same chat, starting from the requested model again.
 - The cache is in memory: up to 256 chats, each forgotten after 2 hours idle, all cleared on restart.
 - `QWEN_REUSE_CHATS=0` sends every request to a new chat.
@@ -422,17 +441,18 @@ qwen-proxy config set QWEN_PROXY_FALLBACK_MODELS "qwen3.7-max,qwen3.8-max"
 
 - **Errors.** A model that is unavailable, Qwen's rate limit (after 3 tries 2 s apart) or another Qwen rejection before output moves the turn to the next backup (`QWEN_PROXY_FALLBACK_ON`). Login errors, captchas, invalid requests and content-safety rejections never do.
 - **Refusals.** An answer that opens with a refusal ("I can't help with that", "抱歉，我无法……", or one of your `QWEN_PROXY_REFUSAL_PATTERNS`), and a reply that rejects the tool instructions, go to the next backup model. With no backups, the same model is asked again `QWEN_PROXY_REFUSAL_RETRIES` times (default 1). `QWEN_PROXY_REFUSAL_DETECT` chooses which refusals count.
-- **In the same chat.** The turn is sent again as an edit of the refused message, under the same parent, the way chat.qwen.ai's "edit" works: the refused reply stays behind as an unused branch and the conversation continues from the new reply. If Qwen rejects that, the turn goes once to a new chat with the whole history, and later re-sends use new chats until qwen-proxy restarts. `QWEN_PROXY_REFUSAL_UNDO=0` always uses a new chat.
+- **In the same chat.** The turn is sent again as an edit of the refused message, under the same parent, the way chat.qwen.ai's "edit" works: the refused reply stays behind as an unused branch and the conversation continues from the new reply. A live test confirmed that Qwen accepts such a branch, with a model switch, both mid-chat and on a chat's first turn. If Qwen rejects a branch, that turn goes once to a new chat with the whole history. After 3 branches in a row are rejected as bad requests (a 5xx or a "try again later" error does not count), re-sends use new chats for 10 minutes; an accepted branch switches branching back on at once. `QWEN_PROXY_REFUSAL_UNDO=0` always uses a new chat.
 - **Streaming.** Without tools, the first characters of the answer (up to 200) are held until they are clearly not a refusal; reasoning streams at once. If the model is switched after some reasoning was sent, a reasoning line `[switched to <model>]` marks it. Once any answer text was sent, nothing is switched.
 - **Which model answered.** The response's `model` is the one you asked for, so OpenAI clients stay happy. The `X-Qwen-Model` header and the extra body field `qwen_model` (in the last chunk of a stream) name the model that answered. For a stream, the header names the model answering when the stream started; `qwen_model` is the final word. Each switch is logged at WARNING.
-- Images, video and speech are never sent again or to another model.
+- Images, video and speech never go to another model or chat, and a video is sent once. An image or speech turn may be sent again after a 429, because a 429 means Qwen did not accept it.
+- **At most 8 sends per request**, counting 429 retries, backups, refusal retries, moves to a new chat and the retry after a 401. Then the last error is returned, or the last reply even if it is a refusal, and a warning is logged.
 - Every request starts from the requested model again.
 
-`/health` shows `fallback: {by_reason, retries, last}` and `refusals: {seen, tool, text, retried, recovered, undo_in_chat}`.
+`/health` shows `fallback: {by_reason, retries, last}` and `refusals: {seen, tool, text, retried, recovered, undo_in_chat, branch_rejected, undo_back_in}`: `branch_rejected` counts the bad-request rejections of branches in a row, and `undo_back_in` is the seconds until branching is tried again (`null` while it is on).
 
 ## Running several agents at once
 
-Several agents can use one qwen-proxy at the same time. Each conversation gets its own Qwen chat. At most `QWEN_PROXY_MAX_CONCURRENT` turns (default 4) are sent to Qwen at once; the others wait in order, and a waiting stream already receives its role chunk and `: keep-alive` comments. A client that disconnects while it waits leaves the queue. `/health` shows `concurrency: {limit, active, queued, peak}`. The practical ceiling is Qwen's rate limiting and captchas, which has not been tested; lower the limit if captchas appear.
+Several agents can use one qwen-proxy at the same time. Each conversation gets its own Qwen chat. At most `QWEN_PROXY_MAX_CONCURRENT` turns (default 4) are sent to Qwen at once; the others wait in order, and a waiting stream already receives its role chunk and `: keep-alive` comments. A client that disconnects while it waits leaves the queue. `/health` shows `concurrency: {limit, active, queued, peak}`. In a live test, 4 and 6 parallel chats worked with the default limit of 4. Beyond that the ceiling is Qwen's rate limiting and captchas, which have not been tested; lower the limit if captchas appear.
 
 ## Images, video and speech
 
@@ -580,7 +600,7 @@ qwen-proxy --host 0.0.0.0
 qwen-proxy [serve] [--browser PATH] [--host HOST] [--port PORT] [--log-level LEVEL]
                    [--no-captcha-sound] [--no-captcha-focus]
                    [--project NAME] [--project-id ID] [--[no-]project-from-prompt] [--[no-]project-header]
-                   [--projects-allowed A,B] [--project-map 'DIR=NAME;...']
+                   [--projects-allowed A,B] [--project-map 'DIR=NAME;...'] [--fallback-models 'A,B']
 qwen-proxy warmup [--browser PATH]
 qwen-proxy config {set KEY VALUE [--force] | unset KEY | list [--all] | path | import-portal [--dry-run] [--overwrite]}
 qwen-proxy mcp [--mcp-config PATH] {list | add NAME [options] [--auto-approve TOOL]... (-- CMD ARGS... | --url URL)
@@ -591,6 +611,7 @@ qwen-proxy mcp [--mcp-config PATH] {list | add NAME [options] [--auto-approve TO
 qwen-proxy chats {list [--older-than AGE] [--project NAME] [--all]
                   | prune [--older-than AGE] [--project NAME] [--dry-run] [--yes] [--browser PATH]
                   | forget ID... | path}
+qwen-proxy doctor [--browser PATH]
 qwen-proxy --version
 qwen-proxy-mcp [--url URL] [--model MODEL] [--timeout S] [--start-server] [--log-level LEVEL]
                [--mcp-config PATH] [--allow-tool SERVER__TOOL]... [--allow-all-tools]
@@ -610,6 +631,7 @@ qwen-proxy-mcp [--url URL] [--model MODEL] [--timeout S] [--start-server] [--log
 | `--project-header`, `--no-project-header` | `QWEN_PROJECT_HEADER` on or off |
 | `--projects-allowed A,B` | `QWEN_PROJECTS_ALLOWED` |
 | `--project-map 'DIR=NAME;...'` | `QWEN_PROJECT_MAP`. Quote it in PowerShell, where `;` separates commands |
+| `--fallback-models 'A,B'` | `QWEN_PROXY_FALLBACK_MODELS` for this run: [backup models](#backup-models-and-refusals) for every model, or `'model=a,b;*=c'`. A value that does not parse stops the start with an error |
 
 ### Endpoints
 
@@ -625,7 +647,7 @@ qwen-proxy-mcp [--url URL] [--model MODEL] [--timeout S] [--start-server] [--log
 | `POST /v1/videos/generations` | [Text to video](#video) |
 | `POST /v1/audio/speech` | [Text to speech](#text-to-speech) |
 | `GET /v1/audio/voices` | Qwen's speech configuration and speakers |
-| `GET /health` | `status`, `service`, and the `captcha`, `chat_reuse`, `project`, `refusals`, `fallback`, `models` (`largest: {id, context}`) and `concurrency` objects |
+| `GET /health` | `status`, `service`, and the `captcha`, `chat_reuse`, `project`, `refusals`, `fallback`, `models` (`largest: {id, context}`), `concurrency` and `account` (`{memory, custom_instruction, tools_on}`, see [Recommended Qwen account settings](#recommended-qwen-account-settings)) objects |
 
 Streaming responses start with a role chunk. If Qwen fails within the first half second, you get a plain HTTP error. After that the response is a `200` event stream: a later failure arrives as `data: {"error": {...}}` followed by `data: [DONE]`, and while Qwen is silent the server sends `: keep-alive` every 10 s.
 
@@ -703,12 +725,14 @@ Errors use the OpenAI shape:
 
 - `qwen4-max` occasionally ignores the tool instructions on the first try. qwen-proxy sends the turn again (see [Backup models and refusals](#backup-models-and-refusals)), but a retry can be refused too.
 - Refusal detection holds back the first ~200 characters of a streamed answer, so text starts a little later.
-- Re-sending a turn as an edit in the same chat follows chat.qwen.ai's own front end and has not been checked against live Qwen yet.
+- Re-sending a turn as an edit in the same chat is confirmed live: Qwen accepts the branch and the model switch. Whether the model then sees only the branch, and not the refused reply, could not be confirmed, because the test account's memory was on (see below).
 - Use either a copied API key or the browser login for an account, not both: using an old key may sign the browser out (seen once; the cause is not proven).
-- Captchas can appear on the first requests after a start. Solve them in the browser window; see [Captchas](#captchas).
+- Captchas can appear on the first requests after a start. In the live tests two typically appeared and cleared by themselves during the first request; if one stays, solve it in the browser window (see [Captchas](#captchas)).
 - `QWEN_PROXY_ALLOWED_HOSTS=*` turns off the DNS rebinding protection of the `Host` check. Name the hosts instead.
 - A video takes about 3 minutes, and its credits are charged when the request is sent.
 - Browser-less mode is only lightly tested, and API keys can be revoked early; see [Browser-less mode](#browser-less-mode).
+
+**Account memory and custom instructions.** Qwen accounts have a Memory feature ("Reference saved memories" and "Reference chat history"), on by default. With it on, Qwen stores facts from one chat and brings them into others: in a live test it recalled code words and personal details from unrelated chats inside brand-new ones. For an agent that is leakage between conversations. When the browser is logged in, qwen-proxy reads the account's settings at start and every hour (it never changes them). If memory is on, it logs one warning, and `/health` shows `account: {memory, custom_instruction, tools_on}`: the first two as `on`, `off` or `unknown` (`unknown` in browser-less mode, or when Qwen does not say), and `tools_on` as the names of the built-in tools that are on (`null` when unknown). See [Recommended Qwen account settings](#recommended-qwen-account-settings). Turn memory off at chat.qwen.ai → Settings → Personalization → Memory, or keep the chats in a [Qwen project](#qwen-projects) (`QWEN_PROJECT`), whose memory stays inside the project. `custom_instruction` is `on` when the account's custom instructions apply to new chats; they then shape every reply, qwen-proxy's included (see "Replies follow instructions you did not write" above).
 
 ### Development
 

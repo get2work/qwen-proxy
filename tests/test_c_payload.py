@@ -90,7 +90,7 @@ def test_completion_payload_shape():
     assert message["models"] == ["qwen4-max"] and message["model"] == ""
     assert message["chat_type"] == message["sub_chat_type"] == "search"
     assert message["extra"] == {"meta": {"subChatType": "search"}}
-    assert message["feature_config"] == feature_config("none", None)
+    assert message["feature_config"] == {**feature_config("none", None), "auto_search": True}  # a search turn
     assert message["user_action"] == "chat" and len(message["childrenIds"]) == 1
     assert isinstance(message["timestamp"], int) and message["timestamp"] < 10**11  # seconds
 
@@ -140,3 +140,18 @@ def test_followup_skips_tool_prompt_but_keeps_reminder(fake_tools):
                           followup=True, conversation_id="c")
     assert build_prompt(request) == "user:more\n\nREMIND"
     assert "injected" not in fake_tools
+
+
+@pytest.mark.parametrize("effort", ["none", "low", "medium", "high"])
+@pytest.mark.parametrize("tools", [None, [TOOL]])
+def test_search_always_asks_for_auto_search(effort, tools):
+    request = ChatRequest(model="qwen4-max", messages=[{"role": "user", "content": "q"}], chat_type="search",
+                          reasoning_effort=effort, tools=tools)
+    config = completion_payload(request, chat_id="c", prompt="q", chat_mode="normal")["messages"][0]["feature_config"]
+    assert config["auto_search"] is True
+
+
+def test_plain_chat_without_thinking_still_leaves_auto_search_out():
+    request = ChatRequest(model="qwen4-max", messages=[{"role": "user", "content": "q"}], reasoning_effort="none")
+    config = completion_payload(request, chat_id="c", prompt="q", chat_mode="normal")["messages"][0]["feature_config"]
+    assert "auto_search" not in config

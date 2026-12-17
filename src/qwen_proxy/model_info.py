@@ -49,6 +49,9 @@ WILDCARD = "*"
 # Chat reuse leaves room for the answer and for the prompt the proxy adds (tool definitions, system).
 REUSE_OUTPUT_DEFAULT = 32_000
 REUSE_MARGIN = 82_000
+REUSE_CHARS_PER_TOKEN = 2      # prose and code average 3-4; 2 still leaves room
+REUSE_FLOOR = 100_000
+REUSE_UNKNOWN = 400_000        # a model whose window is unknown: every chat.qwen.ai model takes this much
 
 
 @dataclass(frozen=True)
@@ -236,11 +239,16 @@ def overrides_from(settings: Any) -> dict[str, int]:
 def reuse_limit(model_id: str, live_entry: Mapping[str, Any] | None, *, overrides: Mapping[str, int] | None = None) -> int:
     """The largest chat, in characters, that may be continued with ``model_id``.
 
-    Its context, less its answer (``max_output``, else 32 000) and an 82 000 margin for the
-    prompt, counting one character per token: the worst case, so the chat never overflows.
+    For a known window (live, built-in or overridden): the context, less the answer (``max_output``,
+    else 32 000) and an 82 000-token margin for the prompt, at :data:`REUSE_CHARS_PER_TOKEN`
+    characters per token, and never below :data:`REUSE_FLOOR`. For an unknown window,
+    :data:`REUSE_UNKNOWN`. The caller takes the smaller of this and ``QWEN_REUSE_MAX_CHARS``.
     """
     limits = context_for(model_id, live_entry, overrides=overrides)
-    return max(0, limits.context - (limits.max_output or REUSE_OUTPUT_DEFAULT) - REUSE_MARGIN)
+    if limits.source == "default":
+        return REUSE_UNKNOWN
+    tokens = limits.context - (limits.max_output or REUSE_OUTPUT_DEFAULT) - REUSE_MARGIN
+    return max(REUSE_FLOOR, REUSE_CHARS_PER_TOKEN * tokens)
 
 
 class LiveModels:

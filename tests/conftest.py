@@ -43,8 +43,9 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _reset_process_state() -> None:
-    from qwen_proxy import client, concurrency, fallback, model_info
+    from qwen_proxy import account, client, concurrency, fallback, model_info
 
+    account.ACCOUNT.clear()
     fallback.FALLBACKS.clear()
     client.REFUSALS.clear()
     model_info.LIVE.clear()

@@ -64,7 +64,7 @@ def record(chat_id: str) -> ChatRecord:
     return ChatRecord(chat_id, None, None, None, None, "qwen4-max", 1.0, 1.0)
 
 
-def test_a_log_that_outlives_its_test_never_writes_the_real_home(isolated_home, tmp_path, monkeypatch):
+def test_a_log_that_outlives_its_test_never_writes_the_real_home(isolated_home, tmp_path, monkeypatch, caplog):
     real = tmp_path / "real-home"
     monkeypatch.setattr(chat_log, "_REAL_DIRS", (real / ".qwen-proxy",))
     log = ChatLog(flush_every=0)          # follows HOME, as CHATS does
@@ -74,8 +74,12 @@ def test_a_log_that_outlives_its_test_never_writes_the_real_home(isolated_home, 
     for name in ("HOME", "USERPROFILE"):
         monkeypatch.setenv(name, str(real))
     monkeypatch.setenv("QWEN_PROXY_CONFIG", str(real / ".qwen-proxy" / "config.env"))
+    with caplog.at_level(logging.WARNING, logger="qwen_proxy.chat_log"):
+        log.add(record("chat-aaaa-0002"))   # flush_quietly: logged, never raised into a request
+    assert "under pytest" in caplog.text
     with pytest.raises(RuntimeError, match="under pytest"):
-        log.add(record("chat-aaaa-0002"))
+        log.flush()
+    log.close()
     log._at_exit()
     assert not real.exists()
 
@@ -230,7 +234,7 @@ def test_a_refusal_in_a_reused_chat_is_undone_in_that_chat_and_the_next_turn_con
     assert after["messages"][0]["user_action"] == "chat" and len(qwen.called("create_chat")) == 1
 
 
-def test_a_rejected_branch_moves_once_to_a_new_chat_and_branching_is_not_tried_again(settings, caplog):
+def test_a_rejected_branch_moves_once_to_a_new_chat_and_one_rejection_does_not_stop_branching(settings, caplog):
     rejected = UpstreamRejected("Qwen rejected the request: Bad_Request: bad parent", status=400)
     qwen = FakeQwen(qwen_sse("Hello.", rid="resp-1"), qwen_sse(REFUSAL, rid="resp-2"), rejected,
                     qwen_sse("Here you go.", rid="resp-3"),
@@ -247,13 +251,14 @@ def test_a_rejected_branch_moves_once_to_a_new_chat_and_branching_is_not_tried_a
     moved = payloads[3]
     assert moved["chat_id"] == "chat-0002" and moved["parent_id"] is None and moved["model"] == "qwen3.7-max"
     assert "[User]\nhi" in moved["messages"][0]["content"] and "Hello." in moved["messages"][0]["content"]
-    assert client_mod.REFUSALS.undo_in_chat is False
     assert caplog.text.count("rejected the edit-style branch") == 1
-    # Later refusals go straight to a new chat: no second branch is tried.
+    # One rejection does not switch branching off: the next refusal is branched again.
+    assert client_mod.REFUSALS.health()["branch_rejected"] == 0  # reset by that accepted branch
     assert payloads[4]["chat_id"] == "chat-0002" and payloads[4]["parent_id"] == "resp-3"
-    assert payloads[5]["chat_id"] == "chat-0003" and payloads[5]["messages"][0]["user_action"] == "chat"
+    assert payloads[5]["chat_id"] == "chat-0002" and payloads[5]["messages"][0]["user_action"] == "edit"
+    assert payloads[5]["parent_id"] == "resp-3"
     assert third["choices"][0]["message"]["content"] == "Fine."
-    assert len(payloads) == 6
+    assert len(payloads) == 6 and client_mod.REFUSALS.undo_in_chat
 
 
 def test_undo_off_always_uses_a_new_chat(settings):
@@ -308,7 +313,9 @@ def test_nothing_switches_after_content_was_sent(settings):
 def test_health_has_the_new_parts(settings):
     with serve(FakeQwen()) as http:
         health = http.get("/health").json()
-    assert set(health["refusals"]) == {"seen", "tool", "text", "retried", "recovered", "undo_in_chat"}
+    assert set(health["refusals"]) == {"seen", "tool", "text", "retried", "recovered", "undo_in_chat",
+                                        "branch_rejected", "undo_back_in"}
+    assert health["account"] == {"memory": "unknown", "custom_instruction": "unknown", "tools_on": None}
     assert health["fallback"] == {"by_reason": {"unavailable": 0, "rate_limit": 0, "upstream": 0, "refusal": 0},
                                   "retries": 0, "last": None}
     assert health["concurrency"] == {"limit": 4, "active": 0, "queued": 0, "peak": 0}
@@ -343,18 +350,24 @@ def test_bad_values_at_start_are_logged_and_turn_the_feature_off(caplog):
 # 6. The per-model chat reuse cap
 
 
-@pytest.mark.parametrize(("model", "reused"), [("qwen3.5-omni-plus", False), ("qwen4-max", True), ("some-new-model", False)])
-async def test_reuse_is_capped_by_the_models_context_window(model, reused, caplog):
+@pytest.mark.parametrize(("model", "size", "reused", "why"), [
+    ("qwen3.5-omni-plus", 228_000, True, None),       # 2 chars a token: 2 x (262,144 - 65,536 - 82,000) = 229,216
+    ("qwen3.5-omni-plus", 230_000, False, "the context window of"),
+    ("qwen4-max", 790_000, True, None),               # QWEN_REUSE_MAX_CHARS (800,000) is the smaller
+    ("some-new-model", 390_000, True, None),          # an unknown window: 400,000
+    ("some-new-model", 410_000, False, "the cap for a model of unknown size,"),
+])
+async def test_reuse_is_capped_by_the_models_context_window(model, size, reused, why, caplog):
     cache = ChatCache()
     backend = FakeBackend(replies=[[ContentEvent("ok"), DoneEvent("chat-0001", "resp-1")]])
-    first = [{"role": "user", "content": "x" * 120_000}]   # over 262,144 - 65,536 - 82,000
+    first = [{"role": "user", "content": "x" * size}]
     await collect(cache.chat(ChatRequest(model=model, messages=first), backend))
     with caplog.at_level(logging.INFO, logger="qwen_proxy.chat_cache"):
         await collect(cache.chat(ChatRequest(model=model, messages=[*first, {"role": "assistant", "content": "ok"},
                                                                          {"role": "user", "content": "more"}]), backend))
     assert backend.requests[-1].followup is reused
     if not reused:
-        assert cache.last_reason == "too large" and f"the context window of {model}" in caplog.text
+        assert cache.last_reason == "too large" and f"{why} {model}" in caplog.text
 
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,8 @@
 """Backup models: which model to try next when a text chat fails before output or is refused; pure.
 
-Public API: FALLBACK_REASONS, MAX_CHAIN, MAX_REFUSAL_RETRIES, TEXT_CHAT_TYPES, FallbackRules, Switch,
-AttemptPlan, FallbackStats, FALLBACKS, parse_chain, parse_reasons, reason_for, plan.
+Public API: FALLBACK_REASONS, MAX_CHAIN, MAX_REFUSAL_RETRIES, MAX_SENDS, TEXT_CHAT_TYPES, FallbackRules, Switch,
+AttemptPlan, FallbackStats, FALLBACKS, SendBudget, parse_chain, parse_reasons, reason_for, is_rejection,
+is_client_rejection, plan.
 
 Settings (read with ``getattr`` so this works before they exist):
 
@@ -13,8 +14,9 @@ Settings (read with ``getattr`` so this works before they exist):
   disables falling back.
 * ``refusal_retries`` (0..3): same-model retries after a refusal that no backup handles.
 
-Only text chats fall back (:data:`TEXT_CHAT_TYPES`). Image, image edit, video and TTS are
-sent once: they cost credits.
+Only text chats fall back (:data:`TEXT_CHAT_TYPES`). Image, image edit, video and TTS are never
+switched to another model or chat, and a video is sent once: it costs credits when it is sent. An
+image may be sent again after a 429, which means Qwen did not accept it.
 """
 
 from __future__ import annotations
@@ -45,15 +47,19 @@ __all__ = [
     "FALLBACK_REASONS",
     "MAX_CHAIN",
     "MAX_REFUSAL_RETRIES",
+    "MAX_SENDS",
     "TEXT_CHAT_TYPES",
     "FallbackRules",
     "Switch",
     "AttemptPlan",
     "FallbackStats",
     "FALLBACKS",
+    "SendBudget",
     "parse_chain",
     "parse_reasons",
     "reason_for",
+    "is_rejection",
+    "is_client_rejection",
     "plan",
 ]
 
@@ -63,6 +69,8 @@ FALLBACK_REASONS: tuple[str, ...] = ("unavailable", "rate_limit", "upstream", "r
 DEFAULT_FALLBACK_ON = ",".join(FALLBACK_REASONS)
 MAX_CHAIN = 5
 MAX_REFUSAL_RETRIES = 3
+# Upstream sends per client request, over 429 resends, backups, refusal retries, chat moves and the 401 re-run.
+MAX_SENDS = 8
 # Every contracts.CHAT_TYPES entry except t2i, image_edit and t2v; anything not listed never falls back.
 TEXT_CHAT_TYPES: tuple[str, ...] = ("t2t", "search", "artifacts", "web_dev", "deep_research", "travel", "learn", "slides")
 
@@ -209,6 +217,49 @@ def reason_for(exc: BaseException, *, output_started: bool = False) -> str | Non
     return None
 
 
+# What a passing failure says: sending the same thing later may work.
+_TRANSIENT = re.compile(r"internal|try again|retry|later|timeout|timed out|busy|overload|temporar|"
+                        r"繁忙|稍后|超时|重试", re.IGNORECASE)
+
+
+def is_rejection(exc: BaseException) -> bool:
+    """Qwen answered this send with an error before output: UpstreamRejected (a 4xx or ``success:false``,
+    content-safety ones included) or a plain HTTP error such as a 500. Not a login error, a captcha, a
+    429, an unknown model, a WAF page, a timeout, a transport failure or a client that left."""
+    return isinstance(exc, UpstreamRejected) or (type(exc) is QwenError and exc.status is not None)
+
+
+def is_client_rejection(exc: BaseException) -> bool:
+    """A rejection shaped like "this request is wrong" (``Bad_Request``, a 4xx), not a 5xx, a
+    passing failure (``internal_error``, "try again later") or a content-safety verdict."""
+    if not isinstance(exc, UpstreamRejected) or isinstance(exc, RateLimited):
+        return False
+    if exc.status is not None and not 400 <= exc.status < 500:
+        return False
+    said = f"{exc.message} {exc.details if exc.details is not None else ''}"
+    return not (_TRANSIENT.search(said) or _SECURITY.search(said))
+
+
+class SendBudget:
+    """The upstream sends one client request may still make (:data:`MAX_SENDS`); shared by its re-runs."""
+
+    def __init__(self, limit: int = MAX_SENDS) -> None:
+        self.limit = limit
+        self.used = 0
+        self.last_error: QwenError | None = None
+
+    @property
+    def left(self) -> int:
+        return max(0, self.limit - self.used)
+
+    def take(self) -> bool:
+        """Count one send; False (nothing counted) when none is left."""
+        if self.used >= self.limit:
+            return False
+        self.used += 1
+        return True
+
+
 # ---------------------------------------------------------------------------
 # Plans
 
@@ -263,7 +314,7 @@ class AttemptPlan:
     the next backup when ``refusal`` is in ``reasons`` and backups are configured; otherwise
     it retries the CURRENT model up to ``refusal_retries`` times. Every switch is appended to
     ``switches`` and, if ``stats`` is set, recorded there. ``text`` is False for image, video and
-    TTS: they are sent once, and nothing (not even a move to a new chat) may send them again.
+    TTS: they never go to another model or chat (a 429 still sends them again, but never a video).
     """
 
     requested: str
