@@ -57,13 +57,15 @@ from ..errors import (
     EmptyReply,
     InvalidRequest,
     KeyExpired,
+    KeyRevoked,
+    ModelUnavailable,
     ProjectError,
     QwenError,
     UnsupportedMediaType,
     classify,
 )
 from ..models import DEFAULT_MODEL, FALLBACK_MODELS, ModelRef, expand_variants, parse_model_id
-from ..settings import get_settings
+from ..settings import check_settings, get_settings
 from .errors import install_handlers, sse_error_frame
 from .guard import RequestGuard
 
@@ -416,10 +418,26 @@ def _usage(event: UsageEvent | None) -> dict[str, int]:
 
 
 def _done_fields(done: DoneEvent | None) -> dict[str, Any]:
-    # Not OpenAI fields: they let a client continue the Qwen chat explicitly.
+    # Not OpenAI fields: they let a client continue the Qwen chat explicitly, and name the model that answered.
     if done is None:
         return {}
-    return {"conversation_id": done.conversation_id, "parent_id": done.parent_id}
+    fields = {"conversation_id": done.conversation_id, "parent_id": done.parent_id}
+    if done.model:
+        fields["qwen_model"] = done.model
+    return fields
+
+
+class _Answering:
+    """``ChatRequest.on_model``: the model of the latest attempt, for the ``X-Qwen-Model`` header."""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+
+    def __call__(self, model: str) -> None:
+        self.model = model
+
+    def header(self, done: DoneEvent | None = None) -> dict[str, str]:
+        return {"X-Qwen-Model": (done.model if done is not None and done.model else None) or self.model}
 
 
 def _frame(payload: dict[str, Any]) -> str:
@@ -519,8 +537,11 @@ async def _sse_body(pump: _EventPump, first: Any, renderer: _ChatChunks | _TextC
         await pump.close()
 
 
-async def _sse(events: AsyncIterator[StreamEvent], renderer: _ChatChunks | _TextChunks) -> StreamingResponse:
-    """Preflight, then commit to SSE (spec §3.3)."""
+async def _sse(
+    events: AsyncIterator[StreamEvent], renderer: _ChatChunks | _TextChunks, answering: _Answering | None = None,
+) -> StreamingResponse:
+    """Preflight, then commit to SSE (spec §3.3). ``X-Qwen-Model`` names the model answering at that moment;
+    the final chunk's ``qwen_model`` names the one that finished (a refusal can switch it later)."""
     pump = _EventPump(events)
     try:
         first = await pump.next(PREFLIGHT_SECONDS)
@@ -531,7 +552,26 @@ async def _sse(events: AsyncIterator[StreamEvent], renderer: _ChatChunks | _Text
     except BaseException:
         await pump.close()
         raise
-    return StreamingResponse(_sse_body(pump, first, renderer), media_type="text/event-stream", headers=SSE_HEADERS)
+    headers = {**SSE_HEADERS, **(answering.header() if answering is not None else {})}
+    return StreamingResponse(_sse_body(pump, first, renderer), media_type="text/event-stream", headers=headers)
+
+
+async def _collect_while_connected(request: Request, events: AsyncIterator[StreamEvent]) -> _Reply:
+    """:func:`_collect`, stopped (and its concurrency slot or queue place given up) when the client leaves."""
+    collecting = asyncio.ensure_future(_collect(events))
+    # Once the body is read, receive() returns only when the client disconnects (or the response is done).
+    leaving = asyncio.ensure_future(request.receive())
+    try:
+        await asyncio.wait({collecting, leaving}, return_when=asyncio.FIRST_COMPLETED)
+        if not collecting.done() and leaving.result().get("type") == "http.disconnect":
+            collecting.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await collecting
+            raise QwenError("the client disconnected")
+        return await collecting
+    finally:
+        for task in (collecting, leaving):
+            task.cancel()
 
 
 # ---------------------------------------------------------------------------
@@ -562,6 +602,40 @@ def _project_health() -> dict[str, Any]:
     from ..projects import PROJECTS
 
     return PROJECTS.health()
+
+
+def _refusal_health() -> dict[str, Any]:
+    from ..client import REFUSALS
+
+    return REFUSALS.health()
+
+
+def _fallback_health() -> dict[str, Any]:
+    from ..fallback import FALLBACKS
+
+    return FALLBACKS.health()
+
+
+def _models_health() -> dict[str, Any]:
+    from ..model_info import LIVE, largest_context, overrides_from
+
+    model_id, tokens = largest_context(LIVE.entries(), overrides=overrides_from(get_settings()))
+    return {"largest": {"id": model_id, "context": tokens}}
+
+
+def _concurrency_health() -> dict[str, Any]:
+    from ..concurrency import TURNS
+
+    return TURNS.health()
+
+
+def _model_cards(ids: list[str]) -> list[dict[str, Any]]:
+    from ..model_info import LIVE, model_card, overrides_from
+
+    overrides = overrides_from(get_settings())
+    created = int(time.time())
+    return [model_card(model_id, LIVE.entry(model_id), overrides=overrides, created=created)
+            for model_id in expand_variants(ids)]
 
 
 async def _default_backend() -> ChatBackend:
@@ -598,6 +672,8 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        for problem in check_settings(get_settings()):
+            log.error("bad setting %s", problem)
         # In the background, so the server answers at once; a request meanwhile waits for the same browser.
         starting = asyncio.ensure_future(_start_browser()) if backend_factory is None else None
         yield
@@ -644,10 +720,18 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             "project": _health_part("project", _project_health, {
                 "name": settings.project, "id": settings.project_id, "warning": None, "last": None,
             }),
+            "refusals": _health_part("refusals", _refusal_health, {
+                "seen": 0, "tool": 0, "text": 0, "retried": 0, "recovered": 0, "undo_in_chat": True,
+            }),
+            "fallback": _health_part("fallback", _fallback_health, {"by_reason": {}, "retries": 0, "last": None}),
+            "models": _health_part("models", _models_health, {"largest": None}),
+            "concurrency": _health_part("concurrency", _concurrency_health, {
+                "limit": settings.max_concurrent, "active": 0, "queued": 0, "peak": 0,
+            }),
         }
 
-    @app.get("/v1/models")
-    async def list_models(request: Request) -> dict[str, Any]:
+    async def model_ids(request: Request) -> list[str]:
+        """Live base model ids, or the built-in list when they cannot be read."""
         try:
             backend = await get_backend()
             login = await _login(request, None, backend)
@@ -656,6 +740,8 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
                 raise EmptyReply("the live model list is empty")
             if DEFAULT_MODEL not in ids:
                 log.warning("the live model list lacks %s: the account is probably not logged in", DEFAULT_MODEL)
+        except KeyRevoked:
+            raise  # the key is dead: every chat would fail the same way, so say so instead of a stale list
         except AuthError as exc:
             log.warning(
                 "Qwen refused the login while listing models (%s); serving the built-in list. Log in to "
@@ -667,14 +753,19 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
                 raise
             log.warning("live model list unavailable (%s); serving the built-in list", classify(exc).message)
             ids = list(FALLBACK_MODELS)
-        created = int(time.time())
-        return {
-            "object": "list",
-            "data": [
-                {"id": model_id, "object": "model", "owned_by": "qwen-proxy", "created": created}
-                for model_id in expand_variants(ids)
-            ],
-        }
+        return ids
+
+    @app.get("/v1/models")
+    async def list_models(request: Request) -> dict[str, Any]:
+        return {"object": "list", "data": _model_cards(await model_ids(request))}
+
+    @app.get("/v1/models/{model_id:path}")
+    async def get_model(request: Request, model_id: str) -> dict[str, Any]:
+        ids = await model_ids(request)
+        base = parse_model_id(model_id).base.lower()
+        if not any(known.lower() == base for known in ids):
+            raise ModelUnavailable(f"model {model_id!r} is not in Qwen's model list")
+        return _model_cards([model_id])[0]
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
@@ -697,17 +788,19 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         backend = await get_backend()
         login = await _login(request, body.get("token"), backend)
         project_id = await _resolve_project(request, ref, messages, login, backend)
+        answering = _Answering(ref.base)
         chat = ChatRequest(
             model=ref.base, messages=messages, chat_type=chat_type, reasoning_effort=effort,
             thinking_mode=_opt_str(body, "thinking_mode"), tools=tools, token=login.token, account=login.account,
             project_id=project_id, conversation_id=_opt_str(body, "conversation_id"),
             parent_id=_opt_str(body, "parent_id"), files=files, aspect_ratio=_opt_str(body, "aspect_ratio"),
+            on_model=answering,
         )
         use_cache = chat.chat_type in _REUSABLE_CHAT_TYPES and not chat.files and not chat.conversation_id
         events = _turn_events(backend, login, chat, use_cache=use_cache)
         if stream:
-            return await _sse(events, _ChatChunks(model))
-        reply = await _collect(events)
+            return await _sse(events, _ChatChunks(model), answering)
+        reply = await _collect_while_connected(request, events)
         message: dict[str, Any] = {
             "role": "assistant", "content": reply.text or None, "reasoning_content": "".join(reply.reasoning) or None,
         }
@@ -716,8 +809,8 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         return JSONResponse({
             "id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion", "created": int(time.time()), "model": model,
             "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if reply.calls else "stop"}],
-            "usage": _usage(reply.usage), **_done_fields(reply.done),
-        })
+            "usage": _usage(reply.usage), "qwen_model": answering.model, **_done_fields(reply.done),
+        }, headers=answering.header(reply.done))
 
     @app.post("/v1/completions")
     async def completions(request: Request) -> Response:
@@ -738,19 +831,20 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         backend = await get_backend()
         login = await _login(request, body.get("token"), backend)
         project_id = await _resolve_project(request, ref, messages, login, backend)
+        answering = _Answering(ref.base)
         chat = ChatRequest(
             model=ref.base, messages=messages, chat_type=ref.chat_type or "t2t", reasoning_effort="none",
-            token=login.token, account=login.account, project_id=project_id,
+            token=login.token, account=login.account, project_id=project_id, on_model=answering,
         )
         events = _turn_events(backend, login, chat, use_cache=False)
         if stream:
-            return await _sse(events, _TextChunks(model))
-        reply = await _collect(events)
+            return await _sse(events, _TextChunks(model), answering)
+        reply = await _collect_while_connected(request, events)
         return JSONResponse({
             "id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion", "created": int(time.time()), "model": model,
             "choices": [{"text": reply.text, "index": 0, "logprobs": None, "finish_reason": "stop"}],
-            "usage": _usage(reply.usage), **_done_fields(reply.done),
-        })
+            "usage": _usage(reply.usage), "qwen_model": answering.model, **_done_fields(reply.done),
+        }, headers=answering.header(reply.done))
 
     @app.post("/v1/embeddings")
     async def embeddings(request: Request) -> dict[str, Any]:
@@ -795,7 +889,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             model=ref.base, messages=messages, chat_type=chat_type, token=login.token, account=login.account,
             project_id=project_id, files=files, aspect_ratio=aspect_ratio,
         )
-        reply = await _collect(_turn_events(backend, login, chat, use_cache=False))
+        reply = await _collect_while_connected(request, _turn_events(backend, login, chat, use_cache=False))
         urls = reply.urls(kind)
         if not urls:
             said = reply.text.strip()

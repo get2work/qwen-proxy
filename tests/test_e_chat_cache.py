@@ -39,7 +39,7 @@ class Qwen:
     def answer(self, text=None, *, calls=(), reusable=True):
         def reply(request: ChatRequest):
             n = next(self.n)
-            chat = request.conversation_id or f"chat-{next(self.chats)}"
+            chat = request.conversation_id or f"chat-{next(self.chats):04d}"
             events = [ContentEvent(text if text is not None else f"reply-{n}")]
             if calls:
                 events.append(ToolCallsEvent(tuple(calls)))
@@ -114,12 +114,12 @@ def test_message_key_tool_calls_canonical_args():
 
 async def test_second_turn_posts_only_new_messages(cache, qwen):
     first = await turn(cache, qwen, [u("hi")])
-    assert first[-1] == DoneEvent("chat-1", "resp-1")
+    assert first[-1] == DoneEvent("chat-0001", "resp-1")
     events = await turn(cache, qwen, [u("hi"), a("reply-1"), u("more")])
     follow = qwen.requests[-1]
-    assert follow.followup and follow.conversation_id == "chat-1" and follow.parent_id == "resp-1"
+    assert follow.followup and follow.conversation_id == "chat-0001" and follow.parent_id == "resp-1"
     assert follow.messages == [u("more")]
-    assert events[-1] == DoneEvent("chat-1", "resp-2")
+    assert events[-1] == DoneEvent("chat-0001", "resp-2")
     assert cache.health() == {"enabled": True, "cached_chats": 1, "reused": 1, "new": 1, "last_reason": "reused"}
     # The record advanced: the third turn continues under resp-2.
     await turn(cache, qwen, [u("hi"), a("reply-1"), u("more"), a("reply-2"), u("again"), u("and")])
@@ -225,9 +225,9 @@ async def test_busy_chat_starts_a_new_one(cache, qwen):
     assert isinstance(await first.__anext__(), ContentEvent)   # follow-up is mid-stream
     second = await collect(cache.chat(req(history), qwen.backend))
     assert cache.last_reason == "busy"
-    assert not qwen.requests[-1].followup and second[-1].conversation_id == "chat-2"
+    assert not qwen.requests[-1].followup and second[-1].conversation_id == "chat-0002"
     rest = [e async for e in first]
-    assert rest[-1] == DoneEvent("chat-1", "resp-2")
+    assert rest[-1] == DoneEvent("chat-0001", "resp-2")
 
 
 async def test_closing_the_stream_early_releases_the_chat(cache, qwen):
@@ -274,18 +274,26 @@ async def test_followup_with_non_primary_reply_drops_the_chat(cache, qwen):
     assert len(cache) == 0
 
 
-async def test_rejected_followup_falls_back_once_to_new_chat(cache, qwen):
+async def test_a_followup_carries_its_history_and_a_reply_from_a_new_chat_is_cached_there(cache, qwen):
     await turn(cache, qwen, [u("hi")])
     history = [u("hi"), a("reply-1"), u("more")]
-    qwen.backend.replies.append(UpstreamRejected("Qwen rejected the request", status=400))
-    events = await turn(cache, qwen, history)
-    assert [r.followup for r in qwen.requests] == [False, True, False]
-    assert qwen.requests[-1].messages == history
-    assert events[-1].conversation_id == "chat-2"
+    # The backend (client.py) leaves a chat that rejects the follow-up: its reply comes from chat-0002.
+    qwen.backend.replies.append(lambda request: [ContentEvent("reply-2"), DoneEvent("chat-0002", "resp-2")])
+    events = await collect(cache.chat(req(history), qwen.backend))
+    assert qwen.requests[-1].followup and qwen.requests[-1].history == history
+    assert events[-1].conversation_id == "chat-0002"
     assert cache.last_reason == "follow-up rejected"
-    # The fresh chat replaced the rejected one.
     await turn(cache, qwen, history + [a("reply-2"), u("next")])
-    assert qwen.requests[-1].conversation_id == "chat-2"
+    assert (qwen.requests[-1].conversation_id, qwen.requests[-1].parent_id) == ("chat-0002", "resp-2")
+    assert len(cache) == 1
+
+
+async def test_a_rejected_followup_is_not_retried_by_the_cache(cache, qwen):
+    await turn(cache, qwen, [u("hi")])
+    qwen.backend.replies.append(UpstreamRejected("Qwen rejected the request", status=400))
+    with pytest.raises(UpstreamRejected):
+        await collect(cache.chat(req([u("hi"), a("reply-1"), u("more")]), qwen.backend))
+    assert len(qwen.requests) == 2  # the one attempt loop is client.py's
 
 
 async def test_rejection_of_new_chat_is_raised(cache, qwen):

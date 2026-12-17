@@ -9,6 +9,7 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 | UnsupportedMediaType  | 415  | invalid_request_error | unsupported_media_type   |
 | ProjectError (+subs)  | 400  | invalid_request_error | project_error / ...      |
 | AuthError, KeyExpired | 401  | authentication_error  | invalid_api_key          |
+| KeyRevoked            | 401  | authentication_error  | key_revoked              |
 | ModelUnavailable      | 404  | invalid_request_error | model_not_found          |
 | RateLimited           | 429  | rate_limit_error      | rate_limit_exceeded      |
 | CaptchaRequired       | 503  | server_error          | captcha_required         |
@@ -29,6 +30,7 @@ __all__ = [
     "UnsupportedMediaType",
     "AuthError",
     "KeyExpired",
+    "KeyRevoked",
     "RateLimited",
     "ModelUnavailable",
     "CaptchaRequired",
@@ -91,6 +93,12 @@ class AuthError(QwenError):
 
 class KeyExpired(AuthError):
     """The refresh token was refused; the user must fetch a new key (bookmarklet)."""
+
+
+class KeyRevoked(KeyExpired):
+    """Qwen refused an API key's refresh token that has not expired: it was revoked."""
+
+    code = "key_revoked"
 
 
 class RateLimited(QwenError):

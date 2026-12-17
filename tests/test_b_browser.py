@@ -483,11 +483,11 @@ async def test_create_chat_body_and_id(chrome, transport):
 
     def route(args):
         seen.update(json.loads(args["body"]))
-        return Resp(text=json.dumps({"success": True, "data": {"id": "chat-9"}}))
+        return Resp(text=json.dumps({"success": True, "data": {"id": "chat-0009"}}))
 
     chrome.routes["/api/v2/chats/new"] = route
     chat = await transport.create_chat(model="qwen4-max", chat_type="t2t", chat_mode="normal", token="t", project_id=None)
-    assert chat == "chat-9"
+    assert chat == "chat-0009"
     assert seen["models"] == ["qwen4-max"] and seen["project_id"] == "" and seen["chatId"] == ""
     assert seen["chat_type"] == "t2t" and seen["chat_mode"] == "normal" and isinstance(seen["timestamp"], int)
 
@@ -514,16 +514,16 @@ async def collect(it) -> str:
 async def test_stream_yields_body_text_and_cleans_up(chrome, transport):
     chunks = sse({"a": 1}, {"b": 2}) + [None, "data: [DONE]\n\n"]
     chrome.routes["/api/v2/chat/completions"] = Resp(ct="text/event-stream", chunks=chunks)
-    text = await collect(transport.stream(completion_path("c1"), {"x": 1}, token="tok"))
+    text = await collect(transport.stream(completion_path("chat-0001"), {"x": 1}, token="tok"))
     assert text == "".join(c for c in chunks if c)
     tab = chrome.tab()
-    assert tab.started[-1]["mode"] == "stream" and tab.started[-1]["url"].endswith("?chat_id=c1")
+    assert tab.started[-1]["mode"] == "stream" and tab.started[-1]["url"].endswith("?chat_id=chat-0001")
     assert tab.dropped == [tab.started[-1]["id"]] and tab.aborted == []
 
 
 async def test_stream_serves_tts_path_too(chrome, transport):
     chrome.routes["/api/v2/tts/completions"] = Resp(ct="text/event-stream", chunks=sse({"tts": "AAA="}))
-    assert "AAA=" in await collect(transport.stream(tts_path("c1"), {}))
+    assert "AAA=" in await collect(transport.stream(tts_path("chat-0001"), {}))
 
 
 @pytest.mark.parametrize(("resp", "exc"), [
@@ -537,7 +537,7 @@ async def test_stream_error_status_raises_before_first_chunk(chrome, transport, 
     chrome.routes["/api/v2/chat/completions"] = resp
     got = []
     with pytest.raises(exc):
-        async for c in transport.stream(completion_path("c"), {}):
+        async for c in transport.stream(completion_path("chat-0001"), {}):
             got.append(c)
     assert got == []
 
@@ -554,7 +554,7 @@ async def test_stream_challenge_is_solved_then_resent_once(chrome, transport):
         return next(answers)
 
     chrome.routes["/api/v2/chat/completions"] = route
-    text = await collect(transport.stream(completion_path("c"), {"m": 1}))
+    text = await collect(transport.stream(completion_path("chat-0001"), {"m": 1}))
     assert '"ok": 1' in text and CHALLENGE not in text
     assert len(tab.started) == 2 and tab.aborted == [tab.started[0]["id"]]
 
@@ -568,7 +568,7 @@ async def test_stream_challenged_again_after_solve_is_not_resent_twice(chrome, t
 
     chrome.routes["/api/v2/chat/completions"] = route
     with pytest.raises(WafBlocked):
-        await collect(transport.stream(completion_path("c"), {}))
+        await collect(transport.stream(completion_path("chat-0001"), {}))
     assert len(tab.started) == 2
 
 
@@ -576,7 +576,7 @@ async def test_stream_parked_behind_captcha_is_never_resent(chrome, transport):
     tab = chrome.tab()
     tab.captcha, tab.solve_after = "puzzle", 3
     chrome.routes["/api/v2/chat/completions"] = Resp(ct="text/event-stream", chunks=sse({"late": 1}), parked=True)
-    text = await collect(transport.stream(completion_path("c"), {}))
+    text = await collect(transport.stream(completion_path("chat-0001"), {}))
     assert '"late": 1' in text
     assert len(tab.started) == 1
 
@@ -586,7 +586,7 @@ async def test_stream_parked_then_silent_times_out_after_solve_without_resend(ch
     tab.captcha, tab.solve_after = "puzzle", 1
     chrome.routes["/api/v2/chat/completions"] = Resp(ct="text/event-stream", chunks=[], parked=True, stall=True)
     with pytest.raises(UpstreamTimeout):
-        await collect(transport.stream(completion_path("c"), {}))
+        await collect(transport.stream(completion_path("chat-0001"), {}))
     assert len(tab.started) == 1 and tab.aborted == [tab.started[0]["id"]]
 
 
@@ -594,14 +594,14 @@ async def test_stream_idle_limit_raises_timeout_and_aborts(chrome, transport):
     chrome.routes["/api/v2/chat/completions"] = Resp(ct="text/event-stream", chunks=sse({"a": 1}), stall=True)
     got = []
     with pytest.raises(UpstreamTimeout):
-        async for c in transport.stream(completion_path("c"), {}):
+        async for c in transport.stream(completion_path("chat-0001"), {}):
             got.append(c)
     assert got and chrome.tab().aborted == [chrome.tab().started[0]["id"]]
 
 
 async def test_closing_stream_early_aborts_page_fetch(chrome, transport):
     chrome.routes["/api/v2/chat/completions"] = Resp(ct="text/event-stream", chunks=sse({"a": 1}, {"b": 2}), stall=True)
-    it = transport.stream(completion_path("c"), {})
+    it = transport.stream(completion_path("chat-0001"), {})
     first = await it.__anext__()
     assert '"a": 1' in first
     await it.aclose()
@@ -612,7 +612,7 @@ async def test_closing_stream_early_aborts_page_fetch(chrome, transport):
 async def test_stream_network_error_mid_body_raises(chrome, transport):
     chrome.routes["/api/v2/chat/completions"] = Resp(ct="text/event-stream", chunks=sse({"a": 1}), err="network error")
     with pytest.raises(ConnectionLost):
-        await collect(transport.stream(completion_path("c"), {}))
+        await collect(transport.stream(completion_path("chat-0001"), {}))
 
 
 # -- send_raw --------------------------------------------------------------------------
@@ -687,7 +687,7 @@ async def test_stream_is_not_resent_after_connection_loss(chrome, transport):
     tab = chrome.tab()
     chrome.routes["/api/v2/chat/completions"] = Resp(ct="text/event-stream", chunks=[None] * 5, stall=True, on_start=tab.kill)
     with pytest.raises(ConnectionLost):
-        await collect(transport.stream(completion_path("c"), {}))
+        await collect(transport.stream(completion_path("chat-0001"), {}))
     assert len(tab.started) == 1
 
 

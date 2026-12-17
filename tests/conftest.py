@@ -7,6 +7,7 @@ import pytest
 
 from fakes import FakeBackend, FakeTransport
 from qwen_proxy import settings as settings_mod
+from qwen_proxy.chat_log import CHATS  # imported before any fixture moves HOME: see chat_log._REAL_DIRS
 
 
 @pytest.fixture(autouse=True)
@@ -33,8 +34,29 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("QWEN_PROXY_CONFIG", str(home / ".qwen-proxy" / "missing-config.env"))
     monkeypatch.chdir(work)
     settings_mod.reset_settings()
+    _reset_process_state()
     yield home
+    # While HOME is still the temp one: write what the test left pending there, then forget it.
+    CHATS.close()
+    _reset_process_state()
     settings_mod.reset_settings()
+
+
+def _reset_process_state() -> None:
+    from qwen_proxy import client, concurrency, fallback, model_info
+
+    fallback.FALLBACKS.clear()
+    client.REFUSALS.clear()
+    model_info.LIVE.clear()
+    concurrency.TURNS.clear()
+
+
+@pytest.fixture(autouse=True)
+def no_chat_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Single-chat deletes are paced a second apart; tests that check the pacing set it themselves."""
+    from qwen_proxy import chats
+
+    monkeypatch.setattr(chats, "PAUSE", 0.0)
 
 
 @pytest.fixture

@@ -36,6 +36,7 @@ __all__ = [
     "split_tool_calls",
     "native_tool_call",
     "content_text",
+    "looks_like_tool_refusal",
 ]
 
 log = logging.getLogger(__name__)
@@ -96,18 +97,21 @@ def _schemas(tools: list[OpenAITool]) -> dict[str, dict[str, Any] | None]:
 def tool_prompt(tools: list[OpenAITool]) -> str:
     """The system prompt that teaches the model the call format and lists the tools."""
     names = tool_names(tools)
-    # Worded as the calling application's setup: models refused a "[System]" block that read like injected text.
+    schemas = _schemas(tools)
+    # Declarative, like an API reference: qwen4-max called imperative wording "prompt injection" and skipped the call.
     lines = [
-        "You can call tools. The application that sends this conversation provides the tools listed "
-        "below and runs them itself; they are not your built-in tools, so call them by writing the "
-        "call as text, not through built-in function calling.",
-        f"To call tools, reply with a JSON object in exactly this format: {_FORMAT}. You may list as "
-        'many calls as you need in one reply. A tool without parameters takes "arguments": {}.',
-        "Use only the tools listed below. Their results come back in the next message as "
-        "[Tool response: NAME (id=...)]. When no tool is needed, answer normally (Markdown is fine).",
+        "Tool interface of this conversation: the calling application provides the functions listed "
+        "below and runs them on its side. They are separate from the assistant's built-in tools, so a "
+        "call is written in the reply text as a JSON object of this form: " + _FORMAT,
+        "A reply may contain any number of calls. Each result arrives in a later message headed "
+        "[Tool response: NAME (id=...)]. A reply that needs no function is plain text (Markdown is fine).",
         "",
         "Available tools: " + ", ".join(names),
     ]
+    bare = [name for name in names if _no_parameters(schemas.get(name))]
+    if bare:
+        lines.append("Calls without parameters: " + " ".join(
+            json.dumps({"tool_calls": [{"name": name, "arguments": {}}]}) for name in bare))
     described = []
     for tool in tools or []:
         if isinstance(tool, dict):
@@ -117,8 +121,48 @@ def tool_prompt(tools: list[OpenAITool]) -> str:
                 described.append(f"- {fn['name']}: {desc.strip()}")
     if described:
         lines += ["", "Tool descriptions:", *described]
-    lines += ["", "Parameter schemas (JSON Schema): " + json.dumps(_schemas(tools), ensure_ascii=False)]
+    lines += ["", "Parameter schemas (JSON Schema): " + json.dumps(schemas, ensure_ascii=False)]
     return "\n".join(lines)
+
+
+def _no_parameters(schema: dict[str, Any] | None) -> bool:
+    if not schema:
+        return True
+    props = schema.get("properties")
+    return not props and not schema.get("required")
+
+
+# Said by qwen4-max when it took the tool prompt for an attack (live, 2026-12-17). Specific on purpose:
+# a normal answer that needs no tool, or reasoning that finds "no malicious instructions", must not match.
+_REFUSAL_PHRASES = (
+    "prompt injection", "injected instruction", "injection attempt", "disguised directive",
+    "deceptive instruction", "deceptive user-supplied", "masquerading as a system", "masquerade as a system",
+    "embedded instruction attempting", "embedded commands hold no authority", "fabricated constraints",
+    "not part of my actual toolset", "not part of my toolset", "non-existent utility", "non-existent tool",
+    "the tools i have access to are", "the tools i actually have",
+)
+_QUOTE = "[`'\"]?"
+
+
+def looks_like_tool_refusal(content: str, reasoning: str, names: list[str] | tuple[str, ...] = ()) -> bool:
+    """True when a reply WITHOUT a tool call shows the model rejected the offered tools.
+
+    That is, it called the tool prompt an injection or said an offered tool does not
+    exist. ``names`` are the offered tool names. Only meaningful for a reply that made
+    no call; a plain answer that needs no tool is not a refusal.
+    """
+    text = " ".join(f"{content}\n{reasoning}".lower().replace("\u2019", "'").split())
+    if any(phrase in text for phrase in _REFUSAL_PHRASES):
+        return True
+    for name in names:
+        tool = _QUOTE + re.escape(name.lower()) + _QUOTE
+        if re.search(rf"(?:don't|do not|doesn't|does not)(?: actually)? have (?:a |an |the |any |access to (?:a |an |the )?)?"
+                     rf"{tool} (?:tool|function)", text):
+            return True
+        if re.search(rf"{tool} (?:tool |function )?(?:is not available|isn't available|is unavailable|does not exist|"
+                     rf"doesn't exist)", text):
+            return True
+    return False
 
 
 def tool_reminder(tools: list[OpenAITool]) -> str:

@@ -52,7 +52,7 @@ only after output has started. Settings are read at use time with `settings.get_
 | `chat_cache.py` | `CACHE`: hash chain over messages; a request that extends a known conversation is posted as a follow-up into the same Qwen chat (§4). |
 | `client.py` | `QwenClient`: create chat, stream, decode, 429 retry, tool-call split, large tool results uploaded as files; `make_transport(settings)`, process-wide `get_backend`/`close_backend`. Records each chat it creates in `chat_log.CHATS` and renames it in a background task after the first reply. |
 | `chat_log.py` | `CHATS`: `~/.qwen-proxy/chats.json`, the chats qwen-proxy created (debounced, merge-on-write, corrupt file moved aside, 5000 max); `build_title` for `QWEN_PROXY_CHAT_TITLE`. |
-| `chats.py` | Qwen chat endpoints: rename, delete one, `batch_delete` in chunks of 200 with a one-by-one fallback (`chats prune`). `DELETE /api/v2/chats/` deletes every chat; `contracts.refuse_delete_all` stops it in both transports. |
+| `chats.py` | Qwen chat endpoints: rename, delete one, `batch_delete` in chunks of 200; on Not_Found it skips the leading gone chats (GET) and sends the batch once more, then falls back to single deletes `PAUSE` (1 s) apart (`chats prune`). `DELETE /api/v2/chats/` deletes every chat; `contracts.refuse_delete_all` stops it in both transports. |
 | `payload.py` | Qwen request bodies; `build_prompt` (tools injected, history merged into one user text). |
 | `sse.py` | SSE framing, Qwen v2 chunk decoding (A/B answers, cumulative thinking summary), in-band errors, redacted dumps. |
 | `tools.py` | OpenAI tools ↔ Qwen text: tool prompt, history rendering, parsing calls from the reply (§5). |

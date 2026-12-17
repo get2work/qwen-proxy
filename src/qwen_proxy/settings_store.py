@@ -22,6 +22,7 @@ from .settings import (
     KEY_PATTERN,
     SETTINGS,
     SPECS_BY_KEY,
+    check_value,
     config_file_path,
     find_dotenv_file,
     format_value,
@@ -85,6 +86,7 @@ def _stored_form(key: str, value: str, *, force: bool) -> str:
             raise ConfigError(f"unknown setting {key} (use --force to store it anyway)")
         return value
     parsed = parse_value(spec, value)
+    check_value(spec, parsed)
     # Paths keep what the user typed (``~`` and separators), so the file stays portable.
     return value.strip() if spec.kind == "path" else format_value(spec, parsed)
 

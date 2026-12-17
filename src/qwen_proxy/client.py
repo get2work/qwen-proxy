@@ -7,11 +7,16 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import json
 import logging
+import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
+
+from . import fallback
+from .concurrency import TURNS
 
 from .contracts import (
     ChatMode,
@@ -23,6 +28,7 @@ from .contracts import (
     MediaDoneEvent,
     MediaEvent,
     Message,
+    ReasoningEvent,
     SpeechRequest,
     SpeechResult,
     StreamEvent,
@@ -34,8 +40,18 @@ from .contracts import (
     UsageEvent,
     completion_path,
 )
-from .errors import AuthError, EmptyReply, InvalidRequest, ModelUnavailable, QwenError, RateLimited, UpstreamTimeout
+from .errors import (
+    AuthError,
+    EmptyReply,
+    InvalidRequest,
+    ModelUnavailable,
+    QwenError,
+    RateLimited,
+    UpstreamRejected,
+    UpstreamTimeout,
+)
 from .payload import build_prompt, completion_payload
+from .refusals import decide_early, looks_like_refusal, parse_detect, parse_patterns
 from .settings import Settings, get_settings
 from .sse import ChunkDecoder, SseDump, iter_sse_json, raise_for_answer
 
@@ -47,6 +63,78 @@ TASK_STATUS_PATH = "/api/v1/tasks/status/"
 RATE_LIMIT_SENDS = 3
 LARGE_RESULT_CHARS = 30_000
 LARGE_RESULT_PREVIEW = 2_000
+_TASK_DONE = ("success", "succeeded", "finished", "finish", "completed")
+_TASK_FAILED = ("failed", "failure", "error", "cancelled", "canceled")
+_TASK_PENDING = ("running", "pending", "processing", "queued", "waiting")
+
+
+class _Refused(Exception):
+    """The reply was a refusal and nothing of it reached the caller: the attempt loop sends the turn again."""
+
+
+@dataclasses.dataclass
+class _TurnInfo:
+    may_retry: bool = False         # a refusal can still go elsewhere: hold the answer, raise _Refused
+    detect: str = "all"
+    patterns: tuple[re.Pattern[str], ...] = ()
+    refused: str | None = None      # "tool" or "text"
+    output: bool = False            # content, tool calls or media reached the caller
+    release: Callable[[], None] | None = None  # gives the concurrency slot back (before a video is polled)
+
+
+@dataclasses.dataclass
+class RefusalStats:
+    """``/health.refusals``: refusals seen (``tool``: the tool instructions rejected, ``text``: an ordinary
+    refusal), re-sends after one, re-sends that got past it, and whether an edit-style branch in the
+    same chat still works (False once Qwen rejected one: re-sends then go to a new chat)."""
+
+    seen: int = 0
+    tool: int = 0
+    text: int = 0
+    retried: int = 0
+    recovered: int = 0
+    undo_in_chat: bool = True
+
+    def health(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    def clear(self) -> None:
+        for item in dataclasses.fields(self):
+            setattr(self, item.name, item.default)
+
+
+REFUSALS = RefusalStats()
+
+
+@functools.lru_cache(maxsize=8)
+def _compiled(text: str) -> tuple[re.Pattern[str], ...]:
+    try:
+        return tuple(parse_patterns(text))
+    except ValueError:  # logged at server start, where the setting was turned off
+        return ()
+
+
+def _detection(settings: Settings) -> tuple[str, tuple[re.Pattern[str], ...]]:
+    try:
+        mode = parse_detect(getattr(settings, "refusal_detect", "all"))
+    except ValueError:
+        mode = "off"
+    return mode, _compiled(getattr(settings, "refusal_patterns", "") or "")
+
+
+@dataclasses.dataclass
+class _Target:
+    """Where an attempt goes: the prepared turn, its chat and parent, and the user message's action."""
+
+    request: ChatRequest
+    chat_id: str | None
+    parent: str | None
+    action: str = "chat"
+    created: bool = False  # this request created the chat
+
+    def attempt(self, model: str) -> ChatRequest:
+        return dataclasses.replace(self.request, model=model, conversation_id=self.chat_id, parent_id=self.parent,
+                                   user_action=self.action)
 
 
 def _media_kind(chat_type: str) -> Any:
@@ -99,50 +187,142 @@ class QwenClient:
         return "normal" if await self._transport.logged_in() else "guest"
 
     async def create_chat(self, request: ChatRequest) -> AsyncIterator[StreamEvent]:
-        """Run one turn. Errors before the first event are raised; 429s are retried (spec §2.6)."""
+        """Run one turn: THE attempt loop (spec §2.6; README "Backup models and refusals").
+
+        Errors before any output are raised. Until content, tool calls or media reach the caller, a
+        failed or refused attempt is sent again as :func:`fallback.plan` allows: a 429 up to
+        :data:`RATE_LIMIT_SENDS` times to the same model, then to the backup models; a refusal to the
+        next backup, or to the same model (``QWEN_PROXY_REFUSAL_RETRIES``). A re-send into a chat that
+        exists is an edit-style branch under the same parent (``QWEN_PROXY_REFUSAL_UNDO``); a chat
+        that rejects a follow-up or a branch is left, once, for a new chat with the whole history.
+        Image, video and TTS turns never go to another model or chat. The turn holds a
+        ``concurrency.TURNS`` slot.
+        """
         chat_mode = await self._chat_mode(request.token)
         if request.chat_type == "t2v" and chat_mode == "guest":
             raise AuthError("t2v disabled for guests: video generation needs a logged-in Qwen account")
-        request = await self._offload_large_results(request)
-        request = await self._attach_images(request)
-        prompt = build_prompt(request)
-        for attempt in range(1, RATE_LIMIT_SENDS + 1):
-            yielded = sent = False
-            new_chat = not request.conversation_id
-            try:
-                chat_id = request.conversation_id or await self._transport.create_chat(
-                    model=request.model,
-                    chat_type=request.chat_type,
-                    chat_mode=chat_mode,
-                    token=request.token,
-                    project_id=request.project_id,
-                )
-                sent = True
-                if new_chat:
-                    self._record_chat(request, chat_id)
-                turn = self._turn(request, chat_id=chat_id, prompt=prompt, chat_mode=chat_mode)
+        settings = self.settings
+        plan = fallback.plan(request.model, settings=settings, chat_type=request.chat_type if request.fallback else "tts",
+                             stats=fallback.FALLBACKS)
+        detect, patterns = _detection(settings)
+        target = _Target(await self._prepare(request), request.conversation_id, request.parent_id)
+        # Moving to a new chat needs the whole history: a new-chat request has it, a cached follow-up carries it.
+        can_leave = plan.text and (request.history is not None if request.followup else not request.conversation_id)
+        whole = None if request.followup else target.request
+        rate_sends = refusals = 0
+        left = shown = reasoned = False
+        slot = TURNS.slot()
+        await slot.acquire()
+        try:
+            while True:
+                model = plan.current
+                info = _TurnInfo(detect=detect, patterns=patterns, release=slot.release)
+                created = streamed = False
+                undo: str | None = None
+                error: QwenError | None = None
+                if request.on_model is not None:
+                    request.on_model(model)
                 try:
-                    async for event in turn:
-                        yielded = True
-                        if isinstance(event, DoneEvent):
-                            # Before the yield: a consumer may close this generator as soon as it has the DoneEvent.
-                            self._turn_done(request, event, new_chat=new_chat)
-                        yield event
-                finally:
-                    # Closing this generator early must abort the upstream request now, not at GC.
-                    await turn.aclose()
-                return
-            except RateLimited:
-                # A sent video request may already be charged, so it is never sent again.
-                if yielded or attempt == RATE_LIMIT_SENDS or (sent and request.chat_type == "t2v"):
-                    raise
-                logger.warning("Qwen rate limit; sending again in %g s (%d/%d).", self.retry_delay, attempt + 1,
-                               RATE_LIMIT_SENDS)
-                await asyncio.sleep(self.retry_delay)
-            except ModelUnavailable as exc:
-                if yielded:
-                    raise
-                raise ModelUnavailable(await self._model_message(request, exc), details=exc.details) from None
+                    if target.chat_id is None:
+                        target.chat_id = await self._transport.create_chat(
+                            model=model, chat_type=request.chat_type, chat_mode=chat_mode, token=request.token,
+                            project_id=request.project_id,
+                        )
+                        target.created = created = True
+                        self._record_chat(target.attempt(model), target.chat_id)
+                    attempt = target.attempt(model)
+                    undo = self._undo(target, can_leave)
+                    info.may_retry = detect != "off" and undo is not None and plan.has_next("refusal")
+                    streamed = True
+                    turn = self._turn(attempt, chat_id=target.chat_id, prompt=build_prompt(attempt), chat_mode=chat_mode,
+                                      info=info)
+                    try:
+                        async for event in turn:
+                            if isinstance(event, DoneEvent):
+                                # Before the yield: a consumer may close this generator as soon as it has the DoneEvent.
+                                self._turn_done(attempt, event, new_chat=target.created)
+                                if refusals and not info.refused:
+                                    REFUSALS.recovered += 1
+                            shown = True
+                            reasoned = reasoned or isinstance(event, ReasoningEvent)
+                            yield event
+                    finally:
+                        # Closing this generator early must abort the upstream request now, not at GC.
+                        await turn.aclose()
+                    return
+                except _Refused:
+                    refusals += 1
+                    reason: str | None = "refusal"
+                except QwenError as exc:
+                    error = exc
+                    if isinstance(exc, RateLimited):
+                        rate_sends += 1
+                        # A sent video request may already be charged, so it is never sent again.
+                        if rate_sends < RATE_LIMIT_SENDS and not (streamed and request.chat_type == "t2v"):
+                            logger.warning("Qwen rate limit; sending again in %g s (%d/%d).", self.retry_delay,
+                                           rate_sends + 1, RATE_LIMIT_SENDS)
+                            await asyncio.sleep(self.retry_delay)
+                            continue
+                    elif (streamed and not created and can_leave and not left and isinstance(exc, UpstreamRejected)
+                          and fallback.reason_for(exc) == "upstream"):
+                        left = True
+                        if target.action == "edit":
+                            REFUSALS.undo_in_chat = False
+                            logger.warning("Qwen rejected the edit-style branch in chat %s (%s); sending the whole history "
+                                           "to %s in a new chat, and using new chats for re-sends from now on",
+                                           target.chat_id, exc.message, model)
+                        else:
+                            logger.info("Qwen rejected the follow-up in chat %s (%s); sending the whole history in a "
+                                        "new chat", target.chat_id, exc.message)
+                        whole = whole or await self._whole(request)
+                        target = _Target(whole, None, None)
+                        continue
+                    reason = fallback.reason_for(exc, output_started=info.output)
+                    undo = self._undo(target, can_leave) if reason else None
+                next_model = plan.next(reason) if reason and undo else None
+                if next_model is None:
+                    failure = error or QwenError("the reply was a refusal and could not be sent again")
+                    if isinstance(failure, ModelUnavailable):
+                        failure = ModelUnavailable(await self._model_message(model, request.token, failure),
+                                                   details=failure.details)
+                    if shown:
+                        yield ErrorEvent(failure)
+                        return
+                    raise failure
+                rate_sends = 0
+                if reason == "refusal":
+                    REFUSALS.retried += 1
+                why = "refused the request" if error is None else f"failed before output ({reason}: {error.message})"
+                where = f"as an edit in chat {target.chat_id}" if undo == "branch" else "in a new chat"
+                logger.warning("%s %s; sending the turn to %s %s", model, why, next_model, where)
+                if reasoned:
+                    yield ReasoningEvent(f"\n\n[{'retrying' if next_model == model else 'switched to'} {next_model}]\n\n")
+                if undo == "branch":
+                    target = _Target(target.request, target.chat_id, target.parent, "edit", target.created)
+                elif undo == "new_chat":
+                    whole = whole or await self._whole(request)
+                    target = _Target(whole, None, None)
+        finally:
+            slot.release()
+
+    def _undo(self, target: _Target, can_leave: bool) -> str | None:
+        """How a turn is sent again: ``again`` (no chat yet), ``branch`` (edit in the same chat), ``new_chat``, or None."""
+        if target.chat_id is None:
+            return "again"
+        if getattr(self.settings, "refusal_undo", True) and REFUSALS.undo_in_chat:
+            return "branch"
+        return "new_chat" if can_leave else None
+
+    async def _whole(self, request: ChatRequest) -> ChatRequest:
+        """The turn as a new chat with the whole history (a follow-up's ``history``), prepared."""
+        return await self._prepare(dataclasses.replace(
+            request, messages=list(request.history or request.messages), followup=False, conversation_id=None,
+            parent_id=None, history=None,
+        ))
+
+    async def _prepare(self, request: ChatRequest) -> ChatRequest:
+        request = await self._offload_large_results(request)
+        return await self._attach_images(request)
 
     # -- the chat record and titles -------------------------------------------
 
@@ -195,26 +375,54 @@ class QwenClient:
         logger.debug("Titled chat %s: %s", chat_id, title)
 
     async def _turn(
-        self, request: ChatRequest, *, chat_id: str, prompt: str, chat_mode: ChatMode,
+        self, request: ChatRequest, *, chat_id: str, prompt: str, chat_mode: ChatMode, info: _TurnInfo | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        from .tools import split_tool_calls, tool_names
+        """One send. Raises before output (content, tool calls, media), and :class:`_Refused` for a refusal
+        while ``info.may_retry``; reasoning may already have been yielded then."""
+        from .tools import looks_like_tool_refusal, split_tool_calls, tool_names
 
+        info = info or _TurnInfo()
         payload = completion_payload(request, chat_id=chat_id, prompt=prompt, chat_mode=chat_mode)
         decoder = ChunkDecoder(media_kind=_media_kind(request.chat_type))
         hold_content = bool(request.tools) and request.emit_tool_calls
         offered = set(tool_names(request.tools or [])) if hold_content else set()
         held: list[str] = []
-        yielded = False
+        # Reasoning is held too while a refusal could still be retried: nothing may reach the caller before that.
+        held_reasoning: list[StreamEvent] = []
+        reasoning: list[str] = []
+        # Without tools, the opening of the answer is held until it is clearly not a refusal (REFUSAL_HOLD_CHARS at most).
+        opening: list[ContentEvent] | None = [] if info.may_retry and info.detect == "all" and not hold_content else None
         folder = self.settings.dump_sse
         dump = SseDump(folder) if folder else None
         raw = self._transport.stream(completion_path(chat_id), payload, token=request.token)
         try:
             async for chunk in iter_sse_json(_teed(raw, dump)):
                 for event in decoder.feed(chunk):
-                    if hold_content and isinstance(event, ContentEvent):
+                    if isinstance(event, ReasoningEvent):
+                        reasoning.append(event.text)
+                        if hold_content and info.may_retry:
+                            held_reasoning.append(event)
+                            continue
+                    elif hold_content and isinstance(event, ContentEvent):
                         held.append(event.text)
                         continue
-                    yielded = True
+                    elif opening is not None:
+                        if isinstance(event, ContentEvent):
+                            opening.append(event)
+                            verdict = decide_early("".join(e.text for e in opening), reasoning="".join(reasoning),
+                                                   extra_patterns=info.patterns)
+                            if verdict == "undecided":
+                                continue
+                            if verdict == "refusal":
+                                self._refused(info, "text")
+                        released, opening = opening, None
+                        for item in released:
+                            info.output = True
+                            yield item
+                        if isinstance(event, ContentEvent):
+                            continue
+                    if isinstance(event, (ContentEvent, MediaEvent, ToolCallsEvent)):
+                        info.output = True
                     yield event
                 if offered.intersection(decoder.function_results):
                     # Qwen tried to run our tool itself and failed; the rest is a retry or an apology.
@@ -225,7 +433,7 @@ class QwenClient:
                 # The task exists and is paid for: a raise would make a caller resend it; poll it instead.
                 logger.warning("The stream of video task %s (chat %s) failed after the task started (%s); polling it.",
                                decoder.video_task, chat_id, error.message)
-            elif not yielded:
+            elif not info.output:
                 if error is exc:
                     raise
                 raise error from exc
@@ -236,10 +444,20 @@ class QwenClient:
             await _aclose(raw)
             if dump is not None:
                 dump.close()
+        if opening:
+            # The answer ended while its opening was still held.
+            text = "".join(e.text for e in opening)
+            if decide_early(text, reasoning="".join(reasoning), extra_patterns=info.patterns, final=True) == "refusal":
+                self._refused(info, "text")
+            for item in opening:
+                info.output = True
+                yield item
         native = _native_calls(decoder.function_calls, request.tools or []) if hold_content else []
         if not decoder.events and not native and not decoder.video_task:
             raise EmptyReply("Qwen sent an empty reply; check the browser window for a captcha")
         if decoder.video_task:
+            if info.release is not None:
+                info.release()  # polling is not a send: it does not count against QWEN_PROXY_MAX_CONCURRENT
             try:
                 async for event in self._video_result(decoder.video_task, chat_id, request.token):
                     yield event
@@ -248,55 +466,80 @@ class QwenClient:
                 error = exc if isinstance(exc, QwenError) else UpstreamTimeout(str(exc) or "task poll timed out")
                 yield ErrorEvent(error)
                 return
-        if decoder.usage:
-            yield UsageEvent(**decoder.usage)
+        calls: list[ToolCall] = []
+        content = ""
         if hold_content:
             calls, content = split_tool_calls("".join(held), request.tools or [])
-            if content:
-                yield ContentEvent(content)
-            if native or calls:
-                yield ToolCallsEvent(tuple(native + calls))
-        # A chat that holds Qwen's own failed tool run is a poor base for the follow-up.
-        yield DoneEvent(chat_id, decoder.response_id, decoder.reusable and not native)
+            if not native and not calls and info.detect != "off":
+                thinking = "".join(reasoning)
+                if looks_like_tool_refusal(content, thinking, sorted(offered)):
+                    self._refused(info, "tool")
+                elif info.detect == "all" and looks_like_refusal(content, reasoning=thinking, extra_patterns=info.patterns):
+                    self._refused(info, "text")
+        for event in held_reasoning:
+            yield event
+        if decoder.usage:
+            yield UsageEvent(**decoder.usage)
+        if content:
+            info.output = True
+            yield ContentEvent(content)
+        if native or calls:
+            info.output = True
+            yield ToolCallsEvent(tuple(native + calls))
+        # A chat with Qwen's own failed tool run, or one where the model rejected the tools, is a poor base for a follow-up.
+        yield DoneEvent(chat_id, decoder.response_id, decoder.reusable and not native and not info.refused,
+                        model=request.model)
+
+    @staticmethod
+    def _refused(info: _TurnInfo, kind: str) -> None:
+        """Count a refusal; raise :class:`_Refused` when it may be sent again (nothing of it reached the caller)."""
+        info.refused = kind
+        REFUSALS.seen += 1
+        setattr(REFUSALS, kind, getattr(REFUSALS, kind) + 1)
+        if info.may_retry and not info.output:
+            raise _Refused(kind)
 
     async def _video_result(self, task_id: str, chat_id: str, token: str | None) -> AsyncIterator[StreamEvent]:
-        """Poll a video task until it has a URL. Errors name the task: Qwen charged for it already."""
+        """Poll a video task until it has a URL. Errors name the task: Qwen charged for it already.
+
+        Only a clear failure or a 401 ends the wait early. Anything else (running, an unknown
+        status, an unreadable answer, a lost poll, success without a URL yet) is polled again
+        until the timeout: giving up early loses a paid video.
+        """
         timeout = float(getattr(self.settings, "video_timeout", None) or self.video_timeout)
         deadline = time.monotonic() + timeout
         where = f"video task {task_id} (chat {chat_id})"
-        failures = 0
+        warned = False
         logger.info("Waiting for %s, up to %g s.", where, timeout)
         while True:
             try:
                 answer = await self._transport.fetch_json(TASK_STATUS_PATH + task_id, method="GET", token=token)
             except AuthError:
                 raise
-            except QwenError as exc:  # one lost poll is no reason to give up a paid video
+            except QwenError as exc:
                 answer = {"error": exc.message}
-            data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+            data = _task_status(answer)
             status = str(data.get("task_status") or "").lower()
-            if status in ("success", "succeeded", "finished", "finish", "completed"):
-                url = _video_url(data)
-                if not url:
-                    raise QwenError(f"{where} finished without a video URL: {str(data)[:300]}")
+            url = _video_url(data) if status in _TASK_DONE else None
+            if url:
                 yield MediaEvent(url, "video")
                 yield MediaDoneEvent("video")
                 return
-            if status in ("failed", "failure", "error", "cancelled", "canceled"):
+            if status in _TASK_FAILED:
                 why = data.get("message") or data.get("error_code") or data.get("detail") or status
                 raise QwenError(f"{where} failed: {why}")
-            if not status:
-                if answer.get("status") == 401:
-                    raise AuthError(f"{where}: Qwen answered 401 while polling; the video may still finish", status=401)
-                failures += 1
-                logger.warning("Polling %s gave no status (%d): %.200s", where, failures, answer)
-                if failures >= 3:
-                    raise QwenError(f"{where}: Qwen's task status is unreadable: {str(answer)[:300]}")
+            if not status and answer.get("status") == 401:
+                raise AuthError(f"{where}: Qwen answered 401 while polling; the video may still finish", status=401)
+            if status not in _TASK_PENDING and not warned:
+                warned = True
+                logger.warning("Polling %s gave no usable status (%.200s); polling on until the timeout.", where, answer)
             else:
-                failures = 0
+                # "running" can carry a message, e.g. that the watermark is still being applied.
+                logger.debug("Polling %s: %s %s", where, status or "?", data.get("message") or "")
             if time.monotonic() >= deadline:
+                last = status or f"unreadable: {str(answer)[:200]}"
                 raise UpstreamTimeout(
-                    f"{where} still {status or 'pending'} after {timeout:g} s; it was paid for, so do not "
+                    f"{where} still not ready after {timeout:g} s (last status {last}); it was paid for, so do not "
                     f"resend: poll GET {TASK_STATUS_PATH}{task_id} or open the chat on chat.qwen.ai"
                 )
             await asyncio.sleep(self.video_poll_interval)
@@ -319,15 +562,15 @@ class QwenClient:
             files.append(await self.upload(UploadSource(url=url), token=request.token))
         return dataclasses.replace(request, files=files)
 
-    async def _model_message(self, request: ChatRequest, exc: ModelUnavailable) -> str:
+    async def _model_message(self, model: str, token: str | None, exc: ModelUnavailable) -> str:
         try:
-            logged_in = await self.logged_in(request.token)
+            logged_in = await self.logged_in(token)
         except Exception:  # the hint is best-effort; the original error stands
             return exc.message
         if logged_in:
-            return f"model {request.model!r} is not available to this Qwen account ({exc.message})"
+            return f"model {model!r} is not available to this Qwen account ({exc.message})"
         return (
-            f"model {request.model!r} is not available to guests; log in to chat.qwen.ai "
+            f"model {model!r} is not available to guests; log in to chat.qwen.ai "
             f"or pass a Qwen API key ({exc.message})"
         )
 
@@ -358,12 +601,16 @@ class QwenClient:
     # -- other endpoints ---------------------------------------------------
 
     async def fetch_models(self, token: str | None = None) -> list[str]:
+        """Live model ids; the raw items are kept in ``model_info.LIVE`` (context windows, reuse caps)."""
+        from .model_info import LIVE
+
         answer = await self._transport.fetch_json(MODELS_PATH, method="GET", token=token)
         raise_for_answer(answer, "listing models")
         data = answer.get("data")
         items = data.get("data") if isinstance(data, dict) else data
         if not isinstance(items, list):
             raise QwenError(f"unexpected model list: {str(answer)[:300]}")
+        LIVE.remember(items)
         return [str(item["id"]) for item in items if isinstance(item, dict) and item.get("id")]
 
     async def logged_in(self, token: str | None = None) -> bool:
@@ -404,6 +651,14 @@ def _native_calls(raw: list[list[str]], tools: list[Any]) -> list[ToolCall]:
             seen.add(key)
             calls.append(call)
     return calls
+
+
+def _task_status(answer: JsonDict) -> JsonDict:
+    """The status object of a task poll: Qwen answers it flat; a ``{"data": {...}}`` wrapper is accepted too."""
+    if "task_status" in answer:
+        return answer
+    data = answer.get("data")
+    return data if isinstance(data, dict) else {}
 
 
 def _video_url(data: JsonDict) -> str | None:

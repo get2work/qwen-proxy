@@ -26,7 +26,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .contracts import ContentEvent, DoneEvent, ToolCallsEvent
-from .errors import UpstreamRejected
 
 if TYPE_CHECKING:
     from .contracts import ChatBackend, ChatRequest, Message, OpenAITool, StreamEvent
@@ -150,6 +149,7 @@ class _Record:
     chars: int
     used: float
     busy: bool = False
+    answered: str | None = None    # the model that wrote the last reply (a backup model after a fallback)
 
 
 @dataclass
@@ -158,7 +158,8 @@ class _Plan:
 
     end: str                       # chain over all of the request's non-system messages
     chars: int
-    model: str
+    model: str                     # the REQUESTED model and chat type: a fallback does not change it
+    model_id: str
     account: str | None
     project_id: str | None
     tools: str
@@ -228,6 +229,7 @@ class ChatCache:
             end=chain,
             chars=sum(_chars(m) for m in turns),
             model=f"{request.model}|{request.chat_type}",
+            model_id=request.model,
             account=_account(request),
             project_id=request.project_id,
             tools=_tools_signature(request.tools),
@@ -268,7 +270,11 @@ class ChatCache:
             return "system changed"
         if not suffix or any(m.get("role") not in ("user", "tool") for m in suffix):
             return "not a user or tool turn"
-        if record.chars + sum(_chars(m) for m in suffix) > get_settings().reuse_max_chars:
+        size = record.chars + sum(_chars(m) for m in suffix)
+        limit, why = _reuse_limit(plan.model_id, get_settings())
+        if size > limit:
+            log.info("Chat reuse: chat %s would hold %d characters, over the %d limit (%s); starting a new chat",
+                     record.chat_id, size, limit, why)
             return "too large"
         if record.busy:
             return "busy"
@@ -284,6 +290,7 @@ class ChatCache:
                              plan.tools, plan.system, chars, self._clock())
         else:
             record.parent_id, record.chars, record.used = done.parent_id, chars, self._clock()
+        record.answered = done.model
         self._records[key] = record
         self._records.move_to_end(key)
         while len(self._records) > self.max_chats:
@@ -299,14 +306,19 @@ class ChatCache:
                 held = event
                 continue
             if isinstance(event, DoneEvent):
-                same_chat = record is None or event.conversation_id == record.chat_id
-                if event.reusable and same_chat and event.conversation_id:
+                if event.reusable and event.conversation_id:
                     reply: Message = {
                         "role": "assistant",
                         "content": "".join(text),
                         "tool_calls": [c.to_openai() for c in held.calls] if held else [],
                     }
-                    self._store(plan, event, reply, previous=plan.key if reusing else None, record=record)
+                    moved = record is not None and event.conversation_id != record.chat_id
+                    if moved:
+                        # The backend left a chat that rejected the follow-up for a new one with the whole history.
+                        log.info("Chat reuse: chat %s was left for chat %s", record.chat_id, event.conversation_id)
+                        self.last_reason = "follow-up rejected"
+                    self._store(plan, event, reply, previous=plan.key if reusing else None,
+                                record=None if moved else record)
                 elif reusing and plan.key:
                     # The chat moved on without a reply we can key; its old parent is stale.
                     self._records.pop(plan.key, None)
@@ -328,7 +340,8 @@ class ChatCache:
 
         Requests the cache does not apply to (reuse disabled, a chat type other
         than t2t/search, files, an explicit conversation_id) pass straight through.
-        A follow-up that Qwen rejects before any output is retried once as a new chat.
+        A follow-up carries the whole conversation as ``history``: the backend moves it to a new
+        chat when Qwen rejects it, and the reply is then cached under that chat.
         """
         if not self._eligible(request):
             if request.conversation_id:
@@ -343,7 +356,7 @@ class ChatCache:
         if record is not None and plan.suffix is not None:
             followup = dataclasses.replace(
                 request, messages=list(plan.suffix), followup=True,
-                conversation_id=record.chat_id, parent_id=record.parent_id,
+                conversation_id=record.chat_id, parent_id=record.parent_id, history=list(request.messages),
             )
             log.info("Chat reuse: reused chat %s (%d new message(s))", record.chat_id, len(plan.suffix))
             record.busy = True
@@ -356,16 +369,9 @@ class ChatCache:
                         self.reused += 1
                         self.last_reason = "reused"
                     yield event
-                return
-            except UpstreamRejected as exc:
-                if yielded:
-                    raise
-                log.info("follow-up in chat %s rejected (%s); starting a new chat", record.chat_id, exc.message)
-                self._records.pop(plan.key or "", None)
-                self.last_reason = "follow-up rejected"
             finally:
                 record.busy = False
-            plan.key = plan.record = plan.suffix = None
+            return
         self.new += 1
         log.info("Chat reuse: new chat (%s)", self.last_reason)
         async for event in self._run(request, backend, plan, reusing=False):
@@ -381,6 +387,17 @@ class ChatCache:
             "new": self.new,
             "last_reason": self.last_reason,
         }
+
+
+def _reuse_limit(model_id: str, settings: Any) -> tuple[int, str]:
+    """QWEN_REUSE_MAX_CHARS, or the model's own cap (``model_info.reuse_limit``) when smaller; and why."""
+    from .model_info import LIVE, overrides_from, reuse_limit
+
+    configured = settings.reuse_max_chars
+    cap = reuse_limit(model_id, LIVE.entry(model_id), overrides=overrides_from(settings))
+    if cap < configured:
+        return cap, f"the context window of {model_id}"
+    return configured, "QWEN_REUSE_MAX_CHARS"
 
 
 CACHE = ChatCache()

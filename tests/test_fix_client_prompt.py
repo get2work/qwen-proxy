@@ -26,7 +26,7 @@ def search_flag(request: ChatRequest) -> object:
 
 def test_tool_prompt_is_its_own_system_section_not_text_inside_the_user_turn():
     prompt = build_prompt(ask(tools=WEATHER))
-    assert prompt.startswith("[System]\nYou can call tools.")
+    assert prompt.startswith("[System]\nTool interface of this conversation:")
     assert "[User]\n[System]" not in prompt
     system, user = prompt.split("\n\n[User]\n", 1)
     assert "get_weather" in system and user.startswith("What's the weather in Paris")
@@ -36,15 +36,15 @@ def test_client_system_prompt_follows_the_tool_prompt_in_the_same_section():
     request = ChatRequest(model="qwen4-max", tools=WEATHER, messages=[
         {"role": "system", "content": "You are a helper."}, {"role": "user", "content": "Reply with exactly: OK"}])
     prompt = build_prompt(request)
-    assert prompt.startswith("[System]\nYou can call tools.") and prompt.count("[System]") == 1
+    assert prompt.startswith("[System]\nTool interface of this conversation:") and prompt.count("[System]") == 1
     assert "You are a helper.\n\n[User]\nReply with exactly: OK" in prompt
 
 
 def test_tool_prompt_says_who_runs_the_tools_and_how_to_call_one_without_parameters():
     prompt = tool_prompt(READ_LOG)
-    assert "application that sends this conversation provides the tools" in prompt
-    assert "not through built-in function calling" in prompt
-    assert 'A tool without parameters takes "arguments": {}.' in prompt
+    assert "the calling application provides the functions listed below and runs them on its side" in prompt
+    assert "separate from the assistant's built-in tools, so a call is written in the reply text" in prompt
+    assert 'Calls without parameters: {"tool_calls": [{"name": "read_log", "arguments": {}}]}' in prompt
 
 
 @pytest.mark.parametrize("effort", ["medium", "high", "low", "none"])

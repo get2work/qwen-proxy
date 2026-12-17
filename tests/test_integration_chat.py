@@ -107,12 +107,12 @@ def test_chat_non_stream_through_every_lane(settings):
     message = body["choices"][0]["message"]
     assert message == {"role": "assistant", "content": "Hello there", "reasoning_content": "pondering"}
     assert body["usage"] == {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
-    assert (body["conversation_id"], body["parent_id"]) == ("chat-1", "resp-1")
+    assert (body["conversation_id"], body["parent_id"]) == ("chat-0001", "resp-1")
     [created] = qwen.called("create_chat")
     assert created == {"model": "qwen4-max", "chat_type": "t2t", "chat_mode": "normal", "token": None,
                        "project_id": None}
     [stream] = qwen.called("stream")
-    assert stream["path"] == "/api/v2/chat/completions?chat_id=chat-1"
+    assert stream["path"] == "/api/v2/chat/completions?chat_id=chat-0001"
     user = stream["payload"]["messages"][0]
     assert user["content"] == "[System]\nBe brief.\n\n[User]\nhi"
     assert user["feature_config"]["thinking_enabled"] is True and stream["payload"]["model"] == "qwen4-max"
@@ -130,7 +130,7 @@ def test_chat_stream_through_every_lane(settings):
     assert deltas[0] == {"role": "assistant", "content": ""}
     assert {"reasoning_content": "t"} in deltas
     assert "".join(d.get("content", "") for d in deltas) == "Hello"
-    assert out[-2]["choices"][0]["finish_reason"] == "stop" and out[-2]["conversation_id"] == "chat-1"
+    assert out[-2]["choices"][0]["finish_reason"] == "stop" and out[-2]["conversation_id"] == "chat-0001"
 
 
 def test_guest_login_and_empty_reply_become_http_errors(settings):
@@ -173,14 +173,14 @@ def test_tool_call_then_tool_result_reuses_the_chat(settings):
 
     assert second["choices"][0]["message"]["content"] == "Sunny, 24 C."
     assert second["choices"][0]["finish_reason"] == "stop"
-    assert len(qwen.called("create_chat")) == 1  # the second turn continued chat-1
+    assert len(qwen.called("create_chat")) == 1  # the second turn continued chat-0001
     first_prompt, second_prompt = qwen.prompts()
     assert "Available tools: lookup" in first_prompt and "[Tool format]" in first_prompt
     assert "What is the weather" not in second_prompt  # history was not resent
     assert f"[Tool response: lookup (id={call['id']})]\nsunny, 24 C" in second_prompt
     assert "[Tool format]" in second_prompt
     followup = qwen.called("stream")[1]["payload"]
-    assert (followup["chat_id"], followup["parent_id"]) == ("chat-1", "resp-1")
+    assert (followup["chat_id"], followup["parent_id"]) == ("chat-0001", "resp-1")
     assert health["chat_reuse"]["reused"] == 1 and health["chat_reuse"]["new"] == 1
 
 

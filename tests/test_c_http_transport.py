@@ -126,9 +126,9 @@ async def test_challenge_body_is_waf_blocked(upstream, transport):
 
 
 async def test_create_chat(upstream, transport):
-    upstream.routes[("POST", "/api/v2/chats/new")] = json_answer({"success": True, "data": {"id": "chat-9"}})
+    upstream.routes[("POST", "/api/v2/chats/new")] = json_answer({"success": True, "data": {"id": "chat-0009"}})
     chat_id = await transport.create_chat(model="m", chat_type="t2i", chat_mode="normal", token="t", project_id="p")
-    assert chat_id == "chat-9"
+    assert chat_id == "chat-0009"
     body = json.loads(upstream.last("/api/v2/chats/new")["body"])
     assert body["models"] == ["m"] and body["project_id"] == "p" and body["chat_type"] == "t2i"
 

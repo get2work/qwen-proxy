@@ -82,7 +82,7 @@ async def test_token_close_to_expiry_is_renewed_first(chrome, transport):
     tab.token = jwt(time.time() + 60)  # inside the 120 s margin
     answer_refresh(tab, REFRESHED)
     chrome.routes["/api/v2/chat/completions"] = Resp(ct="text/event-stream", chunks=sse({"ok": 1}))
-    await collect(transport.stream(completion_path("c"), {}))
+    await collect(transport.stream(completion_path("chat-0001"), {}))
     assert refreshes(tab) == 1 and REFRESH_URL in tab.started[0]["url"] and tab.started[1]["mode"] == "stream"
 
 
@@ -117,10 +117,10 @@ async def test_failed_renewal_says_log_in_and_is_not_repeated_within_30_s(chrome
 
 async def test_lost_json_request_is_sent_once_more_after_the_reload(chrome, transport):
     tab = chrome.tab()
-    answers = iter([Resp(stall=True, on_start=reload_of(tab)), Resp(text='{"success": true, "data": {"id": "c9"}}')])
-    chrome.routes["/api/v2/chats/new"] = lambda args: next(answers)
-    chat = await transport.create_chat(model="m", chat_type="t2t", chat_mode="normal", token=None, project_id=None)
-    assert chat == "c9" and len(tab.started) == 2
+    answers = iter([Resp(stall=True, on_start=reload_of(tab)), Resp(text='{"success": true, "data": {"id": "sts"}}')])
+    chrome.routes["/api/v2/files/getstsToken"] = lambda args: next(answers)
+    answer = await transport.fetch_json("/api/v2/files/getstsToken", {"filename": "a.png"})
+    assert answer["data"] == {"id": "sts"} and len(tab.started) == 2
 
 
 async def test_lost_stream_is_sent_once_more_after_the_reload(chrome, transport):
@@ -128,7 +128,7 @@ async def test_lost_stream_is_sent_once_more_after_the_reload(chrome, transport)
     answers = iter([Resp(ct="text/event-stream", chunks=[None] * 50, stall=True, on_start=reload_of(tab)),
                     Resp(ct="text/event-stream", chunks=sse({"ok": 1}))])
     chrome.routes["/api/v2/chat/completions"] = lambda args: next(answers)
-    text = await collect(transport.stream(completion_path("c"), {"messages": [{"chat_type": "t2t"}]}))
+    text = await collect(transport.stream(completion_path("chat-0001"), {"messages": [{"chat_type": "t2t"}]}))
     assert '"ok": 1' in text and len(tab.started) == 2
 
 
@@ -136,7 +136,7 @@ async def test_lost_twice_is_a_clear_error_after_one_resend(chrome, transport):
     tab = chrome.tab()
     chrome.routes["/api/v2/chat/completions"] = lambda args: Resp(chunks=[None] * 50, stall=True, on_start=reload_of(tab))
     with pytest.raises(TransportError, match="reloaded") as info:
-        await collect(transport.stream(completion_path("c"), {}))
+        await collect(transport.stream(completion_path("chat-0001"), {}))
     assert "sent twice" in info.value.message and len(tab.started) == 2
 
 
@@ -144,7 +144,7 @@ async def test_video_request_is_never_resent(chrome, transport):
     tab = chrome.tab()
     chrome.routes["/api/v2/chat/completions"] = lambda args: Resp(chunks=[None] * 50, stall=True, on_start=reload_of(tab))
     with pytest.raises(TransportError, match="video"):
-        await collect(transport.stream(completion_path("c"), {"messages": [{"chat_type": "t2v"}]}))
+        await collect(transport.stream(completion_path("chat-0001"), {"messages": [{"chat_type": "t2v"}]}))
     assert len(tab.started) == 1
 
 
@@ -153,7 +153,7 @@ async def test_stream_lost_after_qwen_answered_is_not_resent(chrome, transport):
     chrome.routes["/api/v2/chat/completions"] = lambda args: Resp(
         ct="text/event-stream", chunks=sse({"a": 1}) + [None] * 50, stall=True, on_start=reload_of(tab, after=0.05))
     with pytest.raises(TransportError, match="started answering"):
-        await collect(transport.stream(completion_path("c"), {}))
+        await collect(transport.stream(completion_path("chat-0001"), {}))
     assert len(tab.started) == 1
 
 

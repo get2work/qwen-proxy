@@ -16,12 +16,16 @@ has already produced output.
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol, TypedDict, Union, runtime_checkable
-from urllib.parse import urlsplit
+from urllib.parse import unquote
+
+from yarl import URL
 
 from .errors import InvalidRequest, QwenError
 
@@ -38,6 +42,8 @@ CHAT_TYPES: tuple[str, ...] = (
 ASPECT_RATIOS: tuple[str, ...] = ("1:1", "4:3", "3:4", "16:9", "9:16")
 REASONING_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high")
 THINKING_MODES: tuple[str, ...] = ("Auto", "Thinking", "Fast")
+# ``user_action`` of a user message, as chat.qwen.ai's front end sends it (FE 0.3.65).
+USER_ACTIONS: tuple[str, ...] = ("recommendation", "chat", "retry", "edit", "ask", "explain", "translate")
 TTS_SAMPLE_RATE = 24000
 
 TransportKind = Literal["browser", "http"]
@@ -52,24 +58,200 @@ UploadedFile = dict[str, Any]
 
 JsonDict = dict[str, Any]
 
+# Anything put into a URL as a chat id; deleting takes only the UUID form real Qwen chat ids have.
+CHAT_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
+CHAT_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+BATCH_DELETE_MAX = 200
+# Collections a DELETE without an id would wipe as a whole.
+_COLLECTIONS = ("chats", "projects", "files", "folders", "memories")
+# Not modelled by the normalisation below (%uXXXX, invisible and look-alike characters): refused instead.
+_UNMODELLED = re.compile(r"%u|[^\x21-\x7e]", re.IGNORECASE)
+_ARCHIVE_ALL = ["chats", "archive", "all"]
+_BATCH_DELETE = ["chats", "batch_delete"]
+# What a browser's URL parser drops anywhere in a URL, and trims from its ends.
+_URL_DROPPED = re.compile(r"[\t\n\r]")
+_URL_TRIMMED = "".join(map(chr, range(0x21)))
+_IGNORABLE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
+
+
+def is_chat_id(value: object) -> bool:
+    """True for a Qwen chat id: 8-64 of ``A-Z a-z 0-9 _ -``."""
+    return isinstance(value, str) and CHAT_ID.fullmatch(value) is not None
+
+
+def is_chat_uuid(value: object) -> bool:
+    """True for a UUID-shaped chat id (8-4-4-4-12 hex), the only kind that may be deleted."""
+    return isinstance(value, str) and CHAT_UUID.fullmatch(value) is not None
+
+
+def check_chat_id(value: object) -> str:
+    """``value`` if :func:`is_chat_id`, else InvalidRequest."""
+    if not is_chat_id(value):
+        raise InvalidRequest(f"not a Qwen chat id: {value!r}")
+    return value  # type: ignore[return-value]
+
 
 def completion_path(chat_id: str) -> str:
     """Path of the completion SSE endpoint for ``chat_id``."""
-    return f"/api/v2/chat/completions?chat_id={chat_id}"
+    return f"/api/v2/chat/completions?chat_id={check_chat_id(chat_id)}"
 
 
 def tts_path(chat_id: str) -> str:
     """Path of the TTS SSE endpoint for ``chat_id``."""
-    return f"/api/v2/tts/completions?chat_id={chat_id}"
+    return f"/api/v2/tts/completions?chat_id={check_chat_id(chat_id)}"
 
 
-def refuse_delete_all(method: str, path: str) -> None:
-    """Raise InvalidRequest for a DELETE of the chat collection: Qwen deletes EVERY chat of the account for it."""
-    if method.upper() != "DELETE":
+def _parse_url(target: str, base_url: str) -> URL:
+    text = _URL_DROPPED.sub("", target).strip(_URL_TRIMMED)
+    if not text.lower().startswith(("http://", "https://")):
+        text = base_url.rstrip("/") + text
+    try:
+        return URL(text)
+    except (TypeError, ValueError) as exc:
+        raise InvalidRequest(f"not a valid URL: {target!r} ({exc})") from None
+
+
+def request_url(method: str, target: str, base_url: str = QWEN_BASE_URL, body: Any = None) -> URL:
+    """The absolute URL a transport sends for ``target`` (a path or a URL), as aiohttp would build it.
+
+    Tabs and line breaks are dropped first, as a browser does. Raises InvalidRequest
+    for an unparsable URL and for a destructive request :func:`refuse_destructive` refuses.
+    """
+    refuse_destructive(method, target, body, base_url)
+    return _parse_url(target, base_url)
+
+
+def _written_path(target: str) -> str:
+    # Not urlsplit: it silently drops tabs and line breaks, which must count as a changed path here.
+    if target.lower().startswith(("http://", "https://")):
+        rest = target.split("://", 1)[1]
+        target = rest[rest.find("/"):] if "/" in rest else "/"
+    return re.split(r"[?#]", target, maxsplit=1)[0]
+
+
+def _lenient_segments(path: str) -> list[str]:
+    """The path as the most lenient server could read it: percent-decoded until stable, whitespace and
+    controls dropped, ``\\`` as ``/``, query and ``;params`` cut, dot segments resolved, empty segments dropped."""
+    for _ in range(5):
+        decoded = unquote(path)
+        if decoded == path:
+            break
+        path = decoded
+    path = _IGNORABLE.sub("", path).replace("\\", "/")
+    segments: list[str] = []
+    for segment in re.split(r"[?#]", path, maxsplit=1)[0].split("/"):
+        segment = segment.split(";", 1)[0]
+        if segment == "..":
+            if segments:
+                segments.pop()
+        elif segment not in ("", "."):
+            segments.append(segment)
+    return segments
+
+
+def _verb(method: str) -> str:
+    return unicodedata.normalize("NFKC", method).strip().upper()
+
+
+def _loose_segments(path: str) -> list[str]:
+    """Lower-cased :func:`_lenient_segments` after also decoding ``%uXXXX``, NFKC and dropping invisible characters.
+
+    Only used to RECOGNISE a bulk endpoint behind such tricks; a path that needs any of it is refused.
+    """
+    for _ in range(5):
+        decoded = re.sub(r"%u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), path, flags=re.IGNORECASE)
+        decoded = unicodedata.normalize("NFKC", unquote(decoded))
+        decoded = "".join(c for c in decoded if unicodedata.category(c) not in ("Cc", "Cf"))
+        if decoded == path:
+            break
+        path = decoded
+    return [s.lower() for s in _lenient_segments(path)]
+
+
+def _segments(path: str, base_url: str) -> tuple[list[str], list[str], bool]:
+    """(segments as written and read leniently, as yarl sends them, whether the path is plain)."""
+    written = _written_path(path)
+    lenient = _lenient_segments(written)
+    sent = _lenient_segments(_parse_url(path, base_url).raw_path)
+    plain = lenient == sent and [s for s in written.split("/") if s] == lenient and not _UNMODELLED.search(path)
+    return lenient, sent, plain
+
+
+def refuse_delete_all(method: str, path: str, base_url: str = QWEN_BASE_URL) -> None:
+    """Raise InvalidRequest for a request that could delete or archive a whole collection at once.
+
+    * a DELETE of a collection root (``/api/v2/chats/`` deletes EVERY chat of the account;
+      likewise projects, files, folders, memories), judged as yarl/aiohttp build the path and as
+      a lenient server could read it (:func:`_lenient_segments`);
+    * a DELETE whose path is not plain: it changes under that normalisation (``%2e``, ``.\\t``,
+      ``x/..``), or has a non-ASCII, control, invisible character or ``%u``;
+    * anything but GET of ``/chats/archive/all``, and a ``/chats/batch_delete`` whose path is not plain.
+    """
+    verb = _verb(method)
+    if verb in ("GET", "HEAD"):
         return
-    segments = [s for s in urlsplit(path).path.split("/") if s]
-    if not segments or segments[-1].lower() == "chats":
-        raise InvalidRequest(f"refusing DELETE {path}: it would delete all of the account's Qwen chats")
+    loose = _loose_segments(_written_path(path))
+    if verb != "DELETE":
+        if loose[-3:] == _ARCHIVE_ALL:
+            raise InvalidRequest(f"refusing {verb} {path!r}: it would archive all of the account's Qwen chats")
+        if loose[-2:] == _BATCH_DELETE and not _segments(path, base_url)[2]:
+            raise InvalidRequest(f"refusing {verb} {path!r}: a batch delete must use the plain path /api/v2/chats/batch_delete")
+        return
+    lenient, sent, plain = _segments(path, base_url)
+    for segments in (lenient, sent, loose):
+        name = segments[-1].lower() if segments else "chats"
+        if not segments or name in _COLLECTIONS:
+            raise InvalidRequest(f"refusing DELETE {path!r}: it would delete all of the account's Qwen {name}")
+    if lenient != sent or [s for s in _written_path(path).split("/") if s] != lenient:
+        raise InvalidRequest(f"refusing DELETE {path!r}: its path changes when normalised (to /{'/'.join(lenient)}), "
+                             "so it could delete all of the account's Qwen chats")
+    if not plain:
+        raise InvalidRequest(f"refusing DELETE {path!r}: it has a non-ASCII, control or invisible character, "
+                             "or %u, which a server could read as another path")
+
+
+def _json_body(body: Any) -> Any:
+    """``body`` (a dict, JSON text or bytes) decoded; a duplicate key (read differently by other parsers) is an error."""
+    if not isinstance(body, (str, bytes, bytearray)):
+        return body
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len({k for k, _ in items}) != len(items):
+            raise ValueError("duplicate key")
+        return dict(items)
+
+    try:
+        return json.loads(body, object_pairs_hook=pairs)
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def refuse_destructive(method: str, path: str, body: Any = None, base_url: str = QWEN_BASE_URL) -> None:
+    """What both transports enforce on every request: :func:`refuse_delete_all`, plus
+
+    * a DELETE of ``/chats/{id}`` only for a UUID-shaped id (:func:`is_chat_uuid`), never of a project;
+    * ``/chats/batch_delete`` only with the body ``{"ids": [...]}``, 1 to :data:`BATCH_DELETE_MAX` UUIDs.
+
+    ``body`` is what is sent: a dict, JSON text or bytes.
+    """
+    refuse_delete_all(method, path, base_url)
+    verb = _verb(method)
+    if verb in ("GET", "HEAD"):
+        return
+    segments = [s.lower() for s in _lenient_segments(_written_path(path))]
+    if verb == "DELETE":
+        if "projects" in segments:
+            raise InvalidRequest(f"refusing DELETE {path!r}: qwen-proxy never deletes Qwen projects")
+        if len(segments) >= 2 and segments[-2] == "chats" and not is_chat_uuid(_lenient_segments(_written_path(path))[-1]):
+            raise InvalidRequest(f"refusing DELETE {path!r}: only a UUID-shaped Qwen chat id may be deleted")
+        return
+    if segments[-2:] != _BATCH_DELETE:
+        return
+    data = _json_body(body)
+    ids = data.get("ids") if isinstance(data, dict) and list(data) == ["ids"] else None
+    if not isinstance(ids, list) or not 1 <= len(ids) <= BATCH_DELETE_MAX or not all(map(is_chat_uuid, ids)):
+        raise InvalidRequest(f"refusing {verb} {path!r}: a batch delete needs the body {{\"ids\": [...]}} with 1 to "
+                             f"{BATCH_DELETE_MAX} UUID-shaped Qwen chat ids")
 
 
 def new_call_id() -> str:
@@ -194,13 +376,15 @@ class DoneEvent:
     """The reply completed. ``parent_id`` (the reply's response_id) is the next turn's parent.
 
     ``reusable`` is True only when the reply is the primary (A/B index "0") answer,
-    so the chat cache may continue this chat.
+    so the chat cache may continue this chat. ``model`` is the base model that answered
+    (a backup model after a fallback); it is not compared.
     """
 
     type: ClassVar[str] = "done"
     conversation_id: str
     parent_id: str | None
     reusable: bool = True
+    model: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -237,6 +421,11 @@ class ChatRequest:
     ``messages`` into ``conversation_id`` under ``parent_id`` (chat reuse, spec §4).
     With ``emit_tool_calls`` the backend returns parsed calls instead of running them.
     ``title_text`` replaces the first user line as ``{first}`` of a new chat's title (TTS).
+    ``user_action`` is sent with the user message (``edit`` re-sends a turn as a new branch
+    under the same parent). ``history`` is the whole conversation of a follow-up, so the
+    backend can move it to a new chat. ``fallback=False`` sends the turn to ``model`` only (no
+    backup models, no refusal retries: TTS). ``on_model`` is called with the model of each
+    attempt as it is sent.
     """
 
     model: str
@@ -255,6 +444,10 @@ class ChatRequest:
     followup: bool = False
     emit_tool_calls: bool = True
     title_text: str | None = None
+    user_action: str = "chat"
+    history: list[Message] | None = None
+    fallback: bool = True
+    on_model: Callable[[str], None] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.model:
@@ -272,6 +465,8 @@ class ChatRequest:
             raise InvalidRequest(f"aspect_ratio must be one of {', '.join(ASPECT_RATIOS)}")
         if self.followup and not self.conversation_id:
             raise InvalidRequest("a follow-up needs conversation_id")
+        if self.user_action not in USER_ACTIONS:
+            raise InvalidRequest(f"user_action must be one of {', '.join(USER_ACTIONS)}")
 
 
 @dataclass(frozen=True)
@@ -363,7 +558,7 @@ class Transport(Protocol):
         A 200 JSON answer is returned as is (normally ``{"success": ..., "data": ...}``).
         Any other status returns ``{"success": False, "status": n, "raw": text}``.
         Raises CaptchaRequired, WafBlocked, UpstreamTimeout or TransportError, and
-        InvalidRequest for ``DELETE /api/v2/chats/`` (:func:`refuse_delete_all`).
+        InvalidRequest for ``DELETE /api/v2/chats/`` and other destructive requests (:func:`refuse_destructive`).
         """
         ...
 

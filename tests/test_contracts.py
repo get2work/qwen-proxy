@@ -51,17 +51,17 @@ async def test_fake_transport_round_trip():
     assert await t.refresh_tokens("r1") == c.TokenPair("a2", "r1")
     with pytest.raises(KeyExpired):
         await t.refresh_tokens("bad")
-    assert t.called("stream")[0]["path"] == "/api/v2/chat/completions?chat_id=chat-1"
+    assert t.called("stream")[0]["path"] == "/api/v2/chat/completions?chat_id=chat-0001"
 
 
 async def test_fake_transport_stream_error_before_first_chunk():
     t = FakeTransport(streams={"/api/v2/chat/completions": RateLimited("429", status=429)})
     with pytest.raises(RateLimited):
-        await collect(t.stream(c.completion_path("x"), {}))
+        await collect(t.stream(c.completion_path("chat-0001"), {}))
 
 
 async def test_fake_backend_default_and_scripted(fake_backend):
-    fake_backend.replies = [[c.ReasoningEvent("hmm"), c.ContentEvent("hi"), c.DoneEvent("chat-9", "r9", reusable=False)]]
+    fake_backend.replies = [[c.ReasoningEvent("hmm"), c.ContentEvent("hi"), c.DoneEvent("chat-0009", "r9", reusable=False)]]
     events = await collect(fake_backend.create_chat(c.ChatRequest(model="qwen4-max", messages=[])))
     assert c.collect_text(events) == ("hi", "hmm")
     assert c.is_terminal(events[-1]) and events[-1].reusable is False
@@ -126,5 +126,5 @@ def test_speech_request_needs_text():
 
 
 def test_paths():
-    assert c.completion_path("abc") == "/api/v2/chat/completions?chat_id=abc"
-    assert c.tts_path("abc") == "/api/v2/tts/completions?chat_id=abc"
+    assert c.completion_path("abc-1234") == "/api/v2/chat/completions?chat_id=abc-1234"
+    assert c.tts_path("abc-1234") == "/api/v2/tts/completions?chat_id=abc-1234"

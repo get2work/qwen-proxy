@@ -32,7 +32,7 @@ def test_tool_names_order_and_dedupe():
 
 def test_prompt_is_neutral_english_without_a_call_limit():
     prompt = tool_prompt(TOOLS)
-    assert prompt.startswith("You can call tools.")
+    assert prompt.startswith("Tool interface of this conversation:")
     assert '{"tool_calls": [{"name": "TOOL_NAME", "arguments": {"param": "value"}}]}' in prompt
     assert "[Tool response: NAME (id=...)]" in prompt
     assert "Available tools: read_file, run_shell, bare_tool" in prompt

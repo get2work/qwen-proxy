@@ -11,7 +11,8 @@ fetch, then polls the page for its state.
 The tab's own login (``localStorage.token``) is renewed BEFORE a request when it
 is expired or close to it: a request sent with an expired token makes the SPA
 reload itself, which loses the request. A request lost to a reload anyway is
-sent once more if no answer had started (never a video). After a captcha, or two
+sent once more if no answer had started (never a video, nor a POST that creates
+or changes chats or projects). After a captcha, or two
 lost requests within 5 min, requests are spaced QWEN_PROXY_BACKOFF s apart.
 """
 
@@ -24,6 +25,7 @@ import itertools
 import json
 import logging
 import random
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -42,7 +44,8 @@ from .contracts import (
     RawResponse,
     TokenPair,
     TransportKind,
-    refuse_delete_all,
+    refuse_destructive,
+    request_url,
 )
 from .errors import (
     AuthError,
@@ -73,6 +76,9 @@ _HELPER_VERSION = 3
 # What Chrome answers when an evaluate races a navigation.
 _NAVIGATION_ERRORS = ("navigated or closed", "context was destroyed", "Cannot find context")
 _RELOGIN = "open the browser window of qwen-proxy and log in to chat.qwen.ai again"
+# Chat and project management (new, rename, batch_delete, add_chat, create project...): such a
+# request lost to a reload may already have been carried out, so it is never sent again.
+_NO_RESEND = re.compile(r"/api/v\d+/(chats|projects)(/|$)")
 
 T = TypeVar("T")
 
@@ -160,6 +166,10 @@ def _expiring(token: str) -> bool:
 def _is_video(payload: JsonDict) -> bool:
     messages = payload.get("messages")
     return any(isinstance(m, dict) and m.get("chat_type") == "t2v" for m in messages or [])
+
+
+def _resendable(method: str, path: str) -> bool:
+    return method == "GET" or not _NO_RESEND.match(urlsplit(path).path)
 
 
 def _is_qwen(url: str) -> bool:
@@ -410,7 +420,12 @@ class BrowserTransport:
                 await self._call(page, "drop" if done else "abort", {"id": rid}, timeout=5)
 
     async def _start(self, page: CDPPage, args: dict[str, Any]) -> None:
-        if _is_qwen(args["url"]):
+        # Every in-page request starts here, so the destructive-call guard cannot be bypassed.
+        body = base64.b64decode(args["body_b64"]) if "body_b64" in args else args.get("body")
+        url = str(request_url(args["method"], args["url"], body=body))
+        if _is_qwen(url):
+            # The page gets the URL already normalised; other hosts (signed OSS URLs) keep their exact bytes.
+            args = {**args, "url": url}
             await self._pace()
         await self._call(page, "start", args)
 
@@ -449,10 +464,13 @@ class BrowserTransport:
             log.warning("%s: spacing Qwen requests %g s apart for the next %g min", why, gap, self._SLOW_FOR / 60)
         self._slow_until = now + self._SLOW_FOR
 
-    async def _recover(self, page: CDPPage, lost: _PageLost, what: str, *, refuse: str | None) -> None:
+    async def _recover(
+        self, page: CDPPage, lost: _PageLost, what: str, *, refuse: str | None,
+        error: type[TransportError] = TransportError,
+    ) -> None:
         """After the tab reloaded under a request: wait for it (and a person, for a captcha).
 
-        Returns when the request may be sent once more; ``refuse`` is why it may not.
+        Returns when the request may be sent once more; ``refuse`` is why it may not (raised as ``error``).
         """
         self._note_trouble("lost")
         await self._wait_ready(page)
@@ -461,8 +479,8 @@ class BrowserTransport:
         if lost.answered:
             refuse = "Qwen had already started answering"
         if refuse:
-            raise TransportError(f"{what}: the chat.qwen.ai tab reloaded while the request ran, and it was not "
-                                 f"sent again ({refuse}); check the browser window and try again")
+            raise error(f"{what}: the chat.qwen.ai tab reloaded while the request ran, and it was not "
+                        f"sent again ({refuse}); check the browser window and try again")
         log.warning("%s: the chat.qwen.ai tab reloaded under the request; sending it once more", what)
 
     async def _check_login(self, page: CDPPage) -> None:
@@ -511,7 +529,7 @@ class BrowserTransport:
     async def fetch_json(
         self, path: str, payload: JsonDict | None = None, *, method: HttpMethod = "POST", token: str | None = None,
     ) -> JsonDict:
-        refuse_delete_all(method, path)
+        refuse_destructive(method, path, payload if method != "GET" else None)
         op = lambda: self._fetch_json(path, payload, method, token)  # noqa: E731
         return await (self._retry_once(op) if method == "GET" else op())
 
@@ -530,6 +548,9 @@ class BrowserTransport:
             try:
                 state = await self._run_request(page, args, timeout=self._JSON_TIMEOUT)
             except _PageLost as lost:
+                if not _resendable(method, path):
+                    await self._recover(page, lost, path, error=ConnectionLost,
+                                        refuse="it creates or changes chats or projects on Qwen, which may already have happened")
                 await self._recover(page, lost, path, refuse="it was already sent twice" if reloaded else None)
                 reloaded = True
                 continue

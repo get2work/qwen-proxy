@@ -69,6 +69,7 @@ async def _voice_target(backend: ChatBackend, request: SpeechRequest) -> tuple[s
         account=request.account,
         project_id=request.project_id,
         title_text=request.text,
+        fallback=False,
     )
     done: DoneEvent | None = None
     async for event in backend.create_chat(turn):

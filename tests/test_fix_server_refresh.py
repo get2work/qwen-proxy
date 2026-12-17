@@ -108,7 +108,7 @@ def expiring_routes(chrome, tab) -> None:
     def gated(ok: Resp):
         return lambda _args: ok if tab.token == "new-access" else Resp(status=401, text=EXPIRED_401)
 
-    chrome.routes["/api/v2/chats/new"] = gated(Resp(text=json.dumps({"success": True, "data": {"id": "chat-1"}})))
+    chrome.routes["/api/v2/chats/new"] = gated(Resp(text=json.dumps({"success": True, "data": {"id": "chat-0001"}})))
     chrome.routes["/api/v2/chat/completions"] = gated(Resp(ct="text/event-stream", chunks=[qwen_sse("renewed")]))
     chrome.routes["/api/v2/models/"] = gated(Resp(text=json.dumps({"success": True, "data": {"data": [{"id": "qwen4-max"}]}})))
 
