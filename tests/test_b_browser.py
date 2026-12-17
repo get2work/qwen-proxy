@@ -115,7 +115,12 @@ class FakeTab:
 
     def op_ready(self, a): return True
     def op_logged_in(self, a): return bool(self.token)
+    def op_token(self, a): return self.token
     def op_version(self, a): return self.version
+
+    def op_set_token(self, a):
+        self.token = a["token"]
+        return True
 
     def op_scroll(self, a):
         self.scrolls.append(a["dy"])
@@ -323,6 +328,7 @@ def fast(transport: BrowserTransport) -> BrowserTransport:
     for name, value in {
         "_JSON_TICK": 0.001, "_STREAM_TICK": 0.001, "_WARMUP_PAUSE": 0, "_IDLE_TICKS": 40,
         "_IDLE_TICKS_AFTER_SOLVE": 20, "_CAPTCHA_EVERY": 2, "_JSON_TIMEOUT": 2.0, "_REFRESH_TIMEOUT": 2.0,
+        "_SLOW_FOR": 0.0,
     }.items():
         setattr(transport, name, value)
     return transport

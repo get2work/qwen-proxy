@@ -63,7 +63,7 @@ def test_serve_runs_the_real_app_with_the_flags_as_settings(monkeypatch, capsys)
 
     def fake_run(target, **kwargs):
         app = import_from_string(target)
-        with TestClient(app) as http:
+        with TestClient(app, base_url=f"http://127.0.0.1:{kwargs['port']}") as http:
             runs.append((target, kwargs, http.get("/health").json(), get_settings()))
 
     monkeypatch.setattr(uvicorn, "run", fake_run)
@@ -121,7 +121,7 @@ async def test_ask_qwen_through_the_server():
     [created] = qwen.called("create_chat")
     assert (created["model"], created["chat_type"]) == ("qwen4-max", "search")
     content = qwen.called("stream")[0]["payload"]["messages"][0]["content"]
-    assert content == "[User]\n[System]\nTerse.\n\nCapital of France?"
+    assert content == "[System]\nTerse.\n\n[User]\nCapital of France?"
 
 
 async def test_ask_qwen_errors_reach_the_agent_in_words():
@@ -234,7 +234,7 @@ async def test_http_transport_signs_requests_with_the_real_waf(monkeypatch):
         backend = QwenClient(transport)
         app = create_app(backend_factory=lambda: backend)
         set_settings(Settings(browser=False))
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8090") as client:
             response = await client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
         await backend.close()
     finally:

@@ -1,6 +1,6 @@
 """Minimal Chrome DevTools Protocol client and Chrome launch (spec §2.7).
 
-Public API: probe, chrome_candidates, launch_chrome, CDPPage (also DEFAULT_PORT).
+Public API: probe, chrome_candidates, find_browser, launch_chrome, CDPPage (also DEFAULT_PORT, BROWSER_NAMES).
 """
 
 from __future__ import annotations
@@ -15,15 +15,15 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable
-from pathlib import Path
+from collections.abc import Callable, Mapping
+from pathlib import Path, PurePath
 from typing import Any
 
 import aiohttp
 
 from .errors import ConnectionLost, TransportError, UpstreamTimeout
 
-__all__ = ["DEFAULT_PORT", "probe", "chrome_candidates", "launch_chrome", "CDPPage"]
+__all__ = ["DEFAULT_PORT", "BROWSER_NAMES", "probe", "chrome_candidates", "find_browser", "launch_chrome", "CDPPage"]
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +31,22 @@ DEFAULT_PORT = 9222
 _HOST = "127.0.0.1"
 _LAUNCH_WAIT = 20.0
 _HTTP_TIMEOUT = aiohttp.ClientTimeout(total=5)
+
+BROWSER_NAMES = ("chrome", "chromium", "edge", "brave")
+"""Short names for QWEN_PROXY_BROWSER_PATH, in auto-detection order."""
+
+# Per browser: Windows tails under Program Files / Local AppData, the macOS app binary, PATH names.
+_LOCATIONS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "chrome": (r"Google\Chrome\Application\chrome.exe", "Google Chrome.app/Contents/MacOS/Google Chrome",
+               ("google-chrome", "google-chrome-stable", "chrome")),
+    "chromium": (r"Chromium\Application\chrome.exe", "Chromium.app/Contents/MacOS/Chromium",
+                 ("chromium", "chromium-browser")),
+    "edge": (r"Microsoft\Edge\Application\msedge.exe", "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+             ("microsoft-edge", "microsoft-edge-stable", "msedge")),
+    "brave": (r"BraveSoftware\Brave-Browser\Application\brave.exe", "Brave Browser.app/Contents/MacOS/Brave Browser",
+              ("brave-browser", "brave")),
+}
+_NOT_CHROMIUM = ("firefox", "safari", "librewolf", "waterfox", "iexplore")
 
 
 def _base(port: int) -> str:
@@ -50,32 +66,75 @@ async def probe(port: int = DEFAULT_PORT) -> dict | None:
         return None
 
 
-def chrome_candidates() -> list[Path]:
-    """Chrome/Chromium/Edge executables that exist on this machine, best first."""
+def _is_file(path: Path) -> bool:
+    return path.is_file()
+
+
+def _which(name: str) -> str | None:
+    return shutil.which(name)
+
+
+def chrome_candidates(
+    name: str | None = None, *, platform: str | None = None, environ: Mapping[str, str] | None = None,
+) -> list[Path]:
+    """Chromium-based executables that exist on this machine, best first; ``name`` limits it to one browser."""
+    platform = platform or sys.platform
+    env = os.environ if environ is None else environ
+    browsers = [name] if name else list(BROWSER_NAMES)
+    paths: list[Path] = []
+    if platform == "win32":
+        roots = [env.get(k) for k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")]
+        paths = [Path(root) / _LOCATIONS[b][0] for b in browsers for root in roots if root]
+    elif platform == "darwin":
+        apps = [Path("/Applications") / _LOCATIONS[b][1] for b in browsers]
+        paths = apps + [Path.home() / "Applications" / _LOCATIONS[b][1] for b in browsers]
+    paths += [Path(hit) for b in browsers for hit in (_which(n) for n in _LOCATIONS[b][2]) if hit]
     found: list[Path] = []
-    if sys.platform == "win32":
-        roots = [os.environ.get(k) for k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")]
-        tails = (
-            r"Google\Chrome\Application\chrome.exe",
-            r"Chromium\Application\chrome.exe",
-            r"Microsoft\Edge\Application\msedge.exe",
-        )
-        paths = [Path(root) / tail for tail in tails for root in roots if root]
-    elif sys.platform == "darwin":
-        paths = [
-            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-            Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
-            Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
-        ]
-        paths += [Path.home() / str(p).lstrip("/") for p in paths]
-    else:
-        paths = []
-    names = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "chrome", "msedge")
-    paths += [Path(hit) for hit in (shutil.which(n) for n in names) if hit]
     for path in paths:
-        if path.is_file() and path not in found:
+        if _is_file(path) and path not in found:
             found.append(path)
     return found
+
+
+def _detected() -> str:
+    found = chrome_candidates()
+    return ", ".join(str(p) for p in found) if found else "none"
+
+
+def find_browser(choice: str | os.PathLike[str] | None) -> Path:
+    """The executable to launch: auto-detected when ``choice`` is empty, else that name or path only.
+
+    ``choice`` is a short name from :data:`BROWSER_NAMES` or a path (a bare program
+    name is looked up on PATH). Raises TransportError naming the choice and what
+    was detected.
+    """
+    text = str(choice).strip() if choice is not None else ""
+    if not text:
+        candidates = chrome_candidates()
+        if not candidates:
+            raise TransportError(
+                "no Chrome, Chromium, Edge or Brave found; set QWEN_PROXY_BROWSER_PATH to a Chromium-based browser"
+            )
+        return candidates[0]
+    stem = PurePath(text.replace("\\", "/")).name.lower()
+    if any(bad in stem for bad in _NOT_CHROMIUM):
+        raise TransportError(
+            f"QWEN_PROXY_BROWSER_PATH={text}: not a Chromium-based browser; qwen-proxy drives the browser over "
+            f"the Chrome DevTools Protocol, which Firefox and Safari do not offer. Use one of {', '.join(BROWSER_NAMES)}"
+            " or a path to a Chromium-based executable"
+        )
+    if text.lower() in BROWSER_NAMES:
+        found = chrome_candidates(text.lower())
+        if found:
+            return found[0]
+        raise TransportError(f"QWEN_PROXY_BROWSER_PATH={text}: {text} was not found; detected: {_detected()}")
+    path = Path(os.path.expanduser(text))
+    if _is_file(path):
+        return path
+    hit = _which(text) if os.sep not in text and "/" not in text else None
+    if hit:
+        return Path(hit)
+    raise TransportError(f"QWEN_PROXY_BROWSER_PATH={text}: no such executable; detected: {_detected()}")
 
 
 def _chrome_args(executable: Path, port: int, profile: Path, headless: bool) -> list[str]:
@@ -94,17 +153,17 @@ def _chrome_args(executable: Path, port: int, profile: Path, headless: bool) -> 
     return args
 
 
-async def launch_chrome(*, port: int, profile: Path, headless: bool, executable: Path | None) -> subprocess.Popen:
-    """Start Chrome with remote debugging on ``port`` and wait until it answers.
+async def launch_chrome(
+    *, port: int, profile: Path, headless: bool, executable: str | os.PathLike[str] | None,
+) -> subprocess.Popen:
+    """Start a Chromium-based browser with remote debugging on ``port`` and wait until it answers.
 
+    ``executable`` is resolved with :func:`find_browser` (None = auto-detect).
     Raises TransportError when no browser is found or it does not come up in time;
     a process we started is terminated in that case.
     """
-    if executable is None:
-        candidates = chrome_candidates()
-        if not candidates:
-            raise TransportError("no Chrome, Chromium or Edge found; set QWEN_CHROME to its executable")
-        executable = candidates[0]
+    executable = find_browser(executable)
+    log.info("launching %s", executable)
     profile.mkdir(parents=True, exist_ok=True)
     try:
         proc = subprocess.Popen(

@@ -4,8 +4,15 @@ Public API: BrowserTransport (also REFRESH_URL).
 
 Every request runs as ``fetch()`` inside a real chat.qwen.ai tab, so Qwen's own
 page signs it (baxia) and holds the cookies. All page-side work goes through one
-small helper, ``window.__qpxCall(name, args)``, re-installed on demand because a
-navigation wipes it. Python starts a fetch, then polls the page for its state.
+small helper, ``window.__qpxCall(name, args)`` (non-enumerable, its state in a
+closure), re-installed on demand because a navigation wipes it. Python starts a
+fetch, then polls the page for its state.
+
+The tab's own login (``localStorage.token``) is renewed BEFORE a request when it
+is expired or close to it: a request sent with an expired token makes the SPA
+reload itself, which loses the request. A request lost to a reload anyway is
+sent once more if no answer had started (never a video). After a captcha, or two
+lost requests within 5 min, requests are spaced QWEN_PROXY_BACKOFF s apart.
 """
 
 from __future__ import annotations
@@ -21,15 +28,27 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, TypeVar
+from urllib.parse import urlsplit
 
 from . import cdp
+from .apikey import REFRESH_MARGIN, jwt_expiry
 from .captcha import _NoCaptchaAppeared, is_challenge, visible_captcha, wait_for_human
 from .cdp import DEFAULT_PORT, CDPPage
-from .contracts import QWEN_BASE_URL, ChatMode, HttpMethod, JsonDict, RawResponse, TokenPair, TransportKind
+from .contracts import (
+    QWEN_BASE_URL,
+    ChatMode,
+    HttpMethod,
+    JsonDict,
+    RawResponse,
+    TokenPair,
+    TransportKind,
+    refuse_delete_all,
+)
 from .errors import (
     AuthError,
     CaptchaRequired,
     ConnectionLost,
+    InvalidRequest,
     KeyExpired,
     QwenError,
     RateLimited,
@@ -49,16 +68,23 @@ _REFRESH_PARAM = "qwen_proxy_refresh"
 # Used until the page tells us its own FE version (the live SPA sent 0.3.65 on 2026-12-17).
 _FE_VERSION = "0.3.65"
 _HEAD = 800
+# An open tab keeps its helper across proxy restarts; a new version makes it re-install.
+_HELPER_VERSION = 3
+# What Chrome answers when an evaluate races a navigation.
+_NAVIGATION_ERRORS = ("navigated or closed", "context was destroyed", "Cannot find context")
+_RELOGIN = "open the browser window of qwen-proxy and log in to chat.qwen.ai again"
 
 T = TypeVar("T")
 
 _HELPER_JS = r"""(() => {
-  const S = window.__qpxState = window.__qpxState || {};
+  const S = {};
   const b64 = (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
   const unb64 = (t) => Uint8Array.from(atob(t), (c) => c.charCodeAt(0));
   const ops = {
     ready: () => document.readyState === 'complete' && typeof fetch === 'function',
     logged_in: () => !!localStorage.getItem('token'),
+    token: () => localStorage.getItem('token'),
+    set_token: (a) => { localStorage.setItem('token', a.token); return true; },
     version: () => { const m = document.documentElement.outerHTML.match(/qwen-chat-fe\/([\d.]+)\//); return m ? m[1] : null; },
     scroll: (a) => { window.scrollBy(0, a.dy); return true; },
     start: (a) => {
@@ -67,7 +93,9 @@ _HELPER_JS = r"""(() => {
       if (a.local_token) { const t = localStorage.getItem('token'); if (t) h['Authorization'] = 'Bearer ' + t; }
       if (a.refresh) { h['Timezone'] = new Date().toString().replace(/\s*\(.*\)\s*$/, ''); h['x-request-origin'] = location.origin; }
       const init = {method: a.method, headers: h, credentials: a.credentials || 'include', signal: st.ctl.signal};
+      if (a.redirect) init.redirect = a.redirect;
       if (a.body_b64 != null) init.body = unb64(a.body_b64); else if (a.body != null) init.body = a.body;
+      const big = () => { st.big = true; st.ctl.abort(); throw new Error('too_large'); };
       (async () => {
         try {
           const r = await fetch(a.url, init);
@@ -77,9 +105,16 @@ _HELPER_JS = r"""(() => {
             const rd = r.body.getReader(); const dec = new TextDecoder();
             for (;;) { const x = await rd.read(); if (x.done) break; st.bufs.push(dec.decode(x.value, {stream: true})); }
             const tail = dec.decode(); if (tail) st.bufs.push(tail);
+          } else if (a.mode === 'raw' && a.max != null) {
+            if (+(r.headers.get('content-length') || 0) > a.max) big();
+            const parts = []; let n = 0;
+            const rd = r.body ? r.body.getReader() : null;
+            for (;;) { if (!rd) break; const x = await rd.read(); if (x.done) break; n += x.value.length; if (n > a.max) big(); parts.push(x.value); }
+            const u8 = new Uint8Array(n); let o = 0; for (const p of parts) { u8.set(p, o); o += p.length; }
+            st.body = b64(u8);
           } else if (a.mode === 'raw') { st.body = b64(new Uint8Array(await r.arrayBuffer())); }
           else { st.text = await r.text(); }
-        } catch (e) { st.err = st.ctl.signal.aborted ? 'aborted' : String((e && e.message) || e); }
+        } catch (e) { st.err = st.big ? 'too_large' : st.ctl.signal.aborted ? 'aborted' : String((e && e.message) || e); }
         st.done = true;
       })();
       return true;
@@ -91,14 +126,45 @@ _HELPER_JS = r"""(() => {
     abort: (a) => { const st = S[a.id]; delete S[a.id]; if (st && !st.done) { try { st.ctl.abort(); } catch (e) {} } return true; },
     drop: (a) => { delete S[a.id]; return true; },
   };
-  window.__qpxCall = (name, args) => ops[name](args || {});
-  return window.__qpxCall;
-})()"""
+  const call = (name, args) => ops[name](args || {});
+  call.v = __QPX_VERSION__;
+  try { delete window.__qpxState; } catch (e) {}
+  Object.defineProperty(window, '__qpxCall', {value: call, configurable: true, enumerable: false, writable: false});
+  return call;
+})()""".replace("__QPX_VERSION__", str(_HELPER_VERSION))
 
 
 def _expr(name: str, args: Mapping[str, Any] | None = None) -> str:
     # The /*qpx*/ marker separates the (constant) helper from the call, for logs and test fakes.
-    return f"(window.__qpxCall || {_HELPER_JS})(/*qpx*/{json.dumps(name)}, {json.dumps(args or {})})"
+    installed = f"window.__qpxCall && window.__qpxCall.v === {_HELPER_VERSION}"
+    return f"(({installed}) ? window.__qpxCall : {_HELPER_JS})(/*qpx*/{json.dumps(name)}, {json.dumps(args or {})})"
+
+
+class _PageLost(ConnectionLost):
+    """The tab navigated or reloaded under a running request; ``answered``: a response had started."""
+
+    def __init__(self, message: str, *, answered: bool) -> None:
+        super().__init__(message)
+        self.answered = answered
+
+
+def _navigated(exc: TransportError) -> bool:
+    return not isinstance(exc, ConnectionLost) and any(m in exc.message for m in _NAVIGATION_ERRORS)
+
+
+def _expiring(token: str) -> bool:
+    expiry = jwt_expiry(token)
+    return expiry is not None and expiry - time.time() <= REFRESH_MARGIN
+
+
+def _is_video(payload: JsonDict) -> bool:
+    messages = payload.get("messages")
+    return any(isinstance(m, dict) and m.get("chat_type") == "t2v" for m in messages or [])
+
+
+def _is_qwen(url: str) -> bool:
+    host = urlsplit(url).hostname or ""
+    return host == "qwen.ai" or host.endswith(".qwen.ai")
 
 
 def _status_error(status: int, content_type: str, text: str) -> QwenError:
@@ -150,6 +216,9 @@ class BrowserTransport:
     _REFRESH_TIMEOUT = 30.0
     _READY_TIMEOUT = 20.0
     _WARMUP_PAUSE = 0.06
+    _RENEW_EVERY = 30.0       # never renew the tab's login more often
+    _TROUBLE_WINDOW = 300.0   # two lost requests within this start the back-off
+    _SLOW_FOR = 300.0         # how long the back-off lasts
 
     def __init__(self, settings: Settings | None = None, *, port: int = DEFAULT_PORT) -> None:
         self._settings = settings
@@ -159,8 +228,15 @@ class BrowserTransport:
         self._lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
         self._version = _FE_VERSION
+        self._announced = False
         self._ids = itertools.count(1)
         self._prefix = uuid.uuid4().hex[:6]
+        self._renewed_at: float | None = None
+        self._renew_failed: QwenError | None = None
+        self._losses: list[float] = []
+        self._slow_until = 0.0
+        self._last_send = 0.0
+        self._pace_lock = asyncio.Lock()
 
     def _cfg(self) -> Settings:
         return self._settings if self._settings is not None else get_settings()
@@ -184,12 +260,21 @@ class BrowserTransport:
                 return self._page
             await self._drop_page()
             cfg = self._cfg()
-            if await cdp.probe(self.port) is None:
-                log.info("no Chrome on port %s; launching one", self.port)
+            info = await cdp.probe(self.port)
+            if info is None:
+                log.info("no browser on DevTools port %s; launching one", self.port)
                 self._stop_process()
                 self._proc = await cdp.launch_chrome(
-                    port=self.port, profile=cfg.browser_profile, headless=cfg.browser_headless, executable=cfg.chrome,
+                    port=self.port, profile=cfg.browser_profile, headless=cfg.browser_headless,
+                    executable=cfg.browser_choice,
                 )
+                info = await cdp.probe(self.port)
+            elif cfg.browser_choice and not self._announced:
+                log.info("attaching to the browser already on port %s; QWEN_PROXY_BROWSER_PATH=%s is not used",
+                         self.port, cfg.browser_choice)
+            if not self._announced:
+                self._announced = True
+                log.info("using %s (DevTools port %s)", (info or {}).get("Browser") or "an unknown browser", self.port)
             page = await CDPPage.attach(self.port)
             try:
                 if "chat.qwen.ai" not in page.url:
@@ -213,18 +298,22 @@ class BrowserTransport:
             "name": "qwen_age_verification", "value": "passed", "domain": ".qwen.ai", "path": "/", "secure": True,
         })
         await page.send("Page.navigate", {"url": QWEN_BASE_URL + "/"})
+        await self._wait_ready(page)
+        await self._warm_up(page)
+
+    async def _wait_ready(self, page: CDPPage) -> None:
+        """Wait until the tab has loaded (after a navigation or reload); the helper re-installs itself."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._READY_TIMEOUT
         while True:
             with contextlib.suppress(TransportError):
                 if await self._call(page, "ready", timeout=5):
-                    break
+                    return
             if page.closed:
                 raise ConnectionLost("the chat.qwen.ai tab closed while loading")
             if loop.time() >= deadline:
                 raise TransportError(f"chat.qwen.ai did not finish loading within {self._READY_TIMEOUT:g} s")
             await asyncio.sleep(0.2)
-        await self._warm_up(page)
 
     async def _warm_up(self, page: CDPPage) -> None:
         # A fresh tab that fires API calls with no user activity is likelier to be challenged.
@@ -277,6 +366,7 @@ class BrowserTransport:
 
     async def _human(self, page: CDPPage, *, seen: bool = False) -> None:
         """Wait for a person; ``seen`` = we already saw the captcha, so if it is gone now it was solved."""
+        self._note_trouble("captcha")
         if self._cfg().browser_headless:
             raise CaptchaRequired("the WAF wants a captcha, which headless Chrome cannot show; run once without headless and solve it")
         try:
@@ -290,17 +380,18 @@ class BrowserTransport:
     ) -> dict[str, Any]:
         """Start an in-page fetch and poll until it completes; the page entry is always removed."""
         rid = rid or self._new_id()
-        await self._call(page, "start", {**args, "id": rid})
+        await self._start(page, {**args, "id": rid})
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         solves = ticks = 0
-        done = False
+        done = answered = False
         try:
             while True:
                 await asyncio.sleep(self._JSON_TICK)
-                state = await self._call(page, "poll", {"id": rid})
+                state = await self._state(page, "poll", rid)
                 if state is None:
-                    raise ConnectionLost("the page lost the request (tab reloaded?)")
+                    raise _PageLost("the page lost the request (tab reloaded?)", answered=answered)
+                answered = answered or bool(state.get("status"))
                 if state.get("done"):
                     done = True
                     return state
@@ -318,11 +409,109 @@ class BrowserTransport:
             with contextlib.suppress(Exception):
                 await self._call(page, "drop" if done else "abort", {"id": rid}, timeout=5)
 
+    async def _start(self, page: CDPPage, args: dict[str, Any]) -> None:
+        if _is_qwen(args["url"]):
+            await self._pace()
+        await self._call(page, "start", args)
+
+    async def _state(self, page: CDPPage, op: str, rid: str) -> Any:
+        """``poll``/``drain`` of one request; None when the page no longer has it (it navigated)."""
+        try:
+            return await self._call(page, op, {"id": rid})
+        except TransportError as exc:
+            if _navigated(exc):
+                return None
+            raise
+
+    # -- back-off, reloads, the tab's login -------------------------------------------
+
+    async def _pace(self) -> None:
+        """During a back-off, keep QWEN_PROXY_BACKOFF seconds between requests to Qwen."""
+        async with self._pace_lock:
+            gap = float(self._cfg().backoff or 0)
+            wait = self._last_send + gap - time.monotonic()
+            if time.monotonic() < self._slow_until and wait > 0:
+                await asyncio.sleep(wait)
+            self._last_send = time.monotonic()
+
+    def _note_trouble(self, kind: str) -> None:
+        """A captcha, or the second lost request within 5 min, slows requests down for 5 min."""
+        now = time.monotonic()
+        if kind == "lost":
+            self._losses = [t for t in self._losses if now - t < self._TROUBLE_WINDOW] + [now]
+            if len(self._losses) < 2:
+                return
+        gap = float(self._cfg().backoff or 0)
+        if gap <= 0:
+            return
+        if now >= self._slow_until:
+            why = "a captcha" if kind == "captcha" else "the chat.qwen.ai tab reloaded twice"
+            log.warning("%s: spacing Qwen requests %g s apart for the next %g min", why, gap, self._SLOW_FOR / 60)
+        self._slow_until = now + self._SLOW_FOR
+
+    async def _recover(self, page: CDPPage, lost: _PageLost, what: str, *, refuse: str | None) -> None:
+        """After the tab reloaded under a request: wait for it (and a person, for a captcha).
+
+        Returns when the request may be sent once more; ``refuse`` is why it may not.
+        """
+        self._note_trouble("lost")
+        await self._wait_ready(page)
+        if await visible_captcha(page):
+            await self._human(page, seen=True)
+        if lost.answered:
+            refuse = "Qwen had already started answering"
+        if refuse:
+            raise TransportError(f"{what}: the chat.qwen.ai tab reloaded while the request ran, and it was not "
+                                 f"sent again ({refuse}); check the browser window and try again")
+        log.warning("%s: the chat.qwen.ai tab reloaded under the request; sending it once more", what)
+
+    async def _check_login(self, page: CDPPage) -> None:
+        """Before a request on the tab's own login: renew ``localStorage.token`` if it is (nearly) expired."""
+        token = await self._call(page, "token")
+        if token and _expiring(str(token)):
+            await self._renew(page)
+
+    async def _renew(self, page: CDPPage) -> None:
+        """Renew the tab's login the way the page does (its httpOnly ``refresh_token`` cookie).
+
+        Single-flight, and at most once per ``_RENEW_EVERY`` s: within that, a still
+        expired token raises the last failure instead of asking again.
+        """
+        async with self._refresh_lock:
+            token = await self._call(page, "token")
+            if not token or not _expiring(str(token)):
+                return  # renewed meanwhile, or logged out
+            now = time.monotonic()
+            if self._renewed_at is not None and now - self._renewed_at < self._RENEW_EVERY:
+                failed = self._renew_failed
+                if failed is not None:
+                    raise type(failed)(failed.message, status=failed.status)
+                raise AuthError(f"the Chrome tab's Qwen login is still expired after a renewal; {_RELOGIN}")
+            self._renewed_at, self._renew_failed = now, None
+            try:
+                state = await self._run_request(page, {
+                    "url": REFRESH_URL, "method": "GET", "headers": {"source": "web", "Version": self._version},
+                    "mode": "json", "credentials": "include", "refresh": True, "local_token": False,
+                }, timeout=self._REFRESH_TIMEOUT, captcha=False)
+                pair = _refresh_result(
+                    state, None, "the Chrome tab's Qwen login expired and could not be renewed (HTTP {status}); " + _RELOGIN,
+                )
+            except (AuthError, CaptchaRequired) as exc:
+                self._renew_failed = exc
+                raise
+            except QwenError as exc:
+                self._renew_failed = AuthError(f"the Chrome tab's Qwen login expired and renewing it failed "
+                                               f"({exc.message}); {_RELOGIN}")
+                raise self._renew_failed from exc
+            await self._call(page, "set_token", {"token": pair.access})
+        log.info("renewed the Qwen login of the Chrome tab")
+
     # -- Transport ----------------------------------------------------------------
 
     async def fetch_json(
         self, path: str, payload: JsonDict | None = None, *, method: HttpMethod = "POST", token: str | None = None,
     ) -> JsonDict:
+        refuse_delete_all(method, path)
         op = lambda: self._fetch_json(path, payload, method, token)  # noqa: E731
         return await (self._retry_once(op) if method == "GET" else op())
 
@@ -334,17 +523,26 @@ class BrowserTransport:
         }
         if payload is not None and method != "GET":
             args["body"] = json.dumps(payload, ensure_ascii=False)
-        for attempt in range(2):
-            state = await self._run_request(page, args, timeout=self._JSON_TIMEOUT)
+        challenged = reloaded = False
+        while True:
+            if token is None:
+                await self._check_login(page)
+            try:
+                state = await self._run_request(page, args, timeout=self._JSON_TIMEOUT)
+            except _PageLost as lost:
+                await self._recover(page, lost, path, refuse="it was already sent twice" if reloaded else None)
+                reloaded = True
+                continue
             text = state.get("text") or ""
             status = int(state.get("status") or 0)
             if state.get("err") and not status:
                 raise TransportError(f"in-page fetch of {path} failed: {state['err']}")
             if is_challenge(text):
-                if attempt:
+                if challenged:
                     raise WafBlocked(f"{path}: the WAF challenged again after the captcha", status=status)
                 # The WAF refused it before Qwen saw it, so sending again is safe.
                 await self._human(page)
+                challenged = True
                 continue
             if status == 200:
                 try:
@@ -356,7 +554,6 @@ class BrowserTransport:
                 if "text/html" in (state.get("ct") or ""):
                     raise WafBlocked(f"{path}: WAF answered with HTML", status=status, details=text[:300])
             return {"success": False, "status": status, "raw": text}
-        raise AssertionError("unreachable")
 
     async def create_chat(
         self, *, model: str, chat_type: str, chat_mode: ChatMode, token: str | None, project_id: str | None,
@@ -377,12 +574,15 @@ class BrowserTransport:
             "url": self._url(path), "method": "POST", "headers": self._headers(token), "mode": "stream",
             "local_token": token is None, "body": json.dumps(payload, ensure_ascii=False),
         }
-        resent = False
+        video = _is_video(payload)
+        resent = reloaded = False
         while True:
+            if token is None:
+                await self._check_login(page)
             rid = self._new_id()
-            await self._call(page, "start", {**args, "id": rid})
-            finished = False
-            resend = False
+            await self._start(page, {**args, "id": rid})
+            finished = resend = answered = False
+            lost: _PageLost | None = None
             try:
                 held = ""
                 checked = False
@@ -390,12 +590,13 @@ class BrowserTransport:
                 limit = self._IDLE_TICKS
                 while True:
                     await asyncio.sleep(self._STREAM_TICK)
-                    st = await self._call(page, "drain", {"id": rid})
+                    st = await self._state(page, "drain", rid)
                     if st is None:
-                        raise ConnectionLost("the page lost the stream (tab reloaded?)")
+                        raise _PageLost("the page lost the stream (tab reloaded?)", answered=answered)
                     chunk = st.get("chunk") or ""
                     got = bool(chunk)
                     status = int(st.get("status") or 0)
+                    answered = answered or got or bool(status)
                     if st.get("done") and not status:
                         raise TransportError(f"in-page stream failed: {st.get('err') or 'no response'}")
                     if not checked:
@@ -437,6 +638,8 @@ class BrowserTransport:
                         continue
                     if idle >= limit:
                         raise UpstreamTimeout(f"no data from Qwen for {limit * self._STREAM_TICK:g} s")
+            except _PageLost as exc:
+                lost = exc
             finally:
                 if not finished:
                     with contextlib.suppress(Exception):
@@ -444,6 +647,12 @@ class BrowserTransport:
                 else:
                     with contextlib.suppress(Exception):
                         await self._call(page, "drop", {"id": rid}, timeout=5)
+            if lost is not None:
+                refuse = ("it was already sent twice" if reloaded
+                          else "a video request may already be paid for" if video else None)
+                await self._recover(page, lost, path.split("?", 1)[0], refuse=refuse)
+                reloaded = True
+                continue
             if resend:
                 # Challenged before Qwen accepted it: solve, then send exactly once more.
                 await self._human(page)
@@ -451,6 +660,7 @@ class BrowserTransport:
 
     async def send_raw(
         self, method: HttpMethod, url: str, *, headers: Mapping[str, str] | None = None, body: bytes | None = None,
+        max_bytes: int | None = None, follow_redirects: bool = True,
     ) -> RawResponse:
         page = await self._ensure()
         args: dict[str, Any] = {
@@ -459,8 +669,17 @@ class BrowserTransport:
         }
         if body is not None:
             args["body_b64"] = base64.b64encode(body).decode("ascii")
+        if max_bytes is not None:
+            args["max"] = max_bytes
+        if not follow_redirects:
+            args["redirect"] = "error"
         state = await self._run_request(page, args, timeout=self._RAW_TIMEOUT, captcha=False)
         status = int(state.get("status") or 0)
+        if state.get("err") == "too_large":
+            raise InvalidRequest(f"{url.split('?', 1)[0]} is larger than {max_bytes} bytes")
+        if state.get("err") and not follow_redirects and not status:
+            raise TransportError(f"in-page {method} {url.split('?', 1)[0]} failed: {state['err']} "
+                                 "(redirects are not followed for this URL; pass the final URL)")
         if state.get("err") or not status:
             raise TransportError(f"in-page {method} {url.split('?', 1)[0]} failed: {state.get('err') or 'no response'}")
         return RawResponse(status, dict(state.get("headers") or {}), base64.b64decode(state.get("body") or ""))
@@ -502,20 +721,41 @@ class BrowserTransport:
                 with contextlib.suppress(Exception):
                     await session.send("Fetch.disable", timeout=5)
                 await session.close()
-        text = state.get("text") or ""
-        status = int(state.get("status") or 0)
-        if state.get("err") and not status:
-            raise TransportError(f"token refresh failed in the page: {state['err']}")
-        if is_challenge(text):
-            raise CaptchaRequired("auth.qwen.ai answered the refresh with a WAF challenge; open chat.qwen.ai in Chrome and retry")
-        try:
-            data = json.loads(text)
-        except ValueError:
-            data = {}
-        inner = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else {}
-        if isinstance(data, dict) and data.get("success") and inner.get("access_token"):
-            return TokenPair(str(inner["access_token"]), str(inner.get("refresh_token") or refresh_token))
-        raise KeyExpired(
-            f"the refresh token was refused (HTTP {status}); get a new API key with the bookmarklet on chat.qwen.ai",
-            status=status,
+        return _refresh_result(
+            state, refresh_token, "the refresh token was refused (HTTP {status}); get a new API key with the bookmarklet on chat.qwen.ai",
         )
+
+    async def renew_login(self) -> bool:
+        """After a 401 without an API key: renew the tab's own login (spec §2.7).
+
+        Re-reads ``localStorage.token``. A token that is still valid is simply used
+        again (the page may have renewed it meanwhile); an expired one is renewed
+        with :meth:`_renew` (the same single-flight, rate-limited path as before a request).
+        """
+        async def read() -> tuple[CDPPage, Any]:
+            page = await self._ensure()
+            return page, await self._call(page, "token")
+
+        page, token = await self._retry_once(read)
+        if not token:
+            return False
+        await self._renew(page)
+        return True
+
+
+def _refresh_result(state: dict[str, Any], refresh_token: str | None, refused: str) -> TokenPair:
+    """The token pair from an in-page refresh fetch; ``refused`` (with ``{status}``) is the KeyExpired message."""
+    text = state.get("text") or ""
+    status = int(state.get("status") or 0)
+    if state.get("err") and not status:
+        raise TransportError(f"token refresh failed in the page: {state['err']}")
+    if is_challenge(text):
+        raise CaptchaRequired("auth.qwen.ai answered the refresh with a WAF challenge; open chat.qwen.ai in Chrome and retry")
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = {}
+    inner = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else {}
+    if isinstance(data, dict) and data.get("success") and inner.get("access_token"):
+        return TokenPair(str(inner["access_token"]), str(inner.get("refresh_token") or refresh_token or "") or None)
+    raise KeyExpired(refused.format(status=status), status=status)

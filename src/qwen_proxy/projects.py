@@ -181,8 +181,8 @@ def _code(answer: dict[str, Any]) -> str | None:
 
 def _failure(answer: dict[str, Any], what: str) -> QwenError:
     code = _code(answer)
-    if code and code.lower() == "unauthorized":
-        return AuthError(f"Qwen login expired while trying to {what}")
+    if (code and code.lower() == "unauthorized") or answer.get("status") == 401:
+        return AuthError(f"Qwen login expired while trying to {what}", status=401)
     detail = code or answer.get("status") or str(answer.get("raw", ""))[:200]
     return QwenError(f"could not {what}: {detail}", status=answer.get("status"), details=answer)
 
@@ -221,6 +221,11 @@ class ProjectRegistry:
         self._warning: str | None = None
         self._last: dict[str, Any] | None = None
         self._default_id: str | None = None
+        self._names: dict[str, str] = {}
+
+    def name_of(self, project_id: str | None) -> str | None:
+        """The name of a project id this registry resolved, or None."""
+        return self._names.get(project_id) if project_id else None
 
     def _lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -234,6 +239,7 @@ class ProjectRegistry:
         self._ids.clear()
         self._missing.clear()
         self._inspected.clear()
+        self._names.clear()
         self._warning = self._last = self._default_id = None
 
     async def ensure(self, ref: ProjectRef | None, transport: Transport, *, token: str | None, account: str | None) -> str | None:
@@ -267,6 +273,8 @@ class ProjectRegistry:
         else:
             return None
         project_id = await self._lookup(ref, key, transport, token)
+        if ref.name:
+            self._names[project_id] = ref.name
         if ref.source == "default":
             self._default_id = project_id
         self._last = {"name": ref.name, "id": project_id, "source": ref.source}
@@ -373,6 +381,8 @@ class ProjectRegistry:
     async def _inspect(self, project: dict[str, Any], transport: Transport, token: str | None) -> None:
         """Warn once per project that carries an instruction or files: Qwen applies them to every chat."""
         project_id = str(project.get("id", ""))
+        if project_id and project.get("name"):
+            self._names.setdefault(project_id, str(project["name"]))
         if not project_id or project_id in self._inspected:
             return
         self._inspected.add(project_id)

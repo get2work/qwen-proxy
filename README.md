@@ -1,8 +1,18 @@
 # qwen-proxy
 
-A headless, OpenAI-compatible local proxy to [chat.qwen.ai](https://chat.qwen.ai). Point any OpenAI client at it and talk to Qwen through your own account. It also ships `qwen-proxy-mcp`, an MCP server that lets other agents ask Qwen.
+qwen-proxy is a headless, **OpenAI-compatible** local API server (default `http://127.0.0.1:8090/v1`) backed by [chat.qwen.ai](https://chat.qwen.ai) and your own Qwen account. Any OpenAI-compatible client, such as [Enma Studio](https://enma.studio/), an editor, an SDK or a coding agent, can then use Qwen models like `qwen4-max`. It is an unofficial project: read the [Disclaimer](#disclaimer) before you use it.
 
-> **Status: under construction.** This repository is being written from scratch. Commands and options may change before the first release, and the full README will follow.
+By default every request runs inside a real Chrome tab on chat.qwen.ai that qwen-proxy drives over the Chrome DevTools Protocol, signed in with your own login.
+
+- **Chat completions** with streaming, reasoning (`reasoning_content`), web search and Qwen's other chat modes, selected by [model suffix](#models).
+- **[Tool calling](#tool-calling)** for OpenAI clients (`tools` / `tool_calls`).
+- **[Images, video and speech](#images-video-and-speech):** text-to-image, image edits, text-to-video and text-to-speech on OpenAI-style endpoints.
+- **[Chat reuse](#chat-reuse):** a follow-up turn continues the same Qwen chat instead of resending the whole history.
+- **[Chat titles and cleanup](#chat-titles-and-cleanup):** new chats get readable titles, and `qwen-proxy chats prune` deletes old ones that qwen-proxy created.
+- **[Qwen Projects](#qwen-projects):** file chats under a project, chosen per request by header, `model@project` or the system prompt's project folder.
+- **[MCP](#mcp) both ways:** `qwen-proxy-mcp` lets other agents ask Qwen, and Qwen can use the tools of your MCP servers.
+- **[Login options](#login-and-tokens):** your Chrome login, a Qwen API key, or a browser-less mode.
+- **[Local only by default](#security):** binds to `127.0.0.1` and refuses requests from web pages and foreign hosts.
 
 ## Disclaimer
 
@@ -18,10 +28,658 @@ A headless, OpenAI-compatible local proxy to [chat.qwen.ai](https://chat.qwen.ai
 
 **Lawful use only.** Use qwen-proxy for lawful personal, research, or educational purposes. This disclaimer is not legal advice; if you are unsure whether your use is permitted, consult the applicable terms or a qualified professional.
 
-## Credits
+## Install
 
-Built with [Enma Studio](https://enma.studio/).
+Requires Python 3.10 or newer and a Chromium-based browser (Chrome, Chromium, Edge or Brave).
 
-## License
+From GitHub:
 
-MIT, see [LICENSE](LICENSE).
+```powershell
+pip install "git+https://github.com/get2work/qwen-proxy.git"
+
+# with the "mcp" extra (the MCP SDK), needed for qwen-proxy-mcp and for letting Qwen use MCP tools
+pip install "qwen-proxy[mcp] @ git+https://github.com/get2work/qwen-proxy.git"
+```
+
+From a local clone:
+
+```powershell
+git clone https://github.com/get2work/qwen-proxy.git
+cd qwen-proxy
+pip install ".[mcp]"      # or: pip install .   (without MCP)
+```
+
+This installs two commands, `qwen-proxy` and `qwen-proxy-mcp`. `python -m qwen_proxy` is the same as `qwen-proxy`.
+
+On Windows, a `pip install --user` puts the `.exe` files in `%APPDATA%\Python\Python3XX\Scripts`. Add that folder to `PATH`, or use `python -m qwen_proxy`.
+
+## Quick start
+
+1. Open the browser qwen-proxy uses and sign in to chat.qwen.ai there:
+
+   ```powershell
+   qwen-proxy warmup
+   ```
+
+   This starts Chrome with DevTools on port 9222 and the profile `~/.qwen/browser-profile`, and opens chat.qwen.ai. Log in, finish any captcha, and leave the window open.
+
+2. Start the server:
+
+   ```powershell
+   qwen-proxy
+   ```
+
+   It prints a banner with the base URL, the endpoints and the default model. If you skip step 1, the server opens the same Chrome window itself on the first request; until you log in there, requests run as a guest, and guests cannot use `qwen4-max`.
+
+3. Point your client at it:
+
+   | Setting  | Value |
+   |----------|-------|
+   | Base URL | `http://127.0.0.1:8090/v1` |
+   | API key  | anything, e.g. `qwen-proxy` (only a real [Qwen API key](#api-keys) is used) |
+   | Model    | `qwen4-max`, or any id from `/v1/models` |
+
+If port 8090 is busy and you have not set a port yourself, qwen-proxy takes the next free one (up to 8190) and prints `port 8090 is busy; using 8091`.
+
+First request with curl (`curl.exe` ships with Windows 10 and later):
+
+```powershell
+'{"model": "qwen4-max", "messages": [{"role": "user", "content": "Hello"}]}' |
+  curl.exe -s http://127.0.0.1:8090/v1/chat/completions -H "Content-Type: application/json" --data-binary "@-"
+```
+
+With PowerShell's own `Invoke-RestMethod`:
+
+```powershell
+$body = @{ model = "qwen4-max"; messages = @(@{ role = "user"; content = "Hello" }) } | ConvertTo-Json -Depth 5
+(Invoke-RestMethod http://127.0.0.1:8090/v1/chat/completions -Method Post -ContentType "application/json" -Body $body).choices[0].message.content
+```
+
+With the OpenAI Python SDK (`pip install openai`; not a dependency of qwen-proxy):
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8090/v1", api_key="qwen-proxy")
+reply = client.chat.completions.create(model="qwen4-max", messages=[{"role": "user", "content": "Hello"}])
+print(reply.choices[0].message.content)
+```
+
+Tools that read the standard variables need `$env:OPENAI_BASE_URL = "http://127.0.0.1:8090/v1"` and `$env:OPENAI_API_KEY = "qwen-proxy"`.
+
+## Use with Enma Studio
+
+In [Enma Studio](https://enma.studio/), add an OpenAI-compatible provider with:
+
+- base URL `http://127.0.0.1:8090/v1`
+- any API key, e.g. `qwen-proxy`
+- model `qwen4-max`
+
+Then let qwen-proxy file each chat under the Qwen Project of the folder Enma works in, and allow the project names it may create:
+
+```powershell
+qwen-proxy config set QWEN_PROJECT_FROM_PROMPT 1
+qwen-proxy config set QWEN_PROJECTS_ALLOWED my-app,other-app
+```
+
+Restart `qwen-proxy` after a `config set`.
+
+- Enma's system prompt for every chat and sub-agent names the project folder (`You work inside a single project directory: D:\code\my-app`). qwen-proxy reads that line and uses the Qwen Project `my-app`, creating it if the name is in `QWEN_PROJECTS_ALLOWED`. Details: [Project from the system prompt](#project-from-the-system-prompt).
+- Each Enma chat and sub-agent keeps its own Qwen chat through [chat reuse](#chat-reuse); later turns post only the new messages.
+- Keep the project's instruction and files empty on chat.qwen.ai, because Qwen applies them to every chat in the project.
+
+After a request from Enma, check `/health`:
+
+```powershell
+(Invoke-RestMethod http://127.0.0.1:8090/health) | ConvertTo-Json -Depth 5
+```
+
+You should see:
+
+- `project.last.source` is `prompt` and `project.last.name` is the folder name (`my-app`).
+- `chat_reuse.enabled` is `true`, and from the second turn of a chat on, `chat_reuse.reused` grows and `chat_reuse.last_reason` is `reused`.
+- `captcha.pending` is `false`. If it is `true`, solve the captcha in the Chrome window.
+
+## Coming from qwen-portal
+
+qwen-proxy replaces qwen-portal's headless server. Stop qwen-portal, then:
+
+```powershell
+pip uninstall qwen-portal
+pip install "qwen-proxy[mcp] @ git+https://github.com/get2work/qwen-proxy.git"
+qwen-proxy config import-portal --dry-run   # shows what would be copied
+qwen-proxy config import-portal
+```
+
+`import-portal` copies `~/.qwen-portal/config.env` into `~/.qwen-proxy/config.env`, renaming `QWEN_PORTAL_*` keys to `QWEN_PROXY_*`, and copies or merges `~/.qwen-portal/mcp.json` into `~/.qwen-proxy/mcp.json`. Keys you already set in qwen-proxy are kept unless you pass `--overwrite`. Entries that run `qwen-portal-mcp` are not imported, since an MCP server that calls itself would loop. `~/.qwen-portal` is left unchanged, and uninstalling qwen-portal does not delete it.
+
+The Chrome profile (`~/.qwen/browser-profile`) and the DevTools port (9222) are the same, so your Chrome login carries over and you do not need to sign in again.
+
+| qwen-portal | qwen-proxy |
+|---|---|
+| `qwen-portal --headless` | `qwen-proxy` |
+| `qwen-portal-warmup` | `qwen-proxy warmup` |
+| `qwen-portal-mcp` | `qwen-proxy-mcp` |
+| `~/.qwen-portal/config.env` | `~/.qwen-proxy/config.env` |
+| `~/.qwen-portal/mcp.json` | `~/.qwen-proxy/mcp.json` |
+| `QWEN_PORTAL_CONFIG` | `QWEN_PROXY_CONFIG` (an environment variable only; not copied) |
+| `QWEN_PORTAL_DUMP_SSE`, `_CAPTCHA_SOUND`, `_CAPTCHA_FOCUS` | `QWEN_PROXY_DUMP_SSE`, `_CAPTCHA_SOUND`, `_CAPTCHA_FOCUS` |
+| `QWEN_PORTAL_MCP_CONFIG`, `_URL`, `_MCP_MODEL`, `_MCP_TIMEOUT`, `_MCP_LOG_LEVEL` | `QWEN_PROXY_MCP_CONFIG`, `_URL`, `_MCP_MODEL`, `_MCP_TIMEOUT`, `_MCP_LOG_LEVEL` |
+| `QWEN_API_KEY`, `QWEN_TOKEN`, `QWEN_HOST`, `QWEN_PORT`, `QWEN_BROWSER*`, `QWEN_PROJECT*`, `QWEN_REUSE_*` | unchanged |
+| `QWEN_CHROME` (warmup only) | still read, by the server too; the new name `QWEN_PROXY_BROWSER_PATH` wins |
+| Terminal UI, line REPL, agent launchers, Python library | not part of qwen-proxy |
+
+`QWEN_PORTAL_*` environment variables are not read. qwen-proxy prints a warning naming the new variable for each one that is still set. While `~/.qwen-portal` has settings and `~/.qwen-proxy` has none, `qwen-proxy` prints a one-line reminder to run `import-portal`.
+
+MCP clients that ran `qwen-portal-mcp` need the new command, for example in Claude Code:
+
+```powershell
+claude mcp remove qwen
+claude mcp add qwen -- qwen-proxy-mcp --start-server
+```
+
+## Configuration
+
+Every setting is a variable such as `QWEN_PORT`. There are three ways to set one:
+
+1. **`qwen-proxy config`**, stored in `~/.qwen-proxy/config.env` and used wherever you start qwen-proxy. Recommended for pip installs.
+
+   ```powershell
+   qwen-proxy config set QWEN_PROJECT_FROM_PROMPT 1
+   qwen-proxy config list            # what is stored (keys and tokens masked)
+   qwen-proxy config list --all      # every setting, the value in effect and where it comes from
+   qwen-proxy config unset QWEN_PROJECT_FROM_PROMPT
+   qwen-proxy config path            # where the file is
+   ```
+
+   Unknown keys are refused; `--force` stores them anyway. On/off settings take `1/0`, `true/false`, `yes/no` or `on/off`. Windows paths need no escaping: `qwen-proxy config set QWEN_PROJECT_MAP "D:\code\my-app=my-app"`. A change applies the next time qwen-proxy starts. To use another file, set the environment variable `QWEN_PROXY_CONFIG` to its path.
+2. **Command-line flags** of `qwen-proxy serve` for this run only: `--browser`, `--host`, `--port`, `--no-captcha-sound`, `--no-captcha-focus` and the project flags (see [CLI](#cli)).
+3. **Environment variables, or a `.env` file** in the directory you start qwen-proxy from or one of its parents. In `.env`, put Windows paths in single quotes or use forward slashes: python-dotenv expands escapes such as `\n` inside double quotes.
+
+Precedence, highest first: command-line flags > environment variables > `.env` > `~/.qwen-proxy/config.env` > built-in defaults. `config set` and `config unset` tell you when a higher source hides the stored value.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QWEN_API_KEY` | none | [Qwen API key](#api-keys). None = the Chrome tab's own login |
+| `QWEN_TOKEN` | none | Alias of `QWEN_API_KEY` (`QWEN_API_KEY` wins) |
+| `QWEN_HOST` | `127.0.0.1` | Address the server binds (see [Security](#security)) |
+| `QWEN_PORT` | `8090` | Port. Only while it is not set anywhere, a busy 8090 moves to the next free port up to 8190 |
+| `QWEN_DEBUG` | `0` | Debug logging |
+| `QWEN_PUBLIC_URL` | none | Base URL shown in the banner when the server sits behind another proxy; its host is also allowed |
+| `QWEN_PROXY_ALLOWED_HOSTS` | none | Extra `Host` header values the server answers, comma-separated (`name` or `name:port`; `*` = any) |
+| `QWEN_PROXY_ALLOWED_ORIGINS` | none | Web page origins allowed besides loopback, comma-separated (`*` = any) |
+| `QWEN_BROWSER` | `1` | `1` = requests run in Chrome; `0` = [browser-less mode](#browser-less-mode) |
+| `QWEN_BROWSER_HEADLESS` | `0` | Launch Chrome headless. Captchas cannot be solved then |
+| `QWEN_PROXY_BROWSER_PATH` | auto | Browser to launch: `chrome`, `edge`, `brave`, `chromium` or the path of a Chromium-based executable |
+| `QWEN_CHROME` | none | Older name of `QWEN_PROXY_BROWSER_PATH` (that one wins) |
+| `QWEN_BROWSER_PROFILE` | `~/.qwen/browser-profile` | Browser profile (user data directory) |
+| `QWEN_PROXY_DUMP_SSE` | none | Folder to write each raw Qwen reply to, secrets redacted (see [Troubleshooting](#troubleshooting)) |
+| `QWEN_PROJECT` | none | Default [Qwen Project](#qwen-projects) name, created if missing |
+| `QWEN_PROJECT_ID` | none | Existing project id to use; never created; beats `QWEN_PROJECT` |
+| `QWEN_PROJECT_HEADER` | `0` | Honour `X-Qwen-Project` and `model@project` |
+| `QWEN_PROJECT_FROM_PROMPT` | `0` | Take the project from the system prompt's `project directory:` line |
+| `QWEN_PROJECT_MAP` | none | `DIR=NAME;DIR=NAME`: project name for a prompt directory |
+| `QWEN_PROJECTS_ALLOWED` | none | Comma-separated project names that header, suffix and prompt may create |
+| `QWEN_REUSE_CHATS` | `1` | [Chat reuse](#chat-reuse); `0` sends every request to a new chat |
+| `QWEN_REUSE_MAX_CHARS` | `400000` | Start a new chat once a reused one would grow past this many characters |
+| `QWEN_PROXY_CHAT_TITLE` | `{project}{first}` | [Title](#chat-titles-and-cleanup) of each new chat; `0` keeps Qwen's own title |
+| `QWEN_PROXY_VIDEO_TIMEOUT` | `600` | Seconds to wait for a [video](#video) to render |
+| `QWEN_PROXY_BACKOFF` | `5` | After a [captcha](#captchas), or when the tab reloaded under two requests within 5 minutes: seconds between Qwen requests for the next 5 minutes (`0` = off) |
+| `QWEN_PROXY_CAPTCHA_SOUND` | `1` | Beep while a [captcha](#captchas) waits |
+| `QWEN_PROXY_CAPTCHA_FOCUS` | `1` | Bring the browser window to the front for a captcha |
+| `QWEN_PROXY_MCP_CONFIG` | `~/.qwen-proxy/mcp.json` | MCP servers whose tools Qwen may use |
+| `QWEN_PROXY_URL` | `http://127.0.0.1:8090` | Server URL that `qwen-proxy-mcp` talks to (with or without `/v1`) |
+| `QWEN_PROXY_MCP_MODEL` | `qwen4-max` | Default model of `qwen-proxy-mcp` |
+| `QWEN_PROXY_MCP_TIMEOUT` | `300` | Seconds `qwen-proxy-mcp` waits for one reply |
+| `QWEN_PROXY_MCP_LOG_LEVEL` | `INFO` | Log level of `qwen-proxy-mcp` (logs go to stderr) |
+
+## Login and tokens
+
+### Chrome login (default)
+
+With `QWEN_BROWSER=1` (the default), every Qwen request runs as a `fetch()` inside a chat.qwen.ai tab. qwen-proxy attaches to the browser that listens on DevTools port 9222, or launches one with the profile `~/.qwen/browser-profile`. `qwen-proxy warmup` opens the same browser for you to log in.
+
+- **Log in about once a month.** Your chat.qwen.ai login lasts about 30 days. After that, requests fail with 401 `invalid_api_key` and a message asking you to log in again in the proxy's Chrome.
+- **The 15-minute access token renews itself.** When Qwen answers 401 because the tab's access token expired, qwen-proxy renews it inside the tab, the way the page does, and sends the request once more.
+- If you close the window, the next request launches the browser again with the same profile, so the login is kept.
+
+### Choosing the browser
+
+Without a choice, qwen-proxy launches the first browser it finds, in this order: Chrome, Chromium, Edge, Brave. To pick one:
+
+```powershell
+qwen-proxy --browser edge                                   # this run only
+qwen-proxy config set QWEN_PROXY_BROWSER_PATH edge          # every run
+qwen-proxy config set QWEN_PROXY_BROWSER_PATH "C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
+```
+
+`qwen-proxy warmup --browser edge` works the same way. Firefox and Safari are refused, because they do not offer the Chrome DevTools Protocol. If a browser already listens on port 9222, qwen-proxy uses that one and logs that your choice was not used; close it first to switch.
+
+### Captchas
+
+qwen-proxy never solves captchas. When Qwen shows one in the tab, qwen-proxy:
+
+- brings the browser window to the front (`QWEN_PROXY_CAPTCHA_FOCUS`, or `--no-captcha-focus` to turn it off),
+- beeps, and repeats the beep every 30 s (`QWEN_PROXY_CAPTCHA_SOUND`, or `--no-captcha-sound`),
+- waits up to 3 minutes for you to solve it, then continues the request.
+
+After a captcha, and when the chat.qwen.ai tab reloads under two requests within 5 minutes, qwen-proxy spaces its requests to Qwen `QWEN_PROXY_BACKOFF` seconds apart (default 5) for the next 5 minutes. `QWEN_PROXY_BACKOFF=0` turns this off.
+
+While it waits, `GET /health` shows `captcha.pending: true` with the seconds `remaining`, and a streaming response keeps sending `: keep-alive` comments. If the captcha is not solved in time, the request fails with 503 `captcha_required`; a request that Qwen may already have received is not sent again, so your message is not duplicated. Solve the captcha in the window and retry. With `QWEN_BROWSER_HEADLESS=1` there is no window, so a captcha always ends in 503.
+
+### API keys
+
+Instead of the Chrome tab's login, requests can use a Qwen API key: your own access token plus its refresh token. A key works whatever the Chrome profile is logged in as, and it is what [browser-less mode](#browser-less-mode) needs.
+
+To get one, create a bookmark with this URL, open chat.qwen.ai while logged in, and click the bookmark. It copies the key to the clipboard:
+
+```javascript
+javascript:(async()=>{if(location.host!=='chat.qwen.ai'){location.href='https://chat.qwen.ai/';return}try{const v=(document.documentElement.outerHTML.match(/qwen-chat-fe\/([\d.]+)\//)||[])[1]||'0.3.65';const r=await fetch('https://auth.qwen.ai/api/v2/auths/refresh',{credentials:'include',headers:{source:'web',Version:v,Timezone:new Date().toString().replace(/\s*\(.*\)\s*$/,''),'x-request-origin':location.origin}});const j=await r.json().catch(()=>null);const d=j&&j.data;if(!j||!j.success||!d||!d.access_token||!d.refresh_token){alert('qwen-proxy: could not read the tokens (HTTP '+r.status+'). Log in to chat.qwen.ai and try again.');return}const k=btoa(d.access_token+'|'+d.refresh_token);try{await navigator.clipboard.writeText(k);alert('qwen-proxy API key copied to the clipboard.')}catch(e){prompt('qwen-proxy API key:',k)}}catch(e){alert('qwen-proxy: '+e.message)}})();
+```
+
+Store it with `qwen-proxy config set QWEN_API_KEY <key>`, or set `QWEN_API_KEY` in the environment or a `.env` file. Accepted forms:
+
+- `base64(access_token|refresh_token)`, the bookmarklet's output,
+- `access_token|refresh_token`,
+- a bare access-token JWT, which cannot be refreshed and stops working after about 15 minutes.
+
+Any of them may start with `Bearer `.
+
+- qwen-proxy refreshes the access token 2 minutes before it expires, and once after a 401. Refreshed tokens are kept in memory only.
+- The refresh token lasts about 30 days and is not rotated. When it has expired, requests fail with 401 `invalid_api_key`: run the bookmarklet again and replace the key.
+- In Chrome mode the refresh runs inside the chat.qwen.ai tab.
+
+**Per-request keys.** A client can send a Qwen key as its OpenAI API key (`Authorization: Bearer <key>` or `x-api-key: <key>`), or as a `token` field in the request body. Precedence: body `token` > header > `QWEN_API_KEY` > the Chrome tab's login. Header values that are not Qwen keys, such as `qwen-proxy` or `sk-...`, are ignored.
+
+Treat a key like a password. `~/.qwen-proxy/config.env` and `.env` hold it in plain text; keep `.env` out of version control.
+
+### Browser-less mode
+
+With `QWEN_BROWSER=0`, qwen-proxy talks to chat.qwen.ai over plain HTTP, with the WAF headers and cookies a browser would send built locally. No browser is started, so there is no Chrome login: give it an [API key](#api-keys).
+
+```powershell
+qwen-proxy config set QWEN_BROWSER 0
+qwen-proxy config set QWEN_API_KEY <key from the bookmarklet>
+qwen-proxy
+```
+
+<!-- BROWSERLESS-STATUS -->
+
+- Without a key in the settings, qwen-proxy prints a note at startup, and each request must carry its own key; a request with none runs as a guest.
+- Nobody can solve a captcha in this mode. When Qwen's WAF answers with a challenge, the request fails with 502 `upstream_error` ("browser-less mode cannot pass a challenge, try QWEN_BROWSER=1"); a challenged token refresh fails with 503 `captcha_required`.
+- Uploads, image edits, video and speech use the same HTTP connection.
+
+## Qwen Projects
+
+By default every request opens a chat in your chat.qwen.ai chat list. qwen-proxy can put its chats in a Qwen Project instead: one fixed project, or one chosen per request.
+
+### Default project
+
+Set `QWEN_PROJECT=<name>` (up to 150 characters). qwen-proxy creates the project on first use, with no instruction and no files, and finds it by name after that. To use an existing project without ever creating one, set `QWEN_PROJECT_ID=<id>`; when both are set, the id is used.
+
+**Keep the project's instruction and files empty.** Qwen applies them to every chat in the project, so replies change. If the project has either, qwen-proxy logs a warning and shows it as `project.warning` in `/health`.
+
+### Per-request projects
+
+**Header:** set `QWEN_PROJECT_HEADER=1` and send `X-Qwen-Project: <name>`. Names listed in `QWEN_PROJECTS_ALLOWED` (comma-separated, case-insensitive) are created when missing. Any other name must already exist, or the request fails with 400 `project_not_found`.
+
+**Model suffix:** clients that cannot send headers can append `@<project>` to the model, for example `qwen4-max@my-app` or `qwen4-max-thinking@my-app`. It needs `QWEN_PROJECT_HEADER=1` and follows the same `QWEN_PROJECTS_ALLOWED` rules. The response's `model` field echoes the id you sent. Without `QWEN_PROJECT_HEADER=1`, such a model id fails with 400 `project_routing_disabled`; a bare `@` fails with 400 `project_error`.
+
+### Project from the system prompt
+
+Set `QWEN_PROJECT_FROM_PROMPT=1` and qwen-proxy looks for `project directory: <path>` in the system or developer messages. It takes the path's last part (`D:\code\my-app` gives `my-app`) as the project name. The path ends at the first space unless it is in quotes or backticks.
+
+- To choose names yourself, map directories: `QWEN_PROJECT_MAP='D:\code\my-app=my-app;/home/me/other=other'`. Paths match case-insensitively, with `\` and `/` treated the same and trailing slashes ignored. Mapped names are created when missing.
+- An unmapped name is created only if it is in `QWEN_PROJECTS_ALLOWED`. Otherwise it is used only if that project already exists.
+- A name from the prompt never fails a request, since the client did not ask for it. If the project cannot be used (not found, the account is at its project limit, ...), the request falls back to `QWEN_PROJECT` / `QWEN_PROJECT_ID`, or to no project, and the reason is logged.
+
+### Precedence and limits
+
+- Header > model suffix > prompt directory > `QWEN_PROJECT_ID` / `QWEN_PROJECT`. A name equal to `QWEN_PROJECT` resolves to the default project.
+- Each resolved project is logged with its source (`header`, `suffix`, `prompt` or `default`), and `/health` shows the last one as `project.last`.
+- The project is resolved before any output, so a refusal is a plain HTTP 400 even on a streaming request.
+- Images, video and speech follow the same rules except the prompt directory, as they have no system prompt.
+- Qwen limits the number of projects per account (10 when the account's limit cannot be read). At the limit, qwen-proxy answers 400 `project_limit_reached` instead of creating one.
+- A cached project id is checked again after 60 s. If you delete the project on chat.qwen.ai, qwen-proxy notices and resolves or creates it again. Deleting a project on chat.qwen.ai deletes its chats.
+
+## Chat reuse
+
+OpenAI clients resend the whole conversation every turn. When a request continues a conversation qwen-proxy already answered (the same earlier messages, followed by the reply it returned), it posts only the new messages (a user message or tool results) into the same Qwen chat.
+
+- Applies to `/v1/chat/completions` in the normal and search modes, without `files` and without an explicit `conversation_id`.
+- A new chat starts when anything earlier differs: an edited or regenerated message, another model or suffix, other tools, system prompt, project or login, a chat still busy with another request, or a chat that would grow past `QWEN_REUSE_MAX_CHARS` (400000 characters).
+- If Qwen refuses a follow-up before answering, the request is sent once more as a new chat with the full history.
+- The cache is in memory: up to 256 chats, each forgotten after 2 hours idle, all cleared on restart.
+- `QWEN_REUSE_CHATS=0` sends every request to a new chat.
+
+`/health` reports `chat_reuse: {enabled, cached_chats, reused, new, last_reason}`, and each request logs whether it reused a chat or why not.
+
+Every chat response also carries two extra fields, `conversation_id` and `parent_id` (in the non-streaming body, and in the last streaming chunk). Send them back in the request body to continue that Qwen chat explicitly; such a request bypasses the cache.
+
+## Chat titles and cleanup
+
+Every request that starts a Qwen chat leaves it in your chat.qwen.ai history. qwen-proxy records each chat it creates in `~/.qwen-proxy/chats.json` (next to `config.env`, so `QWEN_PROXY_CONFIG` moves it too): the chat id, the login, the project, the model, the title, and when it was created and last used. Chats you start in the web app are never recorded, so the commands below never touch them.
+
+**Titles.** After a new chat's first reply, qwen-proxy renames it in the background, so the reply is not delayed and a failed rename only logs a warning. The title comes from `QWEN_PROXY_CHAT_TITLE`, default `{project}{first}`:
+
+| Placeholder | Becomes |
+|---|---|
+| `{project}` | The Qwen project's name followed by `: `, or nothing without a project |
+| `{first}` | The first line of the first user message, whitespace collapsed. Never the system prompt. For images and video, the prompt; for speech, the text |
+| `{model}` | The model id, such as `qwen4-max` |
+| `{date}`, `{time}` | Local date (`2026-12-17`) and time (`14:05`) |
+
+So a chat in the project `my-app` that starts with "Fix the failing build" is titled `my-app: Fix the failing build`. Titles are cut to 100 characters, the web app's limit. A continued chat and a turn that only answers tool results are not renamed. `QWEN_PROXY_CHAT_TITLE=0` turns renaming off and leaves Qwen's own title.
+
+**Cleanup.** Nothing is ever deleted automatically. List and delete old chats yourself:
+
+```powershell
+qwen-proxy chats list                       # recorded chats of the current login, least recently used first
+qwen-proxy chats list --all --older-than 7d # every login's chats unused for 7 days
+qwen-proxy chats prune --dry-run            # what prune would delete
+qwen-proxy chats prune                      # delete chats unused for 7 days, after a y/N prompt
+qwen-proxy chats prune --older-than 12h --project my-app --yes
+qwen-proxy chats forget <id>                # drop a chat from the record, keep it on chat.qwen.ai
+```
+
+- `prune` selects only recorded chats of the current login (`QWEN_API_KEY` when set, else the browser's login) whose last use is older than `--older-than` (default `7d`; `d`, `h` and `m` work). It never lists your account's chats to delete them.
+- It shows the chats and asks `Delete N chats? [y/N]`. `--yes` skips the question; without a terminal (a script, a pipe) it refuses unless `--yes` is given.
+- It deletes up to 200 chats per request, and one at a time if a batch is refused. A chat that is already gone counts as deleted. Deleted chats leave the record.
+- It uses the same browser (or API key) as the server, so it works while the server runs. Chats the server is still continuing were used recently, so the age filter skips them.
+- `forget` takes a chat id or a unique start of one, as shown by `list`.
+
+## Tool calling
+
+Send OpenAI `tools` as usual. qwen-proxy describes them to Qwen in the prompt, reads the calls from Qwen's reply, and returns them as `tool_calls` with `finish_reason: "tool_calls"`. It never runs the tools itself: your client runs them and sends the results back as `role: "tool"` messages.
+
+- Several calls in one reply are returned together. Call ids look like `call_<24 hex digits>`.
+- While tools are offered, the reply text is held until Qwen finishes, so that a call is never streamed as plain text. A streaming client receives `: keep-alive` comments meanwhile, then the text and the calls.
+- `tool_choice: "none"` sends the request without tools.
+- Calls to tool names that were not offered are dropped.
+- A tool result longer than 30000 characters is uploaded to Qwen as a text file, with the first 2000 characters kept inline.
+
+With [chat reuse](#chat-reuse), the follow-up turn posts only the tool results.
+
+## Images, video and speech
+
+These endpoints take an optional `model`. OpenAI model names (`dall-e-3`, `gpt-image-1`, `tts-1`, `sora`, ...) and an empty `model` are replaced by `qwen4-max`. Each request creates a chat in your chat.qwen.ai history.
+
+### Images
+
+`POST /v1/images/generations` takes `{prompt, model, size, n: 1, response_format: "url"}` and returns `{created, data: [{url}]}`. `size` picks the aspect ratio: `1024x1792` gives 9:16, `1792x1024` and `1280x720` give 16:9, `1024x768` gives 4:3, `768x1024` gives 3:4, a ratio such as `16:9` is used as is, and anything else gives 1:1. Only `n=1` and URL output are supported.
+
+```python
+image = client.images.generate(model="qwen4-max", prompt="a lighthouse at dusk", size="1792x1024")
+print(image.data[0].url)
+```
+
+`POST /v1/images/edits` takes a multipart upload (`image` file, `prompt`, `model`, `size`) or JSON whose `image` is an `https://` or `data:` URL. Very small images (such as 1x1 pixels) are refused by Qwen.
+
+Chat requests can include images as OpenAI `image_url` parts (`data:` or http(s) URLs). qwen-proxy uploads them to Qwen first. The model suffixes `-image` and `-video` also work in chat; the result arrives as a Markdown link in the reply.
+
+### Video
+
+`POST /v1/videos/generations` takes `{prompt, model, size}` and returns `{created, data: [{url}]}`. It needs a logged-in account (guests get 401).
+
+- **Each video costs Qwen credits**, charged as soon as Qwen accepts the request.
+- Qwen renders the video in the background. qwen-proxy polls it every 10 s for up to `QWEN_PROXY_VIDEO_TIMEOUT` seconds (default 600) and answers when the video is ready. Give your HTTP client a timeout at least that long.
+- If the wait runs out, the request fails with 504 `upstream_timeout`, and the message names the Qwen task and chat. The video was paid for, so do not resend: open the chat on chat.qwen.ai to get it.
+
+### Text to speech
+
+`POST /v1/audio/speech` takes `{input, model, voice, response_format}` and returns audio. `response_format` is `wav` (the default) or `pcm`; the audio is 16-bit mono at 24 kHz, and the `X-Sample-Rate` header says so. qwen-proxy first runs a chat turn that repeats your text, then has Qwen voice that reply.
+
+`GET /v1/audio/voices` returns Qwen's speech configuration, including the speaker names (`audio_tts_speakers`, such as `Cherry` and `Ethan`). `voice` is passed to Qwen as is.
+
+```powershell
+$body = @{ model = "qwen4-max"; input = "Hello from qwen-proxy"; voice = "Cherry" } | ConvertTo-Json
+Invoke-WebRequest http://127.0.0.1:8090/v1/audio/speech -Method Post -ContentType "application/json" -Body $body -OutFile speech.wav
+```
+
+## MCP
+
+Both directions need the `mcp` extra (see [Install](#install)).
+
+### Use Qwen from other agents
+
+`qwen-proxy-mcp` is an MCP server on stdio. It talks to a running qwen-proxy over HTTP and gives the calling agent three tools:
+
+| Tool | What it does |
+|---|---|
+| `ask_qwen` | One question to Qwen: `prompt`, optional `system` and `model`, and the flags `thinking`, `search` and `include_reasoning`. An unknown model is refused with the list of base models. |
+| `list_qwen_models` | The base models qwen-proxy offers, with the default marked. |
+| `qwen_agent` | Hands Qwen a `task` that it may solve with the tools of your [MCP servers](#let-qwen-use-tools) (`max_steps` 1 to 50, default 10; `servers` limits which). Returns the answer and a log of the tool calls. |
+
+Register it in Claude Code:
+
+```powershell
+claude mcp add qwen -- qwen-proxy-mcp --start-server
+```
+
+`--start-server` starts qwen-proxy inside the MCP server's process when nothing answers at the URL (local addresses only). Leave it out if you run `qwen-proxy` yourself.
+
+| Flag | Meaning |
+|---|---|
+| `--url URL` | qwen-proxy URL, with or without `/v1` (`QWEN_PROXY_URL`, default `http://127.0.0.1:8090`) |
+| `--model MODEL` | Default model (`QWEN_PROXY_MCP_MODEL`, default `qwen4-max`) |
+| `--timeout SECONDS` | Wait for one reply (`QWEN_PROXY_MCP_TIMEOUT`, default 300) |
+| `--start-server` | Start qwen-proxy if it is not running |
+| `--log-level LEVEL` | Log level; logs go to stderr (`QWEN_PROXY_MCP_LOG_LEVEL`) |
+| `--mcp-config PATH` | MCP servers file for `qwen_agent` |
+| `--allow-tool SERVER__TOOL` | Let `qwen_agent` run this tool without approval (repeatable) |
+| `--allow-all-tools` | Let `qwen_agent` run every tool |
+
+If qwen-proxy moved to another port because 8090 was busy, pass that URL with `--url`. When Qwen needs a captcha, the tool result tells the calling agent that a person must solve it in the Chrome window.
+
+### Let Qwen use tools
+
+MCP servers for `qwen_agent` live in `~/.qwen-proxy/mcp.json` (or `QWEN_PROXY_MCP_CONFIG`, or `--mcp-config`), in the usual `mcpServers` format. Manage them with `qwen-proxy mcp`:
+
+```powershell
+qwen-proxy mcp list
+qwen-proxy mcp add fetch -- uvx mcp-server-fetch            # stdio: NAME -- CMD ARGS...
+qwen-proxy mcp add remote --url http://127.0.0.1:9000/mcp   # streamable HTTP; add --sse for the older HTTP+SSE transport
+qwen-proxy mcp tools fetch                                  # start it and list its tools
+qwen-proxy mcp disable remote                               # also: enable, remove NAME, path
+```
+
+`add` replaces a server of the same name and takes `--env K=V` and `--header K=V` (both repeatable), `--timeout SECONDS` and `--disabled`. Every `mcp` subcommand takes `--mcp-config PATH` before the subcommand.
+
+**Import from Claude.** `qwen-proxy mcp import claude` reads Claude Code's `~/.claude.json` (user scope and every project), `.mcp.json` in the current directory and in each `--project DIR`, and Claude Desktop's config. Each server is marked new, duplicate, conflict or self (`qwen-proxy-mcp` itself, never imported). In a terminal you pick from a list; otherwise name the servers or pass `--all`. `--dry-run` only shows what would happen.
+
+```powershell
+qwen-proxy mcp import claude --dry-run
+qwen-proxy mcp import claude fetch filesystem
+```
+
+**Approvals.** `qwen_agent` has nobody to ask, so Qwen only sees tools that are approved in advance: the server's `autoApprove` list in `mcp.json`, or `--allow-tool` / `--allow-all-tools` on `qwen-proxy-mcp`. Imported servers start with no tool approved, since Claude's own approvals are not copied. `allowedTools` limits which tools of a server exist for Qwen at all; `qwen-proxy mcp tools NAME` marks approved tools `A` and hidden ones `-`.
+
+```json
+{
+  "mcpServers": {
+    "fetch": {
+      "command": "uvx",
+      "args": ["mcp-server-fetch"],
+      "autoApprove": ["fetch"]
+    }
+  }
+}
+```
+
+Edit the approvals from the command line:
+
+```powershell
+qwen-proxy mcp approve fetch fetch            # NAME TOOL...: add tools to the server's autoApprove list
+qwen-proxy mcp approve fetch --all            # every tool the server reports (starts it to ask)
+qwen-proxy mcp unapprove fetch fetch          # NAME TOOL... or NAME --all
+qwen-proxy mcp add fetch --auto-approve fetch -- uvx mcp-server-fetch   # approve while adding (repeatable)
+```
+
+Approved tools run with your user permissions, so approve only what you would run yourself. `${VAR}` and `${VAR:-default}` in a server entry are expanded when it starts. Servers' stderr goes to `mcp-servers.log` next to `mcp.json`.
+
+**Many tools.** When more than 60 tools are offered to Qwen, `qwen-proxy-mcp` logs a warning, because tool choice gets unreliable. Narrow the set with `allowedTools`, fewer approvals, or `qwen_agent`'s `servers` argument.
+
+## Security
+
+- **Loopback only by default.** The server binds to `127.0.0.1`. Anyone who can reach it uses your Qwen account, and it has no password of its own.
+- **Host check.** A request whose `Host` header is not a loopback name (`localhost`, `127.0.0.1`, `[::1]`) with the server's port is refused with 403 `forbidden_host`. This stops DNS rebinding.
+- **Origin check.** A request that carries an `Origin` header (which browsers add for web pages) is refused with 403 `forbidden_origin` unless the origin is loopback or listed in `QWEN_PROXY_ALLOWED_ORIGINS`. API clients such as curl, the OpenAI SDK and Enma Studio send no `Origin`.
+- **CORS for allowed origins only.** Origins listed in `QWEN_PROXY_ALLOWED_ORIGINS` get CORS: their preflight `OPTIONS` requests are answered and responses carry `Access-Control-Allow-Origin`, so a web page you trust can call the API. Other origins get no CORS headers.
+- **JSON only.** JSON endpoints refuse any other `Content-Type` with 415 `unsupported_media_type`, so a web page cannot post a form or plain text to them. The only multipart endpoint is `/v1/images/edits`.
+- **No local file paths.** Images are accepted as uploads, `data:` URLs or http(s) URLs, never as paths on your disk. An http(s) URL is downloaded only from public addresses, up to 64 MB. In browser mode the download runs in the chat.qwen.ai tab and does not follow redirects, since their targets cannot be checked there: pass the final URL. In browser-less mode each redirect is checked like the first URL.
+- **Chats are deleted only on request.** `qwen-proxy chats prune` deletes only chats in `chats.json` for the current login, and qwen-proxy refuses to send `DELETE /api/v2/chats/`, which would delete every chat of the account.
+
+To expose the server on purpose, for example to another machine on your network, bind it to that interface and allow the name clients will use:
+
+```powershell
+qwen-proxy config set QWEN_PROXY_ALLOWED_HOSTS mybox:8090
+qwen-proxy --host 0.0.0.0
+```
+
+`*` allows any host. Put an authenticating reverse proxy or a firewall in front: everyone who can reach the port can use your Qwen account. Behind a reverse proxy, set `QWEN_PUBLIC_URL` to its base URL; its host is then allowed too.
+
+## Reference
+
+### CLI
+
+```
+qwen-proxy [serve] [--browser PATH] [--host HOST] [--port PORT] [--log-level LEVEL]
+                   [--no-captcha-sound] [--no-captcha-focus]
+                   [--project NAME] [--project-id ID] [--[no-]project-from-prompt] [--[no-]project-header]
+                   [--projects-allowed A,B] [--project-map 'DIR=NAME;...']
+qwen-proxy warmup [--browser PATH]
+qwen-proxy config {set KEY VALUE [--force] | unset KEY | list [--all] | path | import-portal [--dry-run] [--overwrite]}
+qwen-proxy mcp [--mcp-config PATH] {list | add NAME [options] [--auto-approve TOOL]... (-- CMD ARGS... | --url URL)
+                                    | remove NAME | enable NAME | disable NAME
+                                    | approve NAME (TOOL... | --all [--timeout S]) | unapprove NAME (TOOL... | --all)
+                                    | tools NAME [--timeout S] | path
+                                    | import claude [NAMES...] [--all] [--project DIR] [--dry-run]}
+qwen-proxy chats {list [--older-than AGE] [--project NAME] [--all]
+                  | prune [--older-than AGE] [--project NAME] [--dry-run] [--yes] [--browser PATH]
+                  | forget ID... | path}
+qwen-proxy --version
+qwen-proxy-mcp [--url URL] [--model MODEL] [--timeout S] [--start-server] [--log-level LEVEL]
+               [--mcp-config PATH] [--allow-tool SERVER__TOOL]... [--allow-all-tools]
+```
+
+`qwen-proxy` with no subcommand, or with only flags, runs `serve`. Ctrl+C stops it and closes a browser it launched.
+
+| `serve` flag | Meaning |
+|---|---|
+| `--browser PATH` | `QWEN_PROXY_BROWSER_PATH` for this run: `chrome`, `edge`, `brave`, `chromium` or an executable path |
+| `--host HOST` | Address to bind (`QWEN_HOST`) |
+| `--port PORT` | Port, used as given with no fallback (`QWEN_PORT`) |
+| `--log-level LEVEL` | `critical`, `error`, `warning`, `info`, `debug` or `trace` (default `info`, or `debug` with `QWEN_DEBUG=1`) |
+| `--no-captcha-sound`, `--no-captcha-focus` | Turn off the captcha beep or window focus for this run |
+| `--project NAME`, `--project-id ID` | Default project for this run. `--project` alone also drops a `QWEN_PROJECT_ID` set elsewhere, and `--project-id` alone drops `QWEN_PROJECT` |
+| `--project-from-prompt`, `--no-project-from-prompt` | `QWEN_PROJECT_FROM_PROMPT` on or off |
+| `--project-header`, `--no-project-header` | `QWEN_PROJECT_HEADER` on or off |
+| `--projects-allowed A,B` | `QWEN_PROJECTS_ALLOWED` |
+| `--project-map 'DIR=NAME;...'` | `QWEN_PROJECT_MAP`. Quote it in PowerShell, where `;` separates commands |
+
+### Endpoints
+
+| Endpoint | Notes |
+|---|---|
+| `POST /v1/chat/completions` | Streaming (`"stream": true`) and non-streaming; `reasoning_content`; [tool calls](#tool-calling); `image_url` parts. Extra body fields: `reasoning_effort` (`none`, `low`, `medium`, `high`; default `medium`), `thinking_mode` (`Auto`, `Thinking`, `Fast`), `chat_type`, `conversation_id`, `parent_id`, `files`, `aspect_ratio`, `token`. Optional `X-Qwen-Project` header |
+| `POST /v1/completions` | Legacy completions: one prompt, `n=1`, reasoning off |
+| `GET /v1/models` | The account's live catalog with the [suffix variants](#models) |
+| `POST /v1/embeddings` | Zero vectors (`dimensions` 1 to 4096, default 1536), so clients that probe it do not fail. Not real embeddings |
+| `POST /v1/images/generations` | [Text to image](#images) |
+| `POST /v1/images/edits` | [Image edit](#images), multipart or JSON |
+| `POST /v1/videos/generations` | [Text to video](#video) |
+| `POST /v1/audio/speech` | [Text to speech](#text-to-speech) |
+| `GET /v1/audio/voices` | Qwen's speech configuration and speakers |
+| `GET /health` | `status`, `service`, and the `captcha`, `chat_reuse` and `project` objects |
+
+Streaming responses start with a role chunk. If Qwen fails within the first half second, you get a plain HTTP error. After that the response is a `200` event stream: a later failure arrives as `data: {"error": {...}}` followed by `data: [DONE]`, and while Qwen is silent the server sends `: keep-alive` every 10 s.
+
+### Models
+
+`GET /v1/models` lists the live chat.qwen.ai catalog of the account in use, so it depends on who is logged in; guests do not get `qwen4-max`, the default model. If the catalog cannot be read, a built-in list is served instead.
+
+Each base model is listed with these variants:
+
+| Suffix | Effect |
+|---|---|
+| `-thinking` | `reasoning_effort: high` |
+| `-search` | web search |
+| `-search-thinking` | both |
+| `-web-dev` | web development mode |
+| `-deep-research` | deep research |
+| `-artifacts` | artifacts |
+| `-slides` | slides |
+
+These suffixes also work but are not listed: `-learn`, `-travel`, `-image` / `-t2i` (text to image), `-video` / `-t2v` (text to video, [costs credits](#video)), and the aliases `-deepresearch`, `-webdev`, `-full-stack`, `-fullstack`, `-artifact`, `-slide`. Suffixes combine (`qwen4-max-search-thinking`) and can be followed by [`@project`](#per-request-projects). A `chat_type` in the body other than `t2t` beats the suffix; the suffix's `-thinking` beats the body's `reasoning_effort`.
+
+### Errors
+
+Errors use the OpenAI shape:
+
+```json
+{"error": {"message": "...", "type": "server_error", "code": "captcha_required"}}
+```
+
+| Status | `code` | Cause |
+|---|---|---|
+| 400 | `invalid_request` | A malformed request: missing or wrong fields, `n` other than 1, an image that is a local path |
+| 400 | `project_not_found` | The header or `model@project` names a project that does not exist and is not in `QWEN_PROJECTS_ALLOWED`, or `QWEN_PROJECT_ID` does not exist |
+| 400 | `project_limit_reached` | The account is at its project limit, so the project cannot be created |
+| 400 | `project_routing_disabled` | `model@project` without `QWEN_PROJECT_HEADER=1` |
+| 400 | `project_error` | Any other unusable project, such as a bare `@` or a name over 150 characters |
+| 401 | `invalid_api_key` | Qwen refused the login: log in again in Chrome, or get a new API key |
+| 403 | `forbidden_host` | The `Host` header is not allowed (see [Security](#security)) |
+| 403 | `forbidden_origin` | A web page's `Origin` is not allowed |
+| 404 | `model_not_found` | The model is not available to this login (see [Troubleshooting](#troubleshooting)) |
+| 404 | `not_found` | No such endpoint |
+| 415 | `unsupported_media_type` | The body is not declared `application/json` |
+| 429 | `rate_limit_exceeded` | Qwen's rate limit, after up to 3 attempts 2 s apart |
+| 500 | `internal_error` | A bug in qwen-proxy; the server log has one line about it, with the traceback at debug level |
+| 502 | `upstream_error` | Any other Qwen, browser or network failure |
+| 503 | `captcha_required` | A captcha was not solved in time, or cannot be (headless or browser-less) |
+| 504 | `upstream_timeout` | Qwen or the browser went silent for too long |
+
+### Troubleshooting
+
+**404 `model_not_found` for `qwen4-max`, or `/v1/models` without it.** The request ran as a guest: the browser is not logged in, or qwen-proxy is attached to another browser on port 9222. Run `qwen-proxy warmup`, log in to chat.qwen.ai in that window, or set an [API key](#api-keys). If some other browser already holds port 9222, close it first.
+
+**401 `invalid_api_key`.** The login expired. In Chrome mode, log in to chat.qwen.ai in the proxy's window again (`qwen-proxy warmup` opens it). With an API key, run the bookmarklet again and replace the key.
+
+**503 `captcha_required`.** Solve the captcha in the browser window, then retry. See [Captchas](#captchas).
+
+**Replies follow instructions you did not write.** Your account's custom instructions (chat.qwen.ai personalization settings) apply to every chat, including qwen-proxy's. Turn them off there if they interfere. A project's instruction does the same inside that project.
+
+**403 `forbidden_host` or `forbidden_origin`.** The request came through a host name or a web page that is not allowed. See [Security](#security).
+
+**Garbled replies, tool calls that show up as text, or reasoning that repeats.** Record what Qwen sent: set `QWEN_PROXY_DUMP_SSE` to a folder (`$env:QWEN_PROXY_DUMP_SSE = "dumps"`), restart qwen-proxy and reproduce the problem. Each reply is written raw to `sse-<time>-<id>.txt` in that folder, with authorization, cookie, token and JWT values redacted; still read a dump before you share it. Unset the variable afterwards, since dumps grow quickly.
+
+**Port already in use.** Without a configured port, qwen-proxy moves on from 8090 by itself and prints the port it took. A port from `--port`, `QWEN_PORT` or the config file is used as given, so choose another one. `netstat -ano | findstr :8090` shows which process holds the port.
+
+**`warning: QWEN_PORTAL_... is no longer read`.** Rename the variable as the warning says, or remove it. See [Coming from qwen-portal](#coming-from-qwen-portal).
+
+**Old behaviour after upgrading.** Another install may shadow the new one. Check `where.exe qwen-proxy` and `pip show qwen-proxy`, uninstall until none is left, and install again.
+
+### Development
+
+```powershell
+git clone https://github.com/get2work/qwen-proxy.git
+cd qwen-proxy
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -e ".[dev,mcp]"
+python -m pytest -q
+```
+
+The tests need no network, Chrome or Qwen account. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the modules, and [docs/SPEC.md](docs/SPEC.md) is the behaviour spec the implementation was built from.
+
+### Credits
+
+- [qwen-portal](https://github.com/get2work/qwen-portal), the predecessor of this project. qwen-proxy is a new implementation of the behaviour worked out there.
+- [Qwen-Reverse](https://github.com/AnonymoDGH/Qwen-Reverse) by AnonymoDGH, a reverse-engineered async Python client for chat.qwen.ai that served as a reference.
+- [gpt4free](https://github.com/xtekky/gpt4free) (MIT), whose reverse-engineering references qwen-portal was based on.
+- [Enma Studio](https://enma.studio/), used to build and test it.
+- The libraries it runs on: [aiohttp](https://github.com/aio-libs/aiohttp), [FastAPI](https://github.com/fastapi/fastapi), [Uvicorn](https://github.com/encode/uvicorn), [python-multipart](https://github.com/Kludex/python-multipart), [python-dotenv](https://github.com/theskumar/python-dotenv), [cryptography](https://github.com/pyca/cryptography) and the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk).
+
+### License
+
+MIT, Copyright (c) 2026 get2work. See [LICENSE](LICENSE). Built with [Enma Studio](https://enma.studio/).

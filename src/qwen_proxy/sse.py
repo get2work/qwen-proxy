@@ -162,6 +162,11 @@ class ChunkDecoder:
     yet (replaying the primary's held chunks), and drops every other response.
 
     ``usage`` holds the latest usage of the reply; ``events`` counts what was emitted.
+
+    Qwen's own function calling is recorded, not emitted: ``function_calls`` holds
+    ``[name, arguments]`` as streamed, and ``function_results`` the names Qwen then
+    tried to run itself (its ``role: function`` answer is dropped). ``video_task`` is
+    the task id of a video still rendering when the stream ends.
     """
 
     def __init__(self, *, media_kind: MediaKind = "image") -> None:
@@ -176,6 +181,12 @@ class ChunkDecoder:
         self._warned_foreign = False
         self._summary: list[str] = []
         self._titles: set[str] = set()
+        self._media: set[str] = set()
+        self.function_calls: list[list[str]] = []
+        self.function_results: list[str] = []
+        self._call_open = False
+        self._call_key: tuple[Any, Any] = (None, None)
+        self.video_task: str | None = None
 
     @property
     def reusable(self) -> bool:
@@ -215,6 +226,7 @@ class ChunkDecoder:
                 self.response_id = self._primary
                 self.usage = {}
                 self._summary = []
+                self.function_calls, self.function_results, self.video_task = [], [], None
                 for held in self._held.pop(self._primary, []):
                     events.extend(self._decode(held))
 
@@ -243,12 +255,17 @@ class ChunkDecoder:
         content = delta.get("content")
         extra = delta.get("extra") or {}
         events: list[StreamEvent] = []
-        if phase in _MEDIA_PHASES:
-            status = delta.get("status")
-            if status == "typing" and content:
-                events.append(MediaEvent(str(content), self.media_kind))
-            elif status == "finished":
-                events.append(MediaDoneEvent(self.media_kind))
+        if delta.get("role") == "function":
+            # Qwen tried to run a client tool itself ("Tool X does not exists."): never answer text.
+            if delta.get("name"):
+                self.function_results.append(str(delta["name"]))
+            self._call_open = False
+        elif phase in _MEDIA_PHASES:
+            events.extend(self._media_events(delta, extra))
+        elif isinstance(delta.get("function_call"), dict) and delta["function_call"].get("name"):
+            self._function_call(delta["function_call"])
+            if content:
+                events.append(ContentEvent(str(content)))
         elif phase == "thinking_summary":
             paragraphs = (extra.get("summary_thought") or {}).get("content") or []
             if paragraphs:
@@ -269,6 +286,42 @@ class ChunkDecoder:
         self.events += len(events)
         return events
 
+    def _media_events(self, delta: dict, extra: dict) -> list[StreamEvent]:
+        # A finished image can arrive as ONE chunk; its URL is in content and in the tool result.
+        status = delta.get("status")
+        content = str(delta.get("content") or "").strip()
+        urls = [content] if content and (status == "typing" or _is_url(content)) else []
+        wanx = extra.get("wanx") if isinstance(extra.get("wanx"), dict) else {}
+        for result in (extra.get("tool_result"), wanx.get("tool_result")):
+            urls.extend(_result_urls(result))
+        events: list[StreamEvent] = []
+        for url in urls:
+            if url not in self._media:
+                self._media.add(url)
+                events.append(MediaEvent(url, self.media_kind))
+        result = extra.get("tool_result") if isinstance(extra.get("tool_result"), dict) else {}
+        task = wanx.get("task_id") or result.get("record_id")
+        if self.media_kind == "video":
+            self.video_task = None if self._media else str(task) if task else self.video_task
+        if status == "finished":
+            events.append(MediaDoneEvent(self.media_kind))
+        return events
+
+    def _function_call(self, call: dict) -> None:
+        name, arguments = str(call["name"]), str(call.get("arguments") or "")
+        key = (call.get("id"), call.get("index"))
+        last = self.function_calls[-1] if self._call_open and self.function_calls else None
+        same = last is not None and last[0] == name and (key == self._call_key or key == (None, None))
+        if same and last is not None and arguments.startswith(last[1]):
+            last[1] = arguments  # arguments arrive cumulative
+        elif same and last is not None and not _complete_json(last[1]):
+            last[1] += arguments  # a chunk that carries just the new part
+        else:
+            # A new id/index, or the previous call's arguments are already a whole object.
+            self.function_calls.append([name, arguments])
+            self._call_open = True
+            self._call_key = key
+
     def _summary_delta(self, paragraphs: list[str]) -> str:
         # The summary arrives cumulative: every chunk repeats all paragraphs so far.
         seen = self._summary
@@ -288,6 +341,32 @@ class ChunkDecoder:
                     parts.append(paragraph[len(seen[i]):])
                 seen[i] = paragraph
         return "".join(parts)
+
+
+def _complete_json(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except ValueError:
+        return False
+
+
+def _is_url(text: str) -> bool:
+    return text.startswith(("https://", "http://"))
+
+
+def _result_urls(result: Any) -> list[str]:
+    """Generated media URLs in a ``tool_result``; reference inputs (``ref_image``) are skipped."""
+    infos = result.get("resource_infos") if isinstance(result, dict) else None
+    urls = []
+    for info in infos if isinstance(infos, list) else []:
+        if not isinstance(info, dict) or str(info.get("type") or "").startswith("ref"):
+            continue
+        for key in ("image", "video", "url"):
+            value = info.get(key)
+            if isinstance(value, str) and _is_url(value.strip()):
+                urls.append(value.strip())
+                break
+    return urls
 
 
 # ---------------------------------------------------------------------------

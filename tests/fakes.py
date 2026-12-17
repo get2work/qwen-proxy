@@ -23,6 +23,7 @@ from qwen_proxy.contracts import (
     TransportKind,
     UploadedFile,
     UploadSource,
+    refuse_delete_all,
 )
 from qwen_proxy.errors import KeyExpired
 
@@ -40,6 +41,7 @@ class FakeTransport:
       Unknown routes answer ``{"success": False, "status": 404, "raw": "no route"}``.
     * ``streams``: path -> list of text chunks (or an exception to raise before the first chunk).
     * ``refresh``: refresh token -> TokenPair; anything else raises KeyExpired.
+    * ``renew``: what ``renew_login`` answers.
     """
 
     def __init__(
@@ -50,12 +52,14 @@ class FakeTransport:
         streams: Mapping[str, Iterable[str] | BaseException] | None = None,
         logged_in: bool = True,
         refresh: Mapping[str, TokenPair] | None = None,
+        renew: bool = False,
     ):
         self.kind: TransportKind = kind
         self.json_routes = dict(json_routes or {})
         self.streams = dict(streams or {})
         self._logged_in = logged_in
         self.refresh = dict(refresh or {})
+        self.renew = renew
         self.calls: list[Call] = []
         self.started = False
         self.closed = False
@@ -67,6 +71,7 @@ class FakeTransport:
     async def fetch_json(
         self, path: str, payload: JsonDict | None = None, *, method: HttpMethod = "POST", token: str | None = None
     ) -> JsonDict:
+        refuse_delete_all(method, path)  # as the real transports do
         self.calls.append(Call("fetch_json", {"path": path, "payload": payload, "method": method, "token": token}))
         route = self.json_routes.get((method, path))
         if route is None:
@@ -90,9 +95,11 @@ class FakeTransport:
             yield chunk
 
     async def send_raw(
-        self, method: HttpMethod, url: str, *, headers: Mapping[str, str] | None = None, body: bytes | None = None
+        self, method: HttpMethod, url: str, *, headers: Mapping[str, str] | None = None, body: bytes | None = None,
+        max_bytes: int | None = None, follow_redirects: bool = True,
     ) -> RawResponse:
-        self.calls.append(Call("send_raw", {"method": method, "url": url, "headers": dict(headers or {}), "body": body}))
+        self.calls.append(Call("send_raw", {"method": method, "url": url, "headers": dict(headers or {}), "body": body,
+                                            "max_bytes": max_bytes, "follow_redirects": follow_redirects}))
         return RawResponse(200, {}, b"")
 
     async def logged_in(self) -> bool:
@@ -104,6 +111,10 @@ class FakeTransport:
             return self.refresh[refresh_token]
         except KeyError:
             raise KeyExpired("refresh token refused") from None
+
+    async def renew_login(self) -> bool:
+        self.calls.append(Call("renew_login", {}))
+        return self.renew
 
     async def close(self) -> None:
         self.closed = True

@@ -12,6 +12,8 @@ from typing import Any
 from .contracts import ChatMode, ChatRequest, JsonDict
 from .errors import InvalidRequest
 
+MEDIA_CHAT_TYPES = ("t2i", "image_edit", "t2v")
+
 
 def feature_config(reasoning_effort: str | None, thinking_mode: str | None) -> dict:
     """The ``feature_config`` of a user message. ``None`` effort counts as ``medium``.
@@ -40,11 +42,16 @@ def build_prompt(request: ChatRequest) -> str:
 
     A new chat gets the tool prompt injected and its whole history merged; a
     follow-up merges only its new messages. With tools, the format reminder is
-    appended either way.
+    appended either way. A lone user message in image/video mode is sent as is:
+    Qwen hands the text to the image model verbatim.
     """
     from . import tools as tool_text
 
     messages = list(request.messages)
+    if request.chat_type in MEDIA_CHAT_TYPES and not request.tools and len(messages) == 1:
+        [only] = messages
+        if isinstance(only, dict) and only.get("role") == "user":
+            return tool_text.content_text(only.get("content"))
     if request.tools and not request.followup:
         messages = tool_text.inject_tools(messages, request.tools)
     prompt = tool_text.render_history(tool_text.preprocess(messages))
@@ -70,6 +77,10 @@ def completion_payload(request: ChatRequest, *, chat_id: str, prompt: str, chat_
     parent = request.parent_id
     now = int(time.time())
     chat_type = request.chat_type
+    config = feature_config(request.reasoning_effort, request.thinking_mode)
+    if request.tools and chat_type != "search":
+        # Web search pulls tens of thousands of tokens in and makes the model answer instead of calling.
+        config["auto_search"] = False
     message: dict[str, Any] = {
         "id": None,
         "fid": str(uuid.uuid4()),
@@ -83,7 +94,7 @@ def completion_payload(request: ChatRequest, *, chat_id: str, prompt: str, chat_
         "models": [request.model],
         "model": "",
         "chat_type": chat_type,
-        "feature_config": feature_config(request.reasoning_effort, request.thinking_mode),
+        "feature_config": config,
         "extra": {"meta": {"subChatType": chat_type}},
         "sub_chat_type": chat_type,
         "parent_id": parent,

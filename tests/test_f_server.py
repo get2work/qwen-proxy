@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from fakes import FakeBackend
+from fakes import FakeBackend, FakeTransport
 from qwen_proxy import apikey, captcha, chat_cache, projects
 from qwen_proxy.contracts import (
     ContentEvent,
@@ -48,6 +48,7 @@ from qwen_proxy.server.app import create_app
 from qwen_proxy.settings import Settings, set_settings
 
 JWT = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig"
+BASE = "http://127.0.0.1:8090"  # a loopback Host with the server's port passes the request guard
 DONE = DoneEvent("chat-9", "resp-9")
 
 
@@ -198,7 +199,7 @@ def backend():
 
 @pytest.fixture
 def client(backend, lanes, settings):
-    with TestClient(create_app(backend_factory=lambda: backend), raise_server_exceptions=False) as test_client:
+    with TestClient(create_app(backend_factory=lambda: backend), base_url=BASE, raise_server_exceptions=False) as test_client:
         yield test_client
 
 
@@ -391,16 +392,14 @@ def test_errors_before_output_are_http_errors(client, backend, error, status, ki
     assert response.headers["content-type"].startswith("application/json")
 
 
-def test_model_not_found_explains_guest_login(client, backend):
+def test_model_not_found_keeps_the_backend_message(client, backend):
+    # The backend (client._model_message) already explains guest vs login; the server adds nothing.
     backend.is_logged_in = False
-    backend.replies.append(ModelUnavailable("Not_Found: model qwen9"))
-    message = chat(client).json()["error"]["message"]
-    assert "Not_Found: model qwen9" in message and "not logged in" in message
-
-
-def test_model_not_found_for_a_logged_in_account(client, backend):
-    backend.replies.append(ModelUnavailable("Not_Found: model qwen9"))
-    assert "logged in, but" in chat(client).json()["error"]["message"]
+    message = "model 'qwen9' is not available to guests; log in to chat.qwen.ai or pass a Qwen API key (Not_Found)"
+    backend.replies.append(ModelUnavailable(message))
+    response = chat(client)
+    assert error_of(response) == (404, "invalid_request_error", "model_not_found")
+    assert response.json()["error"]["message"] == message
 
 
 def test_reply_without_done_is_an_upstream_error(client, backend):
@@ -838,7 +837,7 @@ def test_voices_return_the_tts_config(client):
 
 
 def test_shutdown_closes_the_backend(backend, lanes, settings):
-    with TestClient(create_app(backend_factory=lambda: backend)) as test_client:
+    with TestClient(create_app(backend_factory=lambda: backend), base_url=BASE) as test_client:
         test_client.get("/v1/models")
         assert backend.closed is False
     assert backend.closed is True
@@ -848,7 +847,7 @@ def test_async_backend_factory_is_awaited(backend, lanes, settings):
     async def factory():
         return backend
 
-    with TestClient(create_app(backend_factory=factory)) as test_client:
+    with TestClient(create_app(backend_factory=factory), base_url=BASE) as test_client:
         assert chat(test_client).json()["choices"][0]["message"]["content"] == "ok"
 
 
@@ -860,7 +859,11 @@ def test_default_app_shuts_down_through_close_backend(monkeypatch):
     async def close_backend():
         closed.append(True)
 
+    async def get_backend():
+        return FakeBackend(fake_transport=FakeTransport(kind="http"))
+
     monkeypatch.setattr(client_mod, "close_backend", close_backend, raising=False)
+    monkeypatch.setattr(client_mod, "get_backend", get_backend)  # startup must not open a real browser
     with TestClient(create_app()):
         pass
     assert closed == [True]

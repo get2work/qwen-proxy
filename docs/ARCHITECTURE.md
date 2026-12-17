@@ -2,7 +2,8 @@
 
 qwen-proxy is one Python package, `qwen_proxy` (src layout), with two commands:
 `qwen-proxy` (`cli:main`) and `qwen-proxy-mcp` (`mcp.server:main`). The behaviour it
-implements is specified in `D:\code\qwen-portal\_scratch\originality\SPEC.md` (§N below).
+implements is specified in [SPEC.md](SPEC.md) (§N below); user-facing behaviour is in the
+[README](../README.md).
 
 ## Layers
 
@@ -39,16 +40,19 @@ only after output has started. Settings are read at use time with `settings.get_
 | `errors.py` | `QwenError` hierarchy and `classify()` (status, OpenAI error type and code). |
 | `settings.py` | Setting registry, `Settings`, precedence flags > env > `.env` > `~/.qwen-proxy/config.env` > defaults (§7). |
 | `settings_store.py` | `config set/unset/list`: quoting, masking, atomic writes. |
-| `cli.py` | `qwen-proxy [serve] / config / mcp / warmup` (§8). `serve` installs the settings and runs `uvicorn.run("qwen_proxy.server.app:app")`; bare flags mean `serve`. |
+| `cli.py` | `qwen-proxy [serve] / config / mcp / warmup / chats` (§8). `serve` installs the settings and runs `uvicorn.run("qwen_proxy.server.app:app")`; bare flags mean `serve`. |
 | `migrate.py` | `config import-portal`: one-time copy from `~/.qwen-portal` (§16). |
 | `warmup.py` | Opens the DevTools Chrome at chat.qwen.ai to log in or finish a captcha. |
 | `server/app.py` | FastAPI app: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/embeddings`, images, video, `/v1/audio/speech`, `/v1/audio/voices`, `/health` (§3). `create_app(backend_factory=)` for tests. |
 | `server/errors.py` | OpenAI-shaped error bodies and the SSE error frame. |
+| `server/guard.py` | `RequestGuard` middleware: 403 for a non-loopback `Host` or a foreign `Origin` (QWEN_PROXY_ALLOWED_HOSTS / _ORIGINS, QWEN_PUBLIC_URL). |
 | `models.py` | Model-id grammar `base[-suffix…][@project]` (`parse_model_id`), fallback catalog, `/v1/models` variants. |
 | `apikey.py` | API-key forms, `account_id` (sha256 of the key), `KEYS` token store with refresh, `pick_key`. |
 | `projects.py` | `project_from_request` (header > `@suffix` > prompt directory > default) and `PROJECTS` registry (find/create, 60 s re-check, prompt-name fallback to the default) (§6). |
 | `chat_cache.py` | `CACHE`: hash chain over messages; a request that extends a known conversation is posted as a follow-up into the same Qwen chat (§4). |
-| `client.py` | `QwenClient`: create chat, stream, decode, 429 retry, tool-call split, large tool results uploaded as files; `make_transport(settings)`, process-wide `get_backend`/`close_backend`. |
+| `client.py` | `QwenClient`: create chat, stream, decode, 429 retry, tool-call split, large tool results uploaded as files; `make_transport(settings)`, process-wide `get_backend`/`close_backend`. Records each chat it creates in `chat_log.CHATS` and renames it in a background task after the first reply. |
+| `chat_log.py` | `CHATS`: `~/.qwen-proxy/chats.json`, the chats qwen-proxy created (debounced, merge-on-write, corrupt file moved aside, 5000 max); `build_title` for `QWEN_PROXY_CHAT_TITLE`. |
+| `chats.py` | Qwen chat endpoints: rename, delete one, `batch_delete` in chunks of 200 with a one-by-one fallback (`chats prune`). `DELETE /api/v2/chats/` deletes every chat; `contracts.refuse_delete_all` stops it in both transports. |
 | `payload.py` | Qwen request bodies; `build_prompt` (tools injected, history merged into one user text). |
 | `sse.py` | SSE framing, Qwen v2 chunk decoding (A/B answers, cumulative thinking summary), in-band errors, redacted dumps. |
 | `tools.py` | OpenAI tools ↔ Qwen text: tool prompt, history rendering, parsing calls from the reply (§5). |

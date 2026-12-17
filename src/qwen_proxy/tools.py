@@ -34,6 +34,8 @@ __all__ = [
     "render_history",
     "parse_tool_calls",
     "split_tool_calls",
+    "native_tool_call",
+    "content_text",
 ]
 
 log = logging.getLogger(__name__)
@@ -94,9 +96,13 @@ def _schemas(tools: list[OpenAITool]) -> dict[str, dict[str, Any] | None]:
 def tool_prompt(tools: list[OpenAITool]) -> str:
     """The system prompt that teaches the model the call format and lists the tools."""
     names = tool_names(tools)
+    # Worded as the calling application's setup: models refused a "[System]" block that read like injected text.
     lines = [
-        "You can call tools. To call tools, reply with a JSON object in exactly this format: "
-        f"{_FORMAT}. You may list as many calls as you need in one reply. "
+        "You can call tools. The application that sends this conversation provides the tools listed "
+        "below and runs them itself; they are not your built-in tools, so call them by writing the "
+        "call as text, not through built-in function calling.",
+        f"To call tools, reply with a JSON object in exactly this format: {_FORMAT}. You may list as "
+        'many calls as you need in one reply. A tool without parameters takes "arguments": {}.',
         "Use only the tools listed below. Their results come back in the next message as "
         "[Tool response: NAME (id=...)]. When no tool is needed, answer normally (Markdown is fine).",
         "",
@@ -140,6 +146,9 @@ def _text(content: Any) -> str:
     return str(content)
 
 
+content_text = _text
+
+
 def inject_tools(messages: list[Message], tools: list[OpenAITool]) -> list[Message]:
     """Put :func:`tool_prompt` before the first system/developer message, or add a system message.
 
@@ -181,9 +190,9 @@ def _assistant_calls(msg: Message) -> list[tuple[str, str, Any]]:
 
 
 def preprocess(messages: list[Message]) -> list[Message]:
-    """Reduce OpenAI messages to user/assistant text messages Qwen understands.
+    """Reduce OpenAI messages to system/user/assistant text messages Qwen understands.
 
-    * system/developer text becomes a ``[System]`` prefix on the next user or tool message;
+    * system/developer text becomes ONE system message just before the next user or tool message;
     * assistant tool calls are rendered as ``{"tool_calls": [{"name", "arguments"}]}``;
     * tool results become user messages headed ``[Tool response: NAME (id=ID)]``.
     """
@@ -192,11 +201,10 @@ def preprocess(messages: list[Message]) -> list[Message]:
     call_names: dict[str, str] = {}
 
     def with_system(text: str) -> str:
-        if not pending:
-            return text
-        prefix = "[System]\n" + "\n".join(pending)
-        pending.clear()
-        return prefix + ("\n\n" + text if text else "")
+        if pending:
+            out.append({"role": "system", "content": "\n".join(pending)})
+            pending.clear()
+        return text
 
     for msg in messages:
         if not isinstance(msg, dict):
@@ -225,23 +233,26 @@ def preprocess(messages: list[Message]) -> list[Message]:
             out.append({"role": "user", "content": with_system(header + "\n" + text)})
         else:
             out.append({"role": "user", "content": with_system(text)})
-    if pending:
-        out.append({"role": "user", "content": with_system("")})
+    with_system("")
     return out
 
 
-def render_history(messages: list[Message]) -> str:
-    """Merge preprocessed messages into one text: ``[User]\\n...\\n\\n[Assistant]\\n...``.
+_HEADERS = {"system": "[System]\n", "user": "[User]\n", "assistant": "[Assistant]\n"}
 
-    Only user and assistant messages with text are kept; run :func:`preprocess` first.
+
+def render_history(messages: list[Message]) -> str:
+    """Merge preprocessed messages into one text: ``[System]\\n...\\n\\n[User]\\n...\\n\\n[Assistant]\\n...``.
+
+    System text is its own section, never nested in a user turn. Only system, user
+    and assistant messages with text are kept; run :func:`preprocess` first.
     """
     parts = []
     for msg in messages:
-        if not isinstance(msg, dict) or msg.get("role") not in ("user", "assistant"):
+        if not isinstance(msg, dict) or msg.get("role") not in _HEADERS:
             continue
         text = _text(msg.get("content"))
         if text.strip():
-            parts.append(("[User]\n" if msg["role"] == "user" else "[Assistant]\n") + text)
+            parts.append(_HEADERS[msg["role"]] + text)
     return "\n\n".join(parts)
 
 
@@ -521,6 +532,33 @@ def _find(text: str, tools: list[OpenAITool]) -> tuple[list[_Found], list[tuple[
             seen.add(key)
             unique.append(call)
     return unique, markup
+
+
+def native_tool_call(name: str, arguments: str, tools: list[OpenAITool]) -> ToolCall | None:
+    """A call Qwen streamed as a structured ``function_call`` delta; None for a tool not offered.
+
+    Qwen sometimes wraps the arguments once more (``{"arguments": "{}"}``); that
+    wrapper is removed unless the tool really has such a parameter. Arguments that
+    are not one JSON object (cut off, or two calls run together) drop the call.
+    """
+    schemas = _schemas(tools)
+    if name not in schemas:
+        return None
+    args = _loads(arguments) if arguments.strip() else {}
+    props = (schemas[name] or {}).get("properties")
+    props = props if isinstance(props, dict) else {}
+    if isinstance(args, dict) and len(args) == 1:
+        key, inner = next(iter(args.items()))
+        if key in ("arguments", "parameters") and key not in props:
+            args = (_loads(inner) if inner.strip() else {}) if isinstance(inner, str) else inner
+    if not isinstance(args, dict):
+        log.warning("dropped Qwen's native call of %s: its arguments are not a JSON object: %.200s", name, arguments)
+        return None
+    typed = {
+        key: _typed(value, props.get(key)) if isinstance(value, str) and _types(props.get(key)) - {"string"} else value
+        for key, value in args.items()
+    }
+    return ToolCall(name, typed)
 
 
 def parse_tool_calls(text: str, tools: list[OpenAITool]) -> list[ToolCall]:

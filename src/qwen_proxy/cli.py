@@ -1,4 +1,4 @@
-"""The qwen-proxy command: serve (default), config, mcp, warmup (spec §8).
+"""The qwen-proxy command: serve (default), config, mcp, warmup, chats (spec §8).
 
 Public API: main, pick_port, settings_from_args.
 
@@ -13,6 +13,7 @@ import asyncio
 import logging
 import socket
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -23,7 +24,7 @@ from .settings import Settings, config_file_path, legacy_env_vars, load_settings
 
 SERVER_APP = "qwen_proxy.server.app:app"
 PORT_SEARCH = 100
-_COMMANDS = ("serve", "config", "mcp", "warmup")
+_COMMANDS = ("serve", "config", "mcp", "warmup", "chats")
 _LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "trace")
 _ENDPOINTS = (
     "/v1/chat/completions", "/v1/completions", "/v1/models", "/v1/embeddings",
@@ -48,12 +49,18 @@ def _isatty() -> bool:
 # Parser
 
 
+def _add_browser_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--browser", metavar="PATH", dest="browser_path",
+                        help="browser to launch: chrome, edge, brave, chromium or an executable path (QWEN_PROXY_BROWSER_PATH)")
+
+
 def _add_run_flags(parser: argparse.ArgumentParser) -> None:
+    _add_browser_flag(parser)
     parser.add_argument("--host", help="address to bind (QWEN_HOST)")
     parser.add_argument("--port", type=int, help="port; used as is, no fallback (QWEN_PORT)")
     parser.add_argument("--log-level", choices=_LOG_LEVELS, help="uvicorn and app log level")
     parser.add_argument("--no-captcha-sound", action="store_true", help="no beep while a captcha waits")
-    parser.add_argument("--no-captcha-focus", action="store_true", help="do not bring Chrome to the front for a captcha")
+    parser.add_argument("--no-captcha-focus", action="store_true", help="do not bring the browser to the front for a captcha")
     parser.add_argument("--project", help="default Qwen project name for this run (clears QWEN_PROJECT_ID)")
     parser.add_argument("--project-id", help="pinned project id for this run (clears QWEN_PROJECT)")
     parser.add_argument("--project-from-prompt", action=argparse.BooleanOptionalAction, default=None,
@@ -67,10 +74,11 @@ def _add_run_flags(parser: argparse.ArgumentParser) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="qwen-proxy", description="Headless, OpenAI-compatible local proxy to chat.qwen.ai.")
     parser.add_argument("--version", action="version", version=f"qwen-proxy {__version__}")
-    sub = parser.add_subparsers(dest="command", metavar="{serve,config,mcp,warmup}")
+    sub = parser.add_subparsers(dest="command", metavar="{serve,config,mcp,warmup,chats}")
 
     _add_run_flags(sub.add_parser("serve", help="run the server (the default)"))
-    sub.add_parser("warmup", help="open Chrome at chat.qwen.ai to log in or finish a captcha")
+    warmup_help = "open the browser at chat.qwen.ai to log in or finish a captcha"
+    _add_browser_flag(sub.add_parser("warmup", help=warmup_help, description=warmup_help[0].upper() + warmup_help[1:] + "."))
 
     config = sub.add_parser("config", help="show or edit ~/.qwen-proxy/config.env")
     csub = config.add_subparsers(dest="action", metavar="{set,unset,list,path,import-portal}", required=True)
@@ -88,7 +96,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     mcp = sub.add_parser("mcp", help="manage MCP servers (mcp.json)")
     mcp.add_argument("--mcp-config", type=Path, metavar="PATH")
-    msub = mcp.add_subparsers(dest="action", metavar="{list,add,remove,enable,disable,tools,path,import}", required=True)
+    msub = mcp.add_subparsers(dest="action", required=True,
+                              metavar="{list,add,remove,enable,disable,approve,unapprove,tools,path,import}")
     msub.add_parser("list", help="list servers")
     madd = msub.add_parser("add", help="add or replace a server: NAME -- CMD ARGS... | NAME --url URL")
     madd.add_argument("name")
@@ -98,8 +107,19 @@ def _build_parser() -> argparse.ArgumentParser:
     madd.add_argument("--url")
     madd.add_argument("--header", action="append", default=[], metavar="K=V")
     madd.add_argument("--sse", action="store_true", help="legacy HTTP+SSE instead of streamable HTTP")
+    madd.add_argument("--auto-approve", action="append", default=[], metavar="TOOL",
+                      help="run this tool without asking (repeatable)")
     for name in ("remove", "enable", "disable"):
         msub.add_parser(name, help=f"{name} a server").add_argument("name")
+    mapp = msub.add_parser("approve", help="auto-approve tools of a server: NAME TOOL... | NAME --all")
+    mapp.add_argument("name")
+    mapp.add_argument("tools", nargs="*", metavar="TOOL")
+    mapp.add_argument("--all", action="store_true", help="every tool the server reports (starts it)")
+    mapp.add_argument("--timeout", type=float, default=20)
+    munapp = msub.add_parser("unapprove", help="stop auto-approving tools: NAME TOOL... | NAME --all")
+    munapp.add_argument("name")
+    munapp.add_argument("tools", nargs="*", metavar="TOOL")
+    munapp.add_argument("--all", action="store_true", help="clear the server's autoApprove list")
     mtools = msub.add_parser("tools", help="start a server and list its tools")
     mtools.add_argument("name")
     mtools.add_argument("--timeout", type=float, default=20)
@@ -110,6 +130,22 @@ def _build_parser() -> argparse.ArgumentParser:
     mimp.add_argument("--all", action="store_true", help="every new server")
     mimp.add_argument("--project", action="append", default=[], type=Path, metavar="DIR")
     mimp.add_argument("--dry-run", action="store_true")
+
+    chats = sub.add_parser("chats", help="list or delete the Qwen chats qwen-proxy created (chats.json)")
+    chsub = chats.add_subparsers(dest="action", metavar="{list,prune,forget,path}", required=True)
+    chlist = chsub.add_parser("list", help="recorded chats of the current login, least recently used first")
+    chlist.add_argument("--older-than", metavar="AGE", help="only chats unused for AGE: 7d, 12h, 30m")
+    chlist.add_argument("--project", metavar="NAME", help="only chats in this Qwen project (name or id)")
+    chlist.add_argument("--all", action="store_true", help="chats of every login, not only the current one")
+    chprune = chsub.add_parser("prune", help="delete recorded chats of the current login unused for AGE (default 7d)")
+    chprune.add_argument("--older-than", metavar="AGE", default="7d", help="7d, 12h, 30m (default 7d)")
+    chprune.add_argument("--project", metavar="NAME", help="only chats in this Qwen project (name or id)")
+    chprune.add_argument("--dry-run", action="store_true", help="show what would be deleted")
+    chprune.add_argument("--yes", "-y", action="store_true", help="delete without asking")
+    _add_browser_flag(chprune)
+    chforget = chsub.add_parser("forget", help="drop chats from the record without deleting them on Qwen")
+    chforget.add_argument("ids", nargs="+", metavar="ID", help="chat id, or a unique start of one")
+    chsub.add_parser("path", help="print the chats.json path")
     return parser
 
 
@@ -137,6 +173,7 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         "QWEN_PROJECT_MAP": flag("project_map"),
         "QWEN_PROXY_CAPTCHA_SOUND": "0" if flag("no_captcha_sound") else None,
         "QWEN_PROXY_CAPTCHA_FOCUS": "0" if flag("no_captcha_focus") else None,
+        "QWEN_PROXY_BROWSER_PATH": flag("browser_path"),
     }
     settings = load_settings(flags)
     # A project chosen on the command line replaces the stored one entirely: name and id
@@ -224,6 +261,11 @@ def _serve(args: argparse.Namespace) -> int:
         settings.port = port
     if not settings.browser and not settings.effective_api_key:
         _err("note: QWEN_BROWSER=0 without QWEN_API_KEY: every request must carry an API key")
+    from .server.guard import loopback_host
+
+    if not loopback_host(settings.host) and not settings.allowed_hosts:
+        _err(f"note: QWEN_HOST={settings.host}: requests to a non-loopback Host are refused "
+             "unless it is listed in QWEN_PROXY_ALLOWED_HOSTS")
     set_settings(settings)
 
     log_level = getattr(args, "log_level", None) or ("debug" if settings.debug else "info")
@@ -361,6 +403,8 @@ def _mcp(args: argparse.Namespace, command: list[str] | None) -> int:
             return 1
         print(f"{action}d {args.name}" if action != "remove" else f"removed {args.name}")
         return 0
+    if action in ("approve", "unapprove"):
+        return _mcp_approve(args, path, mcp_config)
     if action == "tools":
         return _mcp_tools(args, path, mcp_config)
     return _mcp_import(args, path, mcp_config)
@@ -378,6 +422,8 @@ def _mcp_add(args: argparse.Namespace, command: list[str] | None, path: Path, mc
         fields.update(transport="sse" if args.sse else "http", url=args.url, headers=_pairs(args.header, "--header"))
     if args.timeout is not None:
         fields["timeout"] = args.timeout
+    if args.auto_approve:
+        fields["auto_approve"] = list(dict.fromkeys(args.auto_approve))
     entry = mcp_config.ServerEntry(**fields)
     existed = path.exists() and any(e.name == args.name for e in mcp_config.load_servers(path))
     mcp_config.save_server(path, entry)
@@ -385,20 +431,50 @@ def _mcp_add(args: argparse.Namespace, command: list[str] | None, path: Path, mc
     return 0
 
 
-def _mcp_tools(args: argparse.Namespace, path: Path, mcp_config) -> int:
+def _mcp_approve(args: argparse.Namespace, path: Path, mcp_config) -> int:
+    approve = args.action == "approve"
+    if bool(args.tools) == bool(args.all):
+        raise UsageError(f"mcp {args.action} needs tool names or --all, not both")
+    tools = list(args.tools)
+    if args.all and approve:
+        listed = _probe(args, path, mcp_config)
+        if listed is None:
+            return 1
+        tools = [t.tool for t in listed if t.allowed]
+    elif args.all:
+        entry = next((e for e in mcp_config.load_servers(path, errors=[]) if e.name == args.name), None)
+        tools = list(entry.auto_approve) if entry else []
+    result = mcp_config.set_auto_approve(path, args.name, tools, approve)
+    if result is None:
+        _err(f"no MCP server named {args.name!r} in {path}")
+        return 1
+    print(f"{args.name}: {'approved' if approve else 'unapproved'} {', '.join(tools) or 'nothing'}; "
+          f"auto-approved now: {', '.join(result) or 'none'}")
+    return 0
+
+
+def _probe(args: argparse.Namespace, path: Path, mcp_config) -> list | None:
+    """Start the server ``args.name`` and return all its tools; None (reported) when that fails."""
     entry = next((e for e in mcp_config.load_servers(path, errors=[]) if e.name == args.name), None)
     if entry is None:
         _err(f"no MCP server named {args.name!r} in {path}")
-        return 1
+        return None
     probe = mcp_config.probe_tools(entry, timeout=args.timeout, log_path=mcp_config.log_path_for(path))
     try:
         # The manager has its own connect timeout; this one also bounds a hung close.
         tools, state = asyncio.run(asyncio.wait_for(probe, args.timeout + 15))
     except asyncio.TimeoutError:
         _err(f"{args.name}: no answer within {args.timeout:g}s")
-        return 1
+        return None
     if not tools:
         _err(f"{args.name}: {state or 'no tools'}")
+        return None
+    return tools
+
+
+def _mcp_tools(args: argparse.Namespace, path: Path, mcp_config) -> int:
+    tools = _probe(args, path, mcp_config)
+    if tools is None:
         return 1
     for line in mcp_config.tool_lines(tools):
         print(line)
@@ -458,6 +534,144 @@ def _mcp_import(args: argparse.Namespace, path: Path, mcp_config) -> int:
 
 
 # ---------------------------------------------------------------------------
+# chats
+
+
+def _login_of(settings: Settings) -> tuple[str | None, str | None]:
+    """(account id, API key) of the login the server uses without a per-request key; (None, None) = the browser's."""
+    from .apikey import account_id
+
+    key = (settings.effective_api_key or "").strip() or None
+    return (account_id(key) if key else None), key
+
+
+def _age(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    if seconds >= 86400:
+        return f"{seconds / 86400:.0f}d"
+    if seconds >= 3600:
+        return f"{seconds / 3600:.0f}h"
+    return f"{seconds / 60:.0f}m"
+
+
+def _chat_line(record, now: float, *, show_login: bool = False) -> str:
+    login = ""
+    if show_login:
+        login = f"{'browser' if record.account is None else 'key ' + record.account[:6]:<10}  "
+    project = record.project or record.project_id or "-"
+    return f"{_age(now - record.last_used):>5}  {record.id[:8]}  {login}{project[:20]:<20}  {record.title or '(no title)'}"
+
+
+def _select_chats(args: argparse.Namespace, account: str | None) -> list:
+    from .chat_log import CHATS, parse_age
+
+    older = None
+    if args.older_than:
+        try:
+            older = parse_age(args.older_than)
+        except ValueError as exc:
+            raise UsageError(f"--older-than: {exc}") from None
+    now = time.time()
+    every = getattr(args, "all", False)
+    return [
+        r for r in CHATS.records()
+        if (every or r.account == account)
+        and (older is None or now - r.last_used >= older)
+        and (not args.project or args.project in (r.project, r.project_id))
+    ]
+
+
+def _chats(args: argparse.Namespace) -> int:
+    from .chat_log import CHATS, chats_path
+
+    if args.action == "path":
+        print(chats_path())
+        return 0
+    if args.action == "forget":
+        return _chats_forget(args)
+    settings = settings_from_args(args)
+    set_settings(settings)
+    account, key = _login_of(settings)
+    chats = _select_chats(args, account)
+    now = time.time()
+    whose = "every login" if getattr(args, "all", False) else ("the browser login" if account is None else "QWEN_API_KEY")
+    if not chats:
+        print(f"no recorded chats match ({whose}; {CHATS.path})")
+        return 0
+    for record in chats:
+        print(_chat_line(record, now, show_login=getattr(args, "all", False)))
+    if args.action == "list":
+        print(f"{len(chats)} chat(s) of {whose}")
+        return 0
+    return _chats_prune(args, settings, key, chats)
+
+
+def _chats_prune(args: argparse.Namespace, settings: Settings, key: str | None, chats: list) -> int:
+    from .chat_log import CHATS
+
+    count = len(chats)
+    print(f"{count} chat(s) unused for {args.older_than} or longer")
+    if args.dry_run:
+        print("dry run: nothing was deleted")
+        return 0
+    if not settings.browser and not key:
+        _err("error: QWEN_BROWSER=0 needs QWEN_API_KEY to delete chats")
+        return 1
+    if not args.yes:
+        if not _isatty():
+            _err("not a terminal: pass --yes to delete without a prompt")
+            return 2
+        if input(f"Delete {count} chats? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("nothing was deleted")
+            return 0
+    from .errors import QwenError
+
+    try:
+        report = asyncio.run(_delete_recorded(settings, key, [r.id for r in chats]))
+    except QwenError as exc:
+        _err(f"error: {exc.message}")
+        return 1
+    CHATS.remove(report.removed)
+    print(f"deleted {len(report.deleted)}, already gone {len(report.gone)}, failed {len(report.failed)}"
+          + (f", not tried {count - len(report.removed) - len(report.failed)}" if report.stopped else ""))
+    for chat_id, why in report.failed.items():
+        _err(f"  {chat_id}: {why}")
+    if report.stopped:
+        _err(f"stopped: {report.stopped}")
+    return 1 if report.failed or report.stopped else 0
+
+
+async def _delete_recorded(settings: Settings, key: str | None, ids: list[str]):
+    from .apikey import KEYS
+    from .chats import delete_chats
+    from .client import make_transport
+
+    transport = make_transport(settings)
+    try:
+        token = (await KEYS.access_token(key, transport)).access if key else None
+        return await delete_chats(transport, ids, token=token)
+    finally:
+        await transport.close()
+
+
+def _chats_forget(args: argparse.Namespace) -> int:
+    from .chat_log import CHATS
+
+    known = [r.id for r in CHATS.records()]
+    ids, problems = [], 0
+    for given in args.ids:
+        matches = [given] if given in known else [i for i in known if i.startswith(given)]
+        if len(matches) != 1:
+            _err(f"{given}: {'matches several recorded chats' if matches else 'not a recorded chat'}")
+            problems += 1
+            continue
+        ids.append(matches[0])
+    count = CHATS.remove(ids) if ids else 0
+    print(f"forgot {count} chat(s); they are still on chat.qwen.ai")
+    return 1 if problems else 0
+
+
+# ---------------------------------------------------------------------------
 # entry point
 
 
@@ -493,11 +707,18 @@ def main(argv: list[str] | None = None) -> int:
             return _config(args)
         if args.command == "mcp":
             return _mcp(args, command)
+        if args.command == "chats":
+            return _chats(args)
         parser.print_help()
         return 2
     except UsageError as exc:
         _err(f"qwen-proxy: {exc}")
         return 2
     except ConfigError as exc:
+        _err(f"error: {exc}")
+        return 1
+    except OSError as exc:
+        if args.command != "chats":
+            raise
         _err(f"error: {exc}")
         return 1

@@ -1,24 +1,39 @@
 """Uploads: STS token + OSS PUT, both through the Transport (spec §2.1).
 
-Public API: upload, oss_put_headers, file_object.
+Public API: upload, oss_put_headers, file_object (also MAX_DOWNLOAD_BYTES).
+
+An http(s) URL to upload comes from an API client, so it is fetched only from
+public addresses (checked after DNS resolution) and up to MAX_DOWNLOAD_BYTES.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import mimetypes
+import re
+import socket
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
+
+import aiohttp
+from aiohttp.abc import AbstractResolver, ResolveResult
 
 from .contracts import Transport, UploadedFile, UploadSource
-from .errors import AuthError, InvalidRequest, QwenError, UpstreamRejected
+from .errors import AuthError, InvalidRequest, QwenError, TransportError, UpstreamRejected, UpstreamTimeout
 
 STS_PATH = "/api/v2/files/getstsToken"
+MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
+_MAX_REDIRECTS = 5
+_REDIRECTS = (301, 302, 303, 307, 308)
+# Parsers disagree about these (urlsplit vs Chrome on "http://127.0.0.1\@example.com/"), so they are refused.
+_AMBIGUOUS = re.compile(r"[\\\s\x00-\x1f\x7f]")
 OSS_REGION = "ap-southeast-1"
 OSS_USER_AGENT = "aliyun-sdk-js/6.23.0 Chrome 132.0.0.0 on Windows 10 64-bit"
 
@@ -119,6 +134,108 @@ def file_object(sts: dict, *, filename: str, size: int, content_type: str) -> Up
     }
 
 
+def _public_address(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
+
+
+async def _resolve(host: str, port: int) -> list[str]:
+    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return [str(info[4][0]) for info in infos]
+
+
+async def _public_addresses(host: str, port: int) -> list[str]:
+    """``host``'s addresses; InvalidRequest when any is private, loopback, link-local or reserved."""
+    try:
+        addresses = await _resolve(host, port)
+    except OSError as exc:
+        raise InvalidRequest(f"cannot resolve {host}: {exc.strerror or exc}") from None
+    if not addresses:
+        raise InvalidRequest(f"cannot resolve {host}")
+    private = next((a for a in addresses if not _public_address(a)), None)
+    if private is not None:
+        raise InvalidRequest(
+            f"refusing to download from {host}: it resolves to {private}, a private, loopback or link-local address"
+        )
+    return addresses
+
+
+async def _check_url(url: str) -> str:
+    """The normalised form of ``url`` to fetch; InvalidRequest unless it is a plain http(s) URL of a public host."""
+    if _AMBIGUOUS.search(url):
+        raise InvalidRequest(f"cannot upload from {url!r}: backslashes, whitespace and control characters are not allowed")
+    parts = urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        raise InvalidRequest(f"bad port in {url!r}") from None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        raise InvalidRequest(f"cannot upload from {url!r}: expected an http(s) or data: URL")
+    if "@" in parts.netloc:
+        raise InvalidRequest(f"cannot upload from {url!r}: user names and passwords in URLs are not allowed")
+    try:
+        host = parts.hostname.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        raise InvalidRequest(f"bad host name in {url!r}") from None
+    if "%" in host:
+        raise InvalidRequest(f"bad host name in {url!r}")
+    await _public_addresses(host, port or (443 if scheme == "https" else 80))
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc += f":{port}"
+    return urlunsplit((scheme, netloc, parts.path or "/", parts.query, ""))
+
+
+class _PublicResolver(AbstractResolver):
+    """Resolves for the connection itself, so a DNS answer that changes after :func:`_check_url` is checked too."""
+
+    async def resolve(self, host: str, port: int = 0, family: socket.AddressFamily = socket.AF_INET) -> list[ResolveResult]:
+        return [
+            {"hostname": host, "host": address, "port": port, "proto": 0, "flags": socket.AI_NUMERICHOST,
+             "family": socket.AF_INET6 if ":" in address else socket.AF_INET}
+            for address in await _public_addresses(host, port)
+        ]
+
+    async def close(self) -> None:
+        pass
+
+
+def _too_big(url: str) -> InvalidRequest:
+    return InvalidRequest(f"{url} is larger than {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB")
+
+
+async def _download(url: str) -> tuple[bytes, str | None]:
+    """GET ``url`` from public addresses only, following redirects by hand so each hop is checked."""
+    connector = aiohttp.TCPConnector(resolver=_PublicResolver())
+    async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=300)) as session:
+        for _ in range(_MAX_REDIRECTS + 1):
+            url = await _check_url(url)  # IP literals never reach the resolver
+            try:
+                async with session.get(url, allow_redirects=False) as response:
+                    location = response.headers.get("Location")
+                    if response.status in _REDIRECTS and location:
+                        url = urljoin(url, location)
+                        continue
+                    if not 200 <= response.status < 300:
+                        raise UpstreamRejected(f"downloading {url} failed: HTTP {response.status}", status=response.status)
+                    if (response.content_length or 0) > MAX_DOWNLOAD_BYTES:
+                        raise _too_big(url)
+                    body = bytearray()
+                    async for chunk in response.content.iter_chunked(1 << 16):
+                        body += chunk
+                        if len(body) > MAX_DOWNLOAD_BYTES:
+                            raise _too_big(url)
+                    return bytes(body), response.headers.get("Content-Type")
+            except (asyncio.TimeoutError, TimeoutError):
+                raise UpstreamTimeout(f"downloading {url} timed out") from None
+            except aiohttp.ClientError as exc:
+                raise TransportError(f"downloading {url} failed: {exc}") from exc
+    raise InvalidRequest(f"too many redirects downloading {url}")
+
+
 async def _read(transport: Transport, source: UploadSource) -> tuple[bytes, str, str | None]:
     """(bytes, filename, declared content type) of an upload source."""
     if source.data is not None:
@@ -139,14 +256,20 @@ async def _read(transport: Transport, source: UploadSource) -> tuple[bytes, str,
         except ValueError:
             raise InvalidRequest("malformed data: URL") from None
         return data, source.filename or "upload", source.content_type or declared
-    if not url.startswith(("http://", "https://")):
-        raise InvalidRequest(f"cannot upload from {url!r}: expected an http(s) or data: URL")
-    response = await transport.send_raw("GET", url)
-    if not response.ok:
-        raise UpstreamRejected(f"downloading {url} failed: HTTP {response.status}", status=response.status)
+    url = await _check_url(url)
     name = source.filename or Path(urlsplit(url).path).name or "upload"
-    declared = next((v for k, v in response.headers.items() if k.lower() == "content-type"), None)
-    return response.body, name, source.content_type or (declared.split(";", 1)[0].strip() if declared else None)
+    if transport.kind == "http":
+        data, declared = await _download(url)
+    else:
+        # The page cannot show us a redirect's target to check, so a redirect fails the download.
+        response = await transport.send_raw("GET", url, max_bytes=MAX_DOWNLOAD_BYTES, follow_redirects=False)
+        if not response.ok:
+            raise UpstreamRejected(f"downloading {url} failed: HTTP {response.status}", status=response.status)
+        if len(response.body) > MAX_DOWNLOAD_BYTES:
+            raise _too_big(url)
+        data = response.body
+        declared = next((v for k, v in response.headers.items() if k.lower() == "content-type"), None)
+    return data, name, source.content_type or (declared.split(";", 1)[0].strip() if declared else None)
 
 
 async def upload(transport: Transport, source: UploadSource, *, token: str | None) -> UploadedFile:

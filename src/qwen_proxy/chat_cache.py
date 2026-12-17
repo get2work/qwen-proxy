@@ -209,6 +209,15 @@ class ChatCache:
             and not request.followup
         )
 
+    def _ineligible_reason(self, request: ChatRequest) -> str:
+        if not self._enabled():
+            return "reuse disabled"
+        if request.chat_type not in REUSABLE_CHAT_TYPES:
+            return f"chat type {request.chat_type}"
+        if request.files:
+            return "files attached"
+        return "follow-up"
+
     def _plan(self, request: ChatRequest) -> _Plan:
         turns = [m for m in request.messages if m.get("role") not in _SYSTEM_ROLES]
         chains, chain = [], ""
@@ -322,6 +331,10 @@ class ChatCache:
         A follow-up that Qwen rejects before any output is retried once as a new chat.
         """
         if not self._eligible(request):
+            if request.conversation_id:
+                log.info("Chat reuse: client chose chat %s", request.conversation_id)
+            else:
+                log.info("Chat reuse: new chat (%s)", self._ineligible_reason(request))
             async for event in backend.create_chat(request):
                 yield event
             return
@@ -332,6 +345,7 @@ class ChatCache:
                 request, messages=list(plan.suffix), followup=True,
                 conversation_id=record.chat_id, parent_id=record.parent_id,
             )
+            log.info("Chat reuse: reused chat %s (%d new message(s))", record.chat_id, len(plan.suffix))
             record.busy = True
             record.used = self._clock()
             yielded = False
@@ -353,6 +367,7 @@ class ChatCache:
                 record.busy = False
             plan.key = plan.record = plan.suffix = None
         self.new += 1
+        log.info("Chat reuse: new chat (%s)", self.last_reason)
         async for event in self._run(request, backend, plan, reusing=False):
             yield event
 
