@@ -9,7 +9,8 @@ proxy. Browsers always send ``Host`` and, on those requests, ``Origin``; API cli
 name with the server's port, the QWEN_PUBLIC_URL host or one in
 QWEN_PROXY_ALLOWED_HOSTS, and an Origin, when present, must be loopback or in
 QWEN_PROXY_ALLOWED_ORIGINS. Those origins also get CORS: preflights are answered
-and responses carry ``Access-Control-Allow-Origin``.
+and responses carry ``Access-Control-Allow-Origin``. The dashboard (``/ui``) is a
+same-origin page, so it never gets CORS: no other page can read its answers.
 """
 
 from __future__ import annotations
@@ -127,7 +128,7 @@ class RequestGuard:
         if problem is None and origin is not None:
             problem = _origin_problem(origin, settings)
             code = "forbidden_origin"
-        if problem is None and origin is not None:
+        if problem is None and origin is not None and not _is_ui(scope.get("path", "")):
             if scope.get("method") == "OPTIONS" and "access-control-request-method" in headers:
                 await _preflight(origin, headers)(scope, receive, send)
                 return
@@ -138,6 +139,10 @@ class RequestGuard:
         log.warning("refused %s %s: %s", scope.get("method"), scope.get("path"), problem)
         body = {"error": {"message": problem, "type": "invalid_request_error", "code": code}}
         await JSONResponse(body, status_code=403)(scope, receive, send)
+
+
+def _is_ui(path: str) -> bool:
+    return path == "/ui" or path.startswith("/ui/")
 
 
 def _preflight(origin: str, headers: Headers) -> Response:

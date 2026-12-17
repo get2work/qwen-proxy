@@ -26,6 +26,9 @@ log = logging.getLogger("qwen_proxy.server")
 
 
 def _report(exc: BaseException) -> ErrorInfo:
+    from .eventlog import note_error
+
+    note_error(exc)
     info = classify(exc)
     if info.is_bug:
         log.error("internal error: %s: %s", type(exc).__name__, exc)

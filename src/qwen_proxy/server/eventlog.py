@@ -1,0 +1,365 @@
+"""In-memory server logs and request summaries for the dashboard (``/ui/api/logs``, ``/ui/api/requests``).
+
+Public API: LogLine, LogBuffer, LOGS, RequestSummary, RequestLog, REQUESTS, RequestRecorder, install, uninstall,
+stopping, mask, set_secrets, note, note_switch, note_error.
+
+:func:`install` (at server start) adds a logging handler that keeps the last :data:`MAX_LINES` lines,
+numbered, with secrets masked (:func:`mask`: ``sse.redact`` plus the configured API keys).
+:class:`RequestRecorder` keeps one :class:`RequestSummary` per ``/v1/*`` request; the code that serves it
+fills in what it knows through :func:`note` (a context variable, so it reaches the tasks the request starts).
+A summary holds ids, models, statuses and counts, never prompt or reply text.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import logging
+import re
+import signal
+import threading
+import time
+import uuid
+from collections import deque
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from typing import Any
+
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from ..errors import EmptyReply, classify
+from ..sse import redact
+
+__all__ = [
+    "MAX_LINES", "MAX_REQUESTS", "LogLine", "LogBuffer", "LOGS", "RequestSummary", "RequestLog", "REQUESTS",
+    "RequestRecorder", "install", "uninstall", "stopping", "mask", "set_secrets", "note", "note_switch", "note_error",
+]
+
+MAX_LINES = 2000
+MAX_REQUESTS = 200
+_ERROR_CHARS = 300
+_EXTRA = (
+    (re.compile(r"(?i)\b((?:authorization|x-api-key|x-qp-token)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;]+"), r"\1[redacted]"),
+)
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="milliseconds")
+
+
+# ---------------------------------------------------------------------------
+# Masking
+
+_secrets: tuple[str, ...] = ()
+
+
+def set_secrets(values: Iterable[str | None]) -> None:
+    """Values masked wherever they appear in a log line (the configured API keys and their parts)."""
+    global _secrets
+    found: set[str] = set()
+    for value in values:
+        for part in [value or "", *(value or "").split("|")]:
+            part = part.strip()
+            if len(part) >= 8:
+                found.add(part)
+    _secrets = tuple(sorted(found, key=len, reverse=True))
+
+
+def mask(text: str) -> str:
+    """``text`` with Bearer values, JWTs, cookies, token fields and the configured API keys hidden."""
+    for secret in _secrets:
+        text = text.replace(secret, "[redacted]")
+    text = redact(text)
+    for pattern, replacement in _EXTRA:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Log lines
+
+
+@dataclass(frozen=True)
+class LogLine:
+    seq: int
+    t: str
+    level: str
+    levelno: int
+    logger: str
+    message: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"seq": self.seq, "t": self.t, "level": self.level, "logger": self.logger, "message": self.message}
+
+
+class LogBuffer:
+    """The last ``size`` log lines, numbered from 1. Thread-safe; :meth:`wait` wakes on a new line."""
+
+    def __init__(self, size: int = MAX_LINES) -> None:
+        self._lines: deque[LogLine] = deque(maxlen=size)
+        self._lock = threading.Lock()
+        self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = set()
+        self.last_seq = 0
+
+    def add(self, level: str, levelno: int, logger: str, message: str, created: float | None = None) -> LogLine:
+        with self._lock:
+            self.last_seq += 1
+            line = LogLine(self.last_seq, _iso(time.time() if created is None else created), level, levelno, logger,
+                           message)
+            self._lines.append(line)
+            waiters = list(self._waiters)
+        for loop, future in waiters:
+            try:
+                loop.call_soon_threadsafe(_wake, future)
+            except RuntimeError:  # that loop is closed
+                pass
+        return line
+
+    def since(self, after: int, *, limit: int = 500, level: int = 0) -> tuple[list[LogLine], int, int]:
+        """``(lines, next, dropped)``: up to ``limit`` lines after ``after`` at ``level`` or above, the ``after``
+        for the next call, and how many lines after ``after`` the ring buffer already dropped.
+
+        An ``after`` beyond the last line (the server restarted) starts again from the beginning.
+        """
+        with self._lock:
+            lines = list(self._lines)
+            last = self.last_seq
+        if after > last or after < 0:
+            after = 0
+        oldest = lines[0].seq if lines else last + 1
+        dropped = max(0, oldest - after - 1)
+        picked: list[LogLine] = []
+        following = after
+        for line in lines:
+            if line.seq <= after:
+                continue
+            if len(picked) >= limit:
+                break
+            following = line.seq
+            if line.levelno >= level:
+                picked.append(line)
+        return picked, following if len(picked) >= limit else max(following, last), dropped
+
+    async def wait(self, after: int, timeout: float) -> bool:
+        """True as soon as a line after ``after`` exists; False after ``timeout`` seconds."""
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[None] = loop.create_future()
+        waiter = (loop, future)
+        with self._lock:
+            if self.last_seq > after:
+                return True
+            self._waiters.add(waiter)
+        try:
+            done, _ = await asyncio.wait({future}, timeout=timeout)
+            return bool(done)
+        finally:
+            with self._lock:
+                self._waiters.discard(waiter)
+            future.cancel()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._lines.clear()
+            self.last_seq = 0
+
+
+def _wake(future: asyncio.Future[None]) -> None:
+    if not future.done():
+        future.set_result(None)
+
+
+LOGS = LogBuffer()
+
+
+class _Handler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = record.getMessage()
+            if record.exc_info:
+                message += "\n" + logging.Formatter().formatException(record.exc_info)
+            LOGS.add(record.levelname, record.levelno, record.name, mask(message), record.created)
+        except Exception:
+            self.handleError(record)
+
+
+_handler = _Handler()
+_installed = 0
+_attached: list[logging.Logger] = []
+_stopping = False
+_server: Any = None
+
+
+def _uvicorn_server() -> Any:
+    """The uvicorn Server running this app, found through the signal handler it installs; None if there is none."""
+    try:
+        owner = getattr(signal.getsignal(signal.SIGINT), "__self__", None)
+    except (ValueError, OSError):
+        return None
+    return owner if hasattr(owner, "should_exit") else None
+
+
+def install() -> None:
+    """Start keeping log lines (server start). Nested calls are counted."""
+    global _installed, _stopping, _server
+    _installed += 1
+    _stopping = False
+    if _installed > 1:
+        return
+    _server = _uvicorn_server()
+    targets = [logging.getLogger()]
+    uvicorn_log = logging.getLogger("uvicorn")
+    if not uvicorn_log.propagate:  # uvicorn configured its own logging: its lines never reach the root
+        targets.append(uvicorn_log)
+    for logger in targets:
+        logger.addHandler(_handler)
+    _attached[:] = targets
+
+
+def uninstall() -> None:
+    """Stop keeping log lines once every :func:`install` is matched; open log streams end."""
+    global _installed, _stopping, _server
+    _installed = max(0, _installed - 1)
+    if _installed:
+        return
+    _stopping = True
+    _server = None
+    for logger in _attached:
+        logger.removeHandler(_handler)
+    _attached.clear()
+
+
+def stopping() -> bool:
+    """True once the server shuts down: uvicorn caught Ctrl+C (it waits for open streams before the app's own
+    shutdown runs, so a log stream must notice this by itself), or the app shut down."""
+    return _stopping or bool(getattr(_server, "should_exit", False))
+
+
+# ---------------------------------------------------------------------------
+# Request summaries
+
+
+@dataclass
+class RequestSummary:
+    id: str
+    t: str
+    endpoint: str
+    model: str | None = None
+    model_used: str | None = None
+    project: str | None = None
+    project_source: str | None = None
+    chat: str | None = None
+    chat_id: str | None = None
+    stream: bool = False
+    status: int = 0
+    duration_ms: int = 0
+    queued_ms: int = 0
+    tokens: dict[str, int] | None = None
+    switches: list[dict[str, str]] = field(default_factory=list)
+    error: str | None = None
+    started: float = field(default_factory=time.monotonic, repr=False)
+
+    def as_dict(self) -> dict[str, Any]:
+        row = asdict(self)
+        del row["started"]
+        return row
+
+
+class RequestLog:
+    """The last ``size`` request summaries."""
+
+    def __init__(self, size: int = MAX_REQUESTS) -> None:
+        self._items: deque[RequestSummary] = deque(maxlen=size)
+        self._lock = threading.Lock()
+
+    def add(self, summary: RequestSummary) -> None:
+        with self._lock:
+            self._items.append(summary)
+
+    def recent(self, limit: int = MAX_REQUESTS) -> list[RequestSummary]:
+        """Newest first."""
+        with self._lock:
+            items = list(self._items)
+        return items[::-1][:limit]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+
+REQUESTS = RequestLog()
+_CURRENT: contextvars.ContextVar[RequestSummary | None] = contextvars.ContextVar("qwen_proxy_request", default=None)
+
+
+def note(**fields: Any) -> None:
+    """Set fields of the summary of the request being served (none: nothing happens)."""
+    summary = _CURRENT.get()
+    if summary is not None:
+        for name, value in fields.items():
+            setattr(summary, name, value)
+
+
+def note_switch(from_model: str, to_model: str, reason: str) -> None:
+    summary = _CURRENT.get()
+    if summary is not None:
+        summary.switches.append({"from": from_model, "to": to_model, "reason": reason})
+
+
+def note_error(exc: BaseException) -> None:
+    summary = _CURRENT.get()
+    if summary is not None:
+        summary.error = _error_text(exc)
+
+
+def _error_text(exc: BaseException) -> str:
+    info = classify(exc)
+    message = info.message
+    if isinstance(exc, EmptyReply):
+        message = message.split(": ", 1)[0]  # what follows is Qwen's reply text
+    return mask(f"{info.code}: {message}")[:_ERROR_CHARS]
+
+
+class RequestRecorder:
+    """ASGI middleware: one :class:`RequestSummary` per ``/v1/*`` request, kept when its response is complete."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not scope["path"].startswith("/v1/"):
+            await self.app(scope, receive, send)
+            return
+        summary = RequestSummary(uuid.uuid4().hex[:12], _iso(time.time()), scope["path"])
+        kept = False
+
+        def keep() -> None:
+            nonlocal kept
+            if kept:
+                return
+            kept = True
+            summary.duration_ms = int((time.monotonic() - summary.started) * 1000)
+            if summary.chat is None:
+                summary.chat = "new" if summary.chat_id else "none"
+            REQUESTS.add(summary)
+
+        async def recording(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                summary.status = int(message["status"])
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                keep()
+
+        token = _CURRENT.set(summary)
+        try:
+            await self.app(scope, receive, recording)
+        except asyncio.CancelledError:
+            summary.status = summary.status or 499
+            summary.error = summary.error or "the client disconnected"
+            raise
+        except Exception as exc:
+            summary.status = summary.status or 500
+            summary.error = summary.error or _error_text(exc)
+            raise
+        finally:
+            _CURRENT.reset(token)
+            keep()

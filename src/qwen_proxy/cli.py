@@ -26,6 +26,7 @@ from .settings import (
     Settings,
     check_value,
     config_file_path,
+    display_url,
     legacy_env_vars,
     load_settings,
     set_settings,
@@ -80,6 +81,7 @@ def _add_run_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--project-map", metavar="'DIR=NAME;...'", help="directory to project name")
     parser.add_argument("--fallback-models", metavar="'A,B'",
                         help="backup models for this run: 'a,b', or 'model=a,b;*=c' (QWEN_PROXY_FALLBACK_MODELS)")
+    parser.add_argument("--no-ui", action="store_true", help="no web dashboard at /ui (QWEN_PROXY_UI=0)")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -189,6 +191,7 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         "QWEN_PROXY_CAPTCHA_FOCUS": "0" if flag("no_captcha_focus") else None,
         "QWEN_PROXY_BROWSER_PATH": flag("browser_path"),
         "QWEN_PROXY_FALLBACK_MODELS": flag("fallback_models"),
+        "QWEN_PROXY_UI": "0" if flag("no_ui") else None,
     }
     settings = load_settings(flags)
     if flag("fallback_models"):
@@ -238,19 +241,8 @@ def pick_port(host: str, port: int, *, explicit: bool) -> int:
 # serve / warmup
 
 
-def _display_url(settings: Settings) -> str:
-    if settings.public_url:
-        return settings.public_url.rstrip("/")
-    host = settings.host
-    if host in ("", "0.0.0.0", "::"):
-        host = "127.0.0.1"
-    elif ":" in host:
-        host = f"[{host}]"
-    return f"http://{host}:{settings.port}"
-
-
 def _banner(settings: Settings) -> str:
-    base = _display_url(settings)
+    base = display_url(settings)
     transport = "Chrome (DevTools)" if settings.browser else "HTTP (no browser)"
     lines = [
         f"qwen-proxy {__version__} - {transport} transport",
@@ -556,11 +548,9 @@ def _mcp_import(args: argparse.Namespace, path: Path, mcp_config) -> int:
 
 
 def _login_of(settings: Settings) -> tuple[str | None, str | None]:
-    """(account id, API key) of the login the server uses without a per-request key; (None, None) = the browser's."""
-    from .apikey import account_id
+    from .apikey import default_login
 
-    key = (settings.effective_api_key or "").strip() or None
-    return (account_id(key) if key else None), key
+    return default_login(settings)
 
 
 def _age(seconds: float) -> str:
@@ -581,7 +571,7 @@ def _chat_line(record, now: float, *, show_login: bool = False) -> str:
 
 
 def _select_chats(args: argparse.Namespace, account: str | None) -> list:
-    from .chat_log import CHATS, parse_age
+    from .chat_log import CHATS, parse_age, select
 
     older = None
     if args.older_than is not None:  # "" is an error, not "no age filter"; zero must be written (0m)
@@ -589,14 +579,8 @@ def _select_chats(args: argparse.Namespace, account: str | None) -> list:
             older = parse_age(args.older_than)
         except ValueError as exc:
             raise UsageError(f"--older-than: {exc}") from None
-    now = time.time()
-    every = getattr(args, "all", False)
-    return [
-        r for r in CHATS.records()
-        if (every or r.account == account)
-        and (older is None or now - r.last_used >= older)
-        and (not args.project or args.project in (r.project, r.project_id))
-    ]
+    return select(CHATS.records(), account=account, older_than=older, project=args.project,
+                  every=getattr(args, "all", False))
 
 
 def _chats(args: argparse.Namespace) -> int:
@@ -715,7 +699,7 @@ def _doctor(args: argparse.Namespace) -> int:
 
 async def _doctor_report(settings: Settings) -> int:
     """Print one line per finding; 1 when something is not as the README recommends. Only GETs reach Qwen."""
-    from .account import AccountState
+    from .account import AccountState, findings
     from .apikey import KEYS
     from .client import QwenClient, make_transport
     from .errors import QwenError
@@ -754,19 +738,8 @@ async def _doctor_report(settings: Settings) -> int:
         await account.check(transport, token, force=True)
     finally:
         await transport.close()
-    where = "chat.qwen.ai → Settings → Personalization"
-    verdict = {"on": False, "off": True, "unknown": None}
-    say(verdict[account.memory], f"account memory: {account.memory}"
-        + (f" (turn off Memory at {where})" if account.memory == "on" else ""))
-    say(verdict[account.custom_instruction], f"custom instruction for new chats: {account.custom_instruction}"
-        + (f" (turn off 'Enable in new chat' at {where} → Customize Qwen)" if account.custom_instruction == "on" else ""))
-    tools, risky = account.tools_on, account.risky_tools
-    if tools is None:
-        say(None, "built-in tools: unknown")
-    elif risky:
-        say(False, f"built-in tools on: {', '.join(risky)} (turn them off at {where} → Advanced)")
-    else:
-        say(True, "built-in tools: " + (", ".join(tools) + " (allowed)" if tools else "off"))
+    for finding in findings(account):
+        say({"ok": True, "bad": False}.get(finding.state), finding.text)
     print("see README: Recommended Qwen account settings" if problems else "all as recommended")
     return 1 if problems else 0
 

@@ -393,6 +393,7 @@ class ChatCache:
                     if not yielded:
                         yielded = True
                         self.reused += 1
+                        _note_chat("reused", record.chat_id)
                         if self.last_reason != "follow-up rejected":
                             self.last_reason = "reused"
                     yield event
@@ -401,6 +402,7 @@ class ChatCache:
                 await events.aclose()
             return
         self.new += 1
+        _note_chat("new", None)
         log.info("Chat reuse: new chat (%s)", self.last_reason)
         events = self._run(request, backend, plan, reusing=False)
         try:
@@ -419,6 +421,12 @@ class ChatCache:
             "new": self.new,
             "last_reason": self.last_reason,
         }
+
+
+def _note_chat(chat: str, chat_id: str | None) -> None:
+    from .server.eventlog import note  # the dashboard's request summary
+
+    note(chat=chat, **({"chat_id": chat_id} if chat_id else {}))
 
 
 def _reuse_limit(model_id: str, settings: Any) -> tuple[int, str]:

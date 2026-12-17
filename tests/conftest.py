@@ -60,6 +60,14 @@ def no_chat_pause(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(chats, "PAUSE", 0.0)
 
 
+@pytest.fixture(autouse=True)
+def no_turn_pacing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sends to Qwen are spaced QWEN_PROXY_MIN_INTERVAL apart; tests that check the pacing set it themselves."""
+    from qwen_proxy import concurrency
+
+    monkeypatch.setattr(concurrency.TURNS, "_fixed_interval", 0.0)
+
+
 @pytest.fixture
 def fake_transport() -> FakeTransport:
     return FakeTransport()

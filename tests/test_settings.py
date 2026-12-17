@@ -119,7 +119,7 @@ def test_unknown_keys_in_files_are_ignored(tmp_path):
 @pytest.mark.parametrize("key", [spec.key for spec in s.SETTINGS])
 def test_format_parse_round_trip(key):
     spec = s.SPECS_BY_KEY[key]
-    samples = {"bool": True, "int": 42, "list": ("a", "b"), "map": {"d": "n"}, "path": Path("x") / "y"}
+    samples = {"bool": True, "int": 42, "float": 1.5, "list": ("a", "b"), "map": {"d": "n"}, "path": Path("x") / "y"}
     value = samples.get(spec.kind, "value")
     assert s.parse_value(spec, s.format_value(spec, value)) == value
 

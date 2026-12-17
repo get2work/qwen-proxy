@@ -5,7 +5,7 @@ token (~30 days, not rotated). Accepted forms: ``base64(access|refresh)``,
 ``access|refresh`` or a bare JWT, each optionally prefixed with ``Bearer ``.
 
 Public API: parse_api_key, looks_like_api_key, jwt_expiry, account_id, refusal_details, refusal_text,
-KeyStore, KEYS, pick_key.
+KeyStore, KEYS, pick_key, default_login.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ __all__ = [
     "KeyStore",
     "KEYS",
     "pick_key",
+    "default_login",
 ]
 
 log = logging.getLogger(__name__)
@@ -267,3 +268,9 @@ def pick_key(
             return _strip_bearer(header)
     configured = settings.effective_api_key
     return configured.strip() if configured and configured.strip() else None
+
+
+def default_login(settings: Settings) -> tuple[str | None, str | None]:
+    """(account id, API key) of the login used without a per-request key; (None, None) = the browser's."""
+    key = (settings.effective_api_key or "").strip() or None
+    return (account_id(key) if key else None), key

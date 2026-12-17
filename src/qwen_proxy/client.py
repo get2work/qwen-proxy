@@ -252,6 +252,8 @@ class QwenClient:
                     failure = budget.last_error or QwenError(f"no sends left after {budget.limit} to Qwen")
                     logger.warning("Gave up after %d sends to Qwen for one request: %s", budget.limit, failure.message)
                     raise failure
+                await slot.pace()  # every send, re-sends included, goes through the same pacing
+                _note_queued(slot.waited)
                 model = plan.current
                 info = _TurnInfo(detect=detect, patterns=patterns, release=slot.release)
                 streamed = False
@@ -347,6 +349,7 @@ class QwenClient:
                 why = "refused the request" if error is None else f"failed before output ({reason}: {error.message})"
                 where = f"as an edit in chat {target.chat_id}" if undo == "branch" else "in a new chat"
                 logger.warning("%s %s; sending the turn to %s %s", model, why, next_model, where)
+                _note_switch(model, next_model, reason)
                 if reasoned:
                     yield ReasoningEvent(f"\n\n[{'retrying' if next_model == model else 'switched to'} {next_model}]\n\n")
                 if undo == "branch":
@@ -382,6 +385,7 @@ class QwenClient:
         from .chat_log import CHATS, ChatRecord
         from .projects import PROJECTS
 
+        _note_chat("new", chat_id)
         now = time.time()
         try:
             CHATS.add(ChatRecord(chat_id, request.account, request.project_id, PROJECTS.name_of(request.project_id),
@@ -747,6 +751,24 @@ def _is_large_result(message: Message) -> bool:
         and isinstance(message.get("content"), str)
         and len(message["content"]) > LARGE_RESULT_CHARS
     )
+
+
+def _note_switch(from_model: str, to_model: str, reason: str) -> None:
+    from .server.eventlog import note_switch  # the dashboard's request summary, when a server request runs this
+
+    note_switch(from_model, to_model, reason)
+
+
+def _note_chat(chat: str, chat_id: str) -> None:
+    from .server.eventlog import note
+
+    note(chat=chat, chat_id=chat_id)
+
+
+def _note_queued(seconds: float) -> None:
+    from .server.eventlog import note
+
+    note(queued_ms=int(seconds * 1000))
 
 
 # ---------------------------------------------------------------------------

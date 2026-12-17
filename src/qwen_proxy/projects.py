@@ -7,7 +7,7 @@ QWEN_PROJECT. :class:`ProjectRegistry` turns a reference into a Qwen project id,
 creating the project when allowed. It runs before any stream starts, so a
 refusal is an HTTP 400.
 
-Public API: ProjectRef, project_from_request, ProjectRegistry, PROJECTS.
+Public API: ProjectRef, project_from_request, configured_names, check_project_name, ProjectRegistry, PROJECTS.
 """
 
 from __future__ import annotations
@@ -41,6 +41,8 @@ __all__ = [
     "ProjectRef",
     "project_from_request",
     "project_dir_key",
+    "configured_names",
+    "check_project_name",
     "ProjectRegistry",
     "PROJECTS",
 ]
@@ -135,9 +137,47 @@ def _prompt_ref(messages: list[Message], settings: Settings) -> ProjectRef | Non
     return _named_ref(base, "prompt", _allowed(base, settings), settings)
 
 
+def configured_names(settings: Settings) -> list[str]:
+    """The project names the settings know: QWEN_PROJECTS_ALLOWED, the QWEN_PROJECT_MAP names, QWEN_PROJECT.
+    A name :func:`check_project_name` refuses is left out."""
+    names = [*settings.projects_allowed, *settings.project_map.values(), settings.project or ""]
+    return list(dict.fromkeys(n.strip() for n in names if n and n.strip() and _usable(n.strip())))
+
+
+def _usable(name: str) -> bool:
+    try:
+        check_project_name(name)
+    except ValueError:
+        return False
+    return True
+
+
 def _check_name(name: str) -> None:
     if len(name) > MAX_NAME_LENGTH:
         raise ProjectError(f"project name is longer than {MAX_NAME_LENGTH} characters")
+
+
+def check_project_name(name: str) -> str:
+    """``name`` when it can go into the settings (QWEN_PROJECTS_ALLOWED, QWEN_PROJECT_MAP, QWEN_PROJECT) and into a
+    model id or a URL path (``model@name``, the dashboard's ``/projects/{name}``).
+
+    Raises ValueError: empty, too long, with spaces around it, with ``=`` ``;`` ``,`` ``@`` (the settings' and model
+    ids' separators), ``/`` ``\\`` ``..`` ``?`` ``#`` ``%`` (path and URL characters) or a control character.
+    """
+    if not name.strip():
+        raise ValueError("give a project name")
+    if name != name.strip():
+        raise ValueError("a project name cannot start or end with a space")
+    if len(name) > MAX_NAME_LENGTH:
+        raise ValueError(f"a project name has at most {MAX_NAME_LENGTH} characters")
+    bad = sorted({c for c in name if c in "=;,@/\\?#%"})
+    if bad:
+        raise ValueError(f"a project name cannot contain {' '.join(bad)}")
+    if ".." in name:
+        raise ValueError("a project name cannot contain ..")
+    if any(ord(c) < 32 or 127 <= ord(c) < 160 for c in name):
+        raise ValueError("a project name cannot contain control characters")
+    return name
 
 
 def project_from_request(
@@ -222,6 +262,7 @@ class ProjectRegistry:
         self._last: dict[str, Any] | None = None
         self._default_id: str | None = None
         self._names: dict[str, str] = {}
+        self._known: dict[str, dict[str, Any]] = {}
 
     def name_of(self, project_id: str | None) -> str | None:
         """The name of a project id this registry resolved, or None."""
@@ -240,6 +281,7 @@ class ProjectRegistry:
         self._missing.clear()
         self._inspected.clear()
         self._names.clear()
+        self._known.clear()
         self._warning = self._last = self._default_id = None
 
     async def ensure(self, ref: ProjectRef | None, transport: Transport, *, token: str | None, account: str | None) -> str | None:
@@ -278,6 +320,8 @@ class ProjectRegistry:
         if ref.source == "default":
             self._default_id = project_id
         self._last = {"name": ref.name, "id": project_id, "source": ref.source}
+        self._known[project_id] = {"name": self._names.get(project_id) or ref.name, "id": project_id,
+                                   "source": ref.source, "last_used": time.time()}
         log.info("Qwen project %s (%s) from %s", ref.name or ref.id, project_id, ref.source)
         return project_id
 
@@ -400,6 +444,18 @@ class ProjectRegistry:
                 "Qwen applies them to every chat in it"
             )
             log.warning(self._warning)
+
+    def forget_default(self) -> None:
+        """The default project setting changed: ``/health`` must not show the old default's id."""
+        self._default_id = None
+
+    def id_of(self, name: str) -> str | None:
+        """The id this registry resolved for project ``name``, or None."""
+        return next((pid for pid, known in self._names.items() if known == name), None)
+
+    def known(self) -> list[dict[str, Any]]:
+        """The projects requests used since the start, most recent first: ``{name, id, source, last_used}``."""
+        return sorted((dict(p) for p in self._known.values()), key=lambda p: p["last_used"], reverse=True)
 
     def health(self) -> dict:
         """``/health.project``: ``{name, id, warning, last}``."""
