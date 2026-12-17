@@ -24,6 +24,7 @@ Nothing here mutates ``os.environ``.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections.abc import Callable, Mapping
@@ -68,6 +69,8 @@ SOURCES: tuple[Source, ...] = ("flag", "env", ".env", "config", "default")
 CONFIG_ENV_VAR = "QWEN_PROXY_CONFIG"
 KEY_PATTERN = re.compile(r"[A-Z_][A-Z0-9_]*")
 
+logger = logging.getLogger(__name__)
+
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
 
@@ -91,6 +94,9 @@ class SettingSpec:
     """Raises ValueError for a value the feature cannot use (``config set`` refuses it)."""
     off: Any = None
     """What the server uses instead of a value ``check`` refuses at start: the feature turned off."""
+    soft: bool = False
+    """A value that does not parse, or that ``check`` refuses, is logged and replaced by the default when
+    settings load, instead of stopping the program (``config set`` still refuses it)."""
 
     def default_value(self) -> Any:
         return self.default_factory() if self.default_factory else self.default
@@ -135,6 +141,11 @@ def _check_not_negative(value: int) -> None:
         raise ValueError("must be 0 (unlimited) or more")
 
 
+def _check_retries(value: int) -> None:
+    if value < 0:
+        raise ValueError("must be 0 (off) or more; at most 3 are used")
+
+
 SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_API_KEY", "secret", "api_key", help="Qwen API key: base64(access|refresh), access|refresh or a JWT"),
     SettingSpec("QWEN_TOKEN", "secret", "token", help="alias of QWEN_API_KEY (QWEN_API_KEY wins)"),
@@ -165,13 +176,14 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROXY_BACKOFF", "int", "backoff", 5,
                 "after a captcha or two lost requests: seconds between browser requests for 5 min (0 = off)"),
     SettingSpec("QWEN_PROXY_REFUSAL_RETRIES", "int", "refusal_retries", 1,
-                "same-model retries after a refusal no backup model takes (0 = off, at most 3)"),
+                "same-model retries after a refusal no backup model takes (0 = off, at most 3)",
+                check=_check_retries, off=1, soft=True),
     SettingSpec("QWEN_PROXY_REFUSAL_DETECT", "str", "refusal_detect", "all", "refusal detection: all, tools or off",
                 check=_check_refusal_detect, off="off"),
     SettingSpec("QWEN_PROXY_REFUSAL_PATTERNS", "str", "refusal_patterns", "", "extra refusal regexes, separated by ';;'",
                 check=_check_refusal_patterns, off=""),
     SettingSpec("QWEN_PROXY_REFUSAL_UNDO", "bool", "refusal_undo", True,
-                "re-send a refused or failed turn as an edit in the same Qwen chat; 0 = always a new chat"),
+                "re-send a refused or failed turn as an edit in the same Qwen chat; 0 = always a new chat", soft=True),
     SettingSpec("QWEN_PROXY_FALLBACK_MODELS", "str", "fallback_models", "",
                 "backup models: 'a,b' for every model, or 'model=a,b;other=c;*=d'", check=_check_fallback_models, off=""),
     SettingSpec("QWEN_PROXY_FALLBACK_ON", "str", "fallback_on", "unavailable,rate_limit,upstream,refusal",
@@ -179,7 +191,8 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROXY_CONTEXT_LENGTH", "str", "context_length", "",
                 "context window overrides, e.g. 'qwen4-max=962000;*=200000'", check=_check_context_length, off=""),
     SettingSpec("QWEN_PROXY_MAX_CONCURRENT", "int", "max_concurrent", 4,
-                "chat turns sent to Qwen at once; more wait in order (0 = unlimited)", check=_check_not_negative, off=0),
+                "chat turns sent to Qwen at once; more wait in order (0 = unlimited)", check=_check_not_negative, off=4,
+                soft=True),
     SettingSpec("QWEN_PROXY_CAPTCHA_SOUND", "bool", "captcha_sound", True, "beep while a captcha waits"),
     SettingSpec("QWEN_PROXY_CAPTCHA_FOCUS", "bool", "captcha_focus", True, "bring the browser to the front for a captcha"),
     SettingSpec("QWEN_PROXY_MCP_CONFIG", "path", "mcp_config", help="MCP servers file",
@@ -433,7 +446,7 @@ def load_settings(
     ``flags`` maps setting KEYs to raw strings (None = flag not given); the CLI
     converts its options to keys. ``environ``/``cwd``/``config_path`` default to the
     real process values and exist for tests. Raises ConfigError naming the key and
-    source of a bad value.
+    source of a bad value; a bad value of a ``soft`` setting is logged (WARNING) and the default used.
     """
     layers = read_layers(flags, environ=environ, cwd=cwd, config_path=config_path)
     values: dict[str, Any] = {}
@@ -445,8 +458,15 @@ def load_settings(
         else:
             try:
                 values[spec.attr] = parse_value(spec, raw)
+                if spec.soft:
+                    check_value(spec, values[spec.attr])
             except ConfigError as exc:
-                raise ConfigError(f"{exc} (from {source})") from None
+                if not spec.soft:
+                    raise ConfigError(f"{exc} (from {source})") from None
+                logger.warning("%s (from %s); using the default %s", exc, source,
+                               format_value(spec, spec.default_value()))
+                values[spec.attr] = spec.default_value()
+                source = "default"
         sources[spec.key] = source
     return Settings(**values, sources=sources, config_path=layers.config_path)
 

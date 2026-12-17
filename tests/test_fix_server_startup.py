@@ -60,7 +60,10 @@ def run(caplog) -> None:
 def test_startup_starts_the_browser_and_says_logged_in(backend_of, caplog):
     transport = backend_of(StartingTransport()).fake_transport
     run(caplog)
-    assert transport.starts == 1 and transport.calls == []  # nothing sent to Qwen
+    # Nothing sent to Qwen's chat: only the read-only account settings GET (the model list is the backend's).
+    assert transport.starts == 1
+    assert [(c.method, c.args["method"], c.args["path"]) for c in transport.calls] == [
+        ("fetch_json", "GET", "/api/v2/users/user/settings")]
     assert any(r.getMessage() == "browser ready: logged in as user" for r in caplog.records)
 
 

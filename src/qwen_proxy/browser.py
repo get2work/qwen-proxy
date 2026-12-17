@@ -33,7 +33,7 @@ from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
 from . import cdp
-from .apikey import REFRESH_MARGIN, jwt_expiry
+from .apikey import REFRESH_MARGIN, jwt_expiry, refusal_details, refusal_text
 from .captcha import _NoCaptchaAppeared, is_challenge, visible_captcha, wait_for_human
 from .cdp import DEFAULT_PORT, CDPPage
 from .contracts import (
@@ -779,4 +779,5 @@ def _refresh_result(state: dict[str, Any], refresh_token: str | None, refused: s
     inner = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else {}
     if isinstance(data, dict) and data.get("success") and inner.get("access_token"):
         return TokenPair(str(inner["access_token"]), str(inner.get("refresh_token") or refresh_token or "") or None)
-    raise KeyExpired(refused.format(status=status), status=status)
+    said = refusal_details(data)
+    raise KeyExpired(refused.format(status=f"{status}{refusal_text(said)}"), status=status, details=said)

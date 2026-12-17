@@ -1,4 +1,4 @@
-"""The qwen-proxy command: serve (default), config, mcp, warmup, chats (spec §8).
+"""The qwen-proxy command: serve (default), config, mcp, warmup, chats, doctor (spec §8).
 
 Public API: main, pick_port, settings_from_args.
 
@@ -21,11 +21,19 @@ from pathlib import Path
 from . import __version__
 from .contracts import DEFAULT_MODEL
 from .errors import ConfigError
-from .settings import Settings, config_file_path, legacy_env_vars, load_settings, set_settings
+from .settings import (
+    SPECS_BY_KEY,
+    Settings,
+    check_value,
+    config_file_path,
+    legacy_env_vars,
+    load_settings,
+    set_settings,
+)
 
 SERVER_APP = "qwen_proxy.server.app:app"
 PORT_SEARCH = 100
-_COMMANDS = ("serve", "config", "mcp", "warmup", "chats")
+_COMMANDS = ("serve", "config", "mcp", "warmup", "chats", "doctor")
 _LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "trace")
 _ENDPOINTS = (
     "/v1/chat/completions", "/v1/completions", "/v1/models", "/v1/embeddings",
@@ -70,12 +78,14 @@ def _add_run_flags(parser: argparse.ArgumentParser) -> None:
                         help="allow X-Qwen-Project and model@project")
     parser.add_argument("--projects-allowed", metavar="A,B", help="project names that requests may create")
     parser.add_argument("--project-map", metavar="'DIR=NAME;...'", help="directory to project name")
+    parser.add_argument("--fallback-models", metavar="'A,B'",
+                        help="backup models for this run: 'a,b', or 'model=a,b;*=c' (QWEN_PROXY_FALLBACK_MODELS)")
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="qwen-proxy", description="Headless, OpenAI-compatible local proxy to chat.qwen.ai.")
     parser.add_argument("--version", action="version", version=f"qwen-proxy {__version__}")
-    sub = parser.add_subparsers(dest="command", metavar="{serve,config,mcp,warmup,chats}")
+    sub = parser.add_subparsers(dest="command", metavar="{serve,config,mcp,warmup,chats,doctor}")
 
     _add_run_flags(sub.add_parser("serve", help="run the server (the default)"))
     warmup_help = "open the browser at chat.qwen.ai to log in or finish a captcha"
@@ -147,6 +157,9 @@ def _build_parser() -> argparse.ArgumentParser:
     chforget = chsub.add_parser("forget", help="drop chats from the record without deleting them on Qwen")
     chforget.add_argument("ids", nargs="+", metavar="ID", help="chat id, or a unique start of one")
     chsub.add_parser("path", help="print the chats.json path")
+
+    doctor_help = "check the login and the Qwen account settings qwen-proxy recommends (changes nothing)"
+    _add_browser_flag(sub.add_parser("doctor", help=doctor_help, description=doctor_help[0].upper() + doctor_help[1:] + "."))
     return parser
 
 
@@ -175,8 +188,12 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         "QWEN_PROXY_CAPTCHA_SOUND": "0" if flag("no_captcha_sound") else None,
         "QWEN_PROXY_CAPTCHA_FOCUS": "0" if flag("no_captcha_focus") else None,
         "QWEN_PROXY_BROWSER_PATH": flag("browser_path"),
+        "QWEN_PROXY_FALLBACK_MODELS": flag("fallback_models"),
     }
     settings = load_settings(flags)
+    if flag("fallback_models"):
+        # A typo on the command line is refused now, not turned into "no backups" at start.
+        check_value(SPECS_BY_KEY["QWEN_PROXY_FALLBACK_MODELS"], settings.fallback_models)
     # A project chosen on the command line replaces the stored one entirely: name and id
     # are two ways to say the same thing, and a stored id would otherwise win over --project.
     if project is not None:
@@ -687,6 +704,74 @@ def _chats_forget(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# doctor
+
+
+def _doctor(args: argparse.Namespace) -> int:
+    settings = settings_from_args(args)
+    set_settings(settings)
+    return asyncio.run(_doctor_report(settings))
+
+
+async def _doctor_report(settings: Settings) -> int:
+    """Print one line per finding; 1 when something is not as the README recommends. Only GETs reach Qwen."""
+    from .account import AccountState
+    from .apikey import KEYS
+    from .client import QwenClient, make_transport
+    from .errors import QwenError
+
+    problems = 0
+
+    def say(ok: bool | None, text: str) -> None:
+        nonlocal problems
+        problems += ok is False
+        mark = {True: "ok", False: "NO", None: "??"}[ok]
+        print(f"{mark:<3} {text}")
+
+    path = settings.config_path or config_file_path()
+    say(True, f"config: {path}" + ("" if path.is_file() else " (not created; defaults in use)"))
+    _, key = _login_of(settings)
+    transport = make_transport(settings)
+    try:
+        try:
+            if settings.browser:
+                await transport.start()
+            token = (await KEYS.access_token(key, transport)).access if key else None
+            logged_in = await QwenClient(transport, settings=settings).logged_in(token)
+        except (QwenError, OSError) as exc:
+            say(False, f"{'browser' if settings.browser else 'browser-less mode'}: {getattr(exc, 'message', None) or exc}")
+            return 1
+        if settings.browser:
+            say(True, f"browser: {settings.browser_choice or 'auto-detected'}, DevTools port 9222")
+        else:
+            say(True, "browser-less mode (QWEN_BROWSER=0)")
+        login = "QWEN_API_KEY" if key else "the browser's login"
+        say(logged_in, f"logged in ({login})" if logged_in else
+            f"not logged in ({login}): log in at chat.qwen.ai (`qwen-proxy warmup`) or set a fresh QWEN_API_KEY")
+        if not logged_in:
+            return 1
+        account = AccountState()
+        await account.check(transport, token, force=True)
+    finally:
+        await transport.close()
+    where = "chat.qwen.ai → Settings → Personalization"
+    verdict = {"on": False, "off": True, "unknown": None}
+    say(verdict[account.memory], f"account memory: {account.memory}"
+        + (f" (turn off Memory at {where})" if account.memory == "on" else ""))
+    say(verdict[account.custom_instruction], f"custom instruction for new chats: {account.custom_instruction}"
+        + (f" (turn off 'Enable in new chat' at {where} → Customize Qwen)" if account.custom_instruction == "on" else ""))
+    tools, risky = account.tools_on, account.risky_tools
+    if tools is None:
+        say(None, "built-in tools: unknown")
+    elif risky:
+        say(False, f"built-in tools on: {', '.join(risky)} (turn them off at {where} → Advanced)")
+    else:
+        say(True, "built-in tools: " + (", ".join(tools) + " (allowed)" if tools else "off"))
+    print("see README: Recommended Qwen account settings" if problems else "all as recommended")
+    return 1 if problems else 0
+
+
+# ---------------------------------------------------------------------------
 # entry point
 
 
@@ -724,6 +809,8 @@ def main(argv: list[str] | None = None) -> int:
             return _mcp(args, command)
         if args.command == "chats":
             return _chats(args)
+        if args.command == "doctor":
+            return _doctor(args)
         parser.print_help()
         return 2
     except UsageError as exc:
@@ -733,7 +820,7 @@ def main(argv: list[str] | None = None) -> int:
         _err(f"error: {exc}")
         return 1
     except OSError as exc:
-        if args.command != "chats":
+        if args.command not in ("chats", "doctor"):
             raise
         _err(f"error: {exc}")
         return 1

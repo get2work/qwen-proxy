@@ -294,7 +294,7 @@ class ChatLog:
         """:meth:`flush`, logging instead of raising: recording chats must never break serving."""
         try:
             self.flush()
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:  # RuntimeError: the pytest guard on the real home
             log.warning("could not write %s: %s", self.path, exc)
 
     def _at_exit(self) -> None:

@@ -205,6 +205,16 @@ def test_bad_project_map_flag(served, capsys):
     assert "QWEN_PROJECT_MAP" in capsys.readouterr().err
 
 
+def test_fallback_models_flag(served, monkeypatch, capsys):
+    monkeypatch.setenv("QWEN_PROXY_FALLBACK_MODELS", "qwen3.5-plus")
+    st = run_flags(served, ["serve", "--fallback-models", "qwen3.7-max,qwen3.8-max"])
+    assert st.fallback_models == "qwen3.7-max,qwen3.8-max" and st.source_of("QWEN_PROXY_FALLBACK_MODELS") == "flag"
+    assert run_flags(served, []).fallback_models == "qwen3.5-plus"
+    served.clear()
+    assert cli.main(["--fallback-models", "a;b"]) == 1 and served == []
+    assert "QWEN_PROXY_FALLBACK_MODELS" in capsys.readouterr().err
+
+
 # --- pick_port ---------------------------------------------------------------
 
 

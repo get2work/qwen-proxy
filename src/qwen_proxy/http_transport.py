@@ -43,6 +43,7 @@ from .errors import (
     UpstreamTimeout,
     WafBlocked,
 )
+from .apikey import refusal_details, refusal_text
 from .payload import new_chat_body
 from .settings import Settings, get_settings
 from .sse import raise_for_answer
@@ -358,7 +359,8 @@ class HttpTransport:
         data = answer.get("data") if isinstance(answer, dict) else None
         if status == 200 and isinstance(data, dict) and answer.get("success") is not False and data.get("access_token"):
             return TokenPair(str(data["access_token"]), str(data.get("refresh_token") or refresh_token))
+        said = refusal_details(answer)
         raise KeyExpired(
-            f"Qwen refused the refresh token (HTTP {status}); get a new API key with the bookmarklet",
-            status=status,
+            f"Qwen refused the refresh token (HTTP {status}{refusal_text(said)}); get a new API key with the bookmarklet",
+            status=status, details=said,
         )

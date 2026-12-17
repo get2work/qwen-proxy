@@ -4,7 +4,8 @@ An API key is a Qwen access token (JWT, ~15 min) plus, optionally, its refresh
 token (~30 days, not rotated). Accepted forms: ``base64(access|refresh)``,
 ``access|refresh`` or a bare JWT, each optionally prefixed with ``Bearer ``.
 
-Public API: parse_api_key, looks_like_api_key, jwt_expiry, account_id, KeyStore, KEYS, pick_key.
+Public API: parse_api_key, looks_like_api_key, jwt_expiry, account_id, refusal_details, refusal_text,
+KeyStore, KEYS, pick_key.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import binascii
 import hashlib
 import json
 import logging
+import re
 import time
 from collections import OrderedDict
 from collections.abc import Callable
@@ -34,6 +36,8 @@ __all__ = [
     "looks_like_api_key",
     "jwt_expiry",
     "account_id",
+    "refusal_details",
+    "refusal_text",
     "KeyStore",
     "KEYS",
     "pick_key",
@@ -42,7 +46,25 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 REFRESH_MARGIN = 120.0
+_REVOKED = re.compile(r"revok", re.IGNORECASE)
 """Seconds before the JWT ``exp`` at which the access token is refreshed."""
+
+
+def refusal_details(answer: object) -> dict[str, str] | None:
+    """Qwen's own ``{code, details}`` from a refused refresh answer (``data`` or ``error``), or None."""
+    if not isinstance(answer, dict):
+        return None
+    for part in (answer.get("data"), answer.get("error")):
+        if isinstance(part, dict) and (part.get("code") or part.get("details") or part.get("message")):
+            return {"code": str(part.get("code") or ""), "details": str(part.get("details") or part.get("message") or "")}
+    return None
+
+
+def refusal_text(details: dict[str, str] | None) -> str:
+    """``": Unauthorized: Token is revoked..."`` for a KeyExpired message, or ``""``."""
+    if not details:
+        return ""
+    return ": " + ": ".join(part[:200] for part in (details["code"], details["details"]) if part)
 
 
 def _strip_bearer(value: str) -> str:
@@ -207,16 +229,21 @@ class KeyStore:
             when = time.strftime("%Y-%m-%d", time.localtime(exp))
             return KeyExpired(f"the API key's refresh token expired on {when}; copy a new key with the bookmarklet",
                               status=exc.status, details=exc.message)
-        if exc.status not in (200, 401, 403):
+        said = exc.details if isinstance(exc.details, dict) else None
+        if said is not None:
+            # Qwen said why. Seen live: HTTP 200 {success:false, data:{code:"Unauthorized",
+            # details:"Token is revoked, please login again."}}
+            if not _REVOKED.search(f"{said.get('code', '')} {said.get('details', '')}"):
+                return exc
+        elif exc.status not in (200, 401, 403):
             return exc  # no answer about the key itself (e.g. HTTP 500)
-        # Seen live: HTTP 200 {success:false, data:{code:"Unauthorized", details:"Token is revoked, please login again."}}
         entry.revoked = (
             "Qwen revoked the refresh token of this API key; it does that when the browser session the key "
             "was copied from renews its login or logs out. Copy a new key with the bookmarklet, or use "
             "browser mode (QWEN_BROWSER=1)"
         )
         log.warning("%s (key ...%s)", entry.revoked, key[-6:])
-        return KeyRevoked(entry.revoked, status=exc.status, details=exc.message)
+        return KeyRevoked(entry.revoked, status=exc.status, details=said or exc.message)
 
 
 KEYS = KeyStore()

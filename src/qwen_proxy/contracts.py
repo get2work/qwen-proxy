@@ -425,7 +425,9 @@ class ChatRequest:
     under the same parent). ``history`` is the whole conversation of a follow-up, so the
     backend can move it to a new chat. ``fallback=False`` sends the turn to ``model`` only (no
     backup models, no refusal retries: TTS). ``on_model`` is called with the model of each
-    attempt as it is sent.
+    attempt as it is sent, and ``on_leave`` with the id of a chat the backend leaves because Qwen
+    rejected the turn in it. ``sends`` is the request's ``fallback.SendBudget``, shared by its
+    re-runs (the backend makes one when it is None).
     """
 
     model: str
@@ -448,6 +450,8 @@ class ChatRequest:
     history: list[Message] | None = None
     fallback: bool = True
     on_model: Callable[[str], None] | None = field(default=None, compare=False, repr=False)
+    on_leave: Callable[[str], None] | None = field(default=None, compare=False, repr=False)
+    sends: Any = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.model:

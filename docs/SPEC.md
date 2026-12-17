@@ -113,6 +113,7 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
 - HTTP 429 → rate limit, 401 → auth, `text/html` → "WAF blocked", else `HTTP n: message`.
 - A 429 before any output: up to 3 sends, 2 s apart, each in a new chat (a follow-up stays in its own chat). After output it is not retried. [T] test_tool_handling.
 - A 401 before any output with a refreshable API key: refresh once (unless this request already refreshed) and resend. A refused refresh → `KeyExpired`, no retry. [T] test_tool_handling, test_apikey.
+- **As built** (qwen-proxy, not qwen-portal): one attempt loop in `client.QwenClient.create_chat` handles 429s (same chat), backup models (`QWEN_PROXY_FALLBACK_MODELS`), refusal retries, the edit-style branch in the same chat (`user_action:"edit"`, same parent; [L] accepted with a model switch, mid-chat and on a first turn), and a once-only move to a new chat with the whole history when Qwen rejects a turn in a chat that existed before the request, or rejects a branch. Branching is off for 10 min after 3 bad-request branch rejections in a row. At most 8 sends per request, the 401 re-run included. Media never changes model or chat; a video is sent once. See docs/ARCHITECTURE.md "The attempt loop". [T] test_backup_models, test_fix_review5.
 
 ### 2.7 Browser transport (`browser.py`, `cdp.py`)
 - **CDP**:
@@ -184,7 +185,7 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
 | `POST /v1/embeddings` | `{input, encoding_format float\|base64, dimensions ≤4096 (default 1536)}` | **Zero vectors** (placeholder so clients do not 404). |
 | `POST /v1/images/generations` | `{prompt, model, n=1, size, response_format:"url", token}` | `{created, data:[{url}]}`; chat_type t2i. `size` maps to an aspect ratio: `1024x1792`→9:16, `1792x1024`/`1280x720`/`1920`→16:9, `1024x768`→4:3, `768x1024`→3:4, else 1:1. n≠1 or b64 → 400. |
 | `POST /v1/images/edits` | multipart (`image` file, `prompt`, `model`, `size`, `token`) or JSON (`image` = URL/path/uploaded dict) | Same shape; chat_type image_edit; the image is uploaded first. Missing image or prompt → 400. |
-| `GET /health` | – | `{status:"ok", service:"qwen-proxy", captcha: snapshot, chat_reuse:{enabled, cached_chats, reused, new, last_reason}, project:{name, id, warning, last:{name,id,source}\|null}}`. Clients rely on `status`; the other keys are additive. |
+| `GET /health` | – | `{status:"ok", service:"qwen-proxy", captcha: snapshot, chat_reuse:{enabled, cached_chats, reused, new, last_reason}, project:{name, id, warning, last:{name,id,source}\|null}}`. Clients rely on `status`; the other keys are additive. As built it also has `refusals:{seen, tool, text, retried, recovered, undo_in_chat, branch_rejected, undo_back_in}`, `fallback:{by_reason, retries, last}`, `models:{largest:{id, context}}`, `concurrency:{limit, active, queued, peak}` and `account:{memory, custom_instruction}` (each `on`/`off`/`unknown`, from `GET /api/v2/users/user/settings` at start and hourly; never written). |
 
 ### 3.2 Model id grammar (`_parse_model_suffix`) [T] test_special_modes, test_server_endpoints
 `base[-suffix…][@project]`.
@@ -252,7 +253,8 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 - **Store/advance**: when the done event arrives, BEFORE passing it on, re-key the record to `chain(end, key(reply))` and set `parent_id`. Only when `done.reusable` is set (the primary reply) and the chat id matches.
   - A `tool_calls` event is held until the following done event, because streaming clients stop reading at tool_calls.
   - Release the lock at done.
-- **Rejection**: a follow-up refused upstream ("Qwen rejected the request…" or an HTTP 4xx) before any output falls back ONCE to a full new chat. That counts as `last_reason = "follow-up rejected"`.
+- **Rejection**: a follow-up refused upstream ("Qwen rejected the request…" or an HTTP 4xx) before any output falls back ONCE to a full new chat. That counts as `last_reason = "follow-up rejected"`. As built: any upstream rejection (UpstreamRejected, or an HTTP error such as a 500; not auth, captcha, 429 or an unknown model), and the backend moves the turn (`ChatRequest.history`); the cache forgets the rejected chat at once through `ChatRequest.on_leave`, even when the move fails too.
+- **Size, as built**: the cap is the smaller of `QWEN_REUSE_MAX_CHARS` (800 000) and the model's own: 2 × (context − max output or 32 000 − 82 000) characters, at least 100 000, for a known window; 400 000 for an unknown one (`model_info.reuse_limit`).
 - **Limits**: LRU of 256 chats, 2 h idle expiry. `QWEN_REUSE_CHATS=0` disables reuse.
 - `/health.chat_reuse` = `{enabled, cached_chats, reused, new, last_reason}`.
 
@@ -342,6 +344,7 @@ OpenAI clients resend the whole history each turn. When a request continues a co
   - Keys are uppercased and must match `[A-Z_][A-Z0-9_]*`. Values are one line.
   - Unknown keys are refused without `--force`.
   - bool accepts 1/0/true/false/yes/no/on/off and is stored as 1/0. int must parse. A map item needs `=`.
+  - As built: `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_REFUSAL_RETRIES` and `QWEN_PROXY_REFUSAL_UNDO` are soft: a value that does not parse, or a negative number, is logged at WARNING when settings load and the default is used; `config set` still refuses it.
 - **Storage**: `KEY='value'`, single-quoted, dotenv-compatible: `\` is doubled only before `\`, `'` or the end of the value, and `'` is escaped. Rewrite in place, keep other lines, header comment on create.
 - **Masking**: secrets (setting kind secret, or a key matching KEY|TOKEN|SECRET|PASSWORD) show as `***` plus the last 4 chars when longer than 12, else `***`.
 - **Live apply** (used by a settings UI): project keys and QWEN_API_KEY update the settings object. Reuse/captcha/dump keys are read from os.environ at use time. Others need a restart.
