@@ -254,6 +254,7 @@ Precedence, highest first: command-line flags > environment variables > `.env` >
 | `QWEN_PROXY_REFUSAL_PATTERNS` | none | Extra refusal phrases: regular expressions separated by `;;`, case-insensitive |
 | `QWEN_PROXY_REFUSAL_RETRIES` | `1` | Same-model retries after a refusal when no backup model takes it (`0` = off, at most `3`) |
 | `QWEN_PROXY_REFUSAL_UNDO` | `1` | Send a refused or failed turn again as an edit in the same Qwen chat; `0` = always in a new chat with the whole history |
+| `QWEN_PROXY_REASONING` | `on` | Pass Qwen's thinking on as `reasoning_content`; `off` (or `0`) = only the answer, for clients that show no thinking |
 | `QWEN_PROXY_CONTEXT_LENGTH` | none | Context window overrides for `/v1/models`, `model=tokens` pairs: `qwen4-max=962000;*=200000` (`k` and `m` work; `*` = models with no known window) |
 | `QWEN_PROXY_MAX_CONCURRENT` | `4` | Chat, image and video turns sent to Qwen at once; more wait in order (`0` = unlimited). See [Running several agents at once](#running-several-agents-at-once) |
 | `QWEN_PROXY_MIN_INTERVAL` | `1.0` | Least seconds between the starts of two sends to Qwen, re-sends included; later ones wait in order (`0` = off) |
@@ -450,6 +451,8 @@ Send OpenAI `tools` as usual. qwen-proxy describes them to Qwen in the prompt, r
 - `tool_choice: "none"` sends the request without tools.
 - `qwen4-max` sometimes takes the tool instructions for a prompt injection and answers without calling a tool. A reply with no tool call that shows that (it calls the instructions an injection, or says an offered tool does not exist) counts as a refusal and is sent again as described in [Backup models and refusals](#backup-models-and-refusals). While that is still possible, the reasoning is held back too, so nothing of a refused attempt reaches the client. If the last attempt refuses too, that reply is returned as it is, and that chat is not reused.
 - Calls to tool names that were not offered are dropped.
+- A call is read from Qwen's text in the `{"tool_calls": [...]}` form the prompt asks for, as a bare `{"name", "arguments"}` object or a list of them, or Qwen's own markup. Trailing commas are tolerated. A JSON call must start a line, except that the `{"tool_calls": [...]}` form also counts at the end of a line of prose (`I'll read them first: {"tool_calls": ...}`). A call written in the middle of a sentence is taken for an example and stays text.
+- Anything left in the answer text that still looks like a call to an offered tool is logged as a warning (`tool call left in the reply text`), with the reason and a short excerpt, secrets redacted.
 - A tool result longer than 30000 characters is uploaded to Qwen as a text file, with the first 2000 characters kept inline.
 
 With [chat reuse](#chat-reuse), the follow-up turn posts only the tool results.
@@ -760,6 +763,7 @@ Errors use the OpenAI shape:
 - `QWEN_PROXY_ALLOWED_HOSTS=*` turns off the DNS rebinding protection of the `Host` check. Name the hosts instead.
 - A video takes about 3 minutes, and its credits are charged when the request is sent.
 - Browser-less mode is only lightly tested, and API keys can be revoked early; see [Browser-less mode](#browser-less-mode).
+- Qwen's thinking summaries can be in Chinese; the answer itself follows your prompt. The summaries are written by Qwen (the request asks for `thinking_format: "summary"`, the only format chat.qwen.ai's own page uses), and no request field sets their language. `QWEN_PROXY_REASONING=off` leaves them out.
 
 **Account memory and custom instructions.** Qwen accounts have a Memory feature ("Reference saved memories" and "Reference chat history"), on by default. With it on, Qwen stores facts from one chat and brings them into others: in a live test it recalled code words and personal details from unrelated chats inside brand-new ones. For an agent that is leakage between conversations. When the browser is logged in, qwen-proxy reads the account's settings at start and every hour (it never changes them). If memory is on, it logs one warning, and `/health` shows `account: {memory, custom_instruction, tools_on}`: the first two as `on`, `off` or `unknown` (`unknown` in browser-less mode, or when Qwen does not say), and `tools_on` as the names of the built-in tools that are on (`null` when unknown). See [Recommended Qwen account settings](#recommended-qwen-account-settings). Turn memory off at chat.qwen.ai → Settings → Personalization → Memory, or keep the chats in a [Qwen project](#qwen-projects) (`QWEN_PROJECT`), whose memory stays inside the project. `custom_instruction` is `on` when the account's custom instructions apply to new chats; they then shape every reply, qwen-proxy's included (see "Replies follow instructions you did not write" above).
 
