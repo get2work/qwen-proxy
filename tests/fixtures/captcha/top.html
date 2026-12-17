@@ -1,0 +1,66 @@
+<!doctype html>
+<!-- The chat page with baxia's challenge dialog, as baxiaFetchHandler renders it (2.5.38): a fixed
+     .baxia-dialog holding the punish page in iframe#baxia-dialog-content. Query parameters go on to
+     punish.html; scale=S transforms the dialog; nc=page renders the slider in the page (renderNC). -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Qwen Chat (fake)</title>
+<style>
+  body { margin: 0; font: 14px sans-serif; min-height: 900px; }
+  #decoy { position: absolute; left: 20px; top: 20px; }
+  .baxia-dialog { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 2147483647; }
+  .baxia-dialog-mask { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: #000; opacity: .5; }
+  .baxia-dialog-content { position: absolute; top: 50%; left: 50%; width: 420px; height: 320px; margin: -160px 0 0 -210px;
+                          background: #fff; border-radius: 18px; }
+  .baxia-dialog-content iframe { width: 100%; height: 100%; border: 0; background: #fff; border-radius: 18px; }
+  .baxia-dialog-close { position: absolute; top: 20px; right: 24px; cursor: pointer; width: 10px; height: 10px; }
+</style>
+</head>
+<body>
+<button id="decoy" type="button">New chat</button>
+<div class="baxia-dialog" id="dialog">
+  <div class="baxia-dialog-mask"></div>
+  <div class="baxia-dialog-content" id="content">
+    <div class="baxia-dialog-close" id="close">X</div>
+  </div>
+</div>
+<script>
+  window.__events = [];
+  window.__moves = [];
+  window.__resent = 0;
+  const log = (frame) => (e) => window.__events.push({type: e.type, id: (e.target && e.target.id) || '', frame});
+  window.__watch = (doc, frame) => {
+    for (const t of ['mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu', 'keydown', 'keyup', 'keypress', 'input'])
+      doc.addEventListener(t, log(frame), true);
+  };
+  window.__watch(document, 'top');
+  const params = new URLSearchParams(location.search);
+  const content = document.getElementById('content');
+  const scale = params.get('scale');
+  if (scale) content.style.transform = 'scale(' + scale + ')';
+  if (params.get('nc') === 'page') {
+    const box = document.createElement('div');
+    box.id = 'baxia-nc-container';
+    box.style.cssText = 'padding:120px 50px';
+    content.insertBefore(box, content.firstChild);
+    window.__ncRoot = box;
+    const s = document.createElement('script');
+    s.src = 'nc_fake.js';
+    document.body.appendChild(s);
+  } else {
+    const frame = document.createElement('iframe');
+    frame.id = 'baxia-dialog-content';
+    frame.setAttribute('frameborder', 'none');
+    frame.src = 'punish.html' + location.search;
+    content.insertBefore(frame, content.firstChild);
+  }
+  // baxiaFetchHandler.initMessenger: the punish page's "child" message stores x5sec, then hide(true) -> resend().
+  window.addEventListener('message', (e) => {
+    if (String(e.data).indexOf('child@=_=@') !== 0) return;
+    document.getElementById('dialog').style.display = 'none';
+    window.__resent += 1;
+  });
+</script>
+</body>
+</html>

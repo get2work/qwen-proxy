@@ -145,6 +145,7 @@ def test_every_get_route_returns_the_contract_shape(ui_dir, tmp_path, monkeypatc
     assert set(settings) == {"path", "groups"}
     rows = [row for group in settings["groups"] for row in group["settings"]]
     assert {row["key"] for row in rows} == {spec.key for spec in SETTINGS}
+    assert [g["settings"] for g in settings["groups"] if g["name"] == "Other"] == []  # every setting has its group
     assert all(set(row) == {"key", "label", "help", "kind", "value", "source", "default", "restart", "overridden",
                             "locked"} for row in rows)
     assert all(row["kind"] in ("bool", "int", "str", "list", "map", "secret") for row in rows)

@@ -7,14 +7,28 @@ file: "src/qwen_proxy/browser.py"
 symbol: "_headers"
 ordinal: 0
 kind: "how"
-text: "In browser mode we only send content-type/source/version/Authorization: the bx-* WAF headers come from Aliyun baxiaCommon 2.5.38, which the Qwen SPA loads and which REPLACES window.fetch (initFetch -> preRequest -> addNCParamToRequest) and appends bx-ua (+bx-umidtoken when needUmidToken) as headers for URLs matching its checkApiPath list (main.js Im: /api/v2/chat/completions, /api/v2/chats, /api/v2/files/getstsToken ...). So our in-page fetch is signed for free - but only as well as the uab module is warmed: preRequest waits only awscTimeout+200 ms for AWSC, then sends a 'default_not_loaded' UA, and the uab token is built from mouse/keystroke/focus logs (MaxMTLog/MaxKSLog/MaxFocusLog in initPostAWSC). The page's own gate before such calls is Fm()/Pm() (window.AWSC.configFYEx && window.baxiaCommon && __baxia__.baxiaPromptInit && window.baxiaInitialized && getFYModule.getUidToken()); we never wait for it. Also: on a challenge baxia keeps our fetch promise pending (init.baxiaData.defer) and resolves it with the RESENT response after the captcha is solved - hence a parked stream can resume with no re-send from us."
-evidence: "`headers = {\"content-type\": \"application/json\", \"source\": \"web\", \"version\": self._version}`"
-see_also: "_scratch/waf_research/alicdn/baxia-2.5.38.js; D:\\code\\qwen-portal\\_scratch\\projects_research\\js\\main.js ~159535"
-hash: "span2:467d0258ccf7091c"
-quote: "quote:81cca22e8aa09949"
+text: "Per-send headers (rebuilt on every fetch_json loop and stream start, so a re-send gets a new X-Request-Id): content-type, source: web, version, Accept: application/json, Accept-Language `<locale>,<lang>;q=0.9`, X-Request-Id uuid4, Timezone (Python-formatted `new Date().toString()` minus the zone name, from the page's UTC offset), X-Accel-Buffering: no on /api/vN/chat/completions only, + Authorization. Locale/offset come from PAGE_ENV_JS, read in _await_baxia once per page load (performance.timeOrigin) or after _ENV_EVERY. Never bx-ua: baxia (2.5.38, loaded by the SPA) replaces window.fetch and signs our in-page fetch itself, and its isAppend() SKIPS signing when bx-ua is already present. fetch_entitlement and the refresh path build their own headers. Every qwen.ai _start first awaits _await_baxia (BAXIA_READY_JS = the site's Pm(): AWSC.configFYEx, baxiaCommon, __baxia__.baxiaPromptInit, baxiaInitialized, getFYModule.getUidToken()); a load that never gets ready warns once and is not waited on again. These evaluates are outside __qpxCall, so _HELPER_VERSION was not bumped."
+evidence: "`\"X-Request-Id\": str(uuid.uuid4()), \"Timezone\": _date_string(offset, time.time()),`"
+see_also: "tests/test_fewer_challenges.py; docs/SPEC.md §2.7 Fewer challenges; _scratch/waf_research/alicdn/baxia-2.5.38.js"
+hash: "span2:bc2220f1bfa8e3d5"
+quote: "quote:846709087188d796"
 written: "2026-12-17"
-commit: "7781ded"
-by: "researcher"
+commit: "de30113"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/browser.py"
+symbol: "_keep_active"
+ordinal: 0
+kind: "trap"
+text: "The activity tick (QWEN_PROXY_ACTIVITY mouseMoved paths a minute + FOCUS_JS every rate-th tick) runs from the first _ensure until close(). It must stay idle during any captcha: a stray mouse move during the auto-solver's drag (captcha.CAPTCHA.solving) or a person's breaks the drag. _captcha_up() checks _humans, CAPTCHA.pending and CAPTCHA.solving; it is re-checked before each step of _move, not only per tick. Also waits while _busy (in-page requests). Tests: test_fewer_challenges.py test_the_tick_waits_while_a_captcha_is_pending_or_being_solved / test_a_movement_stops_when_the_auto_solver_starts."
+evidence: "`while self._busy or self._captcha_up():`"
+hash: "span2:877c5ca80f33001d"
+quote: "quote:29c7859826dcf70c"
+written: "2026-12-17"
+commit: "de30113"
+by: "coder"
 ---
 
 ---
@@ -29,6 +43,49 @@ quote: "quote:beebf87dc3c85496"
 written: "2026-12-17"
 commit: "4bd6e9b"
 by: "coder"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "_solve"
+ordinal: 0
+kind: "how"
+text: "Slider auto-solver (QWEN_PROXY_CAPTCHA_SOLVE, read with getattr so it works before settings.py declares it). wait_for_human -> _auto_solve (one shared, shielded task per captcha episode in CAPTCHA._solve; CAPTCHA._drags caps drags at solve_attempts(), 1..2) -> _solve: Page.bringToFront if focus is on, then _find_widget polls _NC_JS with {fx,fy} until state 'ready' (handle nc_<i>_n1z found by id regex in #baxia-dialog-content's contentDocument or #baxia-nc-container; distance = track.offsetWidth - handle.offsetWidth; press point mapped to top-viewport px incl. iframe scale; elementFromPoint must hit the handle, else 'covered') -> _attempt (approach moves, press, _drag_path, pause, release at distance+1 px, scaled) -> _verdict polls _NC_JS(null): btn_ok then dialog gone = solved, btn_warn/nc_err = failed, .errloading '(error:' = blocked, left back at 0 = short. Only 'short'/'failed' allow a 2nd drag. Anything not solved -> the unchanged human wait (beep, focus); CAPTCHA.handed_to_human counts those once per episode."
+see_also: "tests/test_captcha_solver.py; tests/fixtures/captcha/; _scratch/captcha_solver/mutants.py; _scratch/waf_research/alicdn/nc_pc.js (real handler and CSS: handle z-index 2 over text z-index 1, 1px border so 42 px wide)"
+hash: "span2:63571e6824768ceb"
+written: "2026-12-17"
+commit: "de30113"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "_verdict"
+ordinal: 0
+kind: "trap"
+text: "'failed' covers every non-zero nc.js analyze code, and none of them is a plain retry. nc_pc.js onScaleReadyCallback sets btn_warn/nc_err and then 100 = click-captcha (#nc_<i>_clickCaptcha), 200 = image code (#nc_<i>_imgCaptcha), 260 = ImgCategoryCaptcha (onScale260, 'select images'), 300/69634 = .errloading (blocked). A second drag never helps after 'failed'. To tell the escalation apart, read those elements; the class alone does not say which."
+evidence: "`if kind in (\"failed\", \"blocked\"):`"
+see_also: "_scratch/waf_research/alicdn/nc_pc.js @165012 and @174735; _scratch/research_captcha/REPORT.md §3b"
+hash: "span2:ba174130dcad4d57"
+quote: "quote:3d86d016017b60ba"
+written: "2026-12-17"
+commit: "de30113"
+by: "researcher"
+---
+
+---
+file: "src/qwen_proxy/chat_cache.py"
+symbol: "_mismatch"
+ordinal: 0
+kind: "trap"
+text: "The \"too large\" rollover never recovers. Once a conversation's chars exceed min(QWEN_REUSE_MAX_CHARS, model_info.reuse_limit), the turn moves to a NEW chat carrying the whole history. _store records that chat with chars = whole history + reply, which is still over the limit, so the next turn is \"too large\" again: every later turn becomes a new chat until the client compacts. On the user's 8090 log (2026-12-17) there were 21 consecutive rollovers, at 1.02 M to 1.42 M chars, against the 800 k default. The model cap for qwen4-max is 1 573 856 chars."
+evidence: "`if size > limit:`"
+see_also: "_scratch/research_latency/REPORT.md item 2"
+hash: "span2:429f974c522197fa"
+quote: "quote:180b9eed7dd1d3e1"
+written: "2026-12-17"
+commit: "de30113"
+by: "researcher"
 ---
 
 ---
@@ -50,13 +107,13 @@ file: "src/qwen_proxy/concurrency.py"
 symbol: "pace"
 ordinal: 1
 kind: "trap"
-text: "Send pacing (QWEN_PROXY_MIN_INTERVAL default 1.0 s, QWEN_PROXY_MAX_PER_MINUTE) is called by QwenClient.create_chat before EVERY send. The test suite turns it off with conftest's autouse no_turn_pacing (TURNS._fixed_interval = 0.0); without it the suite takes ~190 s instead of ~50 s and concurrency/stream-header tests fail. Pacing tests use their own TurnLimiter with a fake clock (tests/test_concurrency_pacing.py). The per-loop asyncio.Lock is what keeps FIFO order: the while-recheck alone lets a late arrival jump ahead."
+text: "Send pacing applies before EVERY send, re-sends included: QWEN_PROXY_MIN_INTERVAL (default 1.0 s), QWEN_PROXY_MAX_PER_MINUTE, and for a new-chat send (pace(new_chat=True)) an extra random 0.2-1.5 x QWEN_PROXY_NEWCHAT_JITTER. QwenClient.create_chat calls it. The wait is counted from the LAST START of any send, so a lone sequential agent never waits. The test suite turns pacing off with conftest's autouse no_turn_pacing (TURNS._fixed_interval = 0.0, _fixed_jitter = 0); without it the suite takes ~190 s instead of ~50 s. Pacing tests use their own TurnLimiter with a fake clock (tests/test_concurrency_pacing.py). FIFO order comes from the per-loop asyncio.Lock; the while-recheck alone would let a late arrival jump ahead."
 evidence: "`async with self._lock():`"
-hash: "span2:5ed2bedd3fa7c501"
+hash: "span2:9ee5968302ab4103"
 quote: "quote:508676f348019649"
 written: "2026-12-17"
-commit: "acef810"
-by: "coder"
+commit: "de30113"
+by: "researcher"
 ---
 
 ---
@@ -102,15 +159,29 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/tools.py"
+symbol: "_as_call"
+ordinal: 0
+kind: "how"
+text: "Name resolution + wrapper unwrapping for JSON calls. Each name goes through _resolve: exact declared name, else (only if the name has a \"_\" inside, so one-word \"file\"/\"script\" never resolve) the ONE declared tool ending \"_\"+name (INFO log \"tool name 'x' resolved to 'y'\"); 0 or 2+ matches = undeclared. An undeclared call is unwrapped (up to _UNWRAP=2 levels) only when its arguments hold a call per _nested_call: a name AND an \"arguments\" key that is a dict or a JSON string of a dict ({\"name\": \"read_file\"} alone is plain data, not a call; \"parameters\" does not count). A chain that reaches no tool goes to `dropped` -> ONE \"dropped N tool call(s) wrapped in a name that is not an offered tool: A -> B\" WARNING, spans excluded from _warn_leftovers. Empty slots/doubled commas repaired by _loads only when the object starts {\"tool_calls\": (_ENVELOPE). No-call replies: _strip_lone_openers removes only an unpaired <tool_call> line outside fences; _BARE_TAG is used only beside kept calls. Tests: tests/test_tool_envelopes.py."
+evidence: "`inner = _nested_call(call[1])`"
+hash: "span2:06feb7404f571619"
+quote: "quote:48cbbb470d8eee65"
+written: "2026-12-17"
+commit: "de30113"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
 symbol: "_json_calls"
 ordinal: 0
 kind: "how"
-text: "JSON calls count when the object starts a statement (_starts_statement: line start, after [ , >, or after a ```lang fence opener at line start), OR when it is a {\"tool_calls\":[...]} wrapper followed only by whitespace/``` to end of line (_LINE_END) - the 2026-12-17 leak was a wrapper after prose on the same line. A call-shaped object that fails that goes into `rejected` with a reason; split_tool_calls -> _warn_leftovers logs ONE warning per reply for any declared-tool call sign not inside a removed span (removed = all markup minus rejected spans, so deduped duplicates are stripped too). Tests: tests/test_fix_tool_leak.py, tests/test_d_parse.py."
+text: "JSON calls count when the object starts a statement (_starts_statement: line start, after [ , >, or after a ```lang fence opener at line start), OR when it is a {\"tool_calls\":[...]} wrapper followed only by whitespace/``` to end of line (_LINE_END). A call-shaped object that fails that goes into `rejected` with a reason (\"mid-sentence\"); wrapper chains that reached no tool go to `dropped` (statement position only). split_tool_calls -> _warn_leftovers logs ONE warning per reply for any declared-tool call sign not inside a removed or dropped span. Name resolution/unwrapping: see _as_call. Tests: tests/test_fix_tool_leak.py, tests/test_d_parse.py, tests/test_tool_envelopes.py."
 evidence: "`if _starts_statement(text, pos) or (_is_wrapper(value) and _LINE_END.match(text, end)):`"
-hash: "span2:0eefd484fb1ff472"
+hash: "span2:bde70dc125bd5b5f"
 quote: "quote:2d36f14a2475ef62"
 written: "2026-12-17"
-commit: "bbc1eca"
+commit: "de30113"
 by: "coder"
 ---
 

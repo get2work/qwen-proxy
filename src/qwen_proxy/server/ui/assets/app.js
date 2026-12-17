@@ -32,11 +32,15 @@ let online = null;
 const captchaSlot = $("banner-captcha");
 const offlineSlot = $("banner-offline");
 
+const HUMAN_HEADLINE = "Qwen wants a captcha solved in the browser window.";
+const SOLVER_HEADLINE = "Qwen wants a captcha solved; the proxy is dragging the slider itself.";
+
+const captchaHeadline = el("strong", { text: HUMAN_HEADLINE });
 const captchaWait = el("span", { class: "muted" });
 const captchaNote = el("span", { class: "small" });
 const focusButton = el("button", { class: "btn btn-primary", type: "button", text: "Show the browser", onclick: showBrowser });
 const captchaBanner = el("div", { class: "banner banner-warn" },
-  el("div", { class: "banner-text" }, el("strong", { text: "Qwen wants a captcha solved in the browser window." }), " ", captchaWait),
+  el("div", { class: "banner-text" }, captchaHeadline, " ", captchaWait),
   captchaNote, focusButton);
 
 const offlineSince = el("span", { class: "muted" });
@@ -59,10 +63,14 @@ async function showBrowser() {
 function updateCaptcha(captcha) {
   const pending = Boolean(captcha?.pending);
   if (pending) {
+    // No solver key (app.py's fallback snapshot) reads as not solving: the human banner, unchanged.
+    const solving = Boolean(captcha.solver?.solving);
+    setText(captchaHeadline, solving ? SOLVER_HEADLINE : HUMAN_HEADLINE);
     const parts = [];
     if (captcha.waited) parts.push(`Waiting ${fmtSpan(captcha.waited)}`);
     if (captcha.remaining) parts.push(`the request gives up in ${fmtSpan(captcha.remaining)}`);
-    setText(captchaWait, parts.join(", "));
+    const wait = parts.join(", ");
+    setText(captchaWait, solving ? `You don't need to do anything yet; if it fails, this banner will ask you.${wait ? ` ${wait}` : ""}` : wait);
     if (!captchaBanner.isConnected) {
       setText(captchaNote, "");
       captchaSlot.append(captchaBanner);

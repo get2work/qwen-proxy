@@ -22,7 +22,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Literal, Protocol, TypedDict, Union, runtime_checkable
+from typing import Any, ClassVar, Literal, NotRequired, Protocol, TypedDict, Union, runtime_checkable
 from urllib.parse import unquote
 
 from yarl import URL
@@ -320,6 +320,18 @@ class RawResponse:
         return 200 <= self.status < 300
 
 
+class CaptchaSolverSnapshot(TypedDict):
+    """``/health.captcha.solver``: the slider auto-solver (``QWEN_PROXY_CAPTCHA_SOLVE``)."""
+
+    enabled: bool
+    solving: bool
+    attempts: int
+    solved: int
+    failed: int
+    handed_to_human: int
+    last: str | None
+
+
 class CaptchaSnapshot(TypedDict):
     """``/health.captcha`` (spec §2.8)."""
 
@@ -329,6 +341,7 @@ class CaptchaSnapshot(TypedDict):
     remaining: float
     count: int
     last_outcome: str | None
+    solver: NotRequired[CaptchaSolverSnapshot]  # captcha.py adds it after building the rest
 
 
 @dataclass(frozen=True)

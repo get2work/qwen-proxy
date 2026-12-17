@@ -22,7 +22,7 @@ By default every request runs inside a real Chrome tab on chat.qwen.ai that qwen
 
 **Your account, your responsibility.** qwen-proxy works with your own Qwen account and acts on your behalf. You alone are responsible for following Qwen's Terms of Service and usage policies. Automated or high-volume use can lead to rate limiting, restrictions, or suspension of your account.
 
-**Captchas are solved by you.** When Qwen shows a captcha, qwen-proxy brings the browser window forward and waits for a person to complete it. It never solves, bypasses, or outsources captchas.
+**Captchas go to you.** When Qwen shows a captcha, qwen-proxy brings the browser window forward and waits for a person to complete it. Only if you turn on `QWEN_PROXY_CAPTCHA_SOLVE` (off by default) does it first drag Qwen's slider captcha once itself, in your own browser tab; any other captcha, and a slider it does not pass, still goes to you. It never sends a captcha to an outside solving service. Whether solving a captcha automatically is allowed is yours to check against Qwen's terms.
 
 **No warranty.** The software is provided "AS IS", without warranty of any kind (see [LICENSE](LICENSE)). The authors accept no liability for any loss or damage arising from its use, including lost or suspended accounts and lost or exposed data.
 
@@ -261,20 +261,24 @@ Precedence, highest first: command-line flags > environment variables > `.env` >
 | `QWEN_PROXY_CONTEXT_LENGTH` | none | Context window overrides for `/v1/models`, `model=tokens` pairs: `qwen4-max=962000;*=200000` (`k` and `m` work; `*` = models with no known window) |
 | `QWEN_PROXY_MAX_CONCURRENT` | `4` | Chat, image and video turns sent to Qwen at once; more wait in order (`0` = unlimited). See [Running several agents at once](#running-several-agents-at-once) |
 | `QWEN_PROXY_MIN_INTERVAL` | `1.0` | Least seconds between the starts of two sends to Qwen, re-sends included; later ones wait in order (`0` = off) |
+| `QWEN_PROXY_NEWCHAT_JITTER` | `1.0` | A send that creates a new chat waits a random 0.2 to 1.5 times this many seconds more after the last send, so a burst of new chats is not evenly spaced; follow-ups are not delayed (`0` = off). See [Running unattended](#running-unattended) |
 | `QWEN_PROXY_MAX_PER_MINUTE` | `0` | Most sends to Qwen started in any 60 seconds; more wait (`0` = no cap) |
 | `QWEN_PROXY_BACKOFF` | `5` | After a [captcha](#captchas), or when the tab reloaded under two requests within 5 minutes: seconds between Qwen requests for the next 5 minutes (`0` = off) |
+| `QWEN_PROXY_ACTIVITY` | `4` | Mouse movements a minute over the chat.qwen.ai tab, plus a focus event about once a minute, that keep its anti-bot check fed while the proxy runs; never a click or a key (`0` = off, at most `60`). See [Running unattended](#running-unattended) |
 | `QWEN_PROXY_ALLOW_API_RESET` | `0` | Allow `POST /v1/usage/reset` to use a [reset card](#usage-and-limits). Set it with `qwen-proxy config set` only (the dashboard shows it read-only) |
 | `QWEN_PROXY_UPDATE_CHECK` | `on` | Look for a newer commit on GitHub at start and every 12 hours ([Updates](#updates)); `off` = no request at all |
 | `QWEN_PROXY_UPDATE_REPO` | `https://github.com/get2work/qwen-proxy` | The repository whose `main` the update check compares with (dashboard: read-only) |
 | `QWEN_PROXY_CAPTCHA_SOUND` | `1` | Beep while a [captcha](#captchas) waits |
 | `QWEN_PROXY_CAPTCHA_FOCUS` | `1` | Bring the browser window to the front for a captcha |
+| `QWEN_PROXY_CAPTCHA_SOLVE` | `0` | Drag Qwen's slider captcha once by itself before calling you; anything else, or a drag that fails, goes to you as before (`0` = always wait for you). See [Captchas](#captchas) |
+| `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS` | `1` | Drags per slider captcha with `QWEN_PROXY_CAPTCHA_SOLVE` on: `1` or `2` (a second only after the slider snapped back or said it failed) |
 | `QWEN_PROXY_MCP_CONFIG` | `~/.qwen-proxy/mcp.json` | MCP servers whose tools Qwen may use |
 | `QWEN_PROXY_URL` | `http://127.0.0.1:8090` | Server URL that `qwen-proxy-mcp` talks to (with or without `/v1`) |
 | `QWEN_PROXY_MCP_MODEL` | `qwen4-max` | Default model of `qwen-proxy-mcp` |
 | `QWEN_PROXY_MCP_TIMEOUT` | `300` | Seconds `qwen-proxy-mcp` waits for one reply |
 | `QWEN_PROXY_MCP_LOG_LEVEL` | `INFO` | Log level of `qwen-proxy-mcp` (logs go to stderr) |
 
-`config set` refuses a value a setting cannot use. Project names (in `QWEN_PROJECT`, `QWEN_PROJECTS_ALLOWED` and the names of `QWEN_PROJECT_MAP`) cannot contain `= ; , @ / \ ? # %`, `..`, control characters or spaces at either end. A bad value that reaches the server another way does not stop it: a bad backup-model, refusal, context-length or project-name setting turns that feature off with an error in the log, and a bad `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL`, `QWEN_PROXY_MAX_PER_MINUTE`, `QWEN_PROXY_REFUSAL_RETRIES` or `QWEN_PROXY_REFUSAL_UNDO` (a word, or a negative number) is logged as a warning and the default is used.
+`config set` refuses a value a setting cannot use. Project names (in `QWEN_PROJECT`, `QWEN_PROJECTS_ALLOWED` and the names of `QWEN_PROJECT_MAP`) cannot contain `= ; , @ / \ ? # %`, `..`, control characters or spaces at either end. A bad value that reaches the server another way does not stop it: a bad backup-model, refusal, context-length or project-name setting turns that feature off with an error in the log, and a bad `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL`, `QWEN_PROXY_NEWCHAT_JITTER`, `QWEN_PROXY_MAX_PER_MINUTE`, `QWEN_PROXY_ACTIVITY`, `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS`, `QWEN_PROXY_REFUSAL_RETRIES` or `QWEN_PROXY_REFUSAL_UNDO` (a word, or a negative number) is logged as a warning and the default is used.
 
 ## Recommended Qwen account settings
 
@@ -345,15 +349,27 @@ qwen-proxy config set QWEN_PROXY_BROWSER_PATH "C:\Program Files\BraveSoftware\Br
 
 ### Captchas
 
-qwen-proxy never solves captchas. When Qwen shows one in the tab, qwen-proxy:
+By default qwen-proxy leaves every captcha to you. When Qwen shows one in the tab, qwen-proxy:
 
+- with `QWEN_PROXY_CAPTCHA_SOLVE=1` only, and only for the slider captcha, first drags the slider itself, once (`QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS=2` allows a second drag after the slider snapped back or said it failed). It presses nothing but the slider handle and never types. When the slider passes, the page sends the waiting request again by itself; when it does not, or the captcha is another kind or a hard block, qwen-proxy goes on as below, as if the solver were off,
 - brings the browser window to the front (`QWEN_PROXY_CAPTCHA_FOCUS`, or `--no-captcha-focus` to turn it off),
 - beeps, and repeats the beep every 30 s (`QWEN_PROXY_CAPTCHA_SOUND`, or `--no-captcha-sound`),
 - waits up to 3 minutes for you to solve it, then continues the request.
 
 After a captcha, and when the chat.qwen.ai tab reloads under two requests within 5 minutes, qwen-proxy spaces its requests to Qwen `QWEN_PROXY_BACKOFF` seconds apart (default 5) for the next 5 minutes. `QWEN_PROXY_BACKOFF=0` turns this off.
 
-While it waits, `GET /health` shows `captcha.pending: true` with the seconds `remaining`, and a streaming response keeps sending `: keep-alive` comments. If the captcha is not solved in time, the request fails with 503 `captcha_required`; a request that Qwen may already have received is not sent again, so your message is not duplicated. Solve the captcha in the window and retry. With `QWEN_BROWSER_HEADLESS=1` there is no window, so a captcha always ends in 503.
+While it waits, `GET /health` shows `captcha.pending: true` with the seconds `remaining`, and a streaming response keeps sending `: keep-alive` comments. `captcha.solver` reports the auto-solver since the start: `enabled` (the setting is on), `solving` (a drag is running now), `attempts` (drags made), `solved` and `failed` (their outcomes), `handed_to_human` (captchas left to a person, the solver off included) and `last` (the last drag's outcome: `solved`, `failed`, `short`, `blocked`, `timeout`, `stuck` or `error`; `null` before the first). If the captcha is not solved in time, the request fails with 503 `captcha_required`; a request that Qwen may already have received is not sent again, so your message is not duplicated. Solve the captcha in the window and retry. With `QWEN_BROWSER_HEADLESS=1` there is no window, so a captcha always ends in 503.
+
+### Running unattended
+
+In browser mode Qwen's own page signs every request for qwen-proxy (its Aliyun anti-bot module, "baxia"), so a captcha mostly means the page had too little to sign with. To make captchas rarer when nobody is at the machine, qwen-proxy does what the site itself does:
+
+- **It waits for the page's anti-bot module.** Before a request to chat.qwen.ai, and again after the tab loads or reloads, it waits (up to 10 s, checking every 0.2 s) until the page reports its anti-bot module ready, the same check the site makes before its own protected calls. Captchas in our logs came on the first chat after a start, sent without that wait. If the module never gets ready, a warning is logged once for that page load and requests go on.
+- **It sends the site's headers.** Each request carries `Accept: application/json`, a new `X-Request-Id`, `Timezone` and `Accept-Language` as the page would set them (time zone and language read from the page once per page load), and, on chat completions only, `X-Accel-Buffering: no`. It never adds the anti-bot header `bx-ua` itself: the page's module only signs a request that does not have one.
+- **It keeps the tab lightly active.** While qwen-proxy runs, it moves the mouse over the tab `QWEN_PROXY_ACTIVITY` times a minute (default 4) and gives the chat input focus about once a minute, only when nothing else on the page has the focus. It never clicks and never types, and it pauses while a request runs or a captcha is up (also one another qwen-proxy on the same tab waits on). `QWEN_PROXY_ACTIVITY=0` turns it off.
+- **It spaces out bursts of new chats.** On top of `QWEN_PROXY_MIN_INTERVAL`, a send that creates a new chat waits a random 0.2 to 1.5 times `QWEN_PROXY_NEWCHAT_JITTER` seconds (default 1.0) after the last send. Follow-ups in an existing chat are not delayed, and an idle gap longer than that is not lengthened.
+
+These lower the odds; they do not prevent a captcha. When one appears, it is handled as described in [Captchas](#captchas).
 
 ### API keys
 
@@ -545,7 +561,7 @@ qwen-proxy config set QWEN_PROXY_FALLBACK_MODELS "qwen3.7-max,qwen3.8-max"
 
 Several agents can use one qwen-proxy at the same time. Each conversation gets its own Qwen chat. At most `QWEN_PROXY_MAX_CONCURRENT` turns (default 4) are sent to Qwen at once; the others wait in order, and a waiting stream already receives its role chunk and `: keep-alive` comments. A client that disconnects while it waits leaves the queue.
 
-Sends are also paced, so a burst from several agents does not reach Qwen all at once: two sends start at least `QWEN_PROXY_MIN_INTERVAL` seconds apart (default 1.0), and with `QWEN_PROXY_MAX_PER_MINUTE` no more than that many start in any 60 seconds. Every send counts, including the re-sends after a 429, to a backup model or after a refusal, so a retry storm is paced too; video polling, `/health`, `/v1/models`, chat titles and the dashboard are not. Waiting requests keep their order and are never refused, and a waiting stream keeps receiving keep-alives. Because a paced re-send of a stream can start after the stream has begun, its `X-Qwen-Model` header may name the first model; `qwen_model` in the last chunk is the model that answered. This pacing comes before the reactive `QWEN_PROXY_BACKOFF` after a captcha, which still applies.
+Sends are also paced, so a burst from several agents does not reach Qwen all at once: two sends start at least `QWEN_PROXY_MIN_INTERVAL` seconds apart (default 1.0), a send that creates a new chat a random 0.2-1.5 x `QWEN_PROXY_NEWCHAT_JITTER` seconds more (default 1.0), and with `QWEN_PROXY_MAX_PER_MINUTE` no more than that many start in any 60 seconds. Every send counts, including the re-sends after a 429, to a backup model or after a refusal, so a retry storm is paced too; video polling, `/health`, `/v1/models`, chat titles and the dashboard are not. Waiting requests keep their order and are never refused, and a waiting stream keeps receiving keep-alives. Because a paced re-send of a stream can start after the stream has begun, its `X-Qwen-Model` header may name the first model; `qwen_model` in the last chunk is the model that answered. This pacing comes before the reactive `QWEN_PROXY_BACKOFF` after a captcha, which still applies.
 
 `/health` shows `concurrency: {limit, active, queued, peak, min_interval, per_minute: {limit, used}, waited_ms_avg}`, and each request on the [dashboard](#dashboard) shows how long it waited. In a live test, 4 and 6 parallel chats worked with the default limit of 4 (before pacing existed). Beyond that the ceiling is Qwen's rate limiting and captchas, which have not been tested; lower the limits or raise the interval if captchas appear.
 

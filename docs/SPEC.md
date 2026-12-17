@@ -131,6 +131,12 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
   - A dead ws (ConnectionError, aiohttp connection errors, non-TEXT frame) → `ConnectionLost`, and the page is marked closed.
 - **Launch** when the port is down: Chrome/Chromium/Edge candidates per OS; flags `--remote-debugging-port=9222 --user-data-dir=~/.qwen/browser-profile --no-first-run --no-default-browser-check --disable-blink-features=AutomationControlled --disable-background-networking [--headless=new] about:blank`; wait 20 s; on failure terminate the launched process [T] test_cdp. The process is terminated on close.
 - **New tab**: set cookie `qwen_age_verification=passed` on `.qwen.ai`, navigate to `https://chat.qwen.ai/`, wait until `readyState==='complete' && fetch` exists (20 s), then a warm-up: about 10 random mouse moves, scroll 260 and back, ~0.8 s. An existing tab is used as is.
+- **Fewer challenges (as built, 2026-12-17)** - the site's own habits, from FE 0.3.65 `main.js` (Pm/Fm, Nz, Kz, kV):
+  - Readiness gate: before every in-page request to a `*.qwen.ai` URL (`_start`) and when a tab is attached (`_ensure`), evaluate `BAXIA_READY_JS` = `typeof AWSC.configFYEx === 'function' && baxiaCommon && __baxia__.baxiaPromptInit && baxiaInitialized && !!__baxia__.getFYModule.getUidToken()` plus `performance.timeOrigin` (the page load). Poll every 0.2 s up to 10 s; never fails: on timeout one WARNING and that page load is not waited for again. A reload (new timeOrigin) is gated again. Evaluated outside the `__qpxCall` helper (no `_HELPER_VERSION` change).
+  - Headers on `fetch_json`/`stream`, rebuilt for every send (a re-send gets a new id): `Accept: application/json`, `X-Request-Id` (uuid4), `Timezone` (`new Date().toString()` minus the zone name, e.g. `Wed Dec 16 2026 15:11:03 GMT+0100`, formatted in Python from the page's UTC offset), `Accept-Language: <locale>,<lang>;q=0.9` (locale = `localStorage.locale || navigator.language`), and `X-Accel-Buffering: no` on `/api/v2/chat/completions` only; plus the existing `source: web`, `version`. Locale and offset (`PAGE_ENV_JS`) are read once per page load, and again after an hour. Never `bx-ua`: baxia's `isAppend()` skips signing a request that has it, and nothing in `waf/` is used in browser mode.
+  - Activity tick (`_keep_active`, started with the first attached tab, cancelled in `close`): `QWEN_PROXY_ACTIVITY` (default 4, 0 = off, re-read live) short `Input.dispatchMouseEvent` `mouseMoved` paths a minute (4-8 samples, 60/rate s +-25% apart), and on every `rate`-th tick `FOCUS_JS` (blur+focus the chat `textarea` when nothing else on the page has the focus). Never a click, key or navigation. A tick waits while an in-page request (`_busy`), a captcha wait (`_humans`, set in `_human`), `captcha.CAPTCHA.pending` or `CAPTCHA.solving` (the auto-solver's drag) is on, stops a movement half-way when one starts, skips while `visible_captcha` is true, and never reconnects.
+  - New-chat jitter: `concurrency.TurnLimiter.pace(new_chat=True)` (client passes it when the send has no chat yet) adds a random `uniform(0.2, 1.5) x QWEN_PROXY_NEWCHAT_JITTER` (default 1.0, 0 = off) to `min_interval` after the last start; an idle gap is not lengthened.
+  - [T] tests/test_fewer_challenges.py; `_scratch/unattended_b/mutants.py` (24/24 killed). Not verified live: whether a gated first request really draws fewer captchas, and whether Chrome fires focus events for `FOCUS_JS` while the window is in the background.
 - **In-page JSON fetch**:
   - Start a fetch that stores `{done,status,ct,text,err}` in a page-global map under a counter id. Poll every 0.15 s with a 60 s timeout.
   - While polling, a visible captcha → wait for a manual solve. More than 3 solves → "WAF keeps re-challenging" error.
@@ -161,14 +167,15 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
   - `#aliyunCaptcha-img` visible → `puzzle`.
   - `#baxia-dialog-content` visible → `slider`.
   - `#waf_nc_block` visible, with display not none and visibility not hidden → `block`.
-- The captcha is NEVER solved automatically. The flow:
+- By default the captcha goes to a person. The flow (`captcha.wait_for_human`):
   1. Wait up to 5 s for it to appear; if it does not, raise "no captcha appeared".
   2. `CAPTCHA.begin(timeout=180)`.
+  2a. As built: with `QWEN_PROXY_CAPTCHA_SOLVE` on (bool, default off) and a `slider`, the auto-solver (`_auto_solve`/`_solve`, shared by every waiter of that captcha) drags the NoCaptcha handle (`nc_<i>_n1z` in the `#baxia-dialog-content` iframe) with CDP `Input.dispatchMouseEvent`, after checking with `elementFromPoint` that the handle is what is pressed. `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS` (int 1-2, default 1, soft) caps the drags per captcha; a second only after a `short` or `failed` drag. A pass ends the wait (`auto-solved`; the page resends the request). A hard block, a `puzzle`/`block` captcha, no widget, or a failed drag goes on to step 3 unchanged. Headless Chrome never gets here (it fails with `captcha_required` first).
   3. Focus Chrome, best-effort: CDP `Browser.getWindowForTarget`; `setWindowBounds normal` only if minimized; `Page.bringToFront`; read `document.title`; then the OS step (Windows: EnumWindows `Chrome_WidgetWin_1` with that title → AttachThreadInput/SetForegroundWindow, ALT tap, FlashWindowEx; macOS: osascript), with a 5 s cap.
   4. Play an alert (Windows MessageBeep, else BEL on stderr), and repeat it every 30 s.
   5. Poll every 0.25 s until the captcha is gone (solved) or 180 s pass (timeout → `captcha_required` 503).
   6. `CAPTCHA.end(outcome)`.
-- `CaptchaState` is refcounted. `count` goes up only on the first waiter. `snapshot()` = `{pending, since, waited, remaining, count, last_outcome}`. [T] test_baxia, test_notify.
+- `CaptchaState` is refcounted. `count` goes up only on the first waiter. `snapshot()` = `{pending, since, waited, remaining, count, last_outcome, solver}`, `solver` = `{enabled, solving, attempts, solved, failed, handed_to_human, last}` (`CaptchaSolverSnapshot`): drags made and their outcomes since start, captchas handed to a person, and the last drag's result (`solved`, `failed`, `short`, `blocked`, `timeout`, `stuck`, `error`, or null). [T] test_baxia, test_notify, test_captcha_solver.
 - Toggles: `QWEN_PROXY_CAPTCHA_SOUND` and `QWEN_PROXY_CAPTCHA_FOCUS` (default on), read at each captcha. CLI flags `--no-captcha-sound` and `--no-captcha-focus` override them for the process.
 
 ### 2.9 API key (`apikey.py`) [T] test_apikey [L]
@@ -347,6 +354,8 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 | QWEN_PROXY_REASONING (as built) | bool | 1; `off` drops reasoning from /v1/chat/completions responses |
 | QWEN_REUSE_MAX_CHARS | int | 400000 |
 | QWEN_PROXY_CAPTCHA_SOUND / _FOCUS | bool | 1 |
+| QWEN_PROXY_CAPTCHA_SOLVE (as built) | bool | 0; drag the slider captcha once before calling a person |
+| QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS (as built) | int | 1; 1-2 drags per slider captcha |
 | QWEN_PROXY_MCP_CONFIG | | ~/.qwen-proxy/mcp.json |
 | QWEN_PROXY_URL | | http://127.0.0.1:8090 |
 | QWEN_PROXY_MCP_MODEL | | qwen4-max |
@@ -359,7 +368,7 @@ OpenAI clients resend the whole history each turn. When a request continues a co
   - Keys are uppercased and must match `[A-Z_][A-Z0-9_]*`. Values are one line.
   - Unknown keys are refused without `--force`.
   - bool accepts 1/0/true/false/yes/no/on/off and is stored as 1/0. int must parse. A map item needs `=`.
-  - As built: `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL` (decimal seconds, 0-3600, default 1.0), `QWEN_PROXY_MAX_PER_MINUTE` (default 0 = no cap), `QWEN_PROXY_REFUSAL_RETRIES` and `QWEN_PROXY_REFUSAL_UNDO` are soft: a value that does not parse, or a negative number, is logged at WARNING when settings load and the default is used; `config set` still refuses it.
+  - As built: `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL` (decimal seconds, 0-3600, default 1.0), `QWEN_PROXY_NEWCHAT_JITTER` (decimal seconds, 0-60, default 1.0), `QWEN_PROXY_MAX_PER_MINUTE` (default 0 = no cap), `QWEN_PROXY_ACTIVITY` (0-60 a minute, default 4), `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS` (1-2, default 1), `QWEN_PROXY_REFUSAL_RETRIES` and `QWEN_PROXY_REFUSAL_UNDO` are soft: a value that does not parse, or a negative number, is logged at WARNING when settings load and the default is used; `config set` still refuses it.
 - **Storage**: `KEY='value'`, single-quoted, dotenv-compatible: `\` is doubled only before `\`, `'` or the end of the value, and `'` is escaped. Rewrite in place, keep other lines, header comment on create.
 - **Masking**: secrets (setting kind secret, or a key matching KEY|TOKEN|SECRET|PASSWORD) show as `***` plus the last 4 chars when longer than 12, else `***`.
 - **Live apply** (used by a settings UI): project keys and QWEN_API_KEY update the settings object. Reuse/captcha/dump keys are read from os.environ at use time. Others need a restart.

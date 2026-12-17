@@ -297,12 +297,15 @@ def test_the_log_line_format(clock):
     line = eventlog.timing_line(summary_with(attempts=1, sent=0.0, first_byte=4.1, thought=4.1, answered=22.8,
                                              ended=35.2))
     assert line == ("timing qwen4-max@rt_sp: total 35.2s = wait 0.0 + first byte 4.1 + thinking 18.7 + answer 12.4 "
-                    "(attempts 1, captcha 0.0)")
+                    "+ other 0.0 (attempts 1, captcha 0.0)")
     retried = summary_with(attempts=2, queued=1.0, retry=3.25, captcha=12.0, sent=10.0, first_byte=11.0, answered=11.0,
                            ended=20.0)
     retried.project = None
+    # other = what no phase covers (chat creation, the readiness gate, a captcha on chats/new): 35.2 - 14.25
     assert eventlog.timing_line(retried) == ("timing qwen4-max: total 35.2s = wait 1.0 + retry 3.2 + first byte 1.0 "
-                                             "+ thinking 0.0 + answer 9.0 (attempts 2, captcha 12.0)")
+                                             "+ thinking 0.0 + answer 9.0 + other 20.9 (attempts 2, captcha 12.0)")
+    short = summary_with(attempts=1, sent=0.0, first_byte=30.0, answered=30.0, ended=40.0)
+    assert "+ answer 10.0 + other 0.0 (" in eventlog.timing_line(short)   # never negative, as on the page
     assert eventlog.timing_line(summary_with()) is None  # nothing was sent to Qwen
 
 

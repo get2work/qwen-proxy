@@ -259,7 +259,8 @@ class QwenClient:
                     failure = budget.last_error or QwenError(f"no sends left after {budget.limit} to Qwen")
                     logger.warning("Gave up after %d sends to Qwen for one request: %s", budget.limit, failure.message)
                     raise failure
-                await slot.pace()  # every send, re-sends included, goes through the same pacing
+                # Every send, re-sends included, goes through the same pacing; a new chat with a random extra gap.
+                await slot.pace(new_chat=target.chat_id is None)
                 timing.queued = queued + slot.waited
                 _note_queued(timing.queued)
                 timing.attempt()

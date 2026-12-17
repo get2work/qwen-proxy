@@ -86,6 +86,13 @@ class FakeTab:
         self.cdp_log: list[str] = []
         self.continues: list[dict] = []
         self.refresh_cookie: str | None = None
+        self.unready = 0          # BAXIA_READY_JS answers ready=False this many times (-1 = never ready)
+        self.load = 1000.5        # performance.timeOrigin of the current page load
+        self.locale = "de-DE"
+        self.offset = 60
+        self.focuses = 0
+        self.inputs: list[tuple[str, dict]] = []
+        self.events: list[tuple] = []   # ("gate", ready) and ("start", url), in order
 
     def target(self) -> dict:
         port = self.chrome.port
@@ -111,6 +118,17 @@ class FakeTab:
             return current
         if expression == "document.title":
             return self.title
+        if expression == browser_mod.BAXIA_READY_JS:
+            ready = self.unready == 0
+            if self.unready > 0:
+                self.unready -= 1
+            self.events.append(("gate", ready))
+            return {"page": self.load, "ready": ready}
+        if expression == browser_mod.PAGE_ENV_JS:
+            return {"locale": self.locale, "offset": self.offset}
+        if expression == browser_mod.FOCUS_JS:
+            self.focuses += 1
+            return True
         raise ValueError(f"fake page cannot run: {expression[:80]}")
 
     def op_ready(self, a): return True
@@ -128,6 +146,7 @@ class FakeTab:
 
     def op_start(self, a):
         self.started.append(a)
+        self.events.append(("start", a["url"]))
         if REFRESH_URL in a["url"]:
             self.live[a["id"]] = Live(a, None)
             asyncio.get_running_loop().create_task(self._pause_refresh(a))
@@ -214,6 +233,8 @@ class FakeTab:
             self.cookies.append(params)
         elif method == "Input.dispatchMouseEvent":
             self.mouse += 1
+        if method.startswith("Input."):
+            self.inputs.append((method, params))
         elif method == "Fetch.enable":
             conn.fetch = params.get("patterns")
         elif method == "Fetch.disable":
@@ -406,8 +427,10 @@ async def test_fetch_json_runs_in_page_with_qwen_headers(chrome, transport):
     args = chrome.tab().started[-1]
     assert args["url"] == "https://chat.qwen.ai/api/v2/projects/" and args["method"] == "POST"
     assert json.loads(args["body"]) == {"name": "x"}
-    assert args["headers"] == {"content-type": "application/json", "source": "web", "version": "0.3.99",
-                               "Authorization": "Bearer tok"}
+    headers = dict(args["headers"])
+    assert headers.pop("X-Request-Id") and headers.pop("Timezone")      # per send: tests/test_fewer_challenges.py
+    assert headers == {"content-type": "application/json", "source": "web", "version": "0.3.99",
+                       "Accept": "application/json", "Accept-Language": "de-DE,de;q=0.9", "Authorization": "Bearer tok"}
     assert args["local_token"] is False
     assert chrome.tab().dropped == [args["id"]] and chrome.tab().live == {}
 

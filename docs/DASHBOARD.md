@@ -62,9 +62,10 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   | `captcha_ms` | time spent in `captcha.wait_for_human` during this request; it is inside the phase it interrupted, not added to the others |
   | `reasoning_chars`, `answer_chars` | characters decoded (counts only, never text) |
 
-  What no field covers (creating a new chat, uploads, the proxy's own work) is `total_ms` minus the others; the page
-  shows it as "other". Each finished chat request also logs one INFO line, e.g.
-  `timing qwen4-max@rt_sp: total 35.2s = wait 0.0 + first byte 4.1 + thinking 18.7 + answer 12.4 (attempts 1, captcha 0.0)`
+  What no field covers (creating a new chat, the readiness gate, a captcha on `chats/new`, uploads, the proxy's own
+  work) is `total_ms` minus the others, never below 0; the page shows it as "other". Each finished chat request also
+  logs one INFO line whose phases add up to the total, e.g.
+  `timing qwen4-max@rt_sp: total 35.2s = wait 0.0 + first byte 4.1 + thinking 18.7 + answer 12.4 + other 0.0 (attempts 1, captcha 0.0)`
   (`+ retry N` joins the sum when an earlier attempt failed). `/health.timing` is
   `{"requests", "total", "first_byte", "thinking", "answer", "wait"}`: medians in ms over the latest 50 requests with a
   `timing` (failed ones included), null before the first.
