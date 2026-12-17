@@ -11,6 +11,8 @@ import { createMcp } from "./mcp.js";
 import { createSettings } from "./settings.js";
 import { createModels } from "./models.js";
 import { initTheme } from "./theme.js";
+import { createUsage } from "./usage.js";
+import { createUpdate } from "./update.js";
 
 const TABS = ["status", "requests", "logs", "projects", "chats", "mcp", "settings", "models"];
 
@@ -90,10 +92,17 @@ onConnection((value) => {
   if (recovered && current && !document.hidden) tabs[current].show();
 });
 
+// ---- the top bar: usage on every tab, and the update notice ----
+
+const topbar = $("topbar");
+const usage = createUsage(topbar);
+const update = createUpdate(topbar);
+
 // ---- tabs ----
 
 const status = createStatus(panels.status, {
   refresh: () => heartbeat.now(),
+  sections: [usage.section, update.section],
   onChecks(count) {
     const badgeNode = $("status-count");
     badgeNode.hidden = count === 0;

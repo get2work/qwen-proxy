@@ -24,7 +24,7 @@ function findCheck(doctor, word) {
     ?? null;
 }
 
-export function createStatus(panel, { refresh, onChecks }) {
+export function createStatus(panel, { refresh, onChecks, sections = [] }) {
   const updated = el("span", { class: "muted small", "aria-live": "off" });
   const refreshButton = el("button", { class: "btn", type: "button", text: "Refresh", onclick: () => refresh() });
   const state = stateBox();
@@ -61,6 +61,7 @@ export function createStatus(panel, { refresh, onChecks }) {
   const content = el("div", { hidden: true },
     warning,
     el("div", { class: "section" }, el("h3", { text: "Overview" }), tileList),
+    sections,
     el("div", { class: "section" },
       el("div", { class: "panel-head" }, el("h3", { text: "Checks" }), el("span", { class: "spacer" }), recheckNote, recheckButton),
       checks),

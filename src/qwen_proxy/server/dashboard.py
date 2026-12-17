@@ -70,7 +70,7 @@ _KEEP = ("***", "")  # an edit form sends these for a stored env/header value it
 LOCKED = frozenset({
     "QWEN_HOST", "QWEN_PUBLIC_URL", "QWEN_PROXY_ALLOWED_HOSTS", "QWEN_PROXY_ALLOWED_ORIGINS", "QWEN_PROXY_UI",
     "QWEN_PROXY_BROWSER_PATH", "QWEN_CHROME", "QWEN_BROWSER_PROFILE", "QWEN_PROXY_MCP_CONFIG", "QWEN_PROXY_URL",
-    "QWEN_PROXY_DUMP_SSE",
+    "QWEN_PROXY_DUMP_SSE", "QWEN_PROXY_ALLOW_API_RESET", "QWEN_PROXY_UPDATE_REPO",
 })
 LOCKED_NOTE = "change this with `qwen-proxy config set`"
 _LEVELS = {"DEBUG": logging.DEBUG, "INFO": logging.INFO, "WARNING": logging.WARNING, "ERROR": logging.ERROR}
@@ -96,6 +96,7 @@ _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
                   "QWEN_PROXY_REFUSAL_PATTERNS")),
     ("MCP", ("QWEN_PROXY_MCP_CONFIG", "QWEN_PROXY_URL", "QWEN_PROXY_MCP_MODEL", "QWEN_PROXY_MCP_TIMEOUT",
              "QWEN_PROXY_MCP_LOG_LEVEL")),
+    ("Usage and updates", ("QWEN_PROXY_ALLOW_API_RESET", "QWEN_PROXY_UPDATE_CHECK", "QWEN_PROXY_UPDATE_REPO")),
 )
 _UPPER = {"API", "URL", "SSE", "MCP", "UI", "ID"}
 
@@ -300,7 +301,25 @@ def _doctor(settings: Settings) -> list[dict[str, Any]]:
         if ACCOUNT.logged_in is False else None,
     })
     rows.extend(f.as_dict() for f in findings(ACCOUNT))
+    rows.append(_update_row(settings))
     return rows
+
+
+def _update_row(settings: Settings) -> dict[str, Any]:
+    """The update check as a doctor row, from its last result (nothing is sent to GitHub here)."""
+    from ..updates import UPDATES
+
+    status = UPDATES.status(settings)
+    if not status["enabled"]:
+        state, detail = "unknown", "update check off (QWEN_PROXY_UPDATE_CHECK=off)"
+    elif status["behind"]:
+        state, detail = "warn", UPDATES.summary()
+    elif status["behind"] == 0:
+        state, detail = "ok", UPDATES.summary()
+    else:
+        state, detail = "unknown", UPDATES.summary()
+    return {"id": "update", "label": "Update", "state": state, "detail": detail,
+            "fix": status["command"] if status["behind"] else None}
 
 
 def _server_row(entry: ServerEntry) -> dict[str, Any]:
@@ -747,7 +766,48 @@ def install_dashboard(app: FastAPI, get_backend: GetBackend) -> None:
         return {"models": rows, "fallback": {"rules": settings.fallback_models, "on": on, "valid": error is None,
                                              "error": error}}
 
+    @router.get("/ui/api/usage")
+    async def usage() -> dict[str, Any]:
+        from ..usage import USAGE
+
+        return USAGE.summary()  # what was read last; POST /ui/api/usage/refresh reads Qwen
+
+    @router.get("/ui/api/update")
+    async def update() -> dict[str, Any]:
+        from ..updates import UPDATES
+
+        return UPDATES.status()
+
     # -- writes --------------------------------------------------------------
+
+    @router.post("/ui/api/usage/refresh", dependencies=writes)
+    async def usage_refresh(request: Request) -> dict[str, Any]:
+        from ..usage import USAGE, login_token
+
+        body = await _body(request)
+        force = body.get("refresh") is True and USAGE.stale_for(RECHECK_EVERY)
+        transport = (await get_backend()).transport
+        return await USAGE.read(transport, await login_token(transport), refresh=force)
+
+    @router.post("/ui/api/usage/reset", dependencies=writes)
+    async def usage_reset(request: Request) -> dict[str, Any]:
+        from ..usage import USAGE, login_token
+
+        body = await _body(request)
+        grant_id = body.get("grantId")
+        if not isinstance(grant_id, str) or not grant_id:
+            raise FieldErrors({"grantId": "choose a reset card"})
+        if body.get("confirm") != f"USE {grant_id}":
+            raise FieldErrors({"confirm": f"type USE {grant_id} to use this reset card"})
+        log.warning("dashboard: using reset card %s", grant_id)
+        transport = (await get_backend()).transport
+        return await USAGE.use_reset_card(transport, grant_id, await login_token(transport))
+
+    @router.post("/ui/api/update/check", dependencies=writes)
+    async def update_check() -> dict[str, Any]:
+        from ..updates import UPDATES
+
+        return await UPDATES.check(force=UPDATES.stale_for(RECHECK_EVERY))  # GitHub allows 60 an hour
 
     @router.post("/ui/api/settings", dependencies=writes)
     async def settings_write(request: Request) -> dict[str, Any]:

@@ -12,6 +12,7 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 | KeyRevoked            | 401  | authentication_error  | key_revoked              |
 | ModelUnavailable      | 404  | invalid_request_error | model_not_found          |
 | RateLimited           | 429  | rate_limit_error      | rate_limit_exceeded      |
+| QuotaExhausted        | 429  | rate_limit_error      | quota_exhausted          |
 | CaptchaRequired       | 503  | server_error          | captcha_required         |
 | UpstreamTimeout, TimeoutError | 504 | server_error     | upstream_timeout         |
 | other QwenError, ConnectionError, aiohttp errors | 502 | server_error | upstream_error |
@@ -32,6 +33,7 @@ __all__ = [
     "KeyExpired",
     "KeyRevoked",
     "RateLimited",
+    "QuotaExhausted",
     "ModelUnavailable",
     "CaptchaRequired",
     "UpstreamTimeout",
@@ -107,6 +109,20 @@ class RateLimited(QwenError):
     http_status = 429
     error_type = "rate_limit_error"
     code = "rate_limit_exceeded"
+
+
+class QuotaExhausted(RateLimited):
+    """Qwen's chat limit of the account is used up (``quota_exhausted``); ``recovers_at`` is epoch seconds or None.
+
+    Account-wide: it is not sent again, and no backup model is tried.
+    """
+
+    code = "quota_exhausted"
+
+    def __init__(self, message: str = "", *, recovers_at: float | None = None, status: int | None = None,
+                 details: Any = None):
+        super().__init__(message, status=status, details=details)
+        self.recovers_at = recovers_at
 
 
 class ModelUnavailable(QwenError):

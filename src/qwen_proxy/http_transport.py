@@ -22,6 +22,7 @@ import aiohttp
 from yarl import URL
 
 from .contracts import (
+    MEMBER_HOST,
     QWEN_BASE_URL,
     ChatMode,
     HttpMethod,
@@ -29,6 +30,7 @@ from .contracts import (
     RawResponse,
     TokenPair,
     TransportKind,
+    entitlement_url,
     request_url,
 )
 from .errors import (
@@ -46,7 +48,7 @@ from .errors import (
 from .apikey import refusal_details, refusal_text
 from .payload import new_chat_body
 from .settings import Settings, get_settings
-from .sse import raise_for_answer
+from .sse import quota_in, raise_for_answer
 
 FE_VERSION = "0.3.65"
 REFRESH_URL = "https://auth.qwen.ai/api/v2/auths/refresh"
@@ -73,6 +75,9 @@ def _timezone_header() -> str:
 
 
 def _status_error(status: int, content_type: str, text: str) -> QwenError:
+    quota = quota_in(text)
+    if quota is not None:
+        return quota
     if status == 429:
         return RateLimited("Qwen rate limit (HTTP 429)", status=429)
     if status == 401:
@@ -121,6 +126,7 @@ class HttpTransport:
         self._start_lock = asyncio.Lock()
         self._fingerprint: str | None = None
         self._midtoken: Any = None
+        self._device_id = str(uuid.uuid4())
 
     @property
     def settings(self) -> Settings:
@@ -244,6 +250,47 @@ class HttpTransport:
         except ValueError:
             return {"success": False, "status": status, "raw": text[:2000]}
         return value if isinstance(value, dict) else {"success": True, "data": value}
+
+    async def locale(self) -> dict[str, str]:
+        """``la``/``tz`` for Qwen's usage requests: there is no page to ask, so en-US and ``$TZ`` (else UTC)."""
+        import os
+
+        return {"la": "en-US", "tz": os.environ.get("TZ") or "UTC"}
+
+    async def fetch_entitlement(
+        self, method: HttpMethod, url: str, payload: JsonDict | None = None, *, token: str | None = None,
+    ) -> JsonDict:
+        """One of Qwen's usage and reset-card requests (``contracts.ENTITLEMENT_CALLS`` only) with the API key's
+        ``token``; without one there is no login to ask for. Never sent twice. Answers as
+        :meth:`BrowserTransport.fetch_entitlement` does."""
+        url = entitlement_url(method, url)
+        if not token:
+            raise AuthError("browser-less mode reads Qwen's usage only with an API key (QWEN_API_KEY)")
+        session = await self._ready()
+        headers = {
+            "User-Agent": _USER_AGENT, "Accept": "application/json", "Content-Type": "application/json",
+            "Origin": self.base_url, "Referer": self.base_url + "/", "Authorization": f"Bearer {token}",
+        }
+        if URL(url).host == MEMBER_HOST:
+            headers["X-DeviceId"] = self._device_id
+        try:
+            async with session.request(
+                method, URL(url, encoded=True), json=payload if method != "GET" else None, headers=headers,
+                timeout=aiohttp.ClientTimeout(total=self.json_timeout), allow_redirects=False,
+            ) as response:
+                status = response.status
+                text = await response.text(errors="replace")
+        except _TIMEOUTS:
+            raise UpstreamTimeout(f"{method} {URL(url).path} timed out after {self.json_timeout:g} s") from None
+        except aiohttp.ClientError as exc:
+            raise TransportError(f"{method} {URL(url).path} failed: {exc}") from exc
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if status == 200 and isinstance(data, dict):
+            return data
+        return {"success": False, "status": status, "raw": text[:300], "body": data if isinstance(data, dict) else None}
 
     async def create_chat(
         self,

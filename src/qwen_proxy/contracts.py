@@ -254,6 +254,42 @@ def refuse_destructive(method: str, path: str, body: Any = None, base_url: str =
                              f"{BATCH_DELETE_MAX} UUID-shaped Qwen chat ids")
 
 
+ENTITLEMENT_HOST = "sg-entitlement.qwen.com"
+MEMBER_HOST = "sg-member.qwen.com"
+# Every request a transport's fetch_entitlement may send: Qwen's usage, credits, reset cards and plan (FE 0.3.65).
+ENTITLEMENT_CALLS: frozenset[tuple[str, str, str]] = frozenset({
+    ("GET", ENTITLEMENT_HOST, "/api/entitlement/agent/usage"),
+    ("GET", ENTITLEMENT_HOST, "/api/entitlement/credits/query"),
+    ("GET", ENTITLEMENT_HOST, "/api/entitlement/credits/credits/history"),
+    ("GET", ENTITLEMENT_HOST, "/api/entitlement/reset_card/remain"),
+    ("POST", ENTITLEMENT_HOST, "/api/entitlement/reset_card/use"),
+    ("POST", MEMBER_HOST, "/api/member/level/query"),
+})
+_ENTITLEMENT_QUERY = frozenset({"biz_id", "chat_client", "device", "fr", "pr", "la", "tz", "wv", "pageNum", "pageSize"})
+
+
+def entitlement_url(method: str, url: str) -> str:
+    """``url`` when ``method url`` is one of :data:`ENTITLEMENT_CALLS` exactly as written (https, no port, user or
+    fragment, only the FE's query parameters, each once); anything else is an InvalidRequest."""
+    from urllib.parse import parse_qsl, urlsplit
+
+    refused = InvalidRequest(f"refusing {method} {url[:120]!r}: not one of Qwen's usage or reset-card endpoints")
+    if _UNMODELLED.search(url) or "\\" in url:
+        raise refused
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+        query = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=bool(parts.query))
+    except ValueError:
+        raise refused from None
+    keys = [k for k, _ in query]
+    if (parts.scheme != "https" or port is not None or parts.username is not None or parts.password is not None
+            or parts.fragment or parts.netloc != parts.hostname or len(set(keys)) != len(keys)
+            or not set(keys) <= _ENTITLEMENT_QUERY or (method, parts.hostname, parts.path) not in ENTITLEMENT_CALLS):
+        raise refused
+    return url
+
+
 def new_call_id() -> str:
     """A fresh OpenAI tool-call id, ``call_<24 hex>``, unique across turns."""
     return "call_" + uuid.uuid4().hex[:24]

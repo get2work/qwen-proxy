@@ -45,6 +45,7 @@ from .errors import (
     EmptyReply,
     InvalidRequest,
     ModelUnavailable,
+    QuotaExhausted,
     QwenError,
     RateLimited,
     UpstreamRejected,
@@ -281,6 +282,7 @@ class QwenClient:
                             if isinstance(event, DoneEvent):
                                 # Before the yield: a consumer may close this generator as soon as it has the DoneEvent.
                                 self._turn_done(attempt, event, new_chat=target.created)
+                                _note_chat_ok()
                                 if target.action == "edit":
                                     REFUSALS.branch_accepted()
                                 if refusals and not info.refused:
@@ -302,7 +304,9 @@ class QwenClient:
                     rejected = streamed and fallback.is_rejection(exc)
                     if rejected and target.action == "edit":
                         REFUSALS.branch_failed(exc)
-                    if not budget.left:
+                    if isinstance(exc, QuotaExhausted):
+                        _note_chat_limit(exc)  # the account's limit: never sent again, no backup model (reason_for)
+                    elif not budget.left:
                         pass
                     elif isinstance(exc, RateLimited):
                         rate_sends += 1
@@ -494,6 +498,8 @@ class QwenClient:
                     raise
                 raise error from exc
             else:
+                if isinstance(error, QuotaExhausted):
+                    _note_chat_limit(error)
                 yield ErrorEvent(error)
                 return
         finally:
@@ -763,6 +769,18 @@ def _note_chat(chat: str, chat_id: str) -> None:
     from .server.eventlog import note
 
     note(chat=chat, chat_id=chat_id)
+
+
+def _note_chat_limit(exc: QuotaExhausted) -> None:
+    from .usage import USAGE
+
+    USAGE.note_chat_limit(exc)
+
+
+def _note_chat_ok() -> None:
+    from .usage import USAGE
+
+    USAGE.note_chat_ok()
 
 
 def _note_queued(seconds: float) -> None:

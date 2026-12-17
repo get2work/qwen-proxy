@@ -1,4 +1,4 @@
-"""The qwen-proxy command: serve (default), config, mcp, warmup, chats, doctor (spec §8).
+"""The qwen-proxy command: serve (default), config, mcp, warmup, chats, doctor, usage, update (spec §8).
 
 Public API: main, pick_port, settings_from_args.
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import re
 import socket
@@ -34,7 +35,7 @@ from .settings import (
 
 SERVER_APP = "qwen_proxy.server.app:app"
 PORT_SEARCH = 100
-_COMMANDS = ("serve", "config", "mcp", "warmup", "chats", "doctor")
+_COMMANDS = ("serve", "config", "mcp", "warmup", "chats", "doctor", "usage", "update")
 _LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "trace")
 _ENDPOINTS = (
     "/v1/chat/completions", "/v1/completions", "/v1/models", "/v1/embeddings",
@@ -87,7 +88,7 @@ def _add_run_flags(parser: argparse.ArgumentParser) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="qwen-proxy", description="Headless, OpenAI-compatible local proxy to chat.qwen.ai.")
     parser.add_argument("--version", action="version", version=f"qwen-proxy {__version__}")
-    sub = parser.add_subparsers(dest="command", metavar="{serve,config,mcp,warmup,chats,doctor}")
+    sub = parser.add_subparsers(dest="command", metavar="{serve,config,mcp,warmup,chats,doctor,usage,update}")
 
     _add_run_flags(sub.add_parser("serve", help="run the server (the default)"))
     warmup_help = "open the browser at chat.qwen.ai to log in or finish a captcha"
@@ -162,6 +163,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
     doctor_help = "check the login and the Qwen account settings qwen-proxy recommends (changes nothing)"
     _add_browser_flag(sub.add_parser("doctor", help=doctor_help, description=doctor_help[0].upper() + doctor_help[1:] + "."))
+
+    usage = sub.add_parser("usage", help="Qwen's usage and limits: plan, weekly Agent limit, credits, reset cards")
+    usage.add_argument("--json", action="store_true", help="print the /v1/usage object")
+    _add_browser_flag(usage)
+    usub = usage.add_subparsers(dest="action", metavar="{reset}")
+    ureset = usub.add_parser("reset", help="use a reset card: restores the weekly Agent limit only (asks first)")
+    ureset.add_argument("grant_id", nargs="?", metavar="GRANT_ID", help="the card to use (default: the only one)")
+    ureset.add_argument("--yes", "-y", action="store_true", help="use it without asking")
+    update = sub.add_parser("update", help="is a newer qwen-proxy on GitHub? prints the pip command (never updates)")
+    update.add_argument("--check", action="store_true", help="ask GitHub now")
     return parser
 
 
@@ -703,6 +714,7 @@ async def _doctor_report(settings: Settings) -> int:
     from .apikey import KEYS
     from .client import QwenClient, make_transport
     from .errors import QwenError
+    from .updates import UPDATES
 
     problems = 0
 
@@ -714,6 +726,12 @@ async def _doctor_report(settings: Settings) -> int:
 
     path = settings.config_path or config_file_path()
     say(True, f"config: {path}" + ("" if path.is_file() else " (not created; defaults in use)"))
+    if settings.update_check:
+        status = await UPDATES.check(settings)
+        say(True if status["behind"] == 0 else None,
+            UPDATES.summary() + (f"; update with: {status['command']}" if status["behind"] else ""))
+    else:
+        say(None, "update check: off (QWEN_PROXY_UPDATE_CHECK=off)")
     _, key = _login_of(settings)
     transport = make_transport(settings)
     try:
@@ -742,6 +760,151 @@ async def _doctor_report(settings: Settings) -> int:
         say({"ok": True, "bad": False}.get(finding.state), finding.text)
     print("see README: Recommended Qwen account settings" if problems else "all as recommended")
     return 1 if problems else 0
+
+
+# ---------------------------------------------------------------------------
+# usage and update
+
+
+def _until(iso: str | None) -> str:
+    """``in 2d 4h`` until an ISO time, or ``""``."""
+    from datetime import datetime
+
+    if not iso:
+        return ""
+    try:
+        seconds = (datetime.fromisoformat(iso) - datetime.now().astimezone()).total_seconds()
+    except ValueError:
+        return ""
+    if seconds <= 0:
+        return "now"
+    minutes = int(seconds // 60)
+    days, hours, mins = minutes // 1440, minutes // 60 % 24, minutes % 60
+    return "in " + (f"{days}d {hours}h" if days else f"{hours}h {mins}m" if hours else f"{mins}m")
+
+
+def _num(value: float | None) -> str:
+    return "?" if value is None else f"{value:g}"
+
+
+def usage_lines(summary: dict) -> list[str]:
+    """``qwen-proxy usage``: the /v1/usage object for people."""
+    lines = []
+    plan = summary.get("plan")
+    if plan:
+        lines.append(f"plan          {plan['tier']}" + (f", expires {plan['expires']}" if plan.get("expires") else ""))
+    agent = summary.get("agent")
+    if agent:
+        left = "?" if agent["remaining_percent"] is None else f"{agent['remaining_percent']:g}% left"
+        resets = f", resets {_until(agent['resets_at'])} ({agent['resets_at']})" if agent.get("resets_at") else ""
+        lines.append(f"agent limit   {left}{resets}" + (" - low" if agent.get("low") else "")
+                     + "  (weekly: Qwen Code, Agent, Coder, Deep Research)")
+    credits_ = summary.get("credits")
+    if credits_:
+        left = {True: "yes", False: "no", None: "?"}[credits_.get("any_left")]
+        lines.append(f"credits       {_num(credits_.get('total'))} (subscription {_num(credits_.get('subscription'))}, "
+                     f"bonus {_num(credits_.get('bonus'))}); any left: {left}")
+    cards = summary.get("reset_cards")
+    if cards is not None:
+        lines.append(f"reset cards   {len(cards)}" + "".join(
+            f"\n              {c['id']}  {c['period'] or '?'}, expires {c['expires'] or '?'}" for c in cards))
+    chat = summary.get("chat") or {}
+    lines.append("chat limit    " + (f"reached, back at {chat.get('recovers_at') or 'an unknown time'}"
+                                    if chat.get("exhausted") else "not reached (as far as qwen-proxy has seen)"))
+    for part, message in (summary.get("errors") or {}).items():
+        lines.append(f"not read      {part}: {message}")
+    if summary.get("updated_at"):
+        lines.append(f"read at       {summary['updated_at']}")
+    return lines
+
+
+def _usage(args: argparse.Namespace) -> int:
+    settings = settings_from_args(args)
+    set_settings(settings)
+    return asyncio.run(_usage_run(args, settings))
+
+
+async def _usage_run(args: argparse.Namespace, settings: Settings) -> int:
+    from .client import make_transport
+    from .errors import QwenError
+    from .usage import UsageState, login_token
+
+    transport = make_transport(settings)
+    state = UsageState()
+    try:
+        token = await login_token(transport, settings)
+        summary = await state.read(transport, token, refresh=True)
+        if args.action == "reset":
+            return await _usage_reset(args, state, transport, token, summary)
+        print(json.dumps(summary, indent=2, ensure_ascii=False) if args.json else "\n".join(usage_lines(summary)))
+        return 0 if summary["available"] else 1
+    except QwenError as exc:
+        _err(f"error: {exc.message}")
+        return 1
+    finally:
+        await transport.close()
+
+
+async def _usage_reset(args: argparse.Namespace, state, transport, token: str | None, summary: dict) -> int:
+    from .usage import AGENT_ONLY
+
+    cards = summary["reset_cards"]
+    if cards is None:
+        _err(f"error: could not read the reset cards: {summary['errors'].get('reset_cards', 'unknown error')}")
+        return 1
+    for card in cards:
+        print(f"reset card {card['id']}  {card['period'] or '?'}, expires {card['expires'] or '?'}")
+    if not cards:
+        print("the account has no reset cards")
+        return 1 if args.grant_id else 0
+    if args.grant_id:
+        card = next((c for c in cards if c["id"] == args.grant_id), None)
+        if card is None:
+            _err(f"error: the account has no reset card {args.grant_id!r}")
+            return 1
+    elif len(cards) == 1:
+        card = cards[0]
+    else:
+        _err("the account has several reset cards: name one, `qwen-proxy usage reset GRANT_ID`")
+        return 2
+    if not args.yes:
+        if not _isatty():
+            _err("not a terminal: pass --yes to use the reset card without a prompt")
+            return 2
+        question = (f"Use reset card {card['id']} ({card['period'] or '?'}, expires {card['expires'] or '?'})? "
+                    "It restores the weekly Agent limit only. [y/N] ")
+        answer = await asyncio.to_thread(input, question)
+        if answer.strip().lower() not in ("y", "yes"):
+            print("the reset card was not used")
+            return 0
+    result = await state.use_reset_card(transport, card["id"], token)
+    agent = result["usage"].get("agent") or {}
+    print(f"used reset card {card['id']}. {AGENT_ONLY}")
+    if agent.get("remaining_percent") is not None:
+        print(f"agent limit now {agent['remaining_percent']:g}% left")
+    return 0
+
+
+def _update(args: argparse.Namespace) -> int:
+    from .updates import UPDATES
+
+    settings = settings_from_args(args)
+    set_settings(settings)
+    if not settings.update_check:
+        print("the update check is off (QWEN_PROXY_UPDATE_CHECK=off): nothing was asked")
+        status = UPDATES.status(settings)
+    else:
+        status = asyncio.run(UPDATES.check(settings, force=args.check))
+    mine = status["installed"]
+    print(f"installed  qwen-proxy {mine['version']}" + (f", commit {mine['short']}" if mine["short"] else "")
+          + f" ({mine['kind']})")
+    latest = status["latest"]
+    if latest:
+        print(f"latest     {latest['short']}  {latest.get('date') or ''}  {latest.get('message') or ''}".rstrip())
+    if settings.update_check:
+        print(f"status     {UPDATES.summary()}")
+    print(f"to update  {status['command']}")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -784,6 +947,10 @@ def main(argv: list[str] | None = None) -> int:
             return _chats(args)
         if args.command == "doctor":
             return _doctor(args)
+        if args.command == "usage":
+            return _usage(args)
+        if args.command == "update":
+            return _update(args)
         parser.print_help()
         return 2
     except UsageError as exc:
@@ -793,7 +960,7 @@ def main(argv: list[str] | None = None) -> int:
         _err(f"error: {exc}")
         return 1
     except OSError as exc:
-        if args.command not in ("chats", "doctor"):
+        if args.command not in ("chats", "doctor", "usage"):
             raise
         _err(f"error: {exc}")
         return 1

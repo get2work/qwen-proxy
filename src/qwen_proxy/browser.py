@@ -37,6 +37,7 @@ from .apikey import REFRESH_MARGIN, jwt_expiry, refusal_details, refusal_text
 from .captcha import _NoCaptchaAppeared, is_challenge, visible_captcha, wait_for_human
 from .cdp import DEFAULT_PORT, CDPPage
 from .contracts import (
+    MEMBER_HOST,
     QWEN_BASE_URL,
     ChatMode,
     HttpMethod,
@@ -44,6 +45,7 @@ from .contracts import (
     RawResponse,
     TokenPair,
     TransportKind,
+    entitlement_url,
     refuse_destructive,
     request_url,
 )
@@ -61,6 +63,7 @@ from .errors import (
     WafBlocked,
 )
 from .settings import Settings, get_settings
+from .sse import quota_in
 
 __all__ = ["BrowserTransport", "REFRESH_URL"]
 
@@ -140,6 +143,15 @@ _HELPER_JS = r"""(() => {
 })()""".replace("__QPX_VERSION__", str(_HELPER_VERSION))
 
 
+# Read outside the helper, so a qwen-proxy of another version sharing the tab keeps its own helper (and requests).
+LOCALE_JS = ("(() => ({la: localStorage.getItem('locale') || navigator.language || 'en-US', "
+             "tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'}))()")
+# chat.qwen.ai's X-DeviceId: the cna cookie, else its stored device id (FE 0.3.65 ST/xT).
+DEVICE_JS = ("(() => { const c = document.cookie.split(';').map((x) => x.trim()).find((x) => x.startsWith('cna=')); "
+             "let d = c ? c.slice(4) : ''; try { d = decodeURIComponent(d); } catch (e) {} "
+             "return d.trim() || localStorage.getItem('qwen_chat_device_id') || ''; })()")
+
+
 def _expr(name: str, args: Mapping[str, Any] | None = None) -> str:
     # The /*qpx*/ marker separates the (constant) helper from the call, for logs and test fakes.
     installed = f"window.__qpxCall && window.__qpxCall.v === {_HELPER_VERSION}"
@@ -179,6 +191,9 @@ def _is_qwen(url: str) -> bool:
 
 def _status_error(status: int, content_type: str, text: str) -> QwenError:
     snippet = text[:300].strip()
+    quota = quota_in(text)
+    if quota is not None:
+        return quota
     if status == 429:
         return RateLimited(f"Qwen rate limit (HTTP 429): {snippet}", status=status)
     if status == 401:
@@ -588,6 +603,53 @@ class BrowserTransport:
                 if "text/html" in (state.get("ct") or ""):
                     raise WafBlocked(f"{path}: WAF answered with HTML", status=status, details=text[:300])
             return {"success": False, "status": status, "raw": text}
+
+    async def locale(self) -> dict[str, str]:
+        """The page's ``la`` (language) and ``tz`` (IANA time zone), as chat.qwen.ai puts them on its usage requests."""
+        value = await (await self._ensure()).evaluate(LOCALE_JS, await_promise=False, timeout=10)
+        return {k: str(value.get(k) or "") for k in ("la", "tz")} if isinstance(value, dict) else {"la": "en-US", "tz": "UTC"}
+
+    async def fetch_entitlement(
+        self, method: HttpMethod, url: str, payload: JsonDict | None = None, *, token: str | None = None,
+    ) -> JsonDict:
+        """One of Qwen's usage and reset-card requests (``contracts.ENTITLEMENT_CALLS`` only), sent from the page
+        as chat.qwen.ai sends it: with its cookies, ``Authorization: Bearer`` (the page's login when ``token`` is
+        None) and, to the member host, ``X-DeviceId``. Never sent twice. A 200 JSON object is returned as is; any
+        other answer as ``{"success": False, "status": n, "raw": text, "body": <the JSON object or None>}``.
+        """
+        url = entitlement_url(method, url)
+        page = await self._ensure()
+        headers = {"Accept": "application/json", "Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if urlsplit(url).hostname == MEMBER_HOST:
+            device = await page.evaluate(DEVICE_JS, await_promise=False, timeout=10)
+            if isinstance(device, str) and device:
+                headers["X-DeviceId"] = device
+        args: dict[str, Any] = {
+            "url": url, "method": method, "headers": headers, "mode": "json", "credentials": "include",
+            "local_token": token is None,
+        }
+        if payload is not None and method != "GET":
+            args["body"] = json.dumps(payload, ensure_ascii=False)
+        if token is None:
+            await self._check_login(page)
+        where = urlsplit(url).path
+        try:
+            state = await self._run_request(page, args, timeout=self._JSON_TIMEOUT, captcha=False)
+        except _PageLost:
+            raise ConnectionLost(f"{where}: the chat.qwen.ai tab reloaded while the request ran; it was not sent again")
+        text = state.get("text") or ""
+        status = int(state.get("status") or 0)
+        if state.get("err") and not status:
+            raise TransportError(f"in-page fetch of {where} failed: {state['err']}")
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if status == 200 and isinstance(data, dict):
+            return data
+        return {"success": False, "status": status, "raw": text[:300], "body": data if isinstance(data, dict) else None}
 
     async def create_chat(
         self, *, model: str, chat_type: str, chat_mode: ChatMode, token: str | None, project_id: str | None,

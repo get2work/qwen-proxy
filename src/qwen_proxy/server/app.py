@@ -656,6 +656,18 @@ def _account_health() -> dict[str, Any]:
     return ACCOUNT.health()
 
 
+def _usage_health() -> dict[str, Any]:
+    from ..usage import USAGE
+
+    return USAGE.health()
+
+
+def _update_health() -> dict[str, Any]:
+    from ..updates import UPDATES
+
+    return UPDATES.status()
+
+
 def _model_cards(ids: list[str], *, with_projects: bool = False) -> list[dict[str, Any]]:
     from ..model_info import LIVE, model_card, overrides_from
     from ..projects import configured_names
@@ -699,6 +711,14 @@ def health_body() -> dict[str, Any]:
         "account": _health_part("account", _account_health, {
             "memory": "unknown", "custom_instruction": "unknown", "tools_on": None,
         }),
+        "usage": _health_part("usage", _usage_health, {
+            "available": None, "plan": None, "agent": None, "credits": None, "reset_cards": None,
+            "chat": {"exhausted": False, "recovers_at": None}, "updated_at": None, "errors": {},
+        }),
+        "update": _health_part("update", _update_health, {
+            "enabled": settings.update_check, "installed": None, "latest": None, "behind": None, "checked_at": None,
+            "command": None,
+        }),
     }
 
 
@@ -731,6 +751,19 @@ async def _start_browser() -> None:
         return
     log.info("browser ready: logged in as user")
     await _read_account(backend)
+    await _read_usage(backend)
+
+
+async def _read_usage(backend: ChatBackend) -> None:
+    """Qwen's usage and limits once at start, so the dashboard has them (GETs and the plan query). Only logged."""
+    from ..usage import USAGE, login_token
+
+    try:
+        await USAGE.read(backend.transport, await login_token(backend.transport))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.info("could not read Qwen's usage at start: %s", classify(exc).message)
 
 
 async def _read_account(backend: ChatBackend) -> None:
@@ -770,6 +803,12 @@ async def _background() -> None:
     await _watch_account()
 
 
+async def _watch_updates() -> None:
+    from ..updates import UPDATES
+
+    await UPDATES.watch()
+
+
 # ---------------------------------------------------------------------------
 # The app
 
@@ -789,11 +828,16 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             log.info("dashboard: %s/ui", display_url(settings))
         # In the background, so the server answers at once; a request meanwhile waits for the same browser.
         starting = asyncio.ensure_future(_background()) if backend_factory is None else None
+        checking = asyncio.ensure_future(_watch_updates()) if backend_factory is None else None
         try:
             yield
         finally:
             if settings.ui:
                 eventlog.uninstall()
+            if checking is not None:
+                checking.cancel()
+                with contextlib.suppress(BaseException):
+                    await checking
             await shutdown(app, starting)
 
     async def shutdown(app: FastAPI, starting: asyncio.Future[None] | None) -> None:
@@ -856,6 +900,33 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             log.warning("live model list unavailable (%s); serving the built-in list", classify(exc).message)
             ids = list(FALLBACK_MODELS)
         return ids
+
+    @app.get("/v1/usage")
+    async def usage(request: Request) -> dict[str, Any]:
+        """Qwen's usage and limits of the server's login, cached 3 min (``?refresh=1`` reads now)."""
+        from ..usage import USAGE, login_token
+
+        refresh = (request.query_params.get("refresh") or "").lower() in ("1", "true", "yes")
+        transport = (await get_backend()).transport
+        return await USAGE.read(transport, await login_token(transport), refresh=refresh)
+
+    @app.post("/v1/usage/reset")
+    async def usage_reset(request: Request) -> dict[str, Any]:
+        """Spend one reset card: only while QWEN_PROXY_ALLOW_API_RESET is on, and with ``confirm: true``."""
+        from ..usage import AGENT_ONLY, USAGE, ResetDisabled, login_token
+
+        body = await _json_body(request)
+        if not get_settings().allow_api_reset:
+            log.warning("refused POST /v1/usage/reset: QWEN_PROXY_ALLOW_API_RESET is off")
+            raise ResetDisabled("using reset cards through the API is off; turn it on with `qwen-proxy config set "
+                                "QWEN_PROXY_ALLOW_API_RESET 1` (or use `qwen-proxy usage reset` or the dashboard). "
+                                + AGENT_ONLY)
+        grant_id = _req_str(body, "grant_id")
+        if body.get("confirm") is not True:
+            raise InvalidRequest("confirm must be true: this spends one of the account's reset cards. " + AGENT_ONLY)
+        transport = (await get_backend()).transport
+        result = await USAGE.use_reset_card(transport, grant_id, await login_token(transport))
+        return {**result, "restored": "the weekly Agent limit only"}
 
     @app.get("/v1/models")
     async def list_models(request: Request) -> dict[str, Any]:
