@@ -3,6 +3,20 @@
 Written through codemap_write. One entry per --- block; values are JSON. Freshness is computed when read, never stored here.
 
 ---
+file: "src/qwen_proxy/server/app.py"
+symbol: "_code_turn"
+ordinal: 0
+kind: "trap"
+text: "The Qwen Code decision must stay BEFORE _login/_resolve_project in chat_completions: with a project configured (QWEN_PROJECT, model@project, prompt-derived), _resolve_project goes through the Chrome transport (browser._check_block raises QwenBlocked during a hard block; a captcha or a logged-out tab's relogin waits up to ~3 min), so a hook placed after it (as _scratch/code_backend/HOOKS.md had it) answers 503 qwen_blocked and QWEN_CODE_MODE=fallback never triggers. The web login/project lookup runs only inside the lazy project() callable, which router._carry_project bounds. Proven by _scratch/code_wiring/mutants.py hook_after_web_login (kills test_a_project_turn_reaches_qwen_code_during_a_hard_block with 503 and the logged-out test with a timeout)."
+evidence: "`return await CODE.serve(body, transport=backend.transport, project=project)`"
+hash: "span2:a976a672db49f66e"
+quote: "quote:616a2214b95ea761"
+written: "2026-12-17"
+commit: "58deec6"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/server/dashboard.py"
 symbol: "install_dashboard"
 ordinal: 0

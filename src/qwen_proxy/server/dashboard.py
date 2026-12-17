@@ -81,13 +81,14 @@ _RESTART = {
     "QWEN_PROXY_MCP_TIMEOUT", "QWEN_PROXY_MCP_LOG_LEVEL",
 }
 _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("Login", ("QWEN_API_KEY", "QWEN_TOKEN")),
+    ("Login", ("QWEN_API_KEY", "QWEN_TOKEN", "QWEN_PROXY_AUTO_LOGIN", "QWEN_PROXY_LOGIN_EMAIL", "QWEN_PROXY_LOGIN_PASSWORD")),
     ("Server", ("QWEN_HOST", "QWEN_PORT", "QWEN_DEBUG", "QWEN_PUBLIC_URL", "QWEN_PROXY_ALLOWED_HOSTS",
                 "QWEN_PROXY_ALLOWED_ORIGINS", "QWEN_PROXY_UI", "QWEN_PROXY_MAX_CONCURRENT", "QWEN_PROXY_MIN_INTERVAL",
                 "QWEN_PROXY_NEWCHAT_JITTER", "QWEN_PROXY_MAX_PER_MINUTE", "QWEN_PROXY_DUMP_SSE")),
     ("Browser", ("QWEN_BROWSER", "QWEN_BROWSER_HEADLESS", "QWEN_PROXY_BROWSER_PATH", "QWEN_CHROME",
-                 "QWEN_BROWSER_PROFILE", "QWEN_PROXY_BACKOFF", "QWEN_PROXY_ACTIVITY", "QWEN_PROXY_CAPTCHA_SOUND",
-                 "QWEN_PROXY_CAPTCHA_FOCUS", "QWEN_PROXY_CAPTCHA_SOLVE", "QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS")),
+                 "QWEN_BROWSER_PROFILE", "QWEN_PROXY_BACKOFF", "QWEN_PROXY_BLOCK_BACKOFF", "QWEN_PROXY_ACTIVITY",
+                 "QWEN_PROXY_CAPTCHA_SOUND", "QWEN_PROXY_CAPTCHA_FOCUS", "QWEN_PROXY_CAPTCHA_SOLVE",
+                 "QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS")),
     ("Projects", ("QWEN_PROJECT", "QWEN_PROJECT_ID", "QWEN_PROJECT_HEADER", "QWEN_PROJECT_FROM_PROMPT",
                   "QWEN_PROJECT_MAP", "QWEN_PROJECTS_ALLOWED", "QWEN_PROXY_LIST_PROJECT_MODELS")),
     ("Chats", ("QWEN_REUSE_CHATS", "QWEN_REUSE_MAX_CHARS", "QWEN_PROXY_CHAT_TITLE", "QWEN_PROXY_TITLE_SKIP",
@@ -98,6 +99,7 @@ _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
                   "QWEN_PROXY_REFUSAL_PATTERNS")),
     ("MCP", ("QWEN_PROXY_MCP_CONFIG", "QWEN_PROXY_URL", "QWEN_PROXY_MCP_MODEL", "QWEN_PROXY_MCP_TIMEOUT",
              "QWEN_PROXY_MCP_LOG_LEVEL")),
+    ("Qwen Code", ("QWEN_CODE_MODE", "QWEN_CODE_RESERVE", "QWEN_CODE_MODELS", "QWEN_CODE_USER_AGENT")),
     ("Usage and updates", ("QWEN_PROXY_ALLOW_API_RESET", "QWEN_PROXY_UPDATE_CHECK", "QWEN_PROXY_UPDATE_REPO")),
 )
 _UPPER = {"API", "URL", "SSE", "MCP", "UI", "ID"}
@@ -490,7 +492,7 @@ def _apply_live(running: Settings, key: str, value: str | None) -> bool:
     else:
         running.set(key, value, source="config")
     if spec.is_secret:
-        eventlog.set_secrets([running.api_key, running.token])
+        eventlog.set_secrets(eventlog.secret_values(running))
     return True
 
 

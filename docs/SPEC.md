@@ -82,11 +82,12 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
 ```
 - `chat_mode` is `"normal"` when an access token is sent or the page holds a login, else `"guest"`.
 - **feature_config** (`_build_feature_config`) [T] test_reasoning_effort:
-  - reasoning_effort `none` → `{thinking_enabled:false, output_schema:"phase", thinking_format:"summary"}`.
-  - Otherwise (`None` counts as `medium`): `{thinking_enabled:true, output_schema:"phase", research_mode:"normal", auto_thinking: mode=="Auto", thinking_mode: mode, thinking_format:"summary", auto_search:true}`, where mode is `thinking_mode` if given, else `Fast` for `low` and `Auto` otherwise.
+  - Effort → mode: `minimal`/`low` → `Fast`, `medium` (and `None`) → `Auto`, `high` → `Thinking`; an explicit `thinking_mode` wins. `none` → `{thinking_enabled:false, output_schema:"phase"}` (no `thinking_format`: the page adds it only when `thinking_enabled || auto_thinking`).
+  - Otherwise `{thinking_enabled: mode∈{Thinking,Auto}, output_schema:"phase", research_mode:"normal", auto_thinking: mode=="Auto", thinking_mode: mode, [thinking_format:"summary" only when thinking_enabled], auto_search:true}`, as the page builds it (FE 0.3.65), so `Fast` is thinking off.
+  - Model suffixes `-thinking`/`-fast`/`-nothink` set `high`/`low`/`none`; the outermost wins; `@project` stays last. An explicit body `reasoning_effort` beats the suffix. The effective mode (`Auto|Thinking|Fast|off`) is recorded as `timing.thinking_mode`.
   - Never send `thinking_budget`.
   - As built: chat.qwen.ai's page sends `thinking_format` from the model's `info.meta.thinking_format` when thinking is on, and drops it on a retry with a changed thinking config. Every model in the live list that has the key says `summary`; the page's JS names no other value, and no request field sets the summary's language (the completion POST carries no `Accept-Language`). So `summary` stays, and the summaries can come in Chinese.
-  - Levels are `none|low|medium|high`, case-insensitive. Anything else is an error.
+  - Levels are `none|minimal|low|medium|high`, case-insensitive. Anything else is an error.
 - Chat types: `t2t search artifacts web_dev deep_research t2i image_edit t2v travel learn slides`. Aspect ratios: `1:1 4:3 3:4 16:9 9:16`.
 - **Prompt construction** (`create_chat`). For a new chat:
   1. Inject the tool prompt (§5).
@@ -129,12 +130,15 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
   - `GET http://127.0.0.1:9222/json/version` probes. `/json/list` finds a `page` whose URL contains `chat.qwen.ai`, else `PUT /json/new?about:blank`. Connect the ws with no message size cap. Commands go directly on the target ws: `Runtime.evaluate {returnByValue, awaitPromise, userGesture:true}`, `Page.navigate`, `Network.setCookie`, `Input.dispatchMouseEvent`, `Fetch.enable/continueRequest/disable`, `Browser.getWindowForTarget/setWindowBounds`, `Page.bringToFront`.
   - Concurrent calls must each get their own response (match by id) [T] test_cdp.
   - A dead ws (ConnectionError, aiohttp connection errors, non-TEXT frame) → `ConnectionLost`, and the page is marked closed.
-- **Launch** when the port is down: Chrome/Chromium/Edge candidates per OS; flags `--remote-debugging-port=9222 --user-data-dir=~/.qwen/browser-profile --no-first-run --no-default-browser-check --disable-blink-features=AutomationControlled --disable-background-networking [--headless=new] about:blank`; wait 20 s; on failure terminate the launched process [T] test_cdp. The process is terminated on close.
+- **Launch** when the port is down: Chrome/Chromium/Edge candidates per OS; flags `--remote-debugging-port=9222 --user-data-dir=~/.qwen/browser-profile --no-first-run --no-default-browser-check --disable-blink-features=AutomationControlled --disable-background-networking --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows [--headless=new] about:blank` (the last three, 2026-12-17: a hidden or covered Qwen tab keeps its timers; a Chrome the user started is never changed, and attaching to one logs an INFO hint once: own window, not minimised); wait 20 s; on failure terminate the launched process [T] test_cdp. The process is terminated on close.
 - **New tab**: set cookie `qwen_age_verification=passed` on `.qwen.ai`, navigate to `https://chat.qwen.ai/`, wait until `readyState==='complete' && fetch` exists (20 s), then a warm-up: about 10 random mouse moves, scroll 260 and back, ~0.8 s. An existing tab is used as is.
 - **Fewer challenges (as built, 2026-12-17)** - the site's own habits, from FE 0.3.65 `main.js` (Pm/Fm, Nz, Kz, kV):
   - Readiness gate: before every in-page request to a `*.qwen.ai` URL (`_start`) and when a tab is attached (`_ensure`), evaluate `BAXIA_READY_JS` = `typeof AWSC.configFYEx === 'function' && baxiaCommon && __baxia__.baxiaPromptInit && baxiaInitialized && !!__baxia__.getFYModule.getUidToken()` plus `performance.timeOrigin` (the page load). Poll every 0.2 s up to 10 s; never fails: on timeout one WARNING and that page load is not waited for again. A reload (new timeOrigin) is gated again. Evaluated outside the `__qpxCall` helper (no `_HELPER_VERSION` change).
   - Headers on `fetch_json`/`stream`, rebuilt for every send (a re-send gets a new id): `Accept: application/json`, `X-Request-Id` (uuid4), `Timezone` (`new Date().toString()` minus the zone name, e.g. `Wed Dec 16 2026 15:11:03 GMT+0100`, formatted in Python from the page's UTC offset), `Accept-Language: <locale>,<lang>;q=0.9` (locale = `localStorage.locale || navigator.language`), and `X-Accel-Buffering: no` on `/api/v2/chat/completions` only; plus the existing `source: web`, `version`. Locale and offset (`PAGE_ENV_JS`) are read once per page load, and again after an hour. Never `bx-ua`: baxia's `isAppend()` skips signing a request that has it, and nothing in `waf/` is used in browser mode.
   - Activity tick (`_keep_active`, started with the first attached tab, cancelled in `close`): `QWEN_PROXY_ACTIVITY` (default 4, 0 = off, re-read live) short `Input.dispatchMouseEvent` `mouseMoved` paths a minute (4-8 samples, 60/rate s +-25% apart), and on every `rate`-th tick `FOCUS_JS` (blur+focus the chat `textarea` when nothing else on the page has the focus). Never a click, key or navigation. A tick waits while an in-page request (`_busy`), a captcha wait (`_humans`, set in `_human`), `captcha.CAPTCHA.pending` or `CAPTCHA.solving` (the auto-solver's drag) is on, stops a movement half-way when one starts, skips while `visible_captcha` is true, and never reconnects.
+  - Tab state (`tab_state.py`, 2026-12-17): `TAB_JS` = `{state: visibilityState, hidden, focus: hasFocus(), input_s}`; its first run per page load adds passive capture listeners (pointermove/pointerdown/keydown/wheel/touchstart, `isTrusted` only, so CDP input counts) keeping the last input time under `Symbol.for('input-seen')` (no named global). It rides inside `BAXIA_READY_JS` (`tab` key), so every send records it at no extra round trip: `_start` puts it, plus `tick_s` (seconds since our last synthetic input), on the request summary (`eventlog.RequestSummary.tab`) and logs it at DEBUG. `tab_state.read` = `TAB_JS` + `Browser.getWindowForTarget` `windowState`; `is_hidden` = hidden, or `visibilityState` hidden, or the window `minimized`.
+  - Focus emulation: `Emulation.setFocusEmulationEnabled {enabled:true}` on our session from `_await_baxia` whenever the (page, page load) pair is new: on every attach/re-attach and after a reload. It makes `hasFocus()` true; it does not change `document.hidden`.
+  - Hidden tab: before each activity tick `tab_state.read`; `is_hidden` skips the tick (no move, no `FOCUS_JS`).
   - New-chat jitter: `concurrency.TurnLimiter.pace(new_chat=True)` (client passes it when the send has no chat yet) adds a random `uniform(0.2, 1.5) x QWEN_PROXY_NEWCHAT_JITTER` (default 1.0, 0 = off) to `min_interval` after the last start; an idle gap is not lengthened.
   - [T] tests/test_fewer_challenges.py; `_scratch/unattended_b/mutants.py` (24/24 killed). Not verified live: whether a gated first request really draws fewer captchas, and whether Chrome fires focus events for `FOCUS_JS` while the window is in the background.
 - **In-page JSON fetch**:
@@ -175,7 +179,11 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
   4. Play an alert (Windows MessageBeep, else BEL on stderr), and repeat it every 30 s.
   5. Poll every 0.25 s until the captcha is gone (solved) or 180 s pass (timeout → `captcha_required` 503).
   6. `CAPTCHA.end(outcome)`.
-- `CaptchaState` is refcounted. `count` goes up only on the first waiter. `snapshot()` = `{pending, since, waited, remaining, count, last_outcome, solver}`, `solver` = `{enabled, solving, attempts, solved, failed, handed_to_human, last}` (`CaptchaSolverSnapshot`): drags made and their outcomes since start, captchas handed to a person, and the last drag's result (`solved`, `failed`, `short`, `blocked`, `timeout`, `stuck`, `error`, or null). [T] test_baxia, test_notify, test_captcha_solver.
+- As built (2026-12-17): the first waiter of a captcha reads `tab_state.read` before anything brings the window forward, counts it in `CAPTCHA.tab` (`hidden`/`visible`/`unknown`, `last_tab`) and logs it at INFO.
+- Hard block (`QWEN_PROXY_BLOCK_BACKOFF`, int seconds, default 300, 0 = off = the old wait, soft): a `block` kind, or `_NC_JS` state `blocked` (`.errloading` with `(error:`, nc.js verdict 300/69634), checked before and after the solver and every 2 s during the human wait, starts `CAPTCHA.block(seconds, code "300"|"waf_nc_block", detail)`. Every waiter, and `wait_for_human` itself while blocked, raises `QwenBlocked` (503, `qwen_blocked`, `Retry-After` = seconds left); outcome `blocked`. `BrowserTransport._start` raises it before any `*.qwen.ai` send while blocked, unless the page load (`performance.timeOrigin`) differs from the one the block came on (a reload): then `clear_block`. During the block the browser is brought forward once and the beep repeats every 30 s.
+- Escalations: `_NC_JS` reports `escalation` 100 (`#nc_<i>_clickCaptcha` shown), 200 (`#nc_<i>_imgCaptcha` shown) or 260 (`#nc_<i>_cc .nc-cc-body`), per nc_pc.js `onScaleReadyCallback`. After a failed drag `_verdict` waits up to 3 s for one; solver results `escalated:100|200|260`, `blocked:300`, else `failed`.
+- `CaptchaState` is refcounted. `count` goes up only on the first waiter. `snapshot()` = `{pending, since, waited, remaining, count, last_outcome, state, blocked, blocks, tab, last_tab, solver}` (`state` none|waiting|solving|blocked; `blocked` null or `{since, until, remaining, code, detail}`), `solver` = `{enabled, solving, attempts, solved, failed, handed_to_human, last}` (`CaptchaSolverSnapshot`): drags made and their outcomes since start, captchas handed to a person, and the last drag's result (`solved`, `escalated:100|200|260`, `blocked:300`, `failed`, `short`, `timeout`, `stuck`, `error`, or null). [T] test_baxia, test_notify, test_captcha_solver.
+- Auto-login (as built, `relogin.py`, `QWEN_PROXY_AUTO_LOGIN` off|google|password): `BrowserTransport._log_back_in` calls `relogin()` when `_check_login` finds no `localStorage.token`, when `_renew` raises `AuthError`/`KeyExpired` (from `_check_login` and `renew_login`), when `renew_login` finds no token, and when `logged_in(relogin=True)` would answer False (only `client._chat_mode`, before a new chat; `doctor`, `usage`, the dashboard recheck, `_watch_account` and startup call `logged_in()`, which only asks); success clears `_renewed_at`/`_renew_failed`. One shared shielded attempt per logout, then a 600 s cooldown (none after `already`); the time of the last attempt and salted PBKDF2 fingerprints of refused (email, password) pairs are kept in `relogin_state.json` next to the config file and read at every attempt; what needs a person is handed off as a captcha (focus, beep, 180 s). The activity tick waits while `RELOGIN.running`. `/health` `login` = `RELOGIN.snapshot()` = `{method, attempts, last, reason, cooldown, running}`. [T] test_relogin, test_relogin_wiring.
 - Toggles: `QWEN_PROXY_CAPTCHA_SOUND` and `QWEN_PROXY_CAPTCHA_FOCUS` (default on), read at each captcha. CLI flags `--no-captcha-sound` and `--no-captcha-focus` override them for the process.
 
 ### 2.9 API key (`apikey.py`) [T] test_apikey [L]
@@ -195,7 +203,7 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
 ### 3.1 Endpoints
 | Endpoint | Request | Response |
 |---|---|---|
-| `GET /v1/models` | – | `{object:"list", data:[{id, object:"model", owned_by:"qwen-proxy", created}]}`. Each base model plus `-search`, `-thinking`, `-search-thinking`, `-web-dev`, `-deep-research`, `-artifacts`, `-slides`. A live catalog failure, or a captcha, falls back to the built-in list. A live list without the default model logs a "not logged in" warning. |
+| `GET /v1/models` | – | `{object:"list", data:[{id, object:"model", owned_by:"qwen-proxy", created}]}`. Each base model plus `-search`, `-thinking`, `-search-thinking`, `-fast`, `-nothink`, `-web-dev`, `-deep-research`, `-artifacts`, `-slides`. A live catalog failure, or a captcha, falls back to the built-in list. A live list without the default model logs a "not logged in" warning. |
 | `POST /v1/chat/completions` | `{model, messages, stream=false, chat_type="t2t", reasoning_effort="medium", thinking_mode: Auto\|Thinking\|Fast\|null, tools, token, conversation_id, parent_id, files:[uploaded objects], aspect_ratio}` | Non-stream: `chat.completion` with `message{role, content or null, reasoning_content or null, tool_calls}`, `finish_reason` `tool_calls`\|`stop`, and usage `{prompt_tokens, completion_tokens, total_tokens}` mapped from input/output/total. Stream: §3.3. |
 | `POST /v1/completions` | `{model, prompt: str or [one], n=1, stream, token}` (other OpenAI fields are accepted and ignored) | `text_completion`. Reasoning is off (`none`), no tools. More than one prompt, or n≠1 → 400. |
 | `POST /v1/embeddings` | `{input, encoding_format float\|base64, dimensions ≤4096 (default 1536)}` | **Zero vectors** (placeholder so clients do not 404). |
@@ -207,7 +215,7 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
 `base[-suffix…][@project]`.
 - `@project` is split off at the FIRST `@`.
 - Suffixes are stripped repeatedly from the end:
-  - `-thinking` → reasoning_effort `high`
+  - `-thinking` → reasoning_effort `high`, `-fast` → `low`, `-nothink` → `none`
   - `-deep-research`, `-deepresearch` → deep_research
   - `-web-dev`, `-webdev`, `-full-stack`, `-fullstack` → web_dev
   - `-artifacts`, `-artifact` → artifacts
@@ -264,14 +272,14 @@ OpenAI clients resend the whole history each turn. When a request continues a co
   4. tools signature → "tools changed"
   5. system chain → "system changed"
   6. the remaining messages are only user/tool, starting with one → else "not a user or tool turn"
-  7. size `record.chars + suffix chars > QWEN_REUSE_MAX_CHARS` (400 000) → "too large"
+  7. size `record.chars + suffix chars > QWEN_REUSE_MAX_CHARS` (1 500 000) → "too large"
   8. the record lock is held → "busy"
 - **Follow-up**: `create_chat(followup=True, conversation_id, parent_id=record.parent_id)` with only the suffix. No tool prompt, but the format reminder is added.
 - **Store/advance**: when the done event arrives, BEFORE passing it on, re-key the record to `chain(end, key(reply))` and set `parent_id`. Only when `done.reusable` is set (the primary reply) and the chat id matches.
   - A `tool_calls` event is held until the following done event, because streaming clients stop reading at tool_calls.
   - Release the lock at done.
 - **Rejection**: a follow-up refused upstream ("Qwen rejected the request…" or an HTTP 4xx) before any output falls back ONCE to a full new chat. That counts as `last_reason = "follow-up rejected"`. As built: any upstream rejection (UpstreamRejected, or an HTTP error such as a 500; not auth, captcha, 429 or an unknown model), and the backend moves the turn (`ChatRequest.history`); the cache forgets the rejected chat at once through `ChatRequest.on_leave`, even when the move fails too.
-- **Size, as built**: the cap is the smaller of `QWEN_REUSE_MAX_CHARS` (800 000) and the model's own: 2 × (context − max output or 32 000 − 82 000) characters, at least 100 000, for a known window; 400 000 for an unknown one (`model_info.reuse_limit`).
+- **Size, as built**: the cap is the smaller of `QWEN_REUSE_MAX_CHARS` (1 500 000) and the model's own: 2 × (context − max output or 32 000 − 82 000) characters, at least 100 000, for a known window; 400 000 for an unknown one (`model_info.reuse_limit`).
 - **Limits**: LRU of 256 chats, 2 h idle expiry. `QWEN_REUSE_CHATS=0` disables reuse.
 - `/health.chat_reuse` = `{enabled, cached_chats, reused, new, last_reason}`.
 
@@ -337,6 +345,8 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 |---|---|---|
 | QWEN_API_KEY | secret | – |
 | QWEN_TOKEN | secret (alias) | – |
+| QWEN_PROXY_AUTO_LOGIN (as built) | str, soft | off; `off`, `google` or `password`: log a logged-out tab back in (`relogin.py`) |
+| QWEN_PROXY_LOGIN_EMAIL, QWEN_PROXY_LOGIN_PASSWORD (as built) | secret | –; for `QWEN_PROXY_AUTO_LOGIN=password`; masked in logs (`eventlog.set_secrets`) |
 | QWEN_HOST | | 127.0.0.1 |
 | QWEN_PORT | int | 8090; the next free port up to +100 when the default is busy, with a notice; an explicit `--port` is used as is |
 | QWEN_DEBUG | bool | |
@@ -352,7 +362,11 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 | QWEN_PROXY_UI | bool | 1 |
 | QWEN_REUSE_CHATS | bool | 1 |
 | QWEN_PROXY_REASONING (as built) | bool | 1; `off` drops reasoning from /v1/chat/completions responses |
-| QWEN_REUSE_MAX_CHARS | int | 400000 |
+| QWEN_REUSE_MAX_CHARS | int | 1500000 |
+| QWEN_CODE_MODE (as built) | str, soft | off; `off`, `explicit`, `prefer` or `fallback`: the Qwen Code route (`code/router.py`), decided in `app._code_turn` before the web login and project lookup |
+| QWEN_CODE_RESERVE (as built) | int, soft | 20; % of the weekly Agent limit kept for the user (0-100) |
+| QWEN_CODE_MODELS (as built) | str, soft | qwen4-max,qwen3.8-max,qwen3.8-flash; `id` or `web-id=code-id`, comma-separated |
+| QWEN_CODE_USER_AGENT (as built) | str | empty = `qwen-proxy/<version> (QwenCode-compatible; <platform>; <arch>)` |
 | QWEN_PROXY_CAPTCHA_SOUND / _FOCUS | bool | 1 |
 | QWEN_PROXY_CAPTCHA_SOLVE (as built) | bool | 0; drag the slider captcha once before calling a person |
 | QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS (as built) | int | 1; 1-2 drags per slider captcha |
@@ -370,7 +384,7 @@ OpenAI clients resend the whole history each turn. When a request continues a co
   - bool accepts 1/0/true/false/yes/no/on/off and is stored as 1/0. int must parse. A map item needs `=`.
   - As built: `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL` (decimal seconds, 0-3600, default 1.0), `QWEN_PROXY_NEWCHAT_JITTER` (decimal seconds, 0-60, default 1.0), `QWEN_PROXY_MAX_PER_MINUTE` (default 0 = no cap), `QWEN_PROXY_ACTIVITY` (0-60 a minute, default 4), `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS` (1-2, default 1), `QWEN_PROXY_REFUSAL_RETRIES` and `QWEN_PROXY_REFUSAL_UNDO` are soft: a value that does not parse, or a negative number, is logged at WARNING when settings load and the default is used; `config set` still refuses it.
 - **Storage**: `KEY='value'`, single-quoted, dotenv-compatible: `\` is doubled only before `\`, `'` or the end of the value, and `'` is escaped. Rewrite in place, keep other lines, header comment on create.
-- **Masking**: secrets (setting kind secret, or a key matching KEY|TOKEN|SECRET|PASSWORD) show as `***` plus the last 4 chars when longer than 12, else `***`.
+- **Masking**: secrets (setting kind secret, or a key matching KEY|TOKEN|SECRET|PASSWORD) show as `***` plus the last 4 chars when longer than 12, else `***`; a key with PASSWORD in it always as `***`.
 - **Live apply** (used by a settings UI): project keys and QWEN_API_KEY update the settings object. Reuse/captcha/dump keys are read from os.environ at use time. Others need a restart.
 
 ## 8. CLI (`qwen-proxy`)
@@ -534,7 +548,7 @@ qwen_proxy/
 ```
 
 **Step 0 (one agent, short):** `errors.py`, `contracts.py`, `pyproject.toml`, and the test harness (conftest that points `QWEN_PROXY_CONFIG` at a missing file). The contracts:
-- `Transport`: `fetch_json(path, payload, method, token) -> dict` (`{success,…}` or `{success:false,status,raw}`); `create_chat(model, chat_type, chat_mode, token, project_id) -> id`; `stream_completion(chat_id, payload, token) -> AsyncIterator[str]`; `logged_in() -> bool`; `refresh_tokens(refresh) -> dict`; `close()`.
+- `Transport`: `fetch_json(path, payload, method, token) -> dict` (`{success,…}` or `{success:false,status,raw}`); `create_chat(model, chat_type, chat_mode, token, project_id) -> id`; `stream_completion(chat_id, payload, token) -> AsyncIterator[str]`; `logged_in(*, relogin=False) -> bool`; `refresh_tokens(refresh) -> dict`; `close()`.
 - Events: `{type, data}` as in §11.
 - Every lane codes against these, so the lanes are file-disjoint and can start at once.
 

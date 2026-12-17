@@ -1,7 +1,7 @@
 """In-memory server logs and request summaries for the dashboard (``/ui/api/logs``, ``/ui/api/requests``).
 
 Public API: LogLine, LogBuffer, LOGS, RequestSummary, RequestLog, REQUESTS, RequestRecorder, install, uninstall,
-stopping, mask, set_secrets, note, note_switch, note_error, timing_line, timing_health.
+stopping, mask, set_secrets, secret_values, note, note_switch, note_error, timing_line, timing_health.
 
 :func:`install` (at server start) adds a logging handler that keeps the last :data:`MAX_LINES` lines,
 numbered, with secrets masked (:func:`mask`: ``sse.redact`` plus the configured API keys).
@@ -36,7 +36,7 @@ from ..sse import redact
 
 __all__ = [
     "MAX_LINES", "MAX_REQUESTS", "LogLine", "LogBuffer", "LOGS", "RequestSummary", "RequestLog", "REQUESTS",
-    "RequestRecorder", "install", "uninstall", "stopping", "mask", "set_secrets", "note", "note_switch", "note_error",
+    "RequestRecorder", "install", "uninstall", "stopping", "mask", "set_secrets", "secret_values", "note", "note_switch", "note_error",
     "timing_line", "timing_health",
 ]
 
@@ -62,15 +62,26 @@ _secrets: tuple[str, ...] = ()
 
 
 def set_secrets(values: Iterable[str | None]) -> None:
-    """Values masked wherever they appear in a log line (the configured API keys and their parts)."""
+    """Values masked wherever they appear in a log line: each whole value, whatever its length, and the parts of
+    an ``access|refresh`` API key of 8 characters or more."""
     global _secrets
     found: set[str] = set()
     for value in values:
-        for part in [value or "", *(value or "").split("|")]:
+        value = (value or "").strip()
+        if value:
+            found.add(value)
+        for part in value.split("|"):
             part = part.strip()
             if len(part) >= 8:
                 found.add(part)
     _secrets = tuple(sorted(found, key=len, reverse=True))
+
+
+def secret_values(settings: Any) -> list[str | None]:
+    """For :func:`set_secrets`: the value of every setting declared ``secret`` (API keys, login email and password)."""
+    from ..settings import SETTINGS
+
+    return [getattr(settings, spec.attr, None) for spec in SETTINGS if spec.is_secret]
 
 
 def mask(text: str) -> str:
@@ -264,11 +275,14 @@ class RequestSummary:
     tokens: dict[str, int] | None = None
     switches: list[dict[str, str]] = field(default_factory=list)
     error: str | None = None
+    backend: str | None = None            # "code" or "web" (code.router), and why
+    backend_reason: str | None = None
+    tab: dict[str, Any] | None = None    # the Qwen tab at the last send (browser.py, tab_state)
     started: float = field(default_factory=time.monotonic, repr=False)
     timing: timings.Timing = field(default_factory=timings.Timing, repr=False)
 
     @property
-    def chat_timing(self) -> dict[str, int] | None:
+    def chat_timing(self) -> dict[str, Any] | None:
         """The timing object, for requests that sent a chat turn to Qwen; None for the rest."""
         return self.timing.as_dict(self.duration_ms) if self.timing.attempts else None
 
@@ -327,7 +341,8 @@ def note_error(exc: BaseException) -> None:
 
 def timing_line(summary: RequestSummary) -> str | None:
     """``timing MODEL@PROJECT: total 35.2s = wait 0.0 + first byte 4.1 + thinking 18.7 + answer 12.4 + other 0.0
-    (attempts 1, captcha 0.0)``; ``retry`` joins the sum when an earlier attempt failed. ``other`` is what no phase
+    (attempts 1, captcha 0.0, mode Auto)``; ``mode`` is the thinking mode sent (left out when no turn was sent),
+    ``retry`` joins the sum when an earlier attempt failed. ``other`` is what no phase
     covers (chat creation, the readiness gate, a captcha on ``chats/new``), as on the page. None for a request that
     sent no chat turn."""
     times = summary.chat_timing
@@ -339,9 +354,10 @@ def timing_line(summary: RequestSummary) -> str | None:
     model = summary.model_used or summary.model or "?"
     where = f"{model}@{summary.project}" if summary.project else model
     retry = f" + retry {s['retry_ms']:.1f}" if times["retry_ms"] else ""
+    mode = f", mode {times['thinking_mode']}" if times["thinking_mode"] else ""
     return (f"timing {where}: total {s['total_ms']:.1f}s = wait {s['queued_ms']:.1f}{retry} + first byte "
             f"{s['first_byte_ms']:.1f} + thinking {s['thinking_ms']:.1f} + answer {s['answer_ms']:.1f} "
-            f"+ other {other:.1f} (attempts {times['attempts']}, captcha {s['captcha_ms']:.1f})")
+            f"+ other {other:.1f} (attempts {times['attempts']}, captcha {s['captcha_ms']:.1f}{mode})")
 
 
 def timing_health(limit: int = HEALTH_TIMINGS) -> dict[str, Any]:

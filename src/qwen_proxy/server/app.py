@@ -289,6 +289,25 @@ async def _resolve_project(
     return project_id
 
 
+async def _code_turn(
+    request: Request, body: dict[str, Any], ref: ModelRef, messages: list[Message], backend: ChatBackend,
+) -> Response | None:
+    """The Qwen Code route (QWEN_CODE_MODE) first, BEFORE the web route's login and project lookup: those wait on
+    the Chrome tab (a captcha, a block, a relogin), which is what this route is meant to get around. None: the web
+    route goes on."""
+    from ..code.router import CODE
+    from ..projects import project_from_request
+
+    async def project() -> tuple[str | None, str | None] | None:
+        if project_from_request(header=request.headers.get("x-qwen-project"), suffix=ref.project,
+                                messages=messages, settings=get_settings()) is None:
+            return None  # no project: nothing is asked of the web route
+        login = await _login(request, body.get("token"), backend)
+        return await _resolve_project(request, ref, messages, login, backend), login.token
+
+    return await CODE.serve(body, transport=backend.transport, project=project, request=request)
+
+
 # ---------------------------------------------------------------------------
 # Running a turn
 
@@ -613,6 +632,12 @@ def _captcha_snapshot() -> dict[str, Any]:
     return dict(CAPTCHA.snapshot())
 
 
+def _login_health() -> dict[str, Any]:
+    from ..relogin import RELOGIN
+
+    return RELOGIN.snapshot()
+
+
 def _cache_health() -> dict[str, Any]:
     from ..chat_cache import CACHE
 
@@ -668,6 +693,12 @@ def _update_health() -> dict[str, Any]:
     return UPDATES.status()
 
 
+def _code_health() -> dict[str, Any]:
+    from .. import code
+
+    return code.snapshot()
+
+
 def _model_cards(ids: list[str], *, with_projects: bool = False) -> list[dict[str, Any]]:
     from ..model_info import LIVE, model_card, overrides_from
     from ..projects import configured_names
@@ -690,6 +721,9 @@ def health_body() -> dict[str, Any]:
         "service": "qwen-proxy",
         "captcha": _health_part("captcha", _captcha_snapshot, {
             "pending": False, "since": None, "waited": 0.0, "remaining": 0.0, "count": 0, "last_outcome": None,
+        }),
+        "login": _health_part("login", _login_health, {
+            "method": "off", "attempts": 0, "last": None, "reason": None, "cooldown": 0.0, "running": False,
         }),
         "chat_reuse": _health_part("chat_reuse", _cache_health, {
             "enabled": settings.reuse_chats, "cached_chats": 0, "reused": 0, "new": 0, "last_reason": None,
@@ -719,6 +753,10 @@ def health_body() -> dict[str, Any]:
             "enabled": settings.update_check, "installed": None, "latest": None, "behind": None, "checked_at": None,
             "command": None,
         }),
+        "code": _health_part("code", _code_health, {
+            "mode": "off", "logged_in": False, "plan": None, "reserve": None, "remaining_pct": None,
+            "remaining_pct_age_s": None, "exhausted_until": None, "requests": 0, "fallbacks": 0, "last_error": None,
+        }),
         "timing": _health_part("timing", eventlog.timing_health, {
             "requests": 0, "total": None, "first_byte": None, "thinking": None, "answer": None, "wait": None,
         }),
@@ -739,8 +777,11 @@ async def _start_browser() -> None:
         transport = backend.transport
         if transport.kind != "browser":
             return
+        from ..relogin import check_setup, method_of
+
+        check_setup()  # the WARNING for password without credentials
         await transport.start()
-        logged_in = await transport.logged_in()
+        logged_in = await transport.logged_in()  # no auto-login here: the first chat request does it
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # serving goes on; the first request tries again
@@ -750,7 +791,11 @@ async def _start_browser() -> None:
 
     ACCOUNT.logged_in = logged_in
     if not logged_in:
-        log.warning("not logged in: open the browser window and sign in; requests run as guest until then")
+        method = method_of(get_settings())
+        if method != "off":
+            log.warning("not logged in: the first chat request logs the tab back in (QWEN_PROXY_AUTO_LOGIN=%s)", method)
+        else:
+            log.warning("not logged in: open the browser window and sign in; requests run as guest until then")
         return
     log.info("browser ready: logged in as user")
     await _read_account(backend)
@@ -824,7 +869,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         settings = get_settings()
         if settings.ui:
             eventlog.install()
-            eventlog.set_secrets([settings.api_key, settings.token])
+            eventlog.set_secrets(eventlog.secret_values(settings))
         for problem in check_settings(settings):
             log.error("bad setting %s", problem)
         if settings.ui:
@@ -857,6 +902,12 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
                 await app.state.backend.close()
         except Exception as exc:  # shutdown must finish
             log.warning("closing the Qwen backend failed: %s", exc)
+        try:
+            from .. import code
+
+            await code.close()
+        except Exception as exc:
+            log.warning("closing the Qwen Code route failed: %s", exc)
         from ..chat_log import CHATS
 
         CHATS.flush_quietly()
@@ -960,12 +1011,15 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             raise InvalidRequest("tools must be a list")
         if body.get("tool_choice") == "none":
             tools = None
-        # An explicit chat_type other than t2t beats the suffix; the suffix's effort beats the body's.
+        # An explicit chat_type other than t2t beats the suffix, and so does an explicit reasoning_effort.
         explicit_type = _opt_str(body, "chat_type")
         chat_type = explicit_type if explicit_type and explicit_type != "t2t" else ref.chat_type or "t2t"
-        effort = ref.reasoning_effort or (_opt_str(body, "reasoning_effort") if "reasoning_effort" in body else "medium")
+        effort = _opt_str(body, "reasoning_effort") or ref.reasoning_effort or "medium"
 
         backend = await get_backend()
+        served = await _code_turn(request, body, ref, messages, backend)
+        if served is not None:
+            return served
         login = await _login(request, body.get("token"), backend)
         project_id = await _resolve_project(request, ref, messages, login, backend)
         answering = _Answering(ref.base)

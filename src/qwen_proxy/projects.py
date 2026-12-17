@@ -7,7 +7,8 @@ QWEN_PROJECT. :class:`ProjectRegistry` turns a reference into a Qwen project id,
 creating the project when allowed. It runs before any stream starts, so a
 refusal is an HTTP 400.
 
-Public API: ProjectRef, project_from_request, configured_names, check_project_name, ProjectRegistry, PROJECTS.
+Public API: ProjectRef, ProjectDetails, project_from_request, configured_names, check_project_name, ProjectRegistry,
+PROJECTS.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ __all__ = [
     "MAX_NAME_LENGTH",
     "DEFAULT_PROJECT_LIMIT",
     "ProjectRef",
+    "ProjectDetails",
     "project_from_request",
     "project_dir_key",
     "configured_names",
@@ -50,6 +52,7 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 RECHECK_SECONDS = 60.0
+DETAILS_SECONDS = 600.0
 MAX_NAME_LENGTH = 150
 DEFAULT_PROJECT_LIMIT = 10
 PROJECT_ICON = "icon=icon-line-folder-01&style=text-primary"
@@ -234,6 +237,14 @@ def _project_list(answer: dict[str, Any]) -> list[dict[str, Any]]:
     return [p for p in data if isinstance(p, dict)] if isinstance(data, list) else []
 
 
+@dataclass(frozen=True)
+class ProjectDetails:
+    """What a project adds to its chats: the instruction text and how many files it has."""
+
+    instruction: str
+    files: int
+
+
 @dataclass
 class _Cached:
     id: str
@@ -263,6 +274,7 @@ class ProjectRegistry:
         self._default_id: str | None = None
         self._names: dict[str, str] = {}
         self._known: dict[str, dict[str, Any]] = {}
+        self._details: dict[str, tuple[ProjectDetails, float]] = {}
 
     def name_of(self, project_id: str | None) -> str | None:
         """The name of a project id this registry resolved, or None."""
@@ -282,6 +294,7 @@ class ProjectRegistry:
         self._inspected.clear()
         self._names.clear()
         self._known.clear()
+        self._details.clear()
         self._warning = self._last = self._default_id = None
 
     async def ensure(self, ref: ProjectRef | None, transport: Transport, *, token: str | None, account: str | None) -> str | None:
@@ -444,6 +457,31 @@ class ProjectRegistry:
                 "Qwen applies them to every chat in it"
             )
             log.warning(self._warning)
+
+    async def details(self, project_id: str, transport: Transport, *, token: str | None) -> ProjectDetails:
+        """The project's instruction and file count, for routes that must carry them themselves (Qwen Code).
+
+        Cached :data:`DETAILS_SECONDS`; when a later read fails the last answer is kept.
+        """
+        cached = self._details.get(project_id)
+        if cached is not None and self._clock() - cached[1] < DETAILS_SECONDS:
+            return cached[0]
+        try:
+            answer = await transport.fetch_json(f"/api/v2/projects/{project_id}", method="GET", token=token)
+            if answer.get("success") is False:
+                raise _failure(answer, "read the Qwen project")
+            data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+            listing = await transport.fetch_json(f"/api/v2/projects/{project_id}/files", method="GET", token=token)
+            files = listing.get("data") if listing.get("success") is not False else None
+            files = files.get("files") if isinstance(files, dict) else files
+        except QwenError as exc:
+            if cached is None:
+                raise
+            log.info("could not read Qwen project %s again (%s); using what was read before", project_id, exc.message)
+            return cached[0]
+        details = ProjectDetails(str(data.get("custom_instruction") or ""), len(files) if isinstance(files, list) else 0)
+        self._details[project_id] = (details, self._clock())
+        return details
 
     def forget_default(self) -> None:
         """The default project setting changed: ``/health`` must not show the old default's id."""

@@ -260,6 +260,7 @@ class UsageState:
 
     def clear(self) -> None:
         self.parts: dict[str, Any] = {}
+        self.parts_at: dict[str, float] = {}  # self._clock() of each part's last good read
         self.errors: dict[str, str] = {}
         self.read_at: float | None = None      # self._clock() of the last read
         self.updated_at: float | None = None   # wall time of the last read that got any part
@@ -284,6 +285,11 @@ class UsageState:
     def stale_for(self, seconds: float) -> bool:
         """True when the last read is ``seconds`` old or more, or there was none."""
         return self.read_at is None or self._clock() - self.read_at >= seconds
+
+    def part_age(self, name: str) -> float | None:
+        """Seconds since ``name`` was last read successfully, or None (never)."""
+        at = self.parts_at.get(name)
+        return None if at is None else max(0.0, self._clock() - at)
 
     # -- reading ------------------------------------------------------------------
 
@@ -316,6 +322,7 @@ class UsageState:
                 errors[name] = text[len(named):] if text.startswith(named) else text  # the key names the part
             else:
                 self.parts[name] = result
+                self.parts_at[name] = self._clock()
         self.errors = errors
         self.available = len(errors) < len(names)
         if self.available:

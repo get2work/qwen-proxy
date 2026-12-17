@@ -367,7 +367,7 @@ class HttpTransport:
         except aiohttp.ClientError as exc:
             raise TransportError(f"{method} {url} failed: {exc}") from exc
 
-    async def logged_in(self) -> bool:
+    async def logged_in(self, *, relogin: bool = False) -> bool:
         return False
 
     async def renew_login(self) -> bool:

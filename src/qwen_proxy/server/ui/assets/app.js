@@ -34,6 +34,7 @@ const offlineSlot = $("banner-offline");
 
 const HUMAN_HEADLINE = "Qwen wants a captcha solved in the browser window.";
 const SOLVER_HEADLINE = "Qwen wants a captcha solved; the proxy is dragging the slider itself.";
+const BLOCK_HEADLINE = "Qwen is blocking requests for now (a hard block on its captcha).";
 
 const captchaHeadline = el("strong", { text: HUMAN_HEADLINE });
 const captchaWait = el("span", { class: "muted" });
@@ -62,7 +63,17 @@ async function showBrowser() {
 
 function updateCaptcha(captcha) {
   const pending = Boolean(captcha?.pending);
-  if (pending) {
+  const blocked = captcha?.blocked ?? null;
+  const className = blocked ? "banner banner-bad" : "banner banner-warn";
+  if (captchaBanner.className !== className) captchaBanner.className = className;
+  if (blocked) {
+    setText(captchaHeadline, BLOCK_HEADLINE);
+    setText(captchaWait, `Requests get 503 at once, without reaching Qwen, for ${fmtSpan(blocked.remaining)} more; reloading the Qwen tab ends it sooner.`);
+    if (!captchaBanner.isConnected) {
+      setText(captchaNote, "");
+      captchaSlot.append(captchaBanner);
+    }
+  } else if (pending) {
     // No solver key (app.py's fallback snapshot) reads as not solving: the human banner, unchanged.
     const solving = Boolean(captcha.solver?.solving);
     setText(captchaHeadline, solving ? SOLVER_HEADLINE : HUMAN_HEADLINE);

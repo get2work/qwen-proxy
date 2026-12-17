@@ -65,7 +65,7 @@ def test_quote_value_shape():
         ("QWEN_API_KEY", "short", "***"),
         ("QWEN_API_KEY", "exactly12chr", "***"),
         ("QWEN_TOKEN", "abcdefghijklmn", "***klmn"),
-        ("MY_PASSWORD", "hunter2hunter2", "***ter2"),
+        ("MY_PASSWORD", "hunter2hunter2", "***"),  # no part of a password, however long
         ("SOME_SECRET", "x", "***"),
         ("QWEN_PORT", "8090", "8090"),
         ("QWEN_PROJECT", "averyveryverylongname", "averyveryverylongname"),

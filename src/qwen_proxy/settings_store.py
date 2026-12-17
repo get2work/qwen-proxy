@@ -64,10 +64,11 @@ def is_secret(key: str) -> bool:
 
 
 def mask(key: str, value: str) -> str:
-    """``value`` as shown to the user: secrets become ``***`` (+ last 4 chars when longer than 12)."""
+    """``value`` as shown to the user: secrets become ``***`` (+ last 4 chars when longer than 12; never of a
+    password)."""
     if not value or not is_secret(key):
         return value
-    return "***" + value[-4:] if len(value) > 12 else "***"
+    return "***" + value[-4:] if len(value) > 12 and "PASSWORD" not in key.upper() else "***"
 
 
 def _normalize_key(key: str) -> str:

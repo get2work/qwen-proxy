@@ -4,6 +4,21 @@ Written through codemap_write. One entry per --- block; values are JSON. Freshne
 
 ---
 file: "src/qwen_proxy/browser.py"
+symbol: "_captcha_up"
+ordinal: 0
+kind: "trap"
+text: "The activity tick also stays idle while an auto-login runs: it checks RELOGIN.running (the shared shielded task), not a _humans counter, because a request that gives up mid-login leaves the login running. browser.py imports RELOGIN by NAME (like CAPTCHA), so a test that monkeypatches relogin.RELOGIN (test_relogin.py's `fast` fixture does) is not seen by the tick; test_relogin_wiring.py uses the module object that conftest clears."
+evidence: "`return bool(self._humans or CAPTCHA.pending or CAPTCHA.solving or RELOGIN.running)`"
+see_also: "tests/test_relogin_wiring.py test_the_tick_waits_while_the_tab_logs_in_even_after_the_caller_gave_up"
+hash: "span2:6ea2440bad5c376e"
+quote: "quote:ad6878a656c2c2d8"
+written: "2026-12-17"
+commit: "58deec6"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/browser.py"
 symbol: "_headers"
 ordinal: 0
 kind: "how"
@@ -22,12 +37,13 @@ file: "src/qwen_proxy/browser.py"
 symbol: "_keep_active"
 ordinal: 0
 kind: "trap"
-text: "The activity tick (QWEN_PROXY_ACTIVITY mouseMoved paths a minute + FOCUS_JS every rate-th tick) runs from the first _ensure until close(). It must stay idle during any captcha: a stray mouse move during the auto-solver's drag (captcha.CAPTCHA.solving) or a person's breaks the drag. _captcha_up() checks _humans, CAPTCHA.pending and CAPTCHA.solving; it is re-checked before each step of _move, not only per tick. Also waits while _busy (in-page requests). Tests: test_fewer_challenges.py test_the_tick_waits_while_a_captcha_is_pending_or_being_solved / test_a_movement_stops_when_the_auto_solver_starts."
+text: "The activity tick (QWEN_PROXY_ACTIVITY mouseMoved paths a minute + FOCUS_JS every rate-th tick) runs from the first _ensure until close(). It must stay idle during any captcha: a stray mouse move during the auto-solver's drag (captcha.CAPTCHA.solving) or a person's breaks the drag. _captcha_up() checks _humans, CAPTCHA.pending and CAPTCHA.solving; it is re-checked before each step of _move. Also waits while _busy. Since 2026-12-17 each tick also reads tab_state.read (TAB_JS + Browser.getWindowForTarget) and skips when tab_state.is_hidden (document hidden OR window minimized; focus emulation does not change document.hidden). A movement already begun when the tab turns hidden finishes (up to 8 inputs). NOTE: browser.py imports CAPTCHA by name, so tests that monkeypatch captcha.CAPTCHA do not reach _captcha_up."
 evidence: "`while self._busy or self._captcha_up():`"
-hash: "span2:877c5ca80f33001d"
+see_also: "tests/test_fewer_challenges.py; tests/test_hidden_tab.py test_the_tick_sends_nothing_into_a_hidden_or_minimised_tab"
+hash: "span2:7e80ee85d6b08df7"
 quote: "quote:29c7859826dcf70c"
 written: "2026-12-17"
-commit: "de30113"
+commit: "58deec6"
 by: "coder"
 ---
 
@@ -42,6 +58,19 @@ hash: "span2:231b27a5f3c1c601"
 quote: "quote:beebf87dc3c85496"
 written: "2026-12-17"
 commit: "4bd6e9b"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "_hard_block"
+ordinal: 0
+kind: "how"
+text: "Hard block (QWEN_PROXY_BLOCK_BACKOFF, default 300 s, 0 = old wait, read via get_settings() at use, NOT the transport's own Settings). wait_for_human: raises QwenBlocked at once if CAPTCHA.blocked; first waiter reads tab_state (counted in CAPTCHA.tab); _hard_block before the solver, after it, and every _BLOCK_CHECK (2 s) in the human wait: kind 'block' (#waf_nc_block) -> code waf_nc_block; slider + _NC_JS state 'blocked' -> code 300. CAPTCHA.block() + WARNING + _block_alert task (focus once, beep while blocked; CAPTCHA.unblock() cancels it). BrowserTransport._check_block (in _start, before any *.qwen.ai send) raises captcha.block_error() unless BAXIA_READY_JS's page load differs from _block_load (set in _human on QwenBlocked) -> clear_block. server/errors.retry_after maps QwenBlocked.retry_after to Retry-After. conftest's _reset_process_state calls CAPTCHA.unblock()."
+see_also: "tests/test_hidden_tab.py; tests/test_captcha_solver.py test_hard_block_after_the_drag_answers_every_waiter_at_once; _scratch/hidden_tab/mutants.py"
+hash: "span2:6e2404dede862591"
+written: "2026-12-17"
+commit: "58deec6"
 by: "coder"
 ---
 
@@ -63,14 +92,14 @@ file: "src/qwen_proxy/captcha.py"
 symbol: "_verdict"
 ordinal: 0
 kind: "trap"
-text: "'failed' covers every non-zero nc.js analyze code, and none of them is a plain retry. nc_pc.js onScaleReadyCallback sets btn_warn/nc_err and then 100 = click-captcha (#nc_<i>_clickCaptcha), 200 = image code (#nc_<i>_imgCaptcha), 260 = ImgCategoryCaptcha (onScale260, 'select images'), 300/69634 = .errloading (blocked). A second drag never helps after 'failed'. To tell the escalation apart, read those elements; the class alone does not say which."
-evidence: "`if kind in (\"failed\", \"blocked\"):`"
-see_also: "_scratch/waf_research/alicdn/nc_pc.js @165012 and @174735; _scratch/research_captcha/REPORT.md §3b"
-hash: "span2:ba174130dcad4d57"
-quote: "quote:3d86d016017b60ba"
+text: "Every non-zero nc.js analyze code escalates; none is a plain retry (nc_pc.js onScaleReadyCallback). _NC_JS now reports `escalation`: 100 = #nc_<i>_clickCaptcha shown, 200 = #nc_<i>_imgCaptcha shown (both exist HIDDEN in nc's template, so visibility must be checked), 260 = #nc_<i>_cc .nc-cc-body. After a failed drag _escalation waits up to _ESCALATION_WAIT (3 s) for one; results escalated:100|200|260, blocked:300 (.errloading \"(error:\" = verdict 300/69634; the (error:XXXXXX) code is a hash of the token, NOT the verdict), else 'failed'. Only 'short'/'failed' allow a second drag."
+evidence: "`return await _escalation(page, state)`"
+see_also: "tests/test_captcha_solver.py test_an_escalation_is_named; tests/fixtures/captcha/nc_fake.js esc=; _scratch/waf_research/alicdn/nc_pc.js @165012 @174735 @138305 (T=\"nc-cc\")"
+hash: "span2:6ce442a666a42802"
+quote: "quote:0891d47e9c26917c"
 written: "2026-12-17"
-commit: "de30113"
-by: "researcher"
+commit: "58deec6"
+by: "coder"
 ---
 
 ---
@@ -78,14 +107,14 @@ file: "src/qwen_proxy/chat_cache.py"
 symbol: "_mismatch"
 ordinal: 0
 kind: "trap"
-text: "The \"too large\" rollover never recovers. Once a conversation's chars exceed min(QWEN_REUSE_MAX_CHARS, model_info.reuse_limit), the turn moves to a NEW chat carrying the whole history. _store records that chat with chars = whole history + reply, which is still over the limit, so the next turn is \"too large\" again: every later turn becomes a new chat until the client compacts. On the user's 8090 log (2026-12-17) there were 21 consecutive rollovers, at 1.02 M to 1.42 M chars, against the 800 k default. The model cap for qwen4-max is 1 573 856 chars."
+text: "The \"too large\" rollover never recovers. Once a conversation's chars exceed min(QWEN_REUSE_MAX_CHARS, model_info.reuse_limit), the turn moves to a NEW chat carrying the whole history. _store records that chat with chars = whole history + reply, which is still over the limit, so the next turn is \"too large\" again: every later turn becomes a new chat until the client compacts. On the user's 8090 log (2026-12-17) there were 21 consecutive rollovers, at 1.02 M to 1.42 M chars, against the then 800 k default. The default is 1 500 000 since 2026-12-17 (the logic was NOT changed); qwen4-max's own cap is 1 573 856 chars, so the setting is still the smaller for it."
 evidence: "`if size > limit:`"
-see_also: "_scratch/research_latency/REPORT.md item 2"
+see_also: "_scratch/research_latency/REPORT.md item 2; tests/test_backup_models.py test_reuse_is_capped_by_the_models_context_window"
 hash: "span2:429f974c522197fa"
 quote: "quote:180b9eed7dd1d3e1"
 written: "2026-12-17"
-commit: "de30113"
-by: "researcher"
+commit: "58deec6"
+by: "coder"
 ---
 
 ---
@@ -141,6 +170,60 @@ hash: "span2:947bd9f8da3381e2"
 quote: "quote:e7a1313c88b984e2"
 written: "2026-12-17"
 commit: "4bd6e9b"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/payload.py"
+symbol: "feature_config"
+ordinal: 0
+kind: "how"
+text: "Effort -> site thinking mode via _MODES (minimal/low Fast, medium Auto, high Thinking; none = no mode). Shape copied from chat.qwen.ai FE 0.3.65 main.js: thinking_enabled = mode in (Thinking, Auto), so Fast is thinking OFF on the site; thinking_format only when thinking is on (vendor js adds it only if thinking_enabled||auto_thinking). Model suffixes -thinking/-fast/-nothink (models._EFFORT_SUFFIXES) feed it; server/app.py chat_completions lets the body's reasoning_effort beat the suffix and maps minimal->low (contracts.REASONING_EFFORTS lacks minimal). client._turn stamps timing.Timing.thinking from thinking_mode_of(feature_config) -> /ui/api/requests timing.thinking_mode and the 'timing ...' log line ', mode X)'."
+evidence: "`thinking = mode in (\"Thinking\", \"Auto\")`"
+see_also: "tests/test_thinking_modes.py; D:\\code\\qwen-portal\\_scratch\\projects_research\\js\\main.js (search thinking_enabled:[\"Thinking\",\"Auto\"])"
+hash: "span2:f9dbb7156aa938ad"
+quote: "quote:ca1c68eb12337646"
+written: "2026-12-17"
+commit: "58deec6"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/relogin.py"
+symbol: "ReloginState"
+ordinal: 0
+kind: "trap"
+text: "The cooldown and refused passwords are persisted in relogin_state.json next to the config file and re-read on every cooldown()/refused() call; clear() resets only memory. A test (or code) that wants a truly fresh state must also unlink ReloginState.path(). cooldown() is max(in-memory monotonic, file wall-clock last_attempt), clamped to _COOLDOWN."
+evidence: "`self.__init__(self._clock, self._wall)`"
+hash: "span2:9812ee9c4844e73b"
+quote: "quote:d0657e7e90edc7c5"
+written: "2026-12-17"
+commit: "58deec6"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/relogin.py"
+symbol: "relogin"
+ordinal: 0
+kind: "how"
+text: "Auto-login after a logout (QWEN_PROXY_AUTO_LOGIN off|google|password; settings auto_login/login_email/login_password). relogin(page, base=, headless=) -> Outcome(result, method, reason); .ok = logged_in/by_person/already. One shared shielded task per logout (RELOGIN._task, RELOGIN.running); after it ends, _COOLDOWN (600 s) answers 'cooldown'; password without both credentials -> 'no_credentials'; a refused password (sha256 of email+password) -> 'refused', never sent again. google: login page, 'Continue with Google', chooser clicked once (RELOGIN.email, else the only account), popups via Target.setDiscoverTargets; password: Qwen form via Input.insertText. Hand-off = focus + beep + 180 s wait. WIRED (2026-12-17) through browser.py BrowserTransport._log_back_in, called by _check_login (no token), _renew_or_log_in (AuthError/KeyExpired from _renew), renew_login and logged_in; /health 'login' = RELOGIN.snapshot()."
+evidence: "`task = RELOGIN._task = asyncio.ensure_future(_attempt(page, method, base, headless, email, password))`"
+see_also: "tests/test_relogin.py (real _attempt, headless Chrome); tests/test_relogin_wiring.py (browser.py wiring, _attempt faked); _scratch/relogin_wiring/mutants.py"
+hash: "span2:2573a0f70c5729f3"
+quote: "quote:1b6d2bedd9a899ee"
+written: "2026-12-17"
+commit: "58deec6"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tab_state.py"
+kind: "where"
+text: "Tab visibility/focus/input reads. TAB_JS is embedded in browser.BAXIA_READY_JS (key `tab`), so _await_baxia stores it in BrowserTransport._tab on every send and _start's _note_tab puts it (+ tick_s) on eventlog.RequestSummary.tab. read() = TAB_JS + Browser.getWindowForTarget windowState (used at a captcha and before each tick). Input listener state lives under window[Symbol.for('input-seen')]. Test fakes: test_b_browser.FakeTab answers TAB_JS/BAXIA_READY_JS from tab.hidden/has_focus/input_s and getWindowForTarget from tab.window."
+hash: "shape2:1ff1340b954fc705"
+written: "2026-12-17"
+commit: "58deec6"
 by: "coder"
 ---
 

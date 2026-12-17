@@ -65,16 +65,28 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   What no field covers (creating a new chat, the readiness gate, a captcha on `chats/new`, uploads, the proxy's own
   work) is `total_ms` minus the others, never below 0; the page shows it as "other". Each finished chat request also
   logs one INFO line whose phases add up to the total, e.g.
-  `timing qwen4-max@rt_sp: total 35.2s = wait 0.0 + first byte 4.1 + thinking 18.7 + answer 12.4 + other 0.0 (attempts 1, captcha 0.0)`
+  `timing qwen4-max@rt_sp: total 35.2s = wait 0.0 + first byte 4.1 + thinking 18.7 + answer 12.4 + other 0.0 (attempts 1, captcha 0.0, mode Auto)`
   (`+ retry N` joins the sum when an earlier attempt failed). `/health.timing` is
   `{"requests", "total", "first_byte", "thinking", "answer", "wait"}`: medians in ms over the latest 50 requests with a
   `timing` (failed ones included), null before the first.
+  `"backend"` and `"backend_reason"` **(addition)**: for a chat request, the route that answered (`"code"`, the
+  Qwen Code route, or `"web"`) and why (`code/router.py`), e.g. `"weekly Agent limit 80% left > 20% reserve"`;
+  null for the other endpoints.
+  `"tab"` **(addition)**: how the Qwen tab was at the request's last send in browser mode (`tab_state.py`, read by
+  the readiness gate's own evaluate), else null: `{"state": visibilityState, "hidden", "focus": document.hasFocus(),
+  "input_s": seconds since the page's last trusted input (a person's or the proxy's mouse moves; null = none since
+  the page loaded), "tick_s": seconds since the proxy's own last mouse move (null = none yet)}`. Focus emulation
+  makes `focus` true while qwen-proxy is attached. The request's details show it as "Qwen tab at send".
+- The captcha banner (from `/health.captcha`): "waiting for you" or "dragging the slider" while a captcha is pending;
+  during a hard block (`captcha.blocked` not null) it turns red and says Qwen is blocking for now, how long requests
+  still get 503, and that reloading the Qwen tab ends it sooner. The Status tab's Captcha tile reads "Blocked" then,
+  and counts captchas by tab: "N with the tab hidden, M visible".
 - `GET /ui/api/projects` →
   `{"default", "allowed", "map", "from_prompt", "header", "known", "last", "warning", "models": [str], "restart": bool, "entries": [...], "note": str|null}`.
   `entries` cover every configured name (allowed, mapped, default), each
   `{"name", "directories", "default", "allowed": bool, "qwen_id", "last_used", "models": [str]}`
-  **(addition: `allowed`, per-entry `models`, and `note`)**. `models` lists `base@name` and
-  `base-thinking@name` for the live (else built-in) base models, only while `QWEN_PROJECT_HEADER=1`.
+  **(addition: `allowed`, per-entry `models`, and `note`)**. `models` lists `base@name`,
+  `base-thinking@name`, `base-fast@name` and `base-nothink@name` for the live (else built-in) base models, only while `QWEN_PROJECT_HEADER=1`.
 - `GET /ui/api/chats?older_than=&project=` → as in the contract. `total` counts all recorded chats of this
   login before the filters **(clarification)**. `prunable` is false for ids that are not UUIDs.
 - `GET /ui/api/mcp` → `{"path", "servers": [...], "warning"}`; each server

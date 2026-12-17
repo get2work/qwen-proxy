@@ -94,6 +94,9 @@ def explain(exc: BaseException, *, root: str, timeout: float) -> str:
         return str(exc)
     if isinstance(exc, HttpStatusError):
         message = exc.message or ""
+        if exc.code == "qwen_blocked":
+            return ("Qwen is blocking requests from qwen-proxy's browser for now (a hard block on its captcha). "
+                    "Retry this call later; qwen-proxy answers at once until the block ends.")
         if exc.status == 503 or exc.code == "captcha_required" or "captcha" in message.lower():
             return ("Qwen is showing a captcha. A human must solve it in the Chrome window qwen-proxy uses "
                     "(or run `qwen-proxy warmup`), then retry this call.")

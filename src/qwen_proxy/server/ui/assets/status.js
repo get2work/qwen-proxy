@@ -192,9 +192,11 @@ export function createStatus(panel, { refresh, onChecks, sections = [] }) {
 
     const captcha = health.captcha ?? {};
     const solver = captcha.solver ?? {};
-    tile("captcha", captcha.pending ? (solver.solving ? "Solving the slider" : "Waiting for you") : "None pending",
-      [`${fmtInt(captcha.count ?? 0)} so far`, captcha.last_outcome ? `last: ${captcha.last_outcome}` : null].filter(Boolean).join(", "),
-      captcha.pending ? "warn" : null);
+    const tabs = captcha.tab;
+    tile("captcha", captcha.blocked ? "Blocked" : captcha.pending ? (solver.solving ? "Solving the slider" : "Waiting for you") : "None pending",
+      [`${fmtInt(captcha.count ?? 0)} so far`, tabs ? `${fmtInt(tabs.hidden)} with the tab hidden, ${fmtInt(tabs.visible)} visible` : null,
+        captcha.last_outcome ? `last: ${captcha.last_outcome}` : null].filter(Boolean).join(", "),
+      captcha.blocked ? "bad" : captcha.pending ? "warn" : null);
     if (!solver.enabled && !solver.attempts) tile("solver", "Off", "QWEN_PROXY_CAPTCHA_SOLVE is off; every captcha waits for you");
     else tile("solver", `${fmtInt(solver.solved ?? 0)} solved, ${fmtInt(solver.failed ?? 0)} failed`,
       [`${fmtInt(solver.attempts ?? 0)} drags`, `${fmtInt(solver.handed_to_human ?? 0)} left to you`,

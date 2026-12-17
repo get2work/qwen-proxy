@@ -51,7 +51,7 @@ from .errors import (
     UpstreamRejected,
     UpstreamTimeout,
 )
-from .payload import build_prompt, completion_payload
+from .payload import build_prompt, completion_payload, thinking_mode_of
 from .refusals import decide_early, looks_like_refusal, parse_detect, parse_patterns
 from .settings import Settings, get_settings
 from .sse import ChunkDecoder, SseDump, iter_sse_json, raise_for_answer
@@ -214,7 +214,7 @@ class QwenClient:
     async def _chat_mode(self, token: str | None) -> ChatMode:
         if token:
             return "normal"
-        return "normal" if await self._transport.logged_in() else "guest"
+        return "normal" if await self._transport.logged_in(relogin=True) else "guest"
 
     async def create_chat(self, request: ChatRequest) -> AsyncIterator[StreamEvent]:
         """Run one turn: THE attempt loop (spec §2.6; README "Backup models and refusals").
@@ -483,7 +483,7 @@ class QwenClient:
         folder = self.settings.dump_sse
         dump = SseDump(folder) if folder else None
         timing = info.timing
-        timing.send()
+        timing.send(thinking_mode_of(payload["messages"][0]["feature_config"]))
         raw = self._transport.stream(completion_path(chat_id), payload, token=request.token)
         try:
             async for chunk in iter_sse_json(_teed(raw, dump)):

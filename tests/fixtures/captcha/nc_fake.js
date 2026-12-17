@@ -3,7 +3,8 @@
 // released short), and the verdict classes. Parameters (query string):
 //   index=N   the nc index (default 1)          mount=MS   render the widget after MS ms
 //   mode=ok   pass: btn_ok, then tell the parent (baxia hides the dialog and resends)
-//   mode=warn fail: btn_warn on the handle, nc_err on its parent
+//   mode=warn fail: btn_warn on the handle, nc_err on its parent; esc=100|200|260 then shows that harder
+//             challenge (#nc_<i>_clickCaptcha, #nc_<i>_imgCaptcha, #nc_<i>_cc .nc-cc-body), as nc_pc.js does
 //   mode=block   hard block after the drag (code 300): .errloading with (error:XXXXXX)
 //   mode=blocknow  that block already showing      mode=stuck  pass, but the dialog never closes
 //   mode=nowidget  never render a slider           extra=PX   the handle must go PX further than it can
@@ -16,6 +17,7 @@
   const mount = +(P.get('mount') || 0);
   const extra = +(P.get('extra') || 0);
   const cover = P.get('cover') === '1';
+  const esc = P.get('esc');
   const pre = 'nc_' + I + '_';
   const top = window.top;
   if (top !== window) top.__watch(document, 'punish');
@@ -50,6 +52,10 @@
       '<span id="' + pre + 'n1z" class="nc_iconfont btn_slide">&gt;</span>' +
       '<div id="' + pre + '_scale_text" class="scale_text"><span class="nc-lang-cnt">Please slide to verify</span></div>' +
       '</div></div>' +
+      // nc_pc.js's template carries the harder challenges hidden (and #nc_<i>_cc empty) from the start.
+      '<div id="' + pre + 'clickCaptcha" class="clickCaptcha" style="display:none;height:200px"></div>' +
+      '<div id="' + pre + 'imgCaptcha" class="imgCaptcha" style="display:none;height:80px"><input type="text"></div>' +
+      '<div id="' + pre + 'cc"></div>' +
       '<a id="' + pre + 'refresh1" href="#refresh" style="display:block;margin-top:8px">refresh</a>';
     if (cover) {
       root.style.position = 'relative';
@@ -116,6 +122,12 @@
       } else if (mode === 'warn') {
         btn.classList.add('nc_iconfont', 'btn_warn');
         btn.parentNode.classList.add('nc_err');
+        // onScale100/200 fetch their challenge first (jsonp), so it shows a moment after the warning.
+        if (esc) setTimeout(() => {
+          if (esc === '100') document.getElementById(pre + 'clickCaptcha').style.display = 'block';
+          if (esc === '200') document.getElementById(pre + 'imgCaptcha').style.display = 'block';
+          if (esc === '260') document.getElementById(pre + 'cc').innerHTML = '<div class="nc-cc-body">pick the images</div>';
+        }, 150);
       } else if (mode === 'block') {
         block();
       }

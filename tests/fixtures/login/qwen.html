@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Qwen Chat (fake)</title>
+<style>
+  body { font: 14px sans-serif; margin: 0; }
+  button, input { display: block; margin: 8px; padding: 8px 16px; width: 280px; }
+  .qwen-chat-v2-toast { position: fixed; top: 8px; left: 360px; padding: 8px; background: #fdd; }
+  .qwenchat-verification-code-input input { display: inline-block; width: 24px; }
+</style>
+<script src="/scenario.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script>
+// A stand-in for chat.qwen.ai (FE 0.3.65): the logged-out chat page with its "Log in" button, and /auth with the
+// classes and texts of index-DphWv-mZ.js (email-code stage first, "Log in with a password", the password form,
+// "Continue with Google"). The password is sha256-hashed before it is sent, as the site's YV() does.
+const S = window.SCENARIO;
+const root = document.getElementById('root');
+const make = (tag, attrs, text) => {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, v);
+  if (text) el.textContent = text;
+  return el;
+};
+const token = () => localStorage.getItem('token');
+
+function chatPage() {
+  root.innerHTML = '';
+  if (token()) { root.append(make('div', {id: 'chat'}, 'chat')); return; }
+  const bar = make('div', {class: 'auth-buttons'});
+  const login = make('button', {type: 'button'}, 'Log in');
+  login.onclick = () => { history.pushState(null, '', '/auth'); authPage(); };
+  bar.append(login);
+  root.append(bar, make('textarea'));
+}
+
+function googleButton() {
+  if (S.google_button === false) return null;
+  const box = make('div', {class: 'qwenchat-auth-pc-other-login'});
+  const b = make('button', {type: 'button', class: 'qwenchat-auth-pc-other-login-button'});
+  b.append(make('span', {class: 'qwenchat-auth-pc-other-login-text'}, 'Continue with Google'));
+  b.onclick = () => {
+    const url = `${S.google}/oauth/google/login?origin=${location.host}`;
+    if (S.popup) window.open(url, 'qwen-oauth', 'width=480,height=640'); else location.href = url;
+  };
+  box.append(b);
+  return box;
+}
+
+function toast(text) {
+  const t = make('div', {class: 'qwen-chat-v2-toast qwen-chat-v2-toast-error qwen-chat-v2-toast-default'});
+  t.append(make('div', {class: 'qwen-chat-v2-toast-text'}, text));
+  document.body.append(t);
+}
+
+function codeStage() {
+  root.innerHTML = '';
+  const cells = make('div', {class: 'qwenchat-verification-code-input'});
+  for (let i = 0; i < 6; i++) cells.append(make('input', {class: 'qwenchat-verification-code-input-cell', maxlength: '1'}));
+  root.append(make('div', {class: 'qwenchat-email-otp-panel-title'}, 'Check your inbox'), cells);
+}
+
+async function sha256(text) {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function passwordStage() {
+  root.innerHTML = '';
+  const form = make('form');
+  const items = make('div', {class: 'qwenchat-auth-pc-input-items'});
+  const email = make('input', {name: 'email', placeholder: 'Enter Your Email'});
+  const password = make('input', {name: 'password', type: 'password', placeholder: 'Enter Your Password'});
+  items.append(email, password);
+  const submit = make('button', {type: 'submit', class: 'qwenchat-auth-pc-submit-button'}, 'Log in');
+  form.append(items, submit);
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const r = await fetch('/api/v2/auths/signin', {method: 'POST', headers: {'content-type': 'application/json'},
+      body: JSON.stringify({email: email.value, password: await sha256(password.value)})});
+    const {data} = await r.json();
+    if (data.code === 'NEED_CODE') return codeStage();
+    if (data.code) return toast(data.message);
+    localStorage.setItem('token', data.token);
+    location.replace('/');
+  };
+  root.append(make('div', {class: 'qwenchat-auth-pc-title'}, 'Log in to Qwen'), form);
+  const g = googleButton();
+  if (g) root.append(g);
+}
+
+function emailStage() {
+  root.innerHTML = '';
+  const panel = make('div', {class: 'qwenchat-email-otp-panel'});
+  panel.append(make('div', {class: 'qwenchat-email-otp-panel-title'}, 'Login with verification code'));
+  panel.append(make('input', {name: 'email', placeholder: 'Enter Your Email'}));
+  panel.append(make('button', {type: 'button', class: 'qwenchat-email-otp-panel-button'}, 'Continue'));
+  const back = make('div', {class: 'qwenchat-email-otp-panel-return'});
+  const toPassword = make('button', {type: 'button'}, 'Log in with a password');
+  toPassword.onclick = passwordStage;
+  back.append(toPassword);
+  panel.append(back);
+  root.append(panel);
+  const g = googleButton();
+  if (g) root.append(g);
+}
+
+function authPage() {
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const access = hash.get('access_token');
+  if (access) {
+    history.replaceState(null, '', '/auth');
+    localStorage.setItem('token', access);
+    if (window.opener) { root.textContent = 'You can close this window.'; if (!S.popup_stays) window.close(); return; }
+    location.replace('/');
+    return;
+  }
+  if (hash.get('oauth_sub')) {
+    history.replaceState(null, '', '/auth');
+    root.innerHTML = '';
+    root.append(make('div', {class: 'qwenchat-auth-pc-callback-name'}, 'Confirm that you want to log in as New User.'));
+    root.append(make('button', {type: 'button', class: 'qwenchat-auth-pc-callback-button'}, 'Cancel'));
+    root.append(make('button', {type: 'button', class: 'qwenchat-auth-pc-callback-button'}, 'Confirm'));
+    return;
+  }
+  emailStage();
+}
+
+window.addEventListener('storage', (e) => { if (e.key === 'token' && e.newValue) location.replace('/'); });
+if (location.pathname.startsWith('/auth')) authPage(); else chatPage();
+</script>
+</body>
+</html>

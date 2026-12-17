@@ -1,4 +1,4 @@
-"""The qwen-proxy command: serve (default), config, mcp, warmup, chats, doctor, usage, update (spec §8).
+"""The qwen-proxy command: serve (default), config, mcp, warmup, chats, doctor, usage, update, code (spec §8).
 
 Public API: main, pick_port, settings_from_args.
 
@@ -35,7 +35,7 @@ from .settings import (
 
 SERVER_APP = "qwen_proxy.server.app:app"
 PORT_SEARCH = 100
-_COMMANDS = ("serve", "config", "mcp", "warmup", "chats", "doctor", "usage", "update")
+_COMMANDS = ("serve", "config", "mcp", "warmup", "chats", "doctor", "usage", "update", "code")
 _LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "trace")
 _ENDPOINTS = (
     "/v1/chat/completions", "/v1/completions", "/v1/models", "/v1/embeddings",
@@ -88,7 +88,7 @@ def _add_run_flags(parser: argparse.ArgumentParser) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="qwen-proxy", description="Headless, OpenAI-compatible local proxy to chat.qwen.ai.")
     parser.add_argument("--version", action="version", version=f"qwen-proxy {__version__}")
-    sub = parser.add_subparsers(dest="command", metavar="{serve,config,mcp,warmup,chats,doctor,usage,update}")
+    sub = parser.add_subparsers(dest="command", metavar="{serve,config,mcp,warmup,chats,doctor,usage,update,code}")
 
     _add_run_flags(sub.add_parser("serve", help="run the server (the default)"))
     warmup_help = "open the browser at chat.qwen.ai to log in or finish a captcha"
@@ -179,6 +179,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ureset.add_argument("--yes", "-y", action="store_true", help="use it without asking")
     update = sub.add_parser("update", help="is a newer qwen-proxy on GitHub? prints the pip command (never updates)")
     update.add_argument("--check", action="store_true", help="ask GitHub now")
+    code = sub.add_parser("code", help="the Qwen Code login of the code route (api.qwen.ai, weekly Agent limit)")
+    cosub = code.add_subparsers(dest="action", metavar="{login,status,logout}", required=True)
+    cosub.add_parser("login", help="log in with Qwen Code's device flow (approve the code in a browser)")
+    cosub.add_parser("status", help="logged in or not, the plan and the token's expiry (no request)")
+    cosub.add_parser("logout", help="revoke the login at auth.qwen.ai and delete it here")
     return parser
 
 
@@ -983,6 +988,56 @@ def _update(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# code
+
+
+def _code(args: argparse.Namespace) -> int:
+    set_settings(settings_from_args(args))
+    return asyncio.run(_code_run(args))
+
+
+async def _code_run(args: argparse.Namespace, auth=None) -> int:
+    from .code.auth import CodeAuth
+    from .errors import QwenError
+
+    auth = auth or CodeAuth()
+    try:
+        if args.action == "status":
+            status = auth.status()
+            if not status["logged_in"]:
+                print("not logged in to Qwen Code (qwen-proxy code login)")
+                return 1
+            left = status["expires_in"]
+            print(f"logged in to Qwen Code, plan {status['plan'] or 'unknown'}")
+            print(f"access token expires {status['expires_at']}"
+                  + (f" (in {left} s)" if left > 0 else " (expired; renewed at the next request)"))
+            print(f"credentials {status['path']}")
+            return 0
+        if args.action == "logout":
+            try:
+                had = await auth.logout()
+            except QwenError as exc:
+                print(f"logged out here; revoking at auth.qwen.ai failed: {exc.message}")
+                return 1
+            print("logged out of Qwen Code" if had else "not logged in to Qwen Code")
+            return 0
+
+        def show(device) -> None:
+            print(f"Open {device.verification_uri_complete}")
+            print(f"and approve the code {device.user_code} (expires in {round(device.expires_at - time.time())} s).")
+            print("Waiting...", flush=True)
+
+        plan = await auth.login(show)
+        print(f"logged in to Qwen Code: plan {plan}")
+        return 0
+    except QwenError as exc:
+        _err(f"error: {exc.message}")
+        return 1
+    finally:
+        await auth.close()
+
+
+# ---------------------------------------------------------------------------
 # entry point
 
 
@@ -1026,6 +1081,8 @@ def main(argv: list[str] | None = None) -> int:
             return _usage(args)
         if args.command == "update":
             return _update(args)
+        if args.command == "code":
+            return _code(args)
         parser.print_help()
         return 2
     except UsageError as exc:
@@ -1035,7 +1092,7 @@ def main(argv: list[str] | None = None) -> int:
         _err(f"error: {exc}")
         return 1
     except OSError as exc:
-        if args.command not in ("chats", "doctor", "usage"):
+        if args.command not in ("chats", "doctor", "usage", "code"):
             raise
         _err(f"error: {exc}")
         return 1

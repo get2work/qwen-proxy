@@ -146,6 +146,10 @@ def _chrome_args(executable: Path, port: int, profile: Path, headless: bool) -> 
         "--no-default-browser-check",
         "--disable-blink-features=AutomationControlled",
         "--disable-background-networking",
+        # The Qwen tab must keep running when hidden or covered: baxia's collectors run on timers.
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
     ]
     if headless:
         args.append("--headless=new")

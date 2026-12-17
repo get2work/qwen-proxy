@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sign in - Google Accounts (fake)</title>
+<style>
+  body { font: 14px sans-serif; margin: 0; }
+  li { list-style: none; }
+  [role="link"] { display: block; margin: 8px; padding: 10px; width: 320px; border: 1px solid #ccc; cursor: pointer; }
+</style>
+<script src="/scenario.js"></script>
+</head>
+<body>
+<h1>Choose an account</h1>
+<div>to continue to qwen.ai</div>
+<ul id="list"></ul>
+<script>
+// Google's account chooser as automation scripts describe it: one [data-identifier="<email>"] row per account,
+// and a "Use another account" row without one. Every key press is kept in window.__keys.
+const S = window.SCENARIO;
+window.__keys = [];
+for (const type of ['keydown', 'keypress', 'beforeinput', 'input']) document.addEventListener(type, (e) => window.__keys.push(type), true);
+const list = document.getElementById('list');
+for (const email of S.accounts) {
+  const li = document.createElement('li');
+  const row = document.createElement('div');
+  row.setAttribute('role', 'link');
+  row.setAttribute('tabindex', '0');
+  row.setAttribute('data-identifier', email);
+  row.innerHTML = `<div>${email.split('@')[0]}</div><div>${email}</div>`;
+  row.onclick = () => { location.href = `${S.qwen}/auth#access_token=tok-${encodeURIComponent(email)}`; };
+  li.append(row);
+  list.append(li);
+}
+const other = document.createElement('li');
+other.innerHTML = '<div role="link" tabindex="0">Use another account</div>';
+list.append(other);
+</script>
+</body>
+</html>

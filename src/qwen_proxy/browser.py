@@ -17,7 +17,10 @@ lost requests within 5 min, requests are spaced QWEN_PROXY_BACKOFF s apart.
 
 Like the site, no request to chat.qwen.ai starts before the page's anti-bot module (baxia, which signs
 our in-page fetch) is ready, and each carries the headers the site's own client adds. While the tab is
-open, a few mouse movements a minute keep baxia's behaviour log fed (QWEN_PROXY_ACTIVITY).
+open, a few mouse movements a minute keep baxia's behaviour log fed (QWEN_PROXY_ACTIVITY), never into a hidden
+tab, and focus emulation keeps the page reporting focus. Every send records how the tab was (``tab_state``).
+During a captcha hard block nothing is sent: requests fail at once with QwenBlocked.
+A logged-out tab is logged back in by ``relogin`` (QWEN_PROXY_AUTO_LOGIN), when that is on.
 """
 
 from __future__ import annotations
@@ -36,9 +39,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-from . import cdp
+from . import cdp, tab_state
 from .apikey import REFRESH_MARGIN, jwt_expiry, refusal_details, refusal_text
-from .captcha import CAPTCHA, _NoCaptchaAppeared, is_challenge, visible_captcha, wait_for_human
+from .captcha import CAPTCHA, _NoCaptchaAppeared, block_error, clear_block, is_challenge, visible_captcha, wait_for_human
 from .cdp import DEFAULT_PORT, CDPPage
 from .contracts import (
     MEMBER_HOST,
@@ -59,6 +62,7 @@ from .errors import (
     ConnectionLost,
     InvalidRequest,
     KeyExpired,
+    QwenBlocked,
     QwenError,
     RateLimited,
     TransportError,
@@ -66,6 +70,7 @@ from .errors import (
     UpstreamTimeout,
     WafBlocked,
 )
+from .relogin import RELOGIN, relogin, remember
 from .settings import Settings, get_settings
 from .sse import quota_in
 
@@ -160,10 +165,12 @@ DEVICE_JS = ("(() => { const c = document.cookie.split(';').map((x) => x.trim())
              "return d.trim() || localStorage.getItem('qwen_chat_device_id') || ''; })()")
 # The site's own gate before a protected call (FE 0.3.65 Pm(), awaited by Fm()): AWSC, baxia loaded and initialised,
 # and a uid token. ``page`` (performance.timeOrigin) tells one page load from the next. Outside the helper, like LOCALE_JS.
-BAXIA_READY_JS = ("(() => { const load = performance.timeOrigin; try { const b = window.__baxia__, fy = b && b.getFYModule; "
-                  "return {page: load, ready: typeof (window.AWSC && window.AWSC.configFYEx) === 'function' "
+# ``tab`` (tab_state.TAB_JS) rides along, so recording the tab at each send costs no round trip.
+BAXIA_READY_JS = ("(() => { const load = performance.timeOrigin, tab = " + tab_state.TAB_JS + "; "
+                  "try { const b = window.__baxia__, fy = b && b.getFYModule; "
+                  "return {page: load, tab, ready: typeof (window.AWSC && window.AWSC.configFYEx) === 'function' "
                   "&& !!window.baxiaCommon && !!(b && b.baxiaPromptInit) && !!window.baxiaInitialized "
-                  "&& !!(fy && fy.getUidToken && fy.getUidToken())}; } catch (e) { return {page: load, ready: false}; } })()")
+                  "&& !!(fy && fy.getUidToken && fy.getUidToken())}; } catch (e) { return {page: load, tab, ready: false}; } })()")
 # The site's Accept-Language locale (its Kz()) and the UTC offset its Timezone header shows, read once per page load.
 PAGE_ENV_JS = ("(() => ({locale: localStorage.getItem('locale') || navigator.language || 'en-US', "
                "offset: -new Date().getTimezoneOffset()}))()")
@@ -312,6 +319,11 @@ class BrowserTransport:
         self._closed = False      # set under _lock by close(): no activity tick starts after it
         self._pointer = (400, 300)
         self._sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
+        self._load: Any = None            # the page load the gate saw last
+        self._tab: dict[str, Any] | None = None   # and how the tab was then
+        self._last_input: float | None = None     # monotonic time of our last synthetic input
+        self._focus_for: tuple[Any, Any] = (None, None)  # (page, load) focus emulation was sent for
+        self._block_load: Any = None      # the page load a hard block came on; a reload ends the block
 
     def _cfg(self) -> Settings:
         return self._settings if self._settings is not None else get_settings()
@@ -336,7 +348,8 @@ class BrowserTransport:
             await self._drop_page()
             cfg = self._cfg()
             info = await cdp.probe(self.port)
-            if info is None:
+            launched = info is None
+            if launched:
                 log.info("no browser on DevTools port %s; launching one", self.port)
                 self._stop_process()
                 self._proc = await cdp.launch_chrome(
@@ -350,6 +363,9 @@ class BrowserTransport:
             if not self._announced:
                 self._announced = True
                 log.info("using %s (DevTools port %s)", (info or {}).get("Browser") or "an unknown browser", self.port)
+                if not launched:
+                    log.info("tip: keep the chat.qwen.ai tab in a window of its own and do not minimise it: Chrome "
+                             "slows down hidden tabs, and Qwen's anti-bot checks run in that tab")
             page = await CDPPage.attach(self.port)
             try:
                 if "chat.qwen.ai" not in page.url:
@@ -412,6 +428,7 @@ class BrowserTransport:
             await page.send("Input.dispatchMouseEvent", {
                 "type": "mouseMoved", "x": random.randint(80, 900), "y": random.randint(80, 600),
             })
+            self._last_input = time.monotonic()
             await asyncio.sleep(self._WARMUP_PAUSE)
         await self._call(page, "scroll", {"dy": 260})
         await asyncio.sleep(self._WARMUP_PAUSE)
@@ -425,6 +442,7 @@ class BrowserTransport:
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._BAXIA_TIMEOUT
+        self._tab = None
         while not page.closed:
             try:
                 state = await page.evaluate(BAXIA_READY_JS, await_promise=False, timeout=5)
@@ -432,6 +450,10 @@ class BrowserTransport:
                 state = None
             state = state if isinstance(state, dict) else {}
             load = state.get("page")
+            self._load = load
+            self._tab = state.get("tab") if isinstance(state.get("tab"), dict) else None
+            if self._focus_for != (page, load):
+                await self._emulate_focus(page, load)
             if load is not None and (load != self._env_load or time.monotonic() - self._env_at >= self._ENV_EVERY):
                 await self._read_env(page, load)
             if state.get("ready") or (load is not None and load == self._unready_load):
@@ -442,6 +464,24 @@ class BrowserTransport:
                             self._BAXIA_TIMEOUT)
                 return
             await asyncio.sleep(self._BAXIA_POLL)
+
+    async def _emulate_focus(self, page: CDPPage, load: Any) -> None:
+        """Make the page see itself focused (``document.hasFocus()``, focus/blur), on every new attach and page load.
+        Our session's setting only: it ends when the session closes, and does not change ``document.hidden``."""
+        self._focus_for = (page, load)
+        try:
+            await page.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=5)
+        except TransportError as exc:
+            log.debug("focus emulation not set: %s", exc)
+
+    def _note_tab(self, url: str) -> None:
+        """The tab as the gate just read it, on the request's dashboard record and in the DEBUG log."""
+        from .server.eventlog import note  # the dashboard's request summary, when a server request runs this
+
+        tab = dict(self._tab or {})
+        tab["tick_s"] = round(time.monotonic() - self._last_input, 1) if self._last_input is not None else None
+        log.debug("sending %s: %s", urlsplit(url).path, tab_state.describe(tab))
+        note(tab=tab)
 
     async def _read_env(self, page: CDPPage, load: Any) -> None:
         """The page's locale and UTC offset, for the Accept-Language and Timezone headers."""
@@ -465,7 +505,8 @@ class BrowserTransport:
 
     def _captcha_up(self) -> bool:
         # A stray mouse move during the auto-solver's drag (or a person's) breaks the drag.
-        return bool(self._humans or CAPTCHA.pending or CAPTCHA.solving)
+        # The auto-login, too: it clicks. Its own state, as a request that gave up leaves it running.
+        return bool(self._humans or CAPTCHA.pending or CAPTCHA.solving or RELOGIN.running)
 
     async def _keep_active(self) -> None:
         """Until :meth:`close`: QWEN_PROXY_ACTIVITY mouse movements a minute over the tab, and a focus event
@@ -487,6 +528,11 @@ class BrowserTransport:
             try:
                 if await visible_captcha(page):
                     continue
+                # A person cannot move the mouse in a hidden tab; the window state also covers a minimised one.
+                tab = await tab_state.read(page)
+                if tab_state.is_hidden(tab):
+                    log.debug("activity tick skipped: %s", tab_state.describe(tab))
+                    continue
                 await self._move(page)
                 if ticks % rate == 0 and not self._captcha_up():
                     await page.evaluate(FOCUS_JS, await_promise=False, timeout=5)
@@ -507,6 +553,7 @@ class BrowserTransport:
             point = (x0 + (x1 - x0) * i // steps + jitter, y0 + (y1 - y0) * i // steps + jitter)
             await page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": point[0], "y": point[1]})
             self._pointer = point
+            self._last_input = time.monotonic()
             await self._sleep(random.uniform(0.02, 0.08))
 
     async def _retry_once(self, op: Callable[[], Awaitable[T]]) -> T:
@@ -571,6 +618,9 @@ class BrowserTransport:
         self._humans += 1
         try:
             await wait_for_human(page, appear_timeout=0.5 if seen else 5)
+        except QwenBlocked:
+            self._block_load = self._load
+            raise
         except _NoCaptchaAppeared:
             if not seen:
                 raise
@@ -620,9 +670,26 @@ class BrowserTransport:
         if _is_qwen(url):
             # The page gets the URL already normalised; other hosts (signed OSS URLs) keep their exact bytes.
             args = {**args, "url": url}
+            await self._check_block(page)
             await self._await_baxia(page)
+            self._note_tab(url)
             await self._pace()
         await self._call(page, "start", args)
+
+    async def _check_block(self, page: CDPPage) -> None:
+        """During a captcha hard block nothing goes to Qwen: raise QwenBlocked, unless the tab was reloaded since."""
+        error = block_error()
+        if error is None:
+            return
+        if self._block_load is not None:
+            with contextlib.suppress(TransportError):
+                state = await page.evaluate(BAXIA_READY_JS, await_promise=False, timeout=5)
+                load = state.get("page") if isinstance(state, dict) else None
+                if load is not None and load != self._block_load:
+                    self._block_load = None
+                    clear_block("the Qwen tab was reloaded")
+                    return
+        raise error
 
     async def _state(self, page: CDPPage, op: str, rid: str) -> Any:
         """``poll``/``drain`` of one request; None when the page no longer has it (it navigated)."""
@@ -679,10 +746,28 @@ class BrowserTransport:
         log.warning("%s: the chat.qwen.ai tab reloaded under the request; sending it once more", what)
 
     async def _check_login(self, page: CDPPage) -> None:
-        """Before a request on the tab's own login: renew ``localStorage.token`` if it is (nearly) expired."""
+        """Before a request on the tab's own login: renew ``localStorage.token`` if it is (nearly) expired, and
+        log a logged-out tab back in (QWEN_PROXY_AUTO_LOGIN; nothing when it is off or cooling down)."""
         token = await self._call(page, "token")
-        if token and _expiring(str(token)):
+        if not token:
+            await self._log_back_in(page)
+        elif _expiring(str(token)):
+            await self._renew_or_log_in(page)
+
+    async def _log_back_in(self, page: CDPPage) -> bool:
+        """True when the tab is logged in again (by ``relogin`` or a person it called)."""
+        outcome = await relogin(page, headless=self._cfg().browser_headless)
+        if outcome.ok:
+            self._renewed_at = self._renew_failed = None
+        return outcome.ok
+
+    async def _renew_or_log_in(self, page: CDPPage) -> None:
+        """:meth:`_renew`; when Qwen refuses it (the login is over), log back in, else raise its error."""
+        try:
             await self._renew(page)
+        except AuthError:
+            if not await self._log_back_in(page):
+                raise
 
     async def _renew(self, page: CDPPage) -> None:
         """Renew the tab's login the way the page does (its httpOnly ``refresh_token`` cookie).
@@ -951,11 +1036,18 @@ class BrowserTransport:
             raise TransportError(f"in-page {method} {url.split('?', 1)[0]} failed: {state.get('err') or 'no response'}")
         return RawResponse(status, dict(state.get("headers") or {}), base64.b64decode(state.get("body") or ""))
 
-    async def logged_in(self) -> bool:
-        async def op() -> bool:
-            return bool(await self._call(await self._ensure(), "logged_in"))
+    async def logged_in(self, *, relogin: bool = False) -> bool:
+        async def op() -> tuple[CDPPage, bool]:
+            page = await self._ensure()
+            return page, bool(await self._call(page, "logged_in"))
 
-        return await self._retry_once(op)
+        page, logged_in = await self._retry_once(op)
+        if not logged_in:
+            return await self._log_back_in(page) if relogin else False
+        if RELOGIN.email is None:  # once: this runs before every new chat
+            with contextlib.suppress(TransportError):
+                await remember(page)
+        return True
 
     async def refresh_tokens(self, refresh_token: str) -> TokenPair:
         async with self._refresh_lock:
@@ -1005,8 +1097,8 @@ class BrowserTransport:
 
         page, token = await self._retry_once(read)
         if not token:
-            return False
-        await self._renew(page)
+            return await self._log_back_in(page)
+        await self._renew_or_log_in(page)
         return True
 
 

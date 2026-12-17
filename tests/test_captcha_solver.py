@@ -25,29 +25,31 @@ from pathlib import Path
 import aiohttp
 import pytest
 
-from qwen_proxy import captcha, cdp, notify
+from qwen_proxy import captcha, cdp, notify, tab_state
 from qwen_proxy.browser import BrowserTransport
 from qwen_proxy.captcha import CaptchaState, solve_attempts, wait_for_human
 from qwen_proxy.cdp import CDPPage
-from qwen_proxy.errors import CaptchaRequired, TransportError
+from qwen_proxy.errors import CaptchaRequired, QwenBlocked, TransportError
 from qwen_proxy.settings import Settings, set_settings
 
 FIXTURES = Path(__file__).parent / "fixtures" / "captcha"
 NC_PREFIX = captcha._NC_JS.split("__ARGS__", 1)[0]
 
 
-def solver_on(attempts: int | None = None) -> None:
+def solver_on(attempts: int | None = None, *, block_backoff: int = 300) -> None:
     settings = Settings()
     settings.captcha_solve = True  # declared by settings.py with part B; setattr works before and after
     if attempts is not None:
         settings.captcha_solve_attempts = attempts
+    settings.block_backoff = block_backoff
     set_settings(settings)
 
 
 @pytest.fixture(autouse=True)
 def fast(monkeypatch):
     for name, value in {"_POLL": 0.02, "_BEEP_EVERY": 0.05, "_PACE": 0.3, "_SOLVE_POLL": 0.05,
-                        "_WIDGET_WAIT": 3.0, "_VERDICT_WAIT": 4.0, "_GONE_WAIT": 3.0}.items():
+                        "_WIDGET_WAIT": 3.0, "_VERDICT_WAIT": 4.0, "_GONE_WAIT": 3.0, "_ESCALATION_WAIT": 0.5,
+                        "_BLOCK_CHECK": 0.1}.items():
         monkeypatch.setattr(captcha, name, value)
     monkeypatch.setattr(captcha, "CAPTCHA", CaptchaState())
     beeps: list[int] = []
@@ -200,17 +202,19 @@ async def open_page(headless_chrome, site):
 
 
 FOCUS = {"Browser.getWindowForTarget", "Page.bringToFront"}   # notify.focus_chrome, for the person
+READS = {captcha._VISIBLE_JS, tab_state.TAB_JS}                 # + _NC_JS probes; the tab read adds getWindowForTarget
 
 
 async def audit(page: RecordingPage, *, presses: int, index: int = 1, frame: str = "punish",
                 focus: bool = False) -> list[dict]:
     """Only reads, the slider handle's drag and (with focus on) bringToFront were sent; only the handle was pressed."""
     methods = {method for method, _ in page.calls}
-    assert methods <= {"Runtime.evaluate", "Input.dispatchMouseEvent", "Page.bringToFront"} | (FOCUS if focus else set())
+    assert methods <= {"Runtime.evaluate", "Input.dispatchMouseEvent", "Page.bringToFront", "Browser.getWindowForTarget"} \
+        | (FOCUS if focus else set())
     for method, params in page.calls:
         if method == "Runtime.evaluate":
             expr = params["expression"]
-            assert expr == captcha._VISIBLE_JS or expr.startswith(NC_PREFIX) or (focus and expr == "document.title"), expr[:80]
+            assert expr in READS or expr.startswith(NC_PREFIX) or (focus and expr == "document.title"), expr[:80]
     mouse = [p for m, p in page.calls if m == "Input.dispatchMouseEvent"]
     assert [p["type"] for p in mouse if p["type"] != "mouseMoved"] == ["mousePressed", "mouseReleased"] * presses
     assert all(p.get("button") in ("left", "none") for p in mouse)
@@ -349,28 +353,87 @@ async def test_failure_class_hands_over_with_beep_and_focus(open_page, fast):
     await audit(page, presses=1, focus=True)
 
 
-async def test_hard_block_after_the_drag(open_page, caplog):
+async def test_hard_block_after_the_drag_answers_every_waiter_at_once(open_page, caplog, fast):
     solver_on(2)
     page = await open_page("mode=block")
+    first = [waiter(page), waiter(page)]
+    with caplog.at_level(logging.WARNING, logger="qwen_proxy.captcha"):
+        results = await asyncio.wait_for(asyncio.gather(*first, return_exceptions=True), 10)
+    try:
+        assert all(isinstance(r, QwenBlocked) for r in results), results
+        assert solver()["last"] == "blocked:300" and solver()["attempts"] == 1 and solver()["handed_to_human"] == 0
+        assert "captcha auto-solve: blocked:300 (hard block) (slider nc_1, distance 258 px" in caplog.text
+        snap = captcha.CAPTCHA.snapshot()
+        assert snap["state"] == "blocked" and snap["last_outcome"] == "blocked" and not snap["pending"]
+        assert snap["blocked"]["code"] == "300" and snap["blocked"]["detail"] == "aB3xYz"
+        assert 295 < results[0].retry_after <= 300 and results[0].http_status == 503
+        calls = len(page.calls)
+        with pytest.raises(QwenBlocked):                  # a later waiter: no wait, no page read
+            await wait_for_human(page, timeout=30)
+        assert len(page.calls) == calls
+        await asyncio.sleep(0.12)
+        assert fast                                      # the beep goes on during the block
+        await audit(page, presses=1)
+    finally:
+        captcha.CAPTCHA.unblock()
+
+
+@pytest.mark.parametrize("solve", [True, False])
+async def test_a_block_already_showing_is_never_dragged_or_waited_on(open_page, solve):
+    if solve:
+        solver_on()
+    page = await open_page("mode=blocknow")
+    began = asyncio.get_running_loop().time()
+    with pytest.raises(QwenBlocked, match="Qwen is blocking requests"):
+        await wait_for_human(page, timeout=30)
+    try:
+        assert asyncio.get_running_loop().time() - began < 2
+        assert solver()["attempts"] == 0 and solver()["handed_to_human"] == 0
+        await audit(page, presses=0)
+    finally:
+        captcha.CAPTCHA.unblock()
+
+
+async def test_a_persons_drag_that_ends_in_a_block_ends_the_wait(open_page):
+    page = await open_page("mode=ok")                   # solver off: the person drags
+    waiting = waiter(page)
+    await asyncio.sleep(0.3)
+    assert not waiting.done()
+    frame = "document.querySelector('iframe').contentDocument"
+    await page.look(f"{frame}.getElementById('nocaptcha').innerHTML = '<div class=\"errloading\">blocked (error:xY12ab)</div>'")
+    with pytest.raises(QwenBlocked):
+        await asyncio.wait_for(waiting, 5)
+    try:
+        assert captcha.CAPTCHA.snapshot()["blocked"]["detail"] == "xY12ab"
+    finally:
+        captcha.CAPTCHA.unblock()
+
+
+async def test_block_backoff_zero_keeps_the_old_wait_for_a_person(open_page):
+    solver_on(block_backoff=0)
+    page = await open_page("mode=blocknow")
+    await person_solves(page, waiter(page))
+    assert solver()["attempts"] == 0 and solver()["handed_to_human"] == 1 and not captcha.CAPTCHA.blocked
+
+
+@pytest.mark.parametrize("esc", [100, 200, 260])
+async def test_an_escalation_is_named(open_page, caplog, esc):
+    solver_on(2)
+    page = await open_page(f"mode=warn&esc={esc}")
     with caplog.at_level(logging.WARNING, logger="qwen_proxy.captcha"):
         await person_solves(page, waiter(page))
-    assert solver()["last"] == "blocked" and solver()["attempts"] == 1 and solver()["handed_to_human"] == 1
-    assert "captcha auto-solve: blocked (slider nc_1, distance 258 px" in caplog.text
+    assert solver()["last"] == f"escalated:{esc}" and solver()["attempts"] == 1      # never dragged again
+    assert f"captcha auto-solve: escalated:{esc} ({captcha.ESCALATIONS[esc]})" in caplog.text
     await audit(page, presses=1)
 
 
-@pytest.mark.parametrize("query, reason", [
-    ("mode=blocknow", "blocked"), ("mode=nowidget", "no_widget"), ("mode=ok&cover=1", "skipped:covered"),
-])
+@pytest.mark.parametrize("query, reason", [("mode=nowidget", "no_widget"), ("mode=ok&cover=1", "skipped:covered")])
 async def test_no_drag_without_a_ready_slider(open_page, monkeypatch, caplog, query, reason):
     monkeypatch.setattr(captcha, "_WIDGET_WAIT", 1.0)
     solver_on()
     page = await open_page(query)
-    began = asyncio.get_running_loop().time()
     with caplog.at_level(logging.WARNING, logger="qwen_proxy.captcha"):
         await person_solves(page, waiter(page))
-    if reason == "blocked":                              # a hard block goes to the person at once
-        assert asyncio.get_running_loop().time() - began < captcha._WIDGET_WAIT * 0.8
     assert solver()["attempts"] == 0 and solver()["handed_to_human"] == 1
     assert f"captcha auto-solve: no drag ({reason}); leaving it to a person" in caplog.text
     assert not [p for m, p in page.calls if m == "Input.dispatchMouseEvent"]
@@ -383,8 +446,9 @@ async def test_solver_off_by_default_never_touches_the_page(open_page, fast):
         await wait_for_human(page, timeout=1)
     assert solver() == {"enabled": False, "solving": False, "attempts": 0, "solved": 0, "failed": 0,
                         "handed_to_human": 1, "last": None}
-    assert fast and page.calls and {m for m, _ in page.calls} == {"Runtime.evaluate"}
-    assert all(p["expression"] == captcha._VISIBLE_JS for _, p in page.calls)
+    assert fast and page.calls and {m for m, _ in page.calls} == {"Runtime.evaluate", "Browser.getWindowForTarget"}
+    assert all(p["expression"] in READS or p["expression"].startswith(NC_PREFIX)
+               for m, p in page.calls if m == "Runtime.evaluate")
     await audit(page, presses=0)
 
 
@@ -413,9 +477,12 @@ async def test_focus_setting_brings_the_tab_forward_before_the_drag(open_page):
     notify.set_focus(True)
     page = await open_page("mode=ok")
     await wait_for_human(page, timeout=30)
-    assert page.calls[0:2] == [("Runtime.evaluate", {"expression": captcha._VISIBLE_JS, "returnByValue": True,
-                                                     "awaitPromise": False, "userGesture": True}),
-                               ("Page.bringToFront", {})]
+    methods = [m for m, _ in page.calls]
+    front = methods.index("Page.bringToFront")
+    assert page.calls[0] == ("Runtime.evaluate", {"expression": captcha._VISIBLE_JS, "returnByValue": True,
+                                                  "awaitPromise": False, "userGesture": True})
+    assert front < methods.index("Input.dispatchMouseEvent")       # forward before the drag...
+    assert methods.index("Browser.getWindowForTarget") < front     # ...and the tab read before that
     await audit(page, presses=1)
 
 
@@ -439,6 +506,8 @@ async def test_browser_transport_request_goes_through_after_an_auto_solve(fast):
                 base = {"index": 1, "distance": 260, "left": 0}
                 if args:
                     return {"state": "ready", "x": 300.0, "y": 200.0, "scale": 1, **base}
+                if not any(probes):                      # the hard-block check before the drag
+                    return {"state": "waiting", **base}
                 tab.captcha = None                       # nc.js passed; baxia closes the dialog
                 return {"state": "passed", **base, "left": 260}
             return plain(expression)
@@ -458,7 +527,7 @@ async def test_browser_transport_request_goes_through_after_an_auto_solve(fast):
         finally:
             await transport.close()
     assert captcha.CAPTCHA.snapshot()["last_outcome"] == "auto-solved" and solver()["solved"] == 1
-    assert probes[0] and probes[-1] is None and tab.mouse >= 22 + 4 + 2 and fast == []
+    assert probes[0] is None and probes[1] and probes[-1] is None and tab.mouse >= 22 + 4 + 2 and fast == []
 
 
 def test_health_and_dashboard_status_carry_the_solver_counters():
