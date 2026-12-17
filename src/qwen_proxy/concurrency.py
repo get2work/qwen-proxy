@@ -6,7 +6,8 @@ Public API: TurnLimiter, TURNS.
 ``client.QwenClient.create_chat`` holds a slot from its first send to the end of the reply
 (text, image and video sends; a video gives its slot back before the task is polled), and passes
 :meth:`_Slot.pace` before EVERY send, the first one and each re-send (429, backup model, refusal),
-so a burst of agents or a retry storm reaches Qwen spaced out. Turns over the limit and sends that
+so a burst of agents or a retry storm reaches Qwen spaced out; a send that creates a new chat waits a random
+extra gap on top (``QWEN_PROXY_NEWCHAT_JITTER``), so a burst of new chats is not evenly spaced. Turns over the limit and sends that
 must wait wait in arrival order; a waiter that is cancelled (its client left) leaves the queue.
 ``/health``, ``/v1/models``, task polling, chat titles and the dashboard never pass the gate.
 """
@@ -14,6 +15,7 @@ must wait wait in arrival order; a waiter that is cancelled (its client left) le
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 import weakref
 from collections import deque
@@ -42,9 +44,9 @@ class _Slot:
         self.waited += self._limiter.clock() - started
         self._held = True
 
-    async def pace(self) -> None:
+    async def pace(self, *, new_chat: bool = False) -> None:
         """Wait until the next send may start (see :meth:`TurnLimiter.pace`)."""
-        self.waited += await self._limiter.pace()
+        self.waited += await self._limiter.pace(new_chat=new_chat)
 
     def release(self) -> None:
         if self._held:
@@ -55,20 +57,22 @@ class _Slot:
 class TurnLimiter:
     """A FIFO counting limit plus send pacing, both read from the settings at use time unless fixed.
 
-    ``limit`` 0 = unlimited; ``min_interval`` 0 and ``per_minute`` 0 = no pacing. ``clock`` and ``sleep``
-    exist for tests (a fake clock).
+    ``limit`` 0 = unlimited; ``min_interval``, ``per_minute`` and ``newchat_jitter`` 0 = no pacing. ``clock``,
+    ``sleep`` and ``jitter`` exist for tests (a fake clock).
     """
 
     def __init__(self, limit: int | None = None, *, min_interval: float | None = None,
-                 per_minute: int | None = None) -> None:
+                 per_minute: int | None = None, newchat_jitter: float | None = None) -> None:
         self._fixed = limit
         self._fixed_interval = min_interval
         self._fixed_per_minute = per_minute
+        self._fixed_jitter = newchat_jitter
         self._waiters: deque[asyncio.Future[None]] = deque()
         self.active = 0
         self.peak = 0
         self.clock: Callable[[], float] = time.monotonic
         self.sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
+        self.jitter: Callable[[float, float], float] = random.uniform
         self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
         self._last_start: float | None = None
         self._starts: deque[float] = deque()
@@ -90,6 +94,11 @@ class TurnLimiter:
     def per_minute(self) -> int:
         value = self._fixed_per_minute if self._fixed_per_minute is not None else get_settings().max_per_minute
         return max(0, int(value or 0))
+
+    @property
+    def newchat_jitter(self) -> float:
+        value = self._fixed_jitter if self._fixed_jitter is not None else get_settings().newchat_jitter
+        return max(0.0, float(value or 0))
 
     def _free(self) -> bool:
         return self.limit == 0 or self.active < self.limit
@@ -141,9 +150,9 @@ class TurnLimiter:
             self._starts.popleft()
         return len(self._starts)
 
-    def _wait_for(self, now: float) -> float:
+    def _wait_for(self, now: float, extra: float = 0.0) -> float:
         wait = 0.0
-        interval = self.min_interval
+        interval = self.min_interval + extra
         if interval > 0 and self._last_start is not None:
             wait = self._last_start + interval - now
         cap = self.per_minute
@@ -151,15 +160,18 @@ class TurnLimiter:
             wait = max(wait, self._starts[-cap] + WINDOW - now)
         return wait
 
-    async def pace(self) -> float:
-        """Wait until a send may start: ``min_interval`` after the last start, and under ``per_minute`` starts in
-        the last 60 s. Sends wait one at a time in arrival order (``asyncio.Lock`` is FIFO); a cancelled one
-        leaves its place to the next. Returns the seconds waited."""
+    async def pace(self, *, new_chat: bool = False) -> float:
+        """Wait until a send may start: ``min_interval`` after the last start (for a ``new_chat`` send plus a random
+        0.2-1.5 x ``newchat_jitter``), and under ``per_minute`` starts in the last 60 s. Sends wait one at a time
+        in arrival order (``asyncio.Lock`` is FIFO); a cancelled one leaves its place to the next. Returns the
+        seconds waited."""
         started = self.clock()
         self._pacing += 1
         try:
             async with self._lock():
-                while (wait := self._wait_for(self.clock())) > 0:
+                scale = self.newchat_jitter if new_chat else 0.0
+                extra = self.jitter(0.2, 1.5) * scale if scale > 0 else 0.0
+                while (wait := self._wait_for(self.clock(), extra)) > 0:
                     await self.sleep(wait)  # settings are read again: a lowered interval takes effect at once
                 now = self.clock()
                 self._last_start = now
@@ -194,6 +206,7 @@ class TurnLimiter:
         self._sends = 0
         self.clock = time.monotonic
         self.sleep = asyncio.sleep
+        self.jitter = random.uniform
 
 
 TURNS = TurnLimiter()

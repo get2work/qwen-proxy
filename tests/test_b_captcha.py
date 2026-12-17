@@ -34,7 +34,9 @@ def test_state_snapshot_and_refcount():
     clock = Clock()
     state = CaptchaState(clock)
     assert state.snapshot() == {"pending": False, "since": None, "waited": 0.0, "remaining": 0.0,
-                                "count": 0, "last_outcome": None}
+                                "count": 0, "last_outcome": None,
+                                "solver": {"enabled": False, "solving": False, "attempts": 0, "solved": 0, "failed": 0,
+                                           "handed_to_human": 0, "last": None}}
     state.begin(timeout=180)
     clock.now += 10
     state.begin(timeout=60)              # a second waiter on the same captcha

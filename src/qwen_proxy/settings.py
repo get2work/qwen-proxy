@@ -161,6 +161,21 @@ def _check_interval(value: float) -> None:
         raise ValueError("must be from 0 (off) to 3600 seconds")
 
 
+def _check_activity(value: int) -> None:
+    if not 0 <= value <= 60:
+        raise ValueError("must be from 0 (off) to 60 a minute")
+
+
+def _check_jitter(value: float) -> None:
+    if not 0 <= value <= 60:
+        raise ValueError("must be from 0 (off) to 60 seconds")
+
+
+def _check_solve_attempts(value: int) -> None:
+    if not 1 <= value <= 2:
+        raise ValueError("must be 1 or 2")
+
+
 def _check_retries(value: int) -> None:
     if value < 0:
         raise ValueError("must be 0 (off) or more; at most 3 are used")
@@ -223,6 +238,9 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROXY_VIDEO_TIMEOUT", "int", "video_timeout", 600, "how long to wait for a video to render (s)"),
     SettingSpec("QWEN_PROXY_BACKOFF", "int", "backoff", 5,
                 "after a captcha or two lost requests: seconds between browser requests for 5 min (0 = off)"),
+    SettingSpec("QWEN_PROXY_ACTIVITY", "int", "activity", 4,
+                "mouse movements a minute over the Qwen tab (and a focus event a minute) that keep its anti-bot "
+                "behaviour log fed; never a click or a key (0 = off)", check=_check_activity, off=4, soft=True),
     SettingSpec("QWEN_PROXY_REFUSAL_RETRIES", "int", "refusal_retries", 1,
                 "same-model retries after a refusal no backup model takes (0 = off, at most 3)",
                 check=_check_retries, off=1, soft=True),
@@ -246,6 +264,9 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROXY_MIN_INTERVAL", "float", "min_interval", 1.0,
                 "least seconds between the starts of two sends to Qwen; later ones wait in order (0 = off)",
                 check=_check_interval, off=1.0, soft=True),
+    SettingSpec("QWEN_PROXY_NEWCHAT_JITTER", "float", "newchat_jitter", 1.0,
+                "a send that creates a new chat waits a random 0.2-1.5 x this many seconds more after the last "
+                "send (0 = off)", check=_check_jitter, off=1.0, soft=True),
     SettingSpec("QWEN_PROXY_MAX_PER_MINUTE", "int", "max_per_minute", 0,
                 "most sends to Qwen started in any 60 s; more wait (0 = no cap)", check=_check_not_negative, off=0,
                 soft=True),
@@ -258,6 +279,10 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 off="https://github.com/get2work/qwen-proxy"),
     SettingSpec("QWEN_PROXY_CAPTCHA_SOUND", "bool", "captcha_sound", True, "beep while a captcha waits"),
     SettingSpec("QWEN_PROXY_CAPTCHA_FOCUS", "bool", "captcha_focus", True, "bring the browser to the front for a captcha"),
+    SettingSpec("QWEN_PROXY_CAPTCHA_SOLVE", "bool", "captcha_solve", False,
+                "drag the baxia slider captcha once by itself before calling you (off = always wait for you)"),
+    SettingSpec("QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS", "int", "captcha_solve_attempts", 1,
+                "drags per slider captcha (1 or 2)", check=_check_solve_attempts, off=1, soft=True),
     SettingSpec("QWEN_PROXY_MCP_CONFIG", "path", "mcp_config", help="MCP servers file",
                 default_factory=lambda: config_dir() / "mcp.json"),
     SettingSpec("QWEN_PROXY_URL", "str", "proxy_url", "http://127.0.0.1:8090", "server URL used by qwen-proxy-mcp"),
@@ -315,6 +340,7 @@ class Settings:
     prompt_style: str = "labeled"
     video_timeout: int = 600
     backoff: int = 5
+    activity: int = 4
     refusal_retries: int = 1
     refusal_detect: str = "all"
     refusal_patterns: str = ""
@@ -325,12 +351,15 @@ class Settings:
     context_length: str = ""
     max_concurrent: int = 4
     min_interval: float = 1.0
+    newchat_jitter: float = 1.0
     max_per_minute: int = 0
     allow_api_reset: bool = False
     update_check: bool = True
     update_repo: str = "https://github.com/get2work/qwen-proxy"
     captcha_sound: bool = True
     captcha_focus: bool = True
+    captcha_solve: bool = False
+    captcha_solve_attempts: int = 1
     mcp_config: Path = field(default_factory=lambda: config_dir() / "mcp.json")
     proxy_url: str = "http://127.0.0.1:8090"
     mcp_model: str = DEFAULT_MODEL

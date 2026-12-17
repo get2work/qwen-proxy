@@ -75,10 +75,12 @@ def no_chat_pause(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def no_turn_pacing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sends to Qwen are spaced QWEN_PROXY_MIN_INTERVAL apart; tests that check the pacing set it themselves."""
+    """Sends to Qwen are spaced QWEN_PROXY_MIN_INTERVAL apart, new chats QWEN_PROXY_NEWCHAT_JITTER more; tests that
+    check the pacing set it themselves."""
     from qwen_proxy import concurrency
 
     monkeypatch.setattr(concurrency.TURNS, "_fixed_interval", 0.0)
+    monkeypatch.setattr(concurrency.TURNS, "_fixed_jitter", 0.0)
 
 
 @pytest.fixture

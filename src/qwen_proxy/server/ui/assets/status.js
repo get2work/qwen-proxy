@@ -16,6 +16,7 @@ const TILES = [
   ["context", "Largest model context"],
   ["project", "Last project"],
   ["captcha", "Captcha"],
+  ["solver", "Captcha auto-solve"],
 ];
 
 function findCheck(doctor, word) {
@@ -190,9 +191,15 @@ export function createStatus(panel, { refresh, onChecks, sections = [] }) {
       null);
 
     const captcha = health.captcha ?? {};
-    tile("captcha", captcha.pending ? "Waiting for you" : "None pending",
+    const solver = captcha.solver ?? {};
+    tile("captcha", captcha.pending ? (solver.solving ? "Solving the slider" : "Waiting for you") : "None pending",
       [`${fmtInt(captcha.count ?? 0)} so far`, captcha.last_outcome ? `last: ${captcha.last_outcome}` : null].filter(Boolean).join(", "),
       captcha.pending ? "warn" : null);
+    if (!solver.enabled && !solver.attempts) tile("solver", "Off", "QWEN_PROXY_CAPTCHA_SOLVE is off; every captcha waits for you");
+    else tile("solver", `${fmtInt(solver.solved ?? 0)} solved, ${fmtInt(solver.failed ?? 0)} failed`,
+      [`${fmtInt(solver.attempts ?? 0)} drags`, `${fmtInt(solver.handed_to_human ?? 0)} left to you`,
+        solver.last ? `last: ${solver.last}` : null, solver.enabled ? null : "now off"].filter(Boolean).join(", "),
+      solver.failed ? "warn" : null);
 
     warning.hidden = !project.warning;
     setText(warning, project.warning ?? "");

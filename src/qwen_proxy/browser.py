@@ -14,6 +14,10 @@ reload itself, which loses the request. A request lost to a reload anyway is
 sent once more if no answer had started (never a video, nor a POST that creates
 or changes chats or projects). After a captcha, or two
 lost requests within 5 min, requests are spaced QWEN_PROXY_BACKOFF s apart.
+
+Like the site, no request to chat.qwen.ai starts before the page's anti-bot module (baxia, which signs
+our in-page fetch) is ready, and each carries the headers the site's own client adds. While the tab is
+open, a few mouse movements a minute keep baxia's behaviour log fed (QWEN_PROXY_ACTIVITY).
 """
 
 from __future__ import annotations
@@ -34,7 +38,7 @@ from urllib.parse import urlsplit
 
 from . import cdp
 from .apikey import REFRESH_MARGIN, jwt_expiry, refusal_details, refusal_text
-from .captcha import _NoCaptchaAppeared, is_challenge, visible_captcha, wait_for_human
+from .captcha import CAPTCHA, _NoCaptchaAppeared, is_challenge, visible_captcha, wait_for_human
 from .cdp import DEFAULT_PORT, CDPPage
 from .contracts import (
     MEMBER_HOST,
@@ -82,6 +86,10 @@ _RELOGIN = "open the browser window of qwen-proxy and log in to chat.qwen.ai aga
 # Chat and project management (new, rename, batch_delete, add_chat, create project...): such a
 # request lost to a reload may already have been carried out, so it is never sent again.
 _NO_RESEND = re.compile(r"/api/v\d+/(chats|projects)(/|$)")
+_COMPLETIONS = re.compile(r"/api/v\d+/chat/completions")
+_LOCALE = re.compile(r"[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*")
+_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 T = TypeVar("T")
 
@@ -150,6 +158,19 @@ LOCALE_JS = ("(() => ({la: localStorage.getItem('locale') || navigator.language 
 DEVICE_JS = ("(() => { const c = document.cookie.split(';').map((x) => x.trim()).find((x) => x.startsWith('cna=')); "
              "let d = c ? c.slice(4) : ''; try { d = decodeURIComponent(d); } catch (e) {} "
              "return d.trim() || localStorage.getItem('qwen_chat_device_id') || ''; })()")
+# The site's own gate before a protected call (FE 0.3.65 Pm(), awaited by Fm()): AWSC, baxia loaded and initialised,
+# and a uid token. ``page`` (performance.timeOrigin) tells one page load from the next. Outside the helper, like LOCALE_JS.
+BAXIA_READY_JS = ("(() => { const load = performance.timeOrigin; try { const b = window.__baxia__, fy = b && b.getFYModule; "
+                  "return {page: load, ready: typeof (window.AWSC && window.AWSC.configFYEx) === 'function' "
+                  "&& !!window.baxiaCommon && !!(b && b.baxiaPromptInit) && !!window.baxiaInitialized "
+                  "&& !!(fy && fy.getUidToken && fy.getUidToken())}; } catch (e) { return {page: load, ready: false}; } })()")
+# The site's Accept-Language locale (its Kz()) and the UTC offset its Timezone header shows, read once per page load.
+PAGE_ENV_JS = ("(() => ({locale: localStorage.getItem('locale') || navigator.language || 'en-US', "
+               "offset: -new Date().getTimezoneOffset()}))()")
+# A trusted focus event on the chat input, only when nothing else on the page has the focus.
+FOCUS_JS = ("(() => { const t = document.querySelector('textarea'), a = document.activeElement; "
+            "if (!t || (a && a !== document.body && a !== t)) return false; "
+            "if (a === t) t.blur(); t.focus({preventScroll: true}); return true; })()")
 
 
 def _expr(name: str, args: Mapping[str, Any] | None = None) -> str:
@@ -168,6 +189,19 @@ class _PageLost(ConnectionLost):
 
 def _navigated(exc: TransportError) -> bool:
     return not isinstance(exc, ConnectionLost) and any(m in exc.message for m in _NAVIGATION_ERRORS)
+
+
+def _date_string(offset: int, now: float) -> str:
+    """``new Date().toString()`` without its ``(zone name)``, as the site's Timezone header: ``Wed Dec 16 2026 15:11:03 GMT+0100``."""
+    t = time.gmtime(now + offset * 60)
+    sign, (hours, minutes) = "-" if offset < 0 else "+", divmod(abs(offset), 60)
+    return (f"{_DAYS[t.tm_wday]} {_MONTHS[t.tm_mon - 1]} {t.tm_mday:02d} {t.tm_year} "
+            f"{t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d} GMT{sign}{hours:02d}{minutes:02d}")
+
+
+def _local_offset() -> int:
+    offset = time.localtime().tm_gmtoff
+    return int(offset // 60) if offset is not None else 0
 
 
 def _expiring(token: str) -> bool:
@@ -244,6 +278,11 @@ class BrowserTransport:
     _RENEW_EVERY = 30.0       # never renew the tab's login more often
     _TROUBLE_WINDOW = 300.0   # two lost requests within this start the back-off
     _SLOW_FOR = 300.0         # how long the back-off lasts
+    _BAXIA_TIMEOUT = 10.0     # longest wait for the page's anti-bot module before a request
+    _BAXIA_POLL = 0.2
+    _ENV_EVERY = 3600.0       # the page's UTC offset is read again after this (a DST change)
+    _ACTIVITY_OFF_CHECK = 30.0  # QWEN_PROXY_ACTIVITY=0: how often the setting is looked at again
+    _ACTIVITY_RECHECK = 1.0   # a tick waits this long, again and again, while a request or a captcha runs
 
     def __init__(self, settings: Settings | None = None, *, port: int = DEFAULT_PORT) -> None:
         self._settings = settings
@@ -262,6 +301,17 @@ class BrowserTransport:
         self._slow_until = 0.0
         self._last_send = 0.0
         self._pace_lock = asyncio.Lock()
+        self._unready_load: Any = None
+        self._env_load: Any = None
+        self._env_at = 0.0
+        self._locale = "en-US"
+        self._utc_offset: int | None = None
+        self._busy = 0            # in-page requests running
+        self._humans = 0          # captcha waits running
+        self._activity: asyncio.Task | None = None
+        self._closed = False      # set under _lock by close(): no activity tick starts after it
+        self._pointer = (400, 300)
+        self._sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
 
     def _cfg(self) -> Settings:
         return self._settings if self._settings is not None else get_settings()
@@ -307,10 +357,13 @@ class BrowserTransport:
                 version = await self._call(page, "version")
                 if isinstance(version, str) and version:
                     self._version = version
+                await self._await_baxia(page)
             except BaseException:
                 await page.close()
                 raise
             self._page = page
+            if not self._closed and (self._activity is None or self._activity.done()):
+                self._activity = asyncio.ensure_future(self._keep_active())
             return page
 
     async def focus(self) -> bool:
@@ -364,6 +417,98 @@ class BrowserTransport:
         await asyncio.sleep(self._WARMUP_PAUSE)
         await self._call(page, "scroll", {"dy": -260})
 
+    async def _await_baxia(self, page: CDPPage) -> None:
+        """Wait, as the site does before a protected call, until the page's anti-bot module is ready.
+
+        Polls :data:`BAXIA_READY_JS` every ``_BAXIA_POLL`` s for up to ``_BAXIA_TIMEOUT`` s. Never fails: a page
+        load that does not get ready is logged once and not waited for again, and the request goes on.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._BAXIA_TIMEOUT
+        while not page.closed:
+            try:
+                state = await page.evaluate(BAXIA_READY_JS, await_promise=False, timeout=5)
+            except TransportError:
+                state = None
+            state = state if isinstance(state, dict) else {}
+            load = state.get("page")
+            if load is not None and (load != self._env_load or time.monotonic() - self._env_at >= self._ENV_EVERY):
+                await self._read_env(page, load)
+            if state.get("ready") or (load is not None and load == self._unready_load):
+                return
+            if loop.time() >= deadline:
+                self._unready_load = load
+                log.warning("chat.qwen.ai's anti-bot module was not ready after %g s; sending the request anyway",
+                            self._BAXIA_TIMEOUT)
+                return
+            await asyncio.sleep(self._BAXIA_POLL)
+
+    async def _read_env(self, page: CDPPage, load: Any) -> None:
+        """The page's locale and UTC offset, for the Accept-Language and Timezone headers."""
+        try:
+            value = await page.evaluate(PAGE_ENV_JS, await_promise=False, timeout=5)
+        except TransportError:
+            return
+        if not isinstance(value, dict):
+            return
+        self._env_load, self._env_at = load, time.monotonic()
+        locale, offset = value.get("locale"), value.get("offset")
+        if isinstance(locale, str) and _LOCALE.fullmatch(locale):
+            self._locale = locale
+        if isinstance(offset, (int, float)) and not isinstance(offset, bool) and abs(offset) < 24 * 60:
+            self._utc_offset = int(offset)
+
+    # -- keeping the behaviour log fed ----------------------------------------------
+
+    def _activity_rate(self) -> int:
+        return max(0, int(getattr(self._cfg(), "activity", 0) or 0))
+
+    def _captcha_up(self) -> bool:
+        # A stray mouse move during the auto-solver's drag (or a person's) breaks the drag.
+        return bool(self._humans or CAPTCHA.pending or CAPTCHA.solving)
+
+    async def _keep_active(self) -> None:
+        """Until :meth:`close`: QWEN_PROXY_ACTIVITY mouse movements a minute over the tab, and a focus event
+        about once a minute. Never a click or a key. A tick waits while a request, a captcha wait or an auto-solve
+        runs (and stops a movement when one starts), skips a captcha another qwen-proxy waits on, and never opens
+        or reconnects a tab."""
+        ticks = 0
+        while True:
+            rate = self._activity_rate()
+            await self._sleep(60.0 / rate * random.uniform(0.75, 1.25) if rate else self._ACTIVITY_OFF_CHECK)
+            rate = self._activity_rate()
+            if not rate:
+                continue
+            while self._busy or self._captcha_up():
+                await self._sleep(self._ACTIVITY_RECHECK)
+            page = self._page
+            if page is None or page.closed:
+                continue
+            try:
+                if await visible_captcha(page):
+                    continue
+                await self._move(page)
+                if ticks % rate == 0 and not self._captcha_up():
+                    await page.evaluate(FOCUS_JS, await_promise=False, timeout=5)
+                ticks += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # the next tick tries again
+                log.debug("activity tick skipped: %s", exc)
+
+    async def _move(self, page: CDPPage) -> None:
+        """One short, slightly uneven mouse movement from where the last one ended."""
+        (x0, y0), x1, y1 = self._pointer, random.randint(80, 900), random.randint(80, 600)
+        steps = random.randint(4, 8)
+        for i in range(1, steps + 1):
+            if self._captcha_up():
+                return
+            jitter = 0 if i == steps else random.randint(-3, 3)
+            point = (x0 + (x1 - x0) * i // steps + jitter, y0 + (y1 - y0) * i // steps + jitter)
+            await page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": point[0], "y": point[1]})
+            self._pointer = point
+            await self._sleep(random.uniform(0.02, 0.08))
+
     async def _retry_once(self, op: Callable[[], Awaitable[T]]) -> T:
         """Run a SAFE operation; after a lost connection reconnect and run it once more."""
         try:
@@ -379,7 +524,14 @@ class BrowserTransport:
             cdp._terminate(proc)
 
     async def close(self) -> None:
+        # Under the lock, so an attach still running cannot start a tick after this.
         async with self._lock:
+            self._closed = True
+            activity, self._activity = self._activity, None
+            if activity is not None:
+                activity.cancel()
+                with contextlib.suppress(BaseException):
+                    await activity
             await self._drop_page()
             if self._proc is not None:
                 await asyncio.to_thread(self._stop_process)
@@ -392,8 +544,17 @@ class BrowserTransport:
     def _new_id(self) -> str:
         return f"{self._prefix}-{next(self._ids)}"
 
-    def _headers(self, token: str | None) -> dict[str, str]:
-        headers = {"content-type": "application/json", "source": "web", "version": self._version}
+    def _headers(self, token: str | None, path: str = "") -> dict[str, str]:
+        """The headers chat.qwen.ai's own client sends (FE 0.3.65 Nz/Kz), new for every send. Never ``bx-ua``:
+        baxia skips signing a request that already has it."""
+        offset = self._utc_offset if self._utc_offset is not None else _local_offset()
+        headers = {
+            "content-type": "application/json", "source": "web", "version": self._version,
+            "Accept": "application/json", "Accept-Language": f"{self._locale},{self._locale.split('-')[0]};q=0.9",
+            "X-Request-Id": str(uuid.uuid4()), "Timezone": _date_string(offset, time.time()),
+        }
+        if _COMPLETIONS.fullmatch(urlsplit(path).path):
+            headers["X-Accel-Buffering"] = "no"
         if token:
             headers["Authorization"] = f"Bearer {token}"
         return headers
@@ -407,11 +568,14 @@ class BrowserTransport:
         self._note_trouble("captcha")
         if self._cfg().browser_headless:
             raise CaptchaRequired("the WAF wants a captcha, which headless Chrome cannot show; run once without headless and solve it")
+        self._humans += 1
         try:
             await wait_for_human(page, appear_timeout=0.5 if seen else 5)
         except _NoCaptchaAppeared:
             if not seen:
                 raise
+        finally:
+            self._humans -= 1
 
     async def _run_request(
         self, page: CDPPage, args: dict[str, Any], *, timeout: float, captcha: bool = True, rid: str | None = None,
@@ -423,6 +587,7 @@ class BrowserTransport:
         deadline = loop.time() + timeout
         solves = ticks = 0
         done = answered = False
+        self._busy += 1
         try:
             while True:
                 await asyncio.sleep(self._JSON_TICK)
@@ -444,6 +609,7 @@ class BrowserTransport:
                 if loop.time() >= deadline:
                     raise UpstreamTimeout(f"no answer from {args['url']} within {timeout:g} s")
         finally:
+            self._busy -= 1
             with contextlib.suppress(Exception):
                 await self._call(page, "drop" if done else "abort", {"id": rid}, timeout=5)
 
@@ -454,6 +620,7 @@ class BrowserTransport:
         if _is_qwen(url):
             # The page gets the URL already normalised; other hosts (signed OSS URLs) keep their exact bytes.
             args = {**args, "url": url}
+            await self._await_baxia(page)
             await self._pace()
         await self._call(page, "start", args)
 
@@ -564,8 +731,7 @@ class BrowserTransport:
     async def _fetch_json(self, path: str, payload: JsonDict | None, method: HttpMethod, token: str | None) -> JsonDict:
         page = await self._ensure()
         args: dict[str, Any] = {
-            "url": self._url(path), "method": method, "headers": self._headers(token),
-            "mode": "json", "local_token": token is None,
+            "url": self._url(path), "method": method, "mode": "json", "local_token": token is None,
         }
         if payload is not None and method != "GET":
             args["body"] = json.dumps(payload, ensure_ascii=False)
@@ -573,6 +739,7 @@ class BrowserTransport:
         while True:
             if token is None:
                 await self._check_login(page)
+            args["headers"] = self._headers(token, path)
             try:
                 state = await self._run_request(page, args, timeout=self._JSON_TIMEOUT)
             except _PageLost as lost:
@@ -669,7 +836,7 @@ class BrowserTransport:
     async def stream(self, path: str, payload: JsonDict, *, token: str | None = None) -> AsyncIterator[str]:
         page = await self._ensure()
         args: dict[str, Any] = {
-            "url": self._url(path), "method": "POST", "headers": self._headers(token), "mode": "stream",
+            "url": self._url(path), "method": "POST", "mode": "stream",
             "local_token": token is None, "body": json.dumps(payload, ensure_ascii=False),
         }
         video = _is_video(payload)
@@ -678,9 +845,10 @@ class BrowserTransport:
             if token is None:
                 await self._check_login(page)
             rid = self._new_id()
-            await self._start(page, {**args, "id": rid})
+            await self._start(page, {**args, "headers": self._headers(token, path), "id": rid})
             finished = resend = answered = False
             lost: _PageLost | None = None
+            self._busy += 1
             try:
                 held = ""
                 checked = False
@@ -739,6 +907,7 @@ class BrowserTransport:
             except _PageLost as exc:
                 lost = exc
             finally:
+                self._busy -= 1
                 if not finished:
                     with contextlib.suppress(Exception):
                         await self._call(page, "abort", {"id": rid}, timeout=5)
