@@ -40,7 +40,7 @@ only after output has started. Settings are read at use time with `settings.get_
 | `errors.py` | `QwenError` hierarchy and `classify()` (status, OpenAI error type and code). |
 | `settings.py` | Setting registry, `Settings`, precedence flags > env > `.env` > `~/.qwen-proxy/config.env` > defaults (§7). |
 | `settings_store.py` | `config set/unset/list`: quoting, masking, atomic writes. |
-| `cli.py` | `qwen-proxy [serve] / config / mcp / warmup / chats` (§8). `serve` installs the settings and runs `uvicorn.run("qwen_proxy.server.app:app")`; bare flags mean `serve`. |
+| `cli.py` | `qwen-proxy [serve] / config / mcp / warmup / chats / doctor / usage / update` (§8). `serve` installs the settings and runs `uvicorn.run("qwen_proxy.server.app:app")`; bare flags mean `serve`. |
 | `migrate.py` | `config import-portal`: one-time copy from `~/.qwen-portal` (§16). |
 | `warmup.py` | Opens the DevTools Chrome at chat.qwen.ai to log in or finish a captcha. |
 | `server/app.py` | FastAPI app: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/embeddings`, images, video, `/v1/audio/speech`, `/v1/audio/voices`, `/health` (§3). `create_app(backend_factory=)` for tests. |
@@ -58,13 +58,15 @@ only after output has started. Settings are read at use time with `settings.get_
 | `model_info.py` | Context windows and output limits: the live `/api/v2/models/` entry (`LIVE`), a built-in table, overrides; model cards for `/v1/models`; `reuse_limit` for chat reuse. |
 | `concurrency.py` | `TURNS`: the one gate before Qwen. FIFO limit of chat turns at once (`QWEN_PROXY_MAX_CONCURRENT`), and `pace()` before every send, re-sends included (`QWEN_PROXY_MIN_INTERVAL` between starts, `QWEN_PROXY_MAX_PER_MINUTE` in a sliding 60 s window). |
 | `account.py` | `ACCOUNT`: the account's memory and custom-instruction switches, read (GET only) at start and hourly for `/health.account` and a warning. |
+| `usage.py` | `USAGE`: Qwen's plan, weekly Agent limit, credits and reset cards from `sg-entitlement.qwen.com` / `sg-member.qwen.com` (envelope `{success, httpCode, data, errMsg}`), each part read on its own, cached 3 min; `use_reset_card` (409 read as the FE does); the chat limit (`QuotaExhausted`) as the client last met it. Every request goes through the transport's `fetch_entitlement`, which sends only `contracts.ENTITLEMENT_CALLS` (`contracts.entitlement_url`). |
+| `updates.py` | `UPDATES`: the installed commit (pip's `direct_url.json` `vcs_info.commit_id`, else the checkout's `HEAD`, read from `.git` files) against GitHub's `main` (`/commits/main`, `/compare/{installed}...main`), at start and every 12 h; reports only. |
 | `chat_log.py` | `CHATS`: `~/.qwen-proxy/chats.json`, the chats qwen-proxy created (debounced, merge-on-write, corrupt file moved aside, 5000 max); `build_title` for `QWEN_PROXY_CHAT_TITLE`. |
 | `chats.py` | Qwen chat endpoints: rename, delete one, `batch_delete` in chunks of 200; on Not_Found it skips the leading gone chats (GET) and sends the batch once more, then falls back to single deletes `PAUSE` (1 s) apart (`chats prune`). `DELETE /api/v2/chats/` deletes every chat; `contracts.refuse_delete_all` stops it in both transports. |
 | `payload.py` | Qwen request bodies; `build_prompt` (tools injected, history merged into one user text). |
 | `sse.py` | SSE framing, Qwen v2 chunk decoding (A/B answers, cumulative thinking summary), in-band errors, redacted dumps. |
 | `tools.py` | OpenAI tools ↔ Qwen text: tool prompt, history rendering, parsing calls from the reply (§5). |
 | `upload.py`, `tts.py` | STS + OSS PUT upload; text to speech. Both go through the active Transport. |
-| `browser.py`, `cdp.py`, `captcha.py`, `notify.py` | Browser transport: in-page `fetch()` over the DevTools protocol, token refresh, captcha wait for a human, beep/focus (§2.2, §2.7, §2.8). |
+| `browser.py`, `cdp.py`, `captcha.py`, `notify.py` | Browser transport: in-page `fetch()` over the DevTools protocol, token refresh, captcha wait for a human, beep/focus (§2.2, §2.7, §2.8). `fetch_entitlement` and `locale` (outside the `Transport` protocol) serve `usage.py`; they read the page's locale and device id with their own evaluates, so the page helper's version stays the same and another qwen-proxy sharing the tab keeps its helper. |
 | `http_transport.py` | Browser-less transport (aiohttp); every request carries WAF headers from `waf/`. |
 | `waf/fingerprint.py`, `ssxmod.py`, `bxua.py`, `midtoken.py` | Fingerprint row, `ssxmod_itna*` cookies, `bx-ua`, `bx-umidtoken` (§2.3). Import from the submodules; the package re-exports nothing. |
 | `mcp/config.py` | `mcp.json` (Claude Code format), validation, masking for listings, `mcp import claude`, recursion guard, `probe_tools`. |
@@ -99,6 +101,9 @@ once after a 401, and the cache never retries. Until content, tool calls or medi
 caller, each failed or refused attempt goes on as `fallback.plan` allows:
 
 - **429**: the same chat and model up to 3 times, 2 s apart, then the next backup model.
+- **Chat limit** (`QuotaExhausted`, Qwen's `quota_exhausted`): never sent again and no backup model
+  (`fallback.reason_for` returns None): the limit is the account's. Recorded in `usage.USAGE`; the
+  server answers 429 with `Retry-After` (`server/errors.retry_after`).
 - **Other errors** (`fallback.reason_for`): the next backup model (`QWEN_PROXY_FALLBACK_ON`).
 - **Refusals**: `_turn` holds the opening of the answer (or, with tools, the whole reply and
   its reasoning) and raises `_Refused`; the turn goes to the next backup, or to the same model
@@ -128,9 +133,11 @@ the next turn continues the same chat starting from the requested model again.
 ## At start
 
 `server/app.py` `_background`: start or attach to the browser; when it is logged in, read the
-live model list (`model_info.LIVE`, so chat-reuse caps use Qwen's numbers) and the account
-settings (`account.ACCOUNT`), then read the account again every hour. All are GETs; a failure is
-only logged.
+live model list (`model_info.LIVE`, so chat-reuse caps use Qwen's numbers), the account
+settings (`account.ACCOUNT`) and Qwen's usage (`usage.USAGE`), then read the account again every hour.
+All are GETs (and the member plan's read-only POST query); a failure is only logged. `_watch_updates`
+runs `updates.UPDATES.watch()` (GitHub, unless `QWEN_PROXY_UPDATE_CHECK=off`). Neither runs when
+`create_app` gets a `backend_factory` (tests).
 
 ## Tests
 

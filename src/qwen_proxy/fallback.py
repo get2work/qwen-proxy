@@ -34,6 +34,7 @@ from .errors import (
     InvalidRequest,
     ModelUnavailable,
     ProjectError,
+    QuotaExhausted,
     QwenError,
     RateLimited,
     TransportError,
@@ -194,6 +195,8 @@ def reason_for(exc: BaseException, *, output_started: bool = False) -> str | Non
     Only these fall back: ModelUnavailable; RateLimited (after client.py's own 429 retries);
     UpstreamRejected (a 4xx or ``success:false`` before output) and a plain QwenError with
     an HTTP 5xx status. Never: anything once ``output_started``, AuthError/KeyExpired/KeyRevoked,
+    QuotaExhausted (the chat limit is the account's, so every model shares it; chat.qwen.ai FE 0.3.65
+    names no model in it),
     CaptchaRequired, InvalidRequest, ProjectError, WafBlocked, EmptyReply, UpstreamTimeout,
     TransportError, a content-safety rejection, a 401/403, upload/TTS failures, client
     disconnects (CancelledError) and every non-QwenError.
@@ -201,7 +204,7 @@ def reason_for(exc: BaseException, *, output_started: bool = False) -> str | Non
     if output_started or not isinstance(exc, QwenError):
         return None
     if isinstance(exc, (AuthError, CaptchaRequired, InvalidRequest, ProjectError, WafBlocked, EmptyReply,
-                        UpstreamTimeout, TransportError)):
+                        UpstreamTimeout, TransportError, QuotaExhausted)):
         return None
     if isinstance(exc, ModelUnavailable):
         return "unavailable"

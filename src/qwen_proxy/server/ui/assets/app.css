@@ -893,6 +893,114 @@ dialog[open] { display: flex; flex-direction: column; max-height: calc(100vh - 3
 .field { display: grid; gap: 4px; margin-top: 12px; }
 .field .input { width: 100%; }
 
+/* ---- the top bar: Qwen usage on every tab, the update notice ---- */
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-height: 34px;
+  padding: 4px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg2);
+}
+
+.usage-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: var(--row-h);
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r);
+  background: none;
+  color: var(--dim);
+  font-size: var(--fs-small);
+  cursor: pointer;
+}
+
+.usage-strip:hover { border-color: var(--border); background: var(--hover); color: var(--text); }
+.usage-label { color: var(--muted); }
+.usage-pct { min-width: 3.4em; color: var(--text); font-weight: 700; font-variant-numeric: tabular-nums; }
+.usage-strip.is-low .usage-pct { color: var(--warn); }
+.usage-resets, .usage-credits { white-space: nowrap; }
+
+/* ui_progress_track, as a native <meter>: the accent while plenty is left, warn under 25 %, deny under 10 %. */
+meter.usage-meter {
+  appearance: none;
+  flex: none;
+  width: 96px;
+  height: 7px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg);
+  vertical-align: middle;
+}
+
+meter.usage-meter::-webkit-meter-bar { height: 5px; border: 0; border-radius: 3px; background: var(--bg); }
+meter.usage-meter::-webkit-meter-optimum-value { border-radius: 3px; background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 55%, var(--bg2)), var(--accent)); }
+meter.usage-meter::-webkit-meter-suboptimum-value { border-radius: 3px; background: var(--warn); }
+meter.usage-meter::-webkit-meter-even-less-good-value { border-radius: 3px; background: var(--bad); }
+meter.usage-meter::-moz-meter-bar { border-radius: 3px; background: var(--accent); }
+meter.usage-meter:-moz-meter-sub-optimum::-moz-meter-bar { background: var(--warn); }
+meter.usage-meter:-moz-meter-sub-sub-optimum::-moz-meter-bar { background: var(--bad); }
+
+/* ui_badge in the deny colour, bold: the chat limit is the one thing here that stops requests. */
+.usage-chat {
+  display: inline-flex;
+  gap: 4px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--bad) var(--badge-edge), transparent);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--bad) var(--badge-fill), transparent);
+  color: var(--bad);
+  font-weight: 700;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.update-notice {
+  margin-left: auto;
+  padding: 0 10px;
+  min-height: 20px;
+  border: 1px solid color-mix(in srgb, var(--info) var(--badge-edge), transparent);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--info) var(--badge-fill), transparent);
+  color: var(--info);
+  font-size: var(--fs-small);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.update-notice:hover { border-color: var(--info); }
+
+.usage-agent meter.usage-meter { width: 140px; }
+.usage-agent .badge { margin-left: 6px; }
+.usage-cards-ul { margin: 0; padding: 0; list-style: none; }
+.usage-card { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 0; border-top: 1px solid var(--border); }
+.usage-card:first-child { border-top: 0; }
+.usage-card .btn { margin-left: auto; }
+.usage-errors { margin: 8px 0 0; padding-left: 18px; }
+.usage-details > .kv, .update-details > .kv { margin-bottom: 4px; }
+.update-details .toolbar { margin-top: 8px; }
+.update-command-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; }
+
+.update-command {
+  flex: 1 1 320px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
 /* ---- narrower windows: the sidebar becomes a top bar, the tabs rt_ui's page-tab pills (ui_tab_pill) ---- */
 
 @media (max-width: 1000px) {
@@ -925,6 +1033,9 @@ dialog[open] { display: flex; flex-direction: column; max-height: calc(100vh - 3
 
 @media (max-width: 760px) {
   main { padding: 12px 12px 32px; }
+  .topbar { padding: 4px 12px; }
+  /* the strip shrinks to the bar and the %; the chat-limit pill stays, without its time */
+  .usage-label, .usage-resets, .usage-credits, .usage-cards, .usage-chat-when, .update-behind { display: none; }
   .banner { padding: 8px 12px; }
   .setting { grid-template-columns: 1fr; }
   .hide-narrow { display: none; }

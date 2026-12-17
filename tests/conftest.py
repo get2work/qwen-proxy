@@ -43,13 +43,26 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _reset_process_state() -> None:
-    from qwen_proxy import account, client, concurrency, fallback, model_info
+    from qwen_proxy import account, client, concurrency, fallback, model_info, updates, usage
 
+    usage.USAGE.clear()
+    updates.UPDATES.clear()
     account.ACCOUNT.clear()
     fallback.FALLBACKS.clear()
     client.REFUSALS.clear()
     model_info.LIVE.clear()
     concurrency.TURNS.clear()
+
+
+@pytest.fixture(autouse=True)
+def no_github(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The update checker never reaches GitHub from a test; tests that check it give it their own fetch."""
+    from qwen_proxy import updates
+
+    async def offline(url: str):
+        raise ConnectionError(f"no network in tests: {url}")
+
+    monkeypatch.setattr(updates.UPDATES, "_fetch", offline)
 
 
 @pytest.fixture(autouse=True)

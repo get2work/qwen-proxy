@@ -1,6 +1,6 @@
 """SSE framing and Qwen chunk -> StreamEvent decoding (spec §2.5).
 
-Public API: iter_sse_data, iter_sse_json, raise_for_chunk, raise_for_answer, ChunkDecoder, redact, SseDump.
+Public API: iter_sse_data, iter_sse_json, raise_for_chunk, raise_for_answer, quota_error, quota_in, ChunkDecoder, redact, SseDump.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from .contracts import (
     ReasoningEvent,
     StreamEvent,
 )
-from .errors import AuthError, ModelUnavailable, QwenError, RateLimited, UpstreamRejected
+from .errors import AuthError, ModelUnavailable, QuotaExhausted, QwenError, RateLimited, UpstreamRejected
 
 logger = logging.getLogger(__name__)
 
@@ -95,11 +95,46 @@ def raise_for_chunk(chunk: dict) -> None:
     error = chunk.get("error")
     if error:
         if isinstance(error, dict):
+            _raise_quota(error)
             _raise_rejection(error.get("code"), error.get("details") or error.get("message") or error)
         _raise_rejection(None, error)
     if chunk.get("success") is False:
         data = chunk.get("data") if isinstance(chunk.get("data"), dict) else {}
+        _raise_quota(data)
         _raise_rejection(data.get("code"), data.get("details") or data.get("message") or str(chunk)[:300])
+
+
+def quota_error(said: Any, recovery_ms: Any) -> QuotaExhausted:
+    """The error for Qwen's chat limit: ``said`` is Qwen's text (``{time}`` stands for the recovery time, as
+    chat.qwen.ai FE 0.3.65 fills it in) and ``recovery_ms`` its ``recovery_time`` (epoch ms, or missing)."""
+    recovers_at = recovery_ms / 1000 if isinstance(recovery_ms, (int, float)) and recovery_ms > 0 else None
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(recovers_at)) if recovers_at else None
+    text = said.strip() if isinstance(said, str) else ""
+    text = text.replace("{time}", when or "later") if text else ""
+    message = "Qwen's chat limit for this account is reached"
+    message += f"; it is back at {when}" if when else "; Qwen did not say when it is back"
+    if text and text != message:
+        message += f" (Qwen: {text[:300]})"
+    return QuotaExhausted(message, recovers_at=recovers_at, details={"recovery_time": recovery_ms})
+
+
+def quota_in(text: str) -> QuotaExhausted | None:
+    """The chat-limit error in an HTTP error body (``{"error"|"data": {"code": "quota_exhausted", ...}}``), else None."""
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    for info in (value.get("error"), value.get("data"), value):
+        if isinstance(info, dict) and str(info.get("code") or "").lower() == "quota_exhausted":
+            return quota_error(info.get("details") or info.get("detail") or info.get("message"), info.get("recovery_time"))
+    return None
+
+
+def _raise_quota(info: dict) -> None:
+    if str(info.get("code") or "").lower() == "quota_exhausted":
+        raise quota_error(info.get("details") or info.get("detail") or info.get("message"), info.get("recovery_time"))
 
 
 def raise_for_answer(answer: dict, what: str) -> None:
@@ -254,6 +289,9 @@ class ChunkDecoder:
         phase = delta.get("phase")
         content = delta.get("content")
         extra = delta.get("extra") or {}
+        if isinstance(extra.get("update_member"), bool) and phase in (None, "answer") and not self.events:
+            # chat.qwen.ai shows such an answer as "Conversation limit reached" (its quota_exhausted).
+            raise quota_error(content, extra.get("recovery_time"))
         events: list[StreamEvent] = []
         if delta.get("role") == "function":
             # Qwen tried to run a client tool itself ("Tool X does not exists."): never answer text.

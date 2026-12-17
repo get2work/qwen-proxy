@@ -186,10 +186,11 @@ claude mcp add qwen -- qwen-proxy-mcp --start-server
 
 While the server runs, open `http://127.0.0.1:8090/ui` (the start log prints the address).
 
-**What it shows:** the server and account checks, the last 200 requests (model, project, chat, status, time waited and duration, never their text), the last 2000 log lines live with keys and tokens masked, the projects, the chats qwen-proxy created, the MCP servers, the settings and the models. A captcha banner has a button that brings the browser window forward.
+**What it shows:** on every tab, a strip in the top bar with Qwen's [usage and limits](#usage-and-limits) (the weekly Agent limit as a bar with the % left and "resets in 2d 4h", credits left, the number of reset cards, and a red "chat limit reached, back at 14:32" when Qwen's chat limit was hit); click it for the details. An "Update available" notice appears there when a newer commit is on GitHub ([Updates](#updates)). Below that: the server and account checks, the last 200 requests (model, project, chat, status, time waited and duration, never their text), the last 2000 log lines live with keys and tokens masked, the projects, the chats qwen-proxy created, the MCP servers, the settings and the models. A captcha banner has a button that brings the browser window forward.
 
 **What it can change:**
-- Settings, saved to `~/.qwen-proxy/config.env` with the same checks as `config set`. Most apply at once; the page says when one needs a restart or is overridden by the environment, a `.env` file or a flag. Settings that decide who can reach the server or which program, profile, folder or config it uses are shown read-only ("change this with `qwen-proxy config set`"): `QWEN_HOST`, `QWEN_PUBLIC_URL`, `QWEN_PROXY_ALLOWED_HOSTS`, `QWEN_PROXY_ALLOWED_ORIGINS`, `QWEN_PROXY_UI`, `QWEN_PROXY_BROWSER_PATH`, `QWEN_CHROME`, `QWEN_BROWSER_PROFILE`, `QWEN_PROXY_MCP_CONFIG`, `QWEN_PROXY_URL` and `QWEN_PROXY_DUMP_SSE`.
+- Settings, saved to `~/.qwen-proxy/config.env` with the same checks as `config set`. Most apply at once; the page says when one needs a restart or is overridden by the environment, a `.env` file or a flag. Settings that decide who can reach the server or which program, profile, folder or config it uses are shown read-only ("change this with `qwen-proxy config set`"): `QWEN_HOST`, `QWEN_PUBLIC_URL`, `QWEN_PROXY_ALLOWED_HOSTS`, `QWEN_PROXY_ALLOWED_ORIGINS`, `QWEN_PROXY_UI`, `QWEN_PROXY_BROWSER_PATH`, `QWEN_CHROME`, `QWEN_BROWSER_PROFILE`, `QWEN_PROXY_MCP_CONFIG`, `QWEN_PROXY_URL`, `QWEN_PROXY_DUMP_SSE`, `QWEN_PROXY_ALLOW_API_RESET` and `QWEN_PROXY_UPDATE_REPO`.
+- Reset cards: "Use reset card" in the usage details, after you type `USE <id>`. It restores the weekly Agent limit only.
 - Projects: add a name (with an optional folder for `QWEN_PROJECT_MAP` and "make default"), or remove one. This only edits `QWEN_PROJECTS_ALLOWED`, `QWEN_PROJECT_MAP` and `QWEN_PROJECT`; the Qwen project is created on first use and is never deleted from here. With `QWEN_PROJECT_HEADER=1` the page lists the `model@project` ids to paste into a client.
 - MCP servers: add, edit and delete them (delete asks you to type the name), import them from Claude Code, switch them or their tools on and off, and auto-approve tools. A new or imported server has no auto-approved tools, and one that would run `qwen-proxy-mcp` itself is refused. Values of `env` and `headers` are never shown again; leave them as `***` to keep them. Secret-looking arguments and URL parts (query values, token-like path segments, the fragment, a password) are shown masked, as `***` plus at most their last 4 characters; a masked value you leave in the form keeps the stored secret, also when you add or move lines around it. A masked value that matches no stored secret is refused ("re-enter the secret value"), so a mask is never saved in place of a secret.
 - Chats qwen-proxy created: prune (you type `DELETE <n>`) or forget them.
@@ -260,6 +261,9 @@ Precedence, highest first: command-line flags > environment variables > `.env` >
 | `QWEN_PROXY_MIN_INTERVAL` | `1.0` | Least seconds between the starts of two sends to Qwen, re-sends included; later ones wait in order (`0` = off) |
 | `QWEN_PROXY_MAX_PER_MINUTE` | `0` | Most sends to Qwen started in any 60 seconds; more wait (`0` = no cap) |
 | `QWEN_PROXY_BACKOFF` | `5` | After a [captcha](#captchas), or when the tab reloaded under two requests within 5 minutes: seconds between Qwen requests for the next 5 minutes (`0` = off) |
+| `QWEN_PROXY_ALLOW_API_RESET` | `0` | Allow `POST /v1/usage/reset` to use a [reset card](#usage-and-limits). Set it with `qwen-proxy config set` only (the dashboard shows it read-only) |
+| `QWEN_PROXY_UPDATE_CHECK` | `on` | Look for a newer commit on GitHub at start and every 12 hours ([Updates](#updates)); `off` = no request at all |
+| `QWEN_PROXY_UPDATE_REPO` | `https://github.com/get2work/qwen-proxy` | The repository whose `main` the update check compares with (dashboard: read-only) |
 | `QWEN_PROXY_CAPTCHA_SOUND` | `1` | Beep while a [captcha](#captchas) waits |
 | `QWEN_PROXY_CAPTCHA_FOCUS` | `1` | Bring the browser window to the front for a captcha |
 | `QWEN_PROXY_MCP_CONFIG` | `~/.qwen-proxy/mcp.json` | MCP servers whose tools Qwen may use |
@@ -283,7 +287,37 @@ For use with agents, set these at chat.qwen.ai → Settings → Personalization.
 qwen-proxy doctor
 ```
 
-`doctor` uses the same browser (or `QWEN_API_KEY`) as the server, so it works while the server runs, and sends only GET requests to Qwen. It reports the config file, the browser, the login, memory, the custom instruction and the built-in tools that are on.
+`doctor` uses the same browser (or `QWEN_API_KEY`) as the server, so it works while the server runs, and sends only GET requests to Qwen. It reports the config file, whether a newer qwen-proxy is on GitHub, the browser, the login, memory, the custom instruction and the built-in tools that are on.
+
+## Usage and limits
+
+qwen-proxy reads what chat.qwen.ai shows under Settings → Usage, from Qwen's usage service (`sg-entitlement.qwen.com` and `sg-member.qwen.com`), the way the page itself does: in browser mode from inside the chat.qwen.ai tab, browser-less with `QWEN_API_KEY` (without a key it says `unavailable`). It reads once at start and then at most every 3 minutes when asked; each part that fails is listed in `errors` and the others are still shown.
+
+- **Plan**: `free`, `lite`, `plus` or `pro`, when it ends, and Qwen's subscription status number.
+- **Agent limit**: the weekly limit shared by Qwen Code, Agent, Coder and Deep Research: % left and when it resets.
+- **Credits**: total, subscription and bonus, whether any are left, and the latest changes (a video costs 30).
+- **Reset cards**: each card's id, period (`7D`, `5H`, `30D`) and expiry.
+- **Chat limit**: ordinary chat has its own limit, which has no usage endpoint. When a chat turn hits it (Qwen's `quota_exhausted`), the request fails with HTTP 429, code `quota_exhausted`, a `Retry-After` header and the time it is back in the message; it is not sent again and no [backup model](#backup-models-and-refusals) is tried, because the limit is the account's, not the model's. The next turn that gets through clears it.
+
+```powershell
+qwen-proxy usage                  # a summary
+qwen-proxy usage --json           # the /v1/usage object
+qwen-proxy usage reset [GRANT_ID] # use a reset card (asks first; --yes to skip the question)
+```
+
+`GET /v1/usage` (`?refresh=1` reads now) returns `{available, plan: {tier, expires, status}, agent: {remaining_percent, resets_at, low}, credits: {total, subscription, bonus, any_left, history}, reset_cards: [{id, period, expires}], chat: {exhausted, recovers_at}, updated_at, errors: {part: message}}`; `/health` has the same as `usage`, without the history. It is the usage of the server's own login (the browser's, or `QWEN_API_KEY`).
+
+**Reset cards.** A reset card restores the **weekly Agent limit only**; it does not touch the chat limit. qwen-proxy never uses one by itself. You can use one with `qwen-proxy usage reset` (it asks `Use reset card <id> (<period>, expires <date>)? It restores the weekly Agent limit only. [y/N]`, and refuses without a terminal unless you pass `--yes`), in the dashboard (type `USE <id>`), or with `POST /v1/usage/reset` and the body `{"grant_id": "...", "confirm": true}`. That API route answers 403 `reset_disabled` until you run `qwen-proxy config set QWEN_PROXY_ALLOW_API_RESET 1`; the dashboard cannot change that setting. Every use is logged at WARNING.
+
+## Updates
+
+qwen-proxy looks for a newer commit on `main` of [get2work/qwen-proxy](https://github.com/get2work/qwen-proxy) once at start (in the background) and every 12 hours, through GitHub's API without a login, and compares it with what is installed: the commit pip recorded for a `git+https` install, or the checkout's `HEAD` for an editable or source install. It never updates itself. When it is behind, the start log has one INFO line, the dashboard shows "Update available (N commits behind)", and `/health` has `update: {installed, latest, behind, checked_at, command}`. To update, stop qwen-proxy and run:
+
+```powershell
+python -m pip install --force-reinstall --no-deps "qwen-proxy[mcp] @ git+https://github.com/get2work/qwen-proxy.git"
+```
+
+`qwen-proxy update` prints the status and that command (`--check` asks GitHub again). GitHub's rate limit (60 requests an hour without a login) and network errors are only noted in the status. `QWEN_PROXY_UPDATE_CHECK=off` turns it off completely: no request is made.
 
 ## Login and tokens
 
@@ -643,6 +677,8 @@ qwen-proxy chats {list [--older-than AGE] [--project NAME] [--all]
                   | prune [--older-than AGE] [--project NAME] [--dry-run] [--yes] [--browser PATH]
                   | forget ID... | path}
 qwen-proxy doctor [--browser PATH]
+qwen-proxy usage [--json] [--browser PATH] [reset [GRANT_ID] [--yes]]
+qwen-proxy update [--check]
 qwen-proxy --version
 qwen-proxy-mcp [--url URL] [--model MODEL] [--timeout S] [--start-server] [--log-level LEVEL]
                [--mcp-config PATH] [--allow-tool SERVER__TOOL]... [--allow-all-tools]
@@ -679,7 +715,9 @@ qwen-proxy-mcp [--url URL] [--model MODEL] [--timeout S] [--start-server] [--log
 | `POST /v1/videos/generations` | [Text to video](#video) |
 | `POST /v1/audio/speech` | [Text to speech](#text-to-speech) |
 | `GET /v1/audio/voices` | Qwen's speech configuration and speakers |
-| `GET /health` | `status`, `service`, and the `captcha`, `chat_reuse`, `project`, `refusals`, `fallback`, `models` (`largest: {id, context}`), `concurrency` and `account` (`{memory, custom_instruction, tools_on}`, see [Recommended Qwen account settings](#recommended-qwen-account-settings)) objects |
+| `GET /v1/usage` | Qwen's [usage and limits](#usage-and-limits), cached 3 minutes; `?refresh=1` reads now |
+| `POST /v1/usage/reset` | Use a reset card: `{"grant_id", "confirm": true}`. 403 `reset_disabled` unless `QWEN_PROXY_ALLOW_API_RESET=1` |
+| `GET /health` | `status`, `service`, and the `captcha`, `chat_reuse`, `project`, `refusals`, `fallback`, `models` (`largest: {id, context}`), `concurrency`, `account` (`{memory, custom_instruction, tools_on}`, see [Recommended Qwen account settings](#recommended-qwen-account-settings)), `usage` ([Usage and limits](#usage-and-limits), without the credit history) and `update` ([Updates](#updates)) objects |
 
 Streaming responses start with a role chunk. If Qwen fails within the first half second, you get a plain HTTP error. After that the response is a `200` event stream: a later failure arrives as `data: {"error": {...}}` followed by `data: [DONE]`, and while Qwen is silent the server sends `: keep-alive` every 10 s.
 
@@ -722,10 +760,14 @@ Errors use the OpenAI shape:
 | 401 | `key_revoked` | Qwen revoked the API key's refresh token: copy a new key, or use the Chrome login |
 | 403 | `forbidden_host` | The `Host` header is not allowed (see [Security](#security)) |
 | 403 | `forbidden_origin` | A web page's `Origin` is not allowed |
+| 403 | `reset_disabled` | `POST /v1/usage/reset` while `QWEN_PROXY_ALLOW_API_RESET` is off |
 | 404 | `model_not_found` | The model is not available to this login (see [Troubleshooting](#troubleshooting)) |
 | 404 | `not_found` | No such endpoint |
+| 404 | `unknown_reset_card` | The account has no reset card with that id |
+| 409 | `reset_conflict` | Qwen answered the reset with 409 (as chat.qwen.ai does, its message is passed on) |
 | 415 | `unsupported_media_type` | The body is not declared `application/json` |
 | 429 | `rate_limit_exceeded` | Qwen's rate limit, after up to 3 attempts 2 s apart |
+| 429 | `quota_exhausted` | The account's chat limit is reached; `Retry-After` and the message say when it is back. Not retried, no backup model |
 | 500 | `internal_error` | A bug in qwen-proxy; the server log has one line about it, with the traceback at debug level |
 | 502 | `upstream_error` | Any other Qwen, browser or network failure |
 | 503 | `captcha_required` | A captcha was not solved in time, or cannot be (headless or browser-less) |

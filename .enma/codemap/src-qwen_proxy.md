@@ -3,6 +3,20 @@
 Written through codemap_write. One entry per --- block; values are JSON. Freshness is computed when read, never stored here.
 
 ---
+file: "src/qwen_proxy/browser.py"
+symbol: "fetch_entitlement"
+ordinal: 0
+kind: "trap"
+text: "The locale (la/tz) and X-DeviceId for Qwen's usage service are read with their own page.evaluate (LOCALE_JS, DEVICE_JS), NOT through the __qpxCall helper. Changing _HELPER_JS needs a _HELPER_VERSION bump, and a bumped helper fights any other qwen-proxy version attached to the same tab (the user's 8090 instance): each re-installs window.__qpxCall, whose closure holds in-flight request state, so the other's polls see 'page lost the request'. Test fakes: tests/test_usage.py patches FakeTab.evaluate for these two expressions."
+evidence: "`device = await page.evaluate(DEVICE_JS, await_promise=False, timeout=10)`"
+hash: "span2:231b27a5f3c1c601"
+quote: "quote:beebf87dc3c85496"
+written: "2026-12-17"
+commit: "4bd6e9b"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/concurrency.py"
 symbol: "pace"
 ordinal: 1
@@ -17,6 +31,20 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/contracts.py"
+symbol: "entitlement_url"
+ordinal: 0
+kind: "how"
+text: "The allowlist for Qwen's usage service: both transports' fetch_entitlement call it first. A URL passes only if (method, hostname, path) is exactly in ENTITLEMENT_CALLS (sg-entitlement.qwen.com / sg-member.qwen.com, 5 reads + reset_card/use), https, no port/userinfo/fragment, netloc == lowercase host, only the FE's query keys, each once; non-ASCII/%u/backslash refused. Tests: tests/test_usage.py test_anything_else_is_refused + the browser/http refusal tests."
+evidence: "`or not set(keys) <= _ENTITLEMENT_QUERY or (method, parts.hostname, parts.path) not in ENTITLEMENT_CALLS):`"
+hash: "span2:947bd9f8da3381e2"
+quote: "quote:e7a1313c88b984e2"
+written: "2026-12-17"
+commit: "4bd6e9b"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/tools.py"
 symbol: "_json_calls"
 ordinal: 0
@@ -27,5 +55,29 @@ hash: "span2:0eefd484fb1ff472"
 quote: "quote:2d36f14a2475ef62"
 written: "2026-12-17"
 commit: "bbc1eca"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/updates.py"
+symbol: "UpdateState"
+ordinal: 0
+kind: "how"
+text: "UPDATES: installed() = pip direct_url.json vcs_info.commit_id (git install), else file:// url + git_head (editable/source; HEAD read from .git files incl. packed-refs/worktrees), else package dir's checkout, else unknown. check(): off -> no request; cached CHECK_EVERY 12 h unless force; GET /repos/{repo}/commits/main then /compare/{installed}...main, behind = compare's ahead_by. 403/429/other failures keep the last answer, set error, log DEBUG. watch() runs from app.lifespan only when create_app has no backend_factory; tests' conftest replaces UPDATES._fetch with an offline fake."
+hash: "span2:01af5550581e4ef4"
+written: "2026-12-17"
+commit: "4bd6e9b"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/usage.py"
+symbol: "UsageState"
+ordinal: 0
+kind: "how"
+text: "USAGE: read() gathers the 5 parts (_READS) in parallel through transport.fetch_entitlement, unwrap()s the {success, httpCode, data, errMsg} envelope, keeps each part's last good value when a later read of it fails (errors[part] names the failure), caches CACHE_SECONDS (180) per monotonic read_at. 'unavailable' when the transport has no fetch_entitlement, http transport without a key, or the browser is logged out. use_reset_card re-reads (card must be listed), POSTs once, treats 409 by its body like the FE, re-reads, logs WARNING. Chat limit: note_chat_limit/note_chat_ok called from client.py; chat() clears itself after recovers_at. GET /ui/api/usage returns summary() only (no Qwen call); POST /ui/api/usage/refresh reads."
+hash: "span2:7dc5ea0c6766e6b4"
+written: "2026-12-17"
+commit: "4bd6e9b"
 by: "coder"
 ---

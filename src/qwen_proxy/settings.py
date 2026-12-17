@@ -154,6 +154,12 @@ def _check_retries(value: int) -> None:
         raise ValueError("must be 0 (off) or more; at most 3 are used")
 
 
+def _check_update_repo(value: str) -> None:
+    from .updates import parse_repo
+
+    parse_repo(value)
+
+
 def _check_project_names(value: str | tuple[str, ...] | Mapping[str, str] | None) -> None:
     from .projects import check_project_name
 
@@ -225,6 +231,13 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROXY_MAX_PER_MINUTE", "int", "max_per_minute", 0,
                 "most sends to Qwen started in any 60 s; more wait (0 = no cap)", check=_check_not_negative, off=0,
                 soft=True),
+    SettingSpec("QWEN_PROXY_ALLOW_API_RESET", "bool", "allow_api_reset", False,
+                "allow POST /v1/usage/reset to use a reset card (restores the weekly Agent limit only)"),
+    SettingSpec("QWEN_PROXY_UPDATE_CHECK", "bool", "update_check", True,
+                "look for a newer qwen-proxy commit on GitHub at start and every 12 h (off = no request at all)"),
+    SettingSpec("QWEN_PROXY_UPDATE_REPO", "str", "update_repo", "https://github.com/get2work/qwen-proxy",
+                "GitHub repository the update check compares with (its main branch)", check=_check_update_repo,
+                off="https://github.com/get2work/qwen-proxy"),
     SettingSpec("QWEN_PROXY_CAPTCHA_SOUND", "bool", "captcha_sound", True, "beep while a captcha waits"),
     SettingSpec("QWEN_PROXY_CAPTCHA_FOCUS", "bool", "captcha_focus", True, "bring the browser to the front for a captcha"),
     SettingSpec("QWEN_PROXY_MCP_CONFIG", "path", "mcp_config", help="MCP servers file",
@@ -293,6 +306,9 @@ class Settings:
     max_concurrent: int = 4
     min_interval: float = 1.0
     max_per_minute: int = 0
+    allow_api_reset: bool = False
+    update_check: bool = True
+    update_repo: str = "https://github.com/get2work/qwen-proxy"
     captcha_sound: bool = True
     captcha_focus: bool = True
     mcp_config: Path = field(default_factory=lambda: config_dir() / "mcp.json")

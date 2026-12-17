@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import time
 
 import aiohttp
 from fastapi import FastAPI, Request
@@ -18,11 +20,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from ..errors import ErrorInfo, QwenError, classify
+from ..errors import ErrorInfo, QuotaExhausted, QwenError, classify
 
-__all__ = ["install_handlers", "error_response", "sse_error_frame"]
+__all__ = ["install_handlers", "error_response", "sse_error_frame", "retry_after"]
 
 log = logging.getLogger("qwen_proxy.server")
+
+# When Qwen does not say when its chat limit is back.
+UNKNOWN_RECOVERY_SECONDS = 3600
 
 
 def _report(exc: BaseException) -> ErrorInfo:
@@ -41,7 +46,18 @@ def _report(exc: BaseException) -> ErrorInfo:
 def error_response(exc: BaseException) -> JSONResponse:
     """The OpenAI-style JSON error response for ``exc`` (status from :func:`classify`)."""
     info = _report(exc)
-    return JSONResponse(info.body(), status_code=info.http_status)
+    seconds = retry_after(exc)
+    headers = {"Retry-After": str(seconds)} if seconds is not None else None
+    return JSONResponse(info.body(), status_code=info.http_status, headers=headers)
+
+
+def retry_after(exc: BaseException) -> int | None:
+    """Seconds for ``Retry-After``: until Qwen's chat limit is back (:class:`QuotaExhausted`), else None."""
+    if not isinstance(exc, QuotaExhausted):
+        return None
+    if exc.recovers_at is None:
+        return UNKNOWN_RECOVERY_SECONDS
+    return max(1, math.ceil(exc.recovers_at - time.time()))
 
 
 def sse_error_frame(exc: BaseException) -> str:

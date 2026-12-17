@@ -38,7 +38,7 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
 
 - `GET /ui/api/session` → `{"token", "version"}`
 - `GET /ui/api/status` → `{"health": <the /health object>, "doctor": [{"id","label","state","detail","fix"}], "server": {"version","base_url","started_at","uptime_s","transport"}}`.
-  `doctor` rows: `config`, `transport`, `login`, `memory`, `custom_instruction`, `tools`, from what the server
+  `doctor` rows: `config`, `transport`, `login`, `memory`, `custom_instruction`, `tools`, `update`, from what the server
   last read (nothing is sent to Qwen by this GET). `login` is `unknown` until the server or a recheck has looked.
 - `GET /ui/api/logs?after=&limit=(1-500)&level=` → `{"lines": [{"seq","t","level","logger","message"}], "next", "dropped"}`.
   An `after` beyond the newest line (the server restarted) starts again from the oldest.
@@ -64,6 +64,10 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
 - `GET /ui/api/settings` → as in the contract. `kind` is `"str"` for path and decimal (`QWEN_PROXY_MIN_INTERVAL`)
   settings **(deviation)**. Secrets show `"set"` or null and their `default` is null. Each row also has
   `"locked": bool` **(addition)**: true for the settings the dashboard may not change (see `POST /ui/api/settings`).
+- `GET /ui/api/usage` → the `/v1/usage` object as last read **(addition)**. It never reads Qwen (no GET does); the
+  page reads with `POST /ui/api/usage/refresh`. `available` is null until the first read.
+- `GET /ui/api/update` → `{"enabled","repo","installed": {"version","commit","short","kind","where"},"latest": {"sha","short","date","message"}|null,"behind","ahead","checked_at","error","command"}`
+  from the last check **(addition)**; nothing is sent to GitHub.
 - `GET /ui/api/models` → as in the contract, each model with `"project": name|null` **(addition)**;
   `model@project` ids are listed while `QWEN_PROJECT_HEADER=1` and `QWEN_PROXY_LIST_PROJECT_MODELS=1`.
 
@@ -80,7 +84,7 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   refused with 403 `setting_locked` ("… change this with `qwen-proxy config set`"), set or unset:
   `QWEN_HOST`, `QWEN_PUBLIC_URL`, `QWEN_PROXY_ALLOWED_HOSTS`, `QWEN_PROXY_ALLOWED_ORIGINS`, `QWEN_PROXY_UI`,
   `QWEN_PROXY_BROWSER_PATH`, `QWEN_CHROME`, `QWEN_BROWSER_PROFILE`, `QWEN_PROXY_MCP_CONFIG`, `QWEN_PROXY_URL`,
-  `QWEN_PROXY_DUMP_SSE` (`dashboard.LOCKED`).
+  `QWEN_PROXY_DUMP_SSE`, `QWEN_PROXY_ALLOW_API_RESET`, `QWEN_PROXY_UPDATE_REPO` (`dashboard.LOCKED`).
   `applied` is true only when the running server now uses the value. When a flag, the environment or a `.env`
   file wins, the answer is `applied: false, restart: false` with a `note` saying which source wins
   **(deviation: a restart would not help)**; settings read only at start give `restart: true`.
@@ -90,6 +94,14 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
 - `POST /ui/api/mcp/{name}` `{"disabled"?, "auto_approve"?: {tool: bool}, "allowed"?: {tool: bool}}` → the server object.
   Blocking a tool of a server with no `allowedTools` lists its tools once (starts it).
 - `POST /ui/api/captcha/focus` → `{"ok"}`; false when no browser tab is open (it never launches one).
+- `POST /ui/api/usage/refresh` `{"refresh"?: true}` → the usage object. Reads Qwen when the last read is over 3 min old;
+  `refresh: true` reads now, at most every 30 s **(addition)**.
+- `POST /ui/api/usage/reset` `{"grantId", "confirm": "USE <grantId>"}` → `{"ok", "grant_id", "note", "usage"}`. Spends the
+  reset card (it must be one Qwen lists now); restores the weekly Agent limit only. 400 `fields.confirm` without the exact
+  text, 404 `unknown_reset_card`, 409 `reset_conflict`. Logged at WARNING. Works whatever `QWEN_PROXY_ALLOW_API_RESET`
+  says (that setting is for `POST /v1/usage/reset` only, and is locked here) **(addition)**.
+- `POST /ui/api/update/check` → the update object after asking GitHub (at most every 30 s; otherwise the last check)
+  **(addition)**.
 - `POST /ui/api/account/recheck` → a bare JSON array of doctor rows **(deviation: not wrapped in an object)**;
   reads Qwen at most once per 30 s.
 
