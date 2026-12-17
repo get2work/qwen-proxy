@@ -1,0 +1,142 @@
+{
+ "system_and_user": {
+  "case": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ]
+  },
+  "prompt": "[System]\nBe brief.\n\n[User]\nhi"
+ },
+ "tools_new_chat": {
+  "case": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are an agent."
+    },
+    {
+     "role": "user",
+     "content": "[Project context updated - written by Enma, not by the user]\n### Project memory\n- the proxy runs on 8090\n\n<project-guides note=\"x\">\nRun pytest from the root.\n</project-guides>\n\nWhy do some chats end up untitled?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Look something up.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "q"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "prompt": "[System]\nTool interface of this conversation: the calling application provides the functions listed below and runs them on its side. They are separate from the assistant's built-in tools, so a call is written in the reply text as a JSON object of this form: {\"tool_calls\": [{\"name\": \"TOOL_NAME\", \"arguments\": {\"param\": \"value\"}}]}\nA reply may contain any number of calls. Each result arrives in a later message headed [Tool response: NAME (id=...)]. A reply that needs no function is plain text (Markdown is fine).\n\nAvailable tools: lookup\n\nTool descriptions:\n- lookup: Look something up.\n\nParameter schemas (JSON Schema): {\"lookup\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}, \"required\": [\"q\"]}}\n\nYou are an agent.\n\n[User]\n[Project context updated - written by Enma, not by the user]\n### Project memory\n- the proxy runs on 8090\n\n<project-guides note=\"x\">\nRun pytest from the root.\n</project-guides>\n\nWhy do some chats end up untitled?\n\n[Tool format] To call tools (lookup), reply with {\"tool_calls\": [{\"name\": \"TOOL_NAME\", \"arguments\": {\"param\": \"value\"}}]}, listing one or more calls. Otherwise answer normally."
+ },
+ "tool_result_followup": {
+  "case": {
+   "messages": [
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "name": "lookup",
+     "content": "sunny"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Look something up.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "q"
+       ]
+      }
+     }
+    }
+   ],
+   "followup": true,
+   "conversation_id": "c1",
+   "parent_id": "p1"
+  },
+  "prompt": "[User]\n[Tool response: lookup (id=call_1)]\nsunny\n\n[Tool format] To call tools (lookup), reply with {\"tool_calls\": [{\"name\": \"TOOL_NAME\", \"arguments\": {\"param\": \"value\"}}]}, listing one or more calls. Otherwise answer normally."
+ },
+ "history_with_calls": {
+  "case": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "sys"
+    },
+    {
+     "role": "user",
+     "content": "weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "lookup",
+        "arguments": "{\"q\": \"Paris\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "sunny, 24 C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Look something up.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "q"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "prompt": "[System]\nTool interface of this conversation: the calling application provides the functions listed below and runs them on its side. They are separate from the assistant's built-in tools, so a call is written in the reply text as a JSON object of this form: {\"tool_calls\": [{\"name\": \"TOOL_NAME\", \"arguments\": {\"param\": \"value\"}}]}\nA reply may contain any number of calls. Each result arrives in a later message headed [Tool response: NAME (id=...)]. A reply that needs no function is plain text (Markdown is fine).\n\nAvailable tools: lookup\n\nTool descriptions:\n- lookup: Look something up.\n\nParameter schemas (JSON Schema): {\"lookup\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}, \"required\": [\"q\"]}}\n\nsys\n\n[User]\nweather in Paris?\n\n[Assistant]\n{\"tool_calls\": [{\"name\": \"lookup\", \"arguments\": {\"q\": \"Paris\"}}]}\n\n[User]\n[Tool response: lookup (id=call_1)]\nsunny, 24 C\n\n[Tool format] To call tools (lookup), reply with {\"tool_calls\": [{\"name\": \"TOOL_NAME\", \"arguments\": {\"param\": \"value\"}}]}, listing one or more calls. Otherwise answer normally."
+ }
+}

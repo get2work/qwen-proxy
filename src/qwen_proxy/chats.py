@@ -1,6 +1,6 @@
 """Qwen chat management endpoints: rename, delete one, delete a batch.
 
-Public API: chat_path, rename_chat, delete_chats, DeleteReport, BATCH_LIMIT.
+Public API: chat_path, rename_chat, rename_chats, RenameReport, delete_chats, DeleteReport, BATCH_LIMIT.
 
 Paths are from chat.qwen.ai FE 0.3.65 (``updateChatById``, ``deleteChatById``,
 ``batchDeleteChatsByIds``). ``DELETE /api/v2/chats/`` deletes every chat of the
@@ -16,13 +16,13 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .contracts import check_chat_id
-from .errors import AuthError, CaptchaRequired, QwenError, WafBlocked
+from .errors import AuthError, CaptchaRequired, QwenError, UpstreamRejected, WafBlocked
 from .sse import raise_for_answer
 
 if TYPE_CHECKING:
     from .contracts import JsonDict, Transport
 
-__all__ = ["BATCH_LIMIT", "DeleteReport", "chat_path", "rename_chat", "delete_chats"]
+__all__ = ["BATCH_LIMIT", "DeleteReport", "RenameReport", "chat_path", "rename_chat", "rename_chats", "delete_chats"]
 
 log = logging.getLogger(__name__)
 
@@ -68,9 +68,42 @@ def _raise_fatal(answer: JsonDict, what: str) -> None:
 
 
 async def rename_chat(transport: Transport, chat_id: str, title: str, *, token: str | None) -> None:
-    """``POST /api/v2/chats/{id}`` with ``{"title": ...}``. Raises on refusal."""
+    """``POST /api/v2/chats/{id}`` with ``{"title": ...}``. Raises on refusal, also on ``data.status: false``
+    (success is ``{success: true, data: {status: true}}``)."""
     answer = await transport.fetch_json(chat_path(chat_id), {"title": title}, method="POST", token=token)
     raise_for_answer(answer, f"renaming chat {chat_id}")
+    data = answer.get("data")
+    if data is False or (isinstance(data, dict) and data.get("status") is False):
+        raise UpstreamRejected(f"renaming chat {chat_id}: Qwen answered {str(answer)[:200]}", status=answer.get("status"))
+
+
+@dataclass
+class RenameReport:
+    renamed: list[str] = field(default_factory=list)
+    failed: dict[str, str] = field(default_factory=dict)
+    stopped: str | None = None                           # why the rest was not tried (login, captcha, WAF)
+
+
+async def rename_chats(transport: Transport, titles: dict[str, str], *, token: str | None) -> RenameReport:
+    """Rename each chat of ``titles`` (id -> title), :data:`PAUSE` seconds apart. A refused login, a captcha or a
+    WAF block stops the run (``report.stopped``); what was done until then is kept."""
+    report = RenameReport()
+    for chat_id in titles:
+        chat_path(chat_id)  # refuse a bad id before anything is sent
+    try:
+        for n, (chat_id, title) in enumerate(titles.items()):
+            await _pause(n)
+            try:
+                await rename_chat(transport, chat_id, title, token=token)
+            except _FATAL:
+                raise
+            except QwenError as exc:
+                report.failed[chat_id] = exc.message
+                continue
+            report.renamed.append(chat_id)
+    except _FATAL as exc:
+        report.stopped = exc.message
+    return report
 
 
 @dataclass

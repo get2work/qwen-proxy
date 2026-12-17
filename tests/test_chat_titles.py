@@ -112,7 +112,7 @@ def test_renaming_off(settings):
 # The client directly
 
 
-async def test_tool_result_turns_and_explicit_chats_get_no_title(settings):
+async def test_a_tool_result_first_turn_is_titled_and_an_explicit_chat_is_not(settings):
     qwen = FakeQwen(qwen_sse("a"), qwen_sse("b"), json_routes={RENAME: {"success": True}})
     client = QwenClient(qwen)
     tool_turn = [{"role": "user", "content": "weather?"},
@@ -122,7 +122,8 @@ async def test_tool_result_turns_and_explicit_chats_get_no_title(settings):
     await collect(client.create_chat(ChatRequest(model="m", messages=[{"role": "user", "content": "x"}],
                                                  conversation_id="users-own-chat")))
     await settle(client)
-    assert renames(qwen) == []
+    # A new chat that starts on tool results (a cache miss in an agent loop) used to stay "Untitled chat".
+    assert [r["payload"] for r in renames(qwen)] == [{"title": "weather?"}]
     assert [c.id for c in CHATS.records()] == ["chat-0001"]  # the user's own chat is not recorded
 
 

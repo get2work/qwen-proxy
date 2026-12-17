@@ -1,6 +1,7 @@
 """The record of Qwen chats this proxy created: ``~/.qwen-proxy/chats.json``.
 
-Public API: ChatRecord, ChatLog, CHATS, chats_path, build_title, title_source, parse_age, select.
+Public API: ChatRecord, ChatLog, CHATS, chats_path, build_title, chat_title, title_source, needs_title, parse_age,
+select.
 
 Every chat the client creates is added here (id, login, project, model, times);
 ``last_used`` is touched when a later turn continues it. ``qwen-proxy chats``
@@ -32,13 +33,14 @@ from .contracts import is_chat_id, is_chat_uuid
 from .settings import config_dir, config_file_path
 
 __all__ = [
-    "ChatRecord", "ChatLog", "CHATS", "chats_path", "build_title", "first_line", "title_source", "parse_age", "select",
-    "TITLE_MAX",
+    "ChatRecord", "ChatLog", "CHATS", "chats_path", "build_title", "chat_title", "first_line", "title_source",
+    "needs_title", "parse_age", "select", "TITLE_MAX", "SOURCE_MAX",
 ]
 
 log = logging.getLogger(__name__)
 
 TITLE_MAX = 100  # chat.qwen.ai's rename box allows 100 characters
+SOURCE_MAX = 200  # the cleaned request kept per chat, so `chats retitle` can title it again
 MAX_RECORDS = 5000
 FLUSH_EVERY = 5.0
 _FORMAT = 1
@@ -65,7 +67,11 @@ def _is_real(path: Path) -> bool:
 
 @dataclass
 class ChatRecord:
-    """One chat qwen-proxy created. ``account`` is the login id (sha256 of the API key; None = the browser's login)."""
+    """One chat qwen-proxy created. ``account`` is the login id (sha256 of the API key; None = the browser's login).
+
+    ``title_source`` is ``{first}`` of its title as worked out when it was created ("" = nothing usable, so the
+    title says when it was made; None = a record older than that field).
+    """
 
     id: str
     account: str | None
@@ -75,6 +81,7 @@ class ChatRecord:
     model: str
     created: float
     last_used: float
+    title_source: str | None = None
 
     @classmethod
     def from_json(cls, item: Any) -> ChatRecord | None:
@@ -256,6 +263,8 @@ class ChatLog:
             if on_disk is not None:
                 record.last_used = max(record.last_used, on_disk.last_used)
                 record.title = record.title or on_disk.title
+                if record.title_source is None:
+                    record.title_source = on_disk.title_source
             merged[chat_id] = record
         for chat_id in self._removed:
             merged.pop(chat_id, None)
@@ -350,23 +359,43 @@ def first_line(text: str) -> str | None:
     return next((_collapse(line) for line in text.splitlines() if line.strip()), None)
 
 
-def title_source(messages: list[dict[str, Any]]) -> str | None:
-    """The first non-empty line of the first user message (never a system prompt), whitespace collapsed.
+def title_source(messages: list[dict[str, Any]], skip: tuple[re.Pattern[str], ...] = ()) -> str:
+    """What the person asked in the newest user message with anything left once a harness's context is taken out
+    (``context_blocks``), as one sentence of at most :data:`SOURCE_MAX` characters. Never a system prompt.
 
-    None when the turn answers tool results: that is a follow-up, not a new conversation.
+    "" when no user message has words of the person's own (the title then says when the chat was made).
     """
-    turns = [m for m in messages if isinstance(m, dict) and m.get("role") not in ("system", "developer")]
-    if turns and turns[-1].get("role") in ("tool", "function"):
-        return None
-    first = next((m for m in turns if m.get("role") == "user"), None)
-    return first_line(_text_of(first.get("content"))) if first is not None else None
+    from .context_blocks import request_sentence, split_text
+
+    for message in reversed(messages):
+        if isinstance(message, dict) and message.get("role") == "user":
+            found = request_sentence(split_text(_text_of(message.get("content")), skip).request, SOURCE_MAX)
+            if found:
+                return found
+    return ""
+
+
+def needs_title(record: ChatRecord) -> bool:
+    """No title of ours yet, Qwen's "Untitled chat", or one made of a harness's ``[header]`` (before 2026-12-17)."""
+    title = (record.title or "").strip()
+    return not title or title.lower() == "untitled chat" or title.startswith("[")
+
+
+def chat_title(
+    template: str | None, *, source: str, project: str | None, model: str, now: float | None = None,
+) -> str | None:
+    """:func:`build_title` with ``source`` as ``{first}``; without one, "<project>: chat at HH:MM" (never "Untitled")."""
+    if not source:
+        clock = time.strftime("%H:%M", time.localtime(time.time() if now is None else now))
+        source = f"{'chat' if project else 'Chat'} at {clock}"
+    return build_title(template, first=source, project=project, model=model, now=now)
 
 
 def build_title(template: str | None, *, first: str, project: str | None, model: str, now: float | None = None) -> str | None:
     """The title from ``QWEN_PROXY_CHAT_TITLE``; None when renaming is off or the result is empty.
 
     ``{project}`` is the project name followed by ": " (empty without a project), so the
-    default ``{project}{first}`` reads "my-app: fix the build". The result is cut to 100 characters.
+    default ``{project}{first}`` reads "my-app: fix the build". The result is cut at a word to 100 characters.
     """
     if template is None or template.strip().lower() in _TITLE_OFF:
         return None
@@ -381,7 +410,9 @@ def build_title(template: str | None, *, first: str, project: str | None, model:
     title = _collapse(_PLACEHOLDER.sub(lambda m: values[m.group(1)], template))
     if not title:
         return None
-    return title if len(title) <= TITLE_MAX else title[: TITLE_MAX - 1].rstrip() + "…"
+    from .context_blocks import cut_words
+
+    return cut_words(title, TITLE_MAX)
 
 
 def parse_age(text: str) -> float:

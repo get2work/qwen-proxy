@@ -629,6 +629,8 @@ class BrowserTransport:
         args: dict[str, Any] = {
             "url": url, "method": method, "headers": headers, "mode": "json", "credentials": "include",
             "local_token": token is None,
+            # A redirect must never re-send a reset POST or carry the Bearer to another host.
+            "redirect": "error",
         }
         if payload is not None and method != "GET":
             args["body"] = json.dumps(payload, ensure_ascii=False)

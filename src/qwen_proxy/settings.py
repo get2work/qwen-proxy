@@ -127,6 +127,18 @@ def _check_refusal_patterns(value: str) -> None:
     parse_patterns(value)
 
 
+def _check_title_skip(value: str) -> None:
+    from .context_blocks import parse_skip
+
+    parse_skip(value)
+
+
+def _check_prompt_style(value: str) -> None:
+    from .context_blocks import parse_style
+
+    parse_style(value)
+
+
 def _check_refusal_detect(value: str) -> None:
     from .refusals import parse_detect
 
@@ -202,6 +214,12 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 "largest chat that is reused (each model is also capped by its context window)"),
     SettingSpec("QWEN_PROXY_CHAT_TITLE", "str", "chat_title", "{project}{first}",
                 "title of new chats: {project} {first} {model} {date} {time}; 0 = keep Qwen's own title"),
+    SettingSpec("QWEN_PROXY_TITLE_SKIP", "str", "title_skip", "",
+                "extra regexes, separated by ';;', for lines or [headers] a harness wrote: skipped in titles",
+                check=_check_title_skip, off=""),
+    SettingSpec("QWEN_PROXY_PROMPT_STYLE", "str", "prompt_style", "labeled",
+                "how the history is written to Qwen: labeled ([System]/[User] blocks) or user (like a person typing)",
+                check=_check_prompt_style, off="labeled"),
     SettingSpec("QWEN_PROXY_VIDEO_TIMEOUT", "int", "video_timeout", 600, "how long to wait for a video to render (s)"),
     SettingSpec("QWEN_PROXY_BACKOFF", "int", "backoff", 5,
                 "after a captcha or two lost requests: seconds between browser requests for 5 min (0 = off)"),
@@ -293,6 +311,8 @@ class Settings:
     reuse_chats: bool = True
     reuse_max_chars: int = 800_000
     chat_title: str = "{project}{first}"
+    title_skip: str = ""
+    prompt_style: str = "labeled"
     video_timeout: int = 600
     backoff: int = 5
     refusal_retries: int = 1
