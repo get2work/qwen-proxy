@@ -1,5 +1,860 @@
-"""Lane F - FastAPI app and endpoints, incl. images, video and TTS (spec §3).
+"""FastAPI app and endpoints, incl. images, video and TTS (spec §3).
 
 Public API: create_app, app.
-Signatures: docs/LANES.md, lane F.
+
+Per request the server picks the Qwen login (``apikey.pick_key`` and ``KEYS``),
+resolves the Qwen project BEFORE any output (so project refusals are real HTTP
+400s), then runs the turn on the ChatBackend (``client.QwenClient``), through the chat cache
+(``chat_cache.CACHE``) when the turn may continue an earlier chat. An ``AuthError`` raised
+before any output refreshes the API key once and retries (spec §2.6).
+
+Streaming (spec §3.3): wait up to :data:`PREFLIGHT_SECONDS` for the first event so
+early failures become plain HTTP errors; then commit to SSE, send the role chunk,
+one chunk per event and ``: keep-alive`` after :data:`HEARTBEAT_SECONDS` of upstream
+silence. A failure after that is one ``data: {"error": ...}`` frame and ``[DONE]``.
 """
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import inspect
+import json
+import logging
+import time
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, TypeVar
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.datastructures import UploadFile
+
+from ..contracts import (
+    ASPECT_RATIOS,
+    ChatBackend,
+    ChatRequest,
+    ContentEvent,
+    DoneEvent,
+    ErrorEvent,
+    MediaEvent,
+    Message,
+    ReasoningEvent,
+    SpeechRequest,
+    StreamEvent,
+    ToolCall,
+    ToolCallsEvent,
+    UploadedFile,
+    UploadSource,
+    UsageEvent,
+)
+from ..errors import (
+    AuthError,
+    EmptyReply,
+    InvalidRequest,
+    KeyExpired,
+    ModelUnavailable,
+    ProjectError,
+    QwenError,
+    classify,
+)
+from ..models import DEFAULT_MODEL, FALLBACK_MODELS, ModelRef, expand_variants, parse_model_id
+from ..settings import get_settings
+from .errors import install_handlers, sse_error_frame
+
+__all__ = ["create_app", "app"]
+
+log = logging.getLogger("qwen_proxy.server")
+
+# Read at use time, so tests can shorten them.
+PREFLIGHT_SECONDS = 0.5
+HEARTBEAT_SECONDS = 10.0
+
+SSE_HEADERS = {"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
+_KEEPALIVE = ": keep-alive\n\n"
+_DONE = "data: [DONE]\n\n"
+_REUSABLE_CHAT_TYPES = ("t2t", "search")
+_MAX_EMBEDDING_DIMENSIONS = 4096
+# OpenAI clients send these on the image/TTS endpoints; Qwen does not know them.
+_OPENAI_MEDIA_MODELS = ("dall-e", "gpt-image", "tts-", "gpt-4o-mini-tts", "sora")
+
+BackendFactory = Callable[[], "Awaitable[ChatBackend] | ChatBackend"]
+T = TypeVar("T")
+
+
+class _Marker:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __repr__(self) -> str:
+        return self.name
+
+
+_WAITING = _Marker("WAITING")
+_END = _Marker("END")
+
+
+# ---------------------------------------------------------------------------
+# Request parsing
+
+
+async def _json_body(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        raise InvalidRequest("request body must be JSON") from None
+    if not isinstance(body, dict):
+        raise InvalidRequest("request body must be a JSON object")
+    return body
+
+
+def _opt_str(body: dict[str, Any], key: str) -> str | None:
+    value = body.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidRequest(f"{key} must be a string")
+    return value
+
+
+def _req_str(body: dict[str, Any], key: str) -> str:
+    value = _opt_str(body, key)
+    if value is None or not value.strip():
+        raise InvalidRequest(f"{key} is required")
+    return value
+
+
+def _flag(body: dict[str, Any], key: str) -> bool:
+    value = body.get(key)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise InvalidRequest(f"{key} must be true or false")
+    return value
+
+
+def _only_one(body: dict[str, Any]) -> None:
+    n = body.get("n")
+    if n is not None and (isinstance(n, bool) or n != 1):
+        raise InvalidRequest("only n=1 is supported")
+
+
+def _messages(body: dict[str, Any]) -> list[Message]:
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise InvalidRequest("messages must be a non-empty list")
+    if not all(isinstance(m, dict) for m in messages):
+        raise InvalidRequest("every message must be an object")
+    return messages
+
+
+def _files(body: dict[str, Any]) -> list[UploadedFile]:
+    files = body.get("files") or []
+    if not isinstance(files, list) or not all(isinstance(f, dict) for f in files):
+        raise InvalidRequest("files must be a list of uploaded-file objects")
+    return files
+
+
+def _media_model(model: str | None) -> str:
+    if not model or model.lower().startswith(_OPENAI_MEDIA_MODELS):
+        return DEFAULT_MODEL
+    return model
+
+
+def _aspect_ratio(size: str | None) -> str:
+    """OpenAI ``size`` to a Qwen aspect ratio (spec §3.1); a ratio such as ``16:9`` passes through."""
+    if not size:
+        return "1:1"
+    size = size.strip().lower()
+    if size in ASPECT_RATIOS:
+        return size
+    if size == "1024x1792":
+        return "9:16"
+    if size in ("1792x1024", "1280x720") or size.startswith("1920"):
+        return "16:9"
+    if size == "1024x768":
+        return "4:3"
+    if size == "768x1024":
+        return "3:4"
+    return "1:1"
+
+
+def _image_source(value: str) -> UploadSource:
+    """A JSON ``image`` string: a ``data:`` URL, an http(s) URL or a local path."""
+    if value.startswith("data:"):
+        header, _, payload = value.partition(",")
+        content_type = header[5:].split(";", 1)[0] or "image/png"
+        try:
+            data = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError):
+            raise InvalidRequest("image data URL is not valid base64") from None
+        extension = content_type.rsplit("/", 1)[-1]
+        return UploadSource(data=data, filename=f"image.{extension}", content_type=content_type)
+    if value.startswith(("http://", "https://")):
+        return UploadSource(url=value)
+    path = Path(value).expanduser()
+    if not path.is_file():
+        raise InvalidRequest(f"image file not found: {value}")
+    return UploadSource(path=path)
+
+
+# ---------------------------------------------------------------------------
+# Login, refresh and projects
+
+
+@dataclass
+class _Login:
+    """The Qwen login of one request. :meth:`refresh` works at most once per request."""
+
+    key: str | None = None
+    token: str | None = None
+    account: str | None = None
+    refreshed: bool = False
+
+    async def refresh(self, backend: ChatBackend) -> bool:
+        if self.key is None or self.refreshed:
+            return False
+        from ..apikey import KEYS
+
+        self.refreshed = True
+        log.info("Qwen answered 401; refreshing the API key and retrying once")
+        pair = await KEYS.access_token(self.key, backend.transport, force_refresh=True)
+        self.token = pair.access
+        return True
+
+
+async def _login(request: Request, body_token: Any, backend: ChatBackend) -> _Login:
+    from ..apikey import KEYS, account_id, pick_key
+
+    if body_token is not None and not isinstance(body_token, str):
+        raise InvalidRequest("token must be a string")
+    key = pick_key(body_token or None, request.headers.get("authorization"), request.headers.get("x-api-key"), get_settings())
+    if not key:
+        return _Login()
+    pair = await KEYS.access_token(key, backend.transport)
+    return _Login(key=key, token=pair.access, account=account_id(key))
+
+
+async def _with_refresh(login: _Login, backend: ChatBackend, call: Callable[[str | None], Awaitable[T]]) -> T:
+    """Run a one-shot backend call; on AuthError refresh the key once and run it again."""
+    try:
+        return await call(login.token)
+    except KeyExpired:
+        raise
+    except AuthError:
+        if not await login.refresh(backend):
+            raise
+    return await call(login.token)
+
+
+async def _resolve_project(
+    request: Request, ref: ModelRef, messages: list[Message], login: _Login, backend: ChatBackend,
+) -> str | None:
+    """Project id for this request, or None (spec §6). Errors here are 400s before any output."""
+    from ..projects import PROJECTS, project_from_request
+
+    if ref.project is not None and not ref.project:
+        raise ProjectError("the model id ends with '@' but names no project")
+    settings = get_settings()
+    project = project_from_request(
+        header=request.headers.get("x-qwen-project"), suffix=ref.project, messages=messages, settings=settings,
+    )
+    if project is None:
+        return None
+    # PROJECTS.ensure itself falls back to the default project when a prompt-derived name is unusable.
+    return await _with_refresh(
+        login, backend, lambda token: PROJECTS.ensure(project, backend.transport, token=token, account=login.account),
+    )
+
+
+async def _explain_model_error(exc: ModelUnavailable, backend: ChatBackend, token: str | None) -> ModelUnavailable:
+    try:
+        logged_in = await backend.logged_in(token)
+    except Exception:  # best effort: the original error is what matters
+        return exc
+    if logged_in:
+        hint = "the account is logged in, but Qwen does not offer this model to it"
+    else:
+        hint = "not logged in: guests get a reduced model list; log in to chat.qwen.ai in the proxy's Chrome or set QWEN_API_KEY"
+    return ModelUnavailable(f"{exc.message or 'model not found'} ({hint})", status=exc.status, details=exc.details)
+
+
+# ---------------------------------------------------------------------------
+# Running a turn
+
+
+async def _aclose(events: Any) -> None:
+    close = getattr(events, "aclose", None)
+    if close is not None:
+        await close()
+
+
+async def _turn_events(
+    backend: ChatBackend, login: _Login, request: ChatRequest, *, use_cache: bool,
+) -> AsyncIterator[StreamEvent]:
+    """The backend's events, with the once-per-request refresh retry before any output."""
+    yielded = False
+    while True:
+        if use_cache:
+            from ..chat_cache import CACHE
+
+            events = CACHE.chat(request, backend)
+        else:
+            events = backend.create_chat(request)
+        try:
+            async for event in events:
+                yielded = True
+                yield event
+            return
+        except KeyExpired:
+            raise
+        except AuthError:
+            if yielded or not await login.refresh(backend):
+                raise
+            request = replace(request, token=login.token)
+        except ModelUnavailable as exc:
+            if yielded:
+                raise
+            raise await _explain_model_error(exc, backend, login.token) from exc
+        finally:
+            await _aclose(events)
+
+
+def _incomplete() -> QwenError:
+    return QwenError("stream ended before the reply completed")
+
+
+class _EventPump:
+    """Drains an event iterator in its own task, so the response can wait on it with timeouts."""
+
+    def __init__(self, events: AsyncIterator[StreamEvent]) -> None:
+        self._events = events
+        self._queue: asyncio.Queue[tuple[Any, BaseException | None]] = asyncio.Queue()
+        self._getter: asyncio.Future[tuple[Any, BaseException | None]] | None = None
+        self._task = asyncio.ensure_future(self._run())
+
+    async def _run(self) -> None:
+        try:
+            async for event in self._events:
+                self._queue.put_nowait((event, None))
+            self._queue.put_nowait((_END, None))
+        except Exception as exc:
+            self._queue.put_nowait((None, exc))
+        finally:
+            await _aclose(self._events)
+
+    async def next(self, timeout: float) -> Any:
+        """The next event, ``_END``, or ``_WAITING`` after ``timeout``; raises the stream's error."""
+        if self._getter is None:
+            # Kept across timeouts, so an item is never lost to a cancelled get().
+            self._getter = asyncio.ensure_future(self._queue.get())
+        done, _ = await asyncio.wait({self._getter}, timeout=timeout)
+        if not done:
+            return _WAITING
+        item, error = self._getter.result()
+        self._getter = None
+        if error is not None:
+            raise error
+        return item
+
+    async def close(self) -> None:
+        """Stop upstream (the client left or the reply finished)."""
+        for future in (self._getter, self._task):
+            if future is not None and not future.done():
+                future.cancel()
+        # Under a cancelled anyio scope this await re-raises; the cancel above already went out.
+        await asyncio.wait({self._task})
+
+
+@dataclass
+class _Reply:
+    """A whole turn, for non-streaming responses."""
+
+    content: list[str] = field(default_factory=list)
+    reasoning: list[str] = field(default_factory=list)
+    calls: list[ToolCall] = field(default_factory=list)
+    media: list[MediaEvent] = field(default_factory=list)
+    usage: UsageEvent | None = None
+    done: DoneEvent | None = None
+
+    @property
+    def text(self) -> str:
+        return "".join(self.content)
+
+    def urls(self, kind: str) -> list[str]:
+        return [m.url for m in self.media if m.kind == kind]
+
+
+def _media_markdown(event: MediaEvent) -> str:
+    return f"![image]({event.url})\n\n" if event.kind == "image" else f"[video]({event.url})\n\n"
+
+
+async def _collect(events: AsyncIterator[StreamEvent]) -> _Reply:
+    reply = _Reply()
+    try:
+        async for event in events:
+            if isinstance(event, ErrorEvent):
+                raise event.error
+            if isinstance(event, ContentEvent):
+                reply.content.append(event.text)
+            elif isinstance(event, ReasoningEvent):
+                reply.reasoning.append(event.text)
+            elif isinstance(event, MediaEvent):
+                reply.media.append(event)
+                reply.content.append(_media_markdown(event))
+            elif isinstance(event, UsageEvent):
+                reply.usage = event
+            elif isinstance(event, ToolCallsEvent):
+                reply.calls.extend(event.calls)
+            elif isinstance(event, DoneEvent):
+                reply.done = event
+                return reply
+    finally:
+        await _aclose(events)
+    raise _incomplete()
+
+
+def _usage(event: UsageEvent | None) -> dict[str, int]:
+    if event is None:
+        return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    total = event.total_tokens or event.input_tokens + event.output_tokens
+    return {"prompt_tokens": event.input_tokens, "completion_tokens": event.output_tokens, "total_tokens": total}
+
+
+def _done_fields(done: DoneEvent | None) -> dict[str, Any]:
+    # Not OpenAI fields: they let a client continue the Qwen chat explicitly.
+    if done is None:
+        return {}
+    return {"conversation_id": done.conversation_id, "parent_id": done.parent_id}
+
+
+def _frame(payload: dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+class _ChatChunks:
+    """Renders events as ``chat.completion.chunk`` SSE frames."""
+
+    def __init__(self, model: str) -> None:
+        self.base = {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion.chunk",
+                     "created": int(time.time()), "model": model}
+        self.tool_calls = 0
+
+    def _chunk(self, delta: dict[str, Any], finish: str | None = None, **extra: Any) -> str:
+        return _frame({**self.base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **extra})
+
+    def start(self) -> list[str]:
+        # AI SDK / OpenCode need the role before any content.
+        return [self._chunk({"role": "assistant", "content": ""})]
+
+    def render(self, event: StreamEvent) -> tuple[list[str], bool]:
+        if isinstance(event, ContentEvent):
+            return [self._chunk({"content": event.text})], False
+        if isinstance(event, ReasoningEvent):
+            return [self._chunk({"reasoning_content": event.text})], False
+        if isinstance(event, MediaEvent):
+            return [self._chunk({"content": _media_markdown(event)})], False
+        if isinstance(event, UsageEvent):
+            return [_frame({**self.base, "choices": [], "usage": _usage(event)})], False
+        if isinstance(event, ToolCallsEvent):
+            frames = [
+                self._chunk({"tool_calls": [call.to_openai(index=self.tool_calls + i)]})
+                for i, call in enumerate(event.calls)
+            ]
+            self.tool_calls += len(event.calls)
+            return frames, False
+        if isinstance(event, DoneEvent):
+            finish = "tool_calls" if self.tool_calls else "stop"
+            return [self._chunk({}, finish, **_done_fields(event))], True
+        return [], False  # MediaDoneEvent says nothing new
+
+
+class _TextChunks:
+    """Renders events as ``text_completion`` SSE frames (``/v1/completions``)."""
+
+    def __init__(self, model: str) -> None:
+        self.base = {"id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion",
+                     "created": int(time.time()), "model": model}
+
+    def _chunk(self, text: str, finish: str | None = None, **extra: Any) -> str:
+        choice = {"text": text, "index": 0, "logprobs": None, "finish_reason": finish}
+        return _frame({**self.base, "choices": [choice], **extra})
+
+    def start(self) -> list[str]:
+        return []
+
+    def render(self, event: StreamEvent) -> tuple[list[str], bool]:
+        if isinstance(event, ContentEvent):
+            return [self._chunk(event.text)], False
+        if isinstance(event, MediaEvent):
+            return [self._chunk(_media_markdown(event))], False
+        if isinstance(event, UsageEvent):
+            return [_frame({**self.base, "choices": [], "usage": _usage(event)})], False
+        if isinstance(event, DoneEvent):
+            return [self._chunk("", "stop", **_done_fields(event))], True
+        return [], False
+
+
+async def _sse_body(pump: _EventPump, first: Any, renderer: _ChatChunks | _TextChunks) -> AsyncIterator[str]:
+    try:
+        for frame in renderer.start():
+            yield frame
+        item = first
+        while True:
+            while item is _WAITING:
+                try:
+                    item = await pump.next(HEARTBEAT_SECONDS)
+                except Exception as exc:
+                    yield sse_error_frame(exc)
+                    yield _DONE
+                    return
+                if item is _WAITING:
+                    yield _KEEPALIVE
+            if item is _END or isinstance(item, ErrorEvent):
+                yield sse_error_frame(_incomplete() if item is _END else item.error)
+                yield _DONE
+                return
+            frames, finished = renderer.render(item)
+            for frame in frames:
+                yield frame
+            if finished:
+                yield _DONE
+                return
+            item = _WAITING
+    finally:
+        await pump.close()
+
+
+async def _sse(events: AsyncIterator[StreamEvent], renderer: _ChatChunks | _TextChunks) -> StreamingResponse:
+    """Preflight, then commit to SSE (spec §3.3)."""
+    pump = _EventPump(events)
+    try:
+        first = await pump.next(PREFLIGHT_SECONDS)
+        if first is _END:
+            raise _incomplete()
+        if isinstance(first, ErrorEvent):
+            raise first.error
+    except BaseException:
+        await pump.close()
+        raise
+    return StreamingResponse(_sse_body(pump, first, renderer), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+# ---------------------------------------------------------------------------
+# /health parts
+
+
+def _health_part(name: str, read: Callable[[], dict[str, Any]], fallback: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return dict(read())
+    except Exception as exc:  # /health must answer even when one part is broken
+        log.warning("/health: %s unavailable: %s", name, exc)
+        return fallback
+
+
+def _captcha_snapshot() -> dict[str, Any]:
+    from ..captcha import CAPTCHA
+
+    return dict(CAPTCHA.snapshot())
+
+
+def _cache_health() -> dict[str, Any]:
+    from ..chat_cache import CACHE
+
+    return CACHE.health()
+
+
+def _project_health() -> dict[str, Any]:
+    from ..projects import PROJECTS
+
+    return PROJECTS.health()
+
+
+async def _default_backend() -> ChatBackend:
+    from ..client import get_backend
+
+    return await get_backend()
+
+
+# ---------------------------------------------------------------------------
+# The app
+
+
+def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
+    """Build the server. ``backend_factory`` (sync or async) replaces ``client.get_backend``, for tests."""
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        yield
+        try:
+            if backend_factory is None:
+                from ..client import close_backend
+
+                await close_backend()
+            elif app.state.backend is not None:
+                await app.state.backend.close()
+        except Exception as exc:  # shutdown must finish
+            log.warning("closing the Qwen backend failed: %s", exc)
+
+    app = FastAPI(title="qwen-proxy", lifespan=lifespan)
+    app.state.backend = None
+    install_handlers(app)
+
+    async def get_backend() -> ChatBackend:
+        result = (backend_factory or _default_backend)()
+        backend = await result if inspect.isawaitable(result) else result
+        app.state.backend = backend
+        return backend
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        settings = get_settings()
+        return {
+            "status": "ok",
+            "service": "qwen-proxy",
+            "captcha": _health_part("captcha", _captcha_snapshot, {
+                "pending": False, "since": None, "waited": 0.0, "remaining": 0.0, "count": 0, "last_outcome": None,
+            }),
+            "chat_reuse": _health_part("chat_reuse", _cache_health, {
+                "enabled": settings.reuse_chats, "cached_chats": 0, "reused": 0, "new": 0, "last_reason": None,
+            }),
+            "project": _health_part("project", _project_health, {
+                "name": settings.project, "id": settings.project_id, "warning": None, "last": None,
+            }),
+        }
+
+    @app.get("/v1/models")
+    async def list_models(request: Request) -> dict[str, Any]:
+        try:
+            backend = await get_backend()
+            login = await _login(request, None, backend)
+            ids = list(await _with_refresh(login, backend, backend.fetch_models))
+            if not ids:
+                raise EmptyReply("the live model list is empty")
+            if DEFAULT_MODEL not in ids:
+                log.warning("the live model list lacks %s: the account is probably not logged in", DEFAULT_MODEL)
+        except Exception as exc:
+            if classify(exc).is_bug:
+                raise
+            log.warning("live model list unavailable (%s); serving the built-in list", classify(exc).message)
+            ids = list(FALLBACK_MODELS)
+        created = int(time.time())
+        return {
+            "object": "list",
+            "data": [
+                {"id": model_id, "object": "model", "owned_by": "qwen-proxy", "created": created}
+                for model_id in expand_variants(ids)
+            ],
+        }
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(request: Request) -> Response:
+        body = await _json_body(request)
+        model = _opt_str(body, "model") or DEFAULT_MODEL
+        ref = parse_model_id(model)
+        messages = _messages(body)
+        stream = _flag(body, "stream")
+        files = _files(body)
+        tools = body.get("tools") or None
+        if tools is not None and not isinstance(tools, list):
+            raise InvalidRequest("tools must be a list")
+        if body.get("tool_choice") == "none":
+            tools = None
+        # An explicit chat_type other than t2t beats the suffix; the suffix's effort beats the body's.
+        explicit_type = _opt_str(body, "chat_type")
+        chat_type = explicit_type if explicit_type and explicit_type != "t2t" else ref.chat_type or "t2t"
+        effort = ref.reasoning_effort or (_opt_str(body, "reasoning_effort") if "reasoning_effort" in body else "medium")
+
+        backend = await get_backend()
+        login = await _login(request, body.get("token"), backend)
+        project_id = await _resolve_project(request, ref, messages, login, backend)
+        chat = ChatRequest(
+            model=ref.base, messages=messages, chat_type=chat_type, reasoning_effort=effort,
+            thinking_mode=_opt_str(body, "thinking_mode"), tools=tools, token=login.token, account=login.account,
+            project_id=project_id, conversation_id=_opt_str(body, "conversation_id"),
+            parent_id=_opt_str(body, "parent_id"), files=files, aspect_ratio=_opt_str(body, "aspect_ratio"),
+        )
+        use_cache = chat.chat_type in _REUSABLE_CHAT_TYPES and not chat.files and not chat.conversation_id
+        events = _turn_events(backend, login, chat, use_cache=use_cache)
+        if stream:
+            return await _sse(events, _ChatChunks(model))
+        reply = await _collect(events)
+        message: dict[str, Any] = {
+            "role": "assistant", "content": reply.text or None, "reasoning_content": "".join(reply.reasoning) or None,
+        }
+        if reply.calls:
+            message["tool_calls"] = [call.to_openai() for call in reply.calls]
+        return JSONResponse({
+            "id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion", "created": int(time.time()), "model": model,
+            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if reply.calls else "stop"}],
+            "usage": _usage(reply.usage), **_done_fields(reply.done),
+        })
+
+    @app.post("/v1/completions")
+    async def completions(request: Request) -> Response:
+        body = await _json_body(request)
+        prompt = body.get("prompt")
+        if isinstance(prompt, list):
+            if len(prompt) != 1:
+                raise InvalidRequest("only one prompt per request is supported")
+            prompt = prompt[0]
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise InvalidRequest("prompt must be a non-empty string")
+        _only_one(body)
+        model = _opt_str(body, "model") or DEFAULT_MODEL
+        ref = parse_model_id(model)
+        stream = _flag(body, "stream")
+        messages: list[Message] = [{"role": "user", "content": prompt}]
+
+        backend = await get_backend()
+        login = await _login(request, body.get("token"), backend)
+        project_id = await _resolve_project(request, ref, messages, login, backend)
+        chat = ChatRequest(
+            model=ref.base, messages=messages, chat_type=ref.chat_type or "t2t", reasoning_effort="none",
+            token=login.token, account=login.account, project_id=project_id,
+        )
+        events = _turn_events(backend, login, chat, use_cache=False)
+        if stream:
+            return await _sse(events, _TextChunks(model))
+        reply = await _collect(events)
+        return JSONResponse({
+            "id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion", "created": int(time.time()), "model": model,
+            "choices": [{"text": reply.text, "index": 0, "logprobs": None, "finish_reason": "stop"}],
+            "usage": _usage(reply.usage), **_done_fields(reply.done),
+        })
+
+    @app.post("/v1/embeddings")
+    async def embeddings(request: Request) -> dict[str, Any]:
+        body = await _json_body(request)
+        items = body.get("input")
+        if isinstance(items, str):
+            items = [items]
+        if not isinstance(items, list) or not items:
+            raise InvalidRequest("input must be a string or a non-empty list")
+        dimensions = body.get("dimensions", 1536)
+        if isinstance(dimensions, bool) or not isinstance(dimensions, int) or not 1 <= dimensions <= _MAX_EMBEDDING_DIMENSIONS:
+            raise InvalidRequest(f"dimensions must be an integer from 1 to {_MAX_EMBEDDING_DIMENSIONS}")
+        encoding = body.get("encoding_format") or "float"
+        if encoding not in ("float", "base64"):
+            raise InvalidRequest("encoding_format must be float or base64")
+        # Qwen has no embeddings; zero vectors keep clients that probe this endpoint from failing.
+        vector: Any = [0.0] * dimensions if encoding == "float" else base64.b64encode(bytes(4 * dimensions)).decode()
+        return {
+            "object": "list",
+            "data": [{"object": "embedding", "index": i, "embedding": vector} for i in range(len(items))],
+            "model": _opt_str(body, "model") or DEFAULT_MODEL,
+            "usage": {"prompt_tokens": 0, "total_tokens": 0},
+        }
+
+    async def media_turn(
+        request: Request, *, prompt: str, model: str | None, chat_type: str, kind: str, token: Any,
+        aspect_ratio: str | None, upload: UploadSource | UploadedFile | None = None,
+    ) -> dict[str, Any]:
+        """One image/video turn; returns ``{created, data: [{url}]}``."""
+        ref = parse_model_id(_media_model(model))
+        messages: list[Message] = [{"role": "user", "content": prompt}]
+        backend = await get_backend()
+        login = await _login(request, token, backend)
+        project_id = await _resolve_project(request, ref, messages, login, backend)
+        files: list[UploadedFile] = []
+        if isinstance(upload, UploadSource):
+            source = upload
+            files.append(await _with_refresh(login, backend, lambda t: backend.upload(source, token=t)))
+        elif upload is not None:
+            files.append(upload)
+        chat = ChatRequest(
+            model=ref.base, messages=messages, chat_type=chat_type, token=login.token, account=login.account,
+            project_id=project_id, files=files, aspect_ratio=aspect_ratio,
+        )
+        reply = await _collect(_turn_events(backend, login, chat, use_cache=False))
+        urls = reply.urls(kind)
+        if not urls:
+            said = reply.text.strip()
+            raise EmptyReply(f"Qwen returned no {kind}" + (f": {said[:300]}" if said else ""))
+        return {"created": int(time.time()), "data": [{"url": url} for url in urls]}
+
+    @app.post("/v1/images/generations")
+    async def image_generations(request: Request) -> dict[str, Any]:
+        body = await _json_body(request)
+        prompt = _req_str(body, "prompt")
+        _only_one(body)
+        if body.get("response_format") not in (None, "url"):
+            raise InvalidRequest("only response_format=url is supported")
+        return await media_turn(
+            request, prompt=prompt, model=_opt_str(body, "model"), chat_type="t2i", kind="image",
+            token=body.get("token"), aspect_ratio=_aspect_ratio(_opt_str(body, "size")),
+        )
+
+    @app.post("/v1/images/edits")
+    async def image_edits(request: Request) -> dict[str, Any]:
+        upload: UploadSource | UploadedFile | None = None
+        if request.headers.get("content-type", "").startswith("multipart/form-data"):
+            form = await request.form()
+            body: dict[str, Any] = {k: v for k, v in form.items() if isinstance(v, str)}
+            image = form.get("image") or form.get("image[]")
+            if isinstance(image, UploadFile):
+                upload = UploadSource(
+                    data=await image.read(), filename=image.filename or "image.png", content_type=image.content_type,
+                )
+            elif isinstance(image, str) and image.strip():
+                upload = _image_source(image.strip())
+        else:
+            body = await _json_body(request)
+            image = body.get("image")
+            if isinstance(image, dict):
+                upload = image
+            elif isinstance(image, str) and image.strip():
+                upload = _image_source(image.strip())
+        if upload is None:
+            raise InvalidRequest("image is required")
+        prompt = _req_str(body, "prompt")
+        size = _opt_str(body, "size")
+        return await media_turn(
+            request, prompt=prompt, model=_opt_str(body, "model"), chat_type="image_edit", kind="image",
+            token=body.get("token"), aspect_ratio=_aspect_ratio(size) if size else None, upload=upload,
+        )
+
+    @app.post("/v1/videos/generations")
+    async def video_generations(request: Request) -> dict[str, Any]:
+        body = await _json_body(request)
+        prompt = _req_str(body, "prompt")
+        size = _opt_str(body, "size")
+        return await media_turn(
+            request, prompt=prompt, model=_opt_str(body, "model"), chat_type="t2v", kind="video",
+            token=body.get("token"), aspect_ratio=_aspect_ratio(size) if size else None,
+        )
+
+    @app.post("/v1/audio/speech")
+    async def audio_speech(request: Request) -> Response:
+        body = await _json_body(request)
+        text = _req_str(body, "input")
+        audio_format = _opt_str(body, "response_format") or "wav"
+        if audio_format not in ("wav", "pcm"):
+            raise InvalidRequest("response_format must be wav or pcm")
+        ref = parse_model_id(_media_model(_opt_str(body, "model")))
+        messages: list[Message] = [{"role": "user", "content": text}]
+        backend = await get_backend()
+        login = await _login(request, body.get("token"), backend)
+        project_id = await _resolve_project(request, ref, messages, login, backend)
+        speech = SpeechRequest(
+            text=text, model=ref.base, voice=_opt_str(body, "voice"), token=login.token,
+            project_id=project_id, wav=audio_format == "wav",
+        )
+        result = await _with_refresh(login, backend, lambda t: backend.speech(replace(speech, token=t)))
+        media_type = "audio/wav" if result.format == "wav" else "audio/pcm"
+        return Response(result.audio, media_type=media_type, headers={"X-Sample-Rate": str(result.sample_rate)})
+
+    @app.get("/v1/audio/voices")
+    async def audio_voices(request: Request) -> dict[str, Any]:
+        backend = await get_backend()
+        login = await _login(request, None, backend)
+        return dict(await _with_refresh(login, backend, backend.tts_config))
+
+    return app
+
+
+app = create_app()

@@ -1,5 +1,119 @@
-"""Lane C - Qwen request bodies and prompt construction (spec §2.4).
+"""Qwen request bodies and prompt construction (spec §2.4).
 
-Public API: feature_config, build_prompt, completion_payload, tts_payload.
-Signatures: docs/LANES.md, lane C.
+Public API: feature_config, build_prompt, completion_payload, tts_payload, new_chat_body.
 """
+
+from __future__ import annotations
+
+import time
+import uuid
+from typing import Any
+
+from .contracts import ChatMode, ChatRequest, JsonDict
+from .errors import InvalidRequest
+
+
+def feature_config(reasoning_effort: str | None, thinking_mode: str | None) -> dict:
+    """The ``feature_config`` of a user message. ``None`` effort counts as ``medium``.
+
+    ``thinking_budget`` is never sent.
+    """
+    effort = (reasoning_effort or "medium").lower()
+    if effort not in ("none", "low", "medium", "high"):
+        raise InvalidRequest("reasoning_effort must be one of none, low, medium, high")
+    if effort == "none":
+        return {"thinking_enabled": False, "output_schema": "phase", "thinking_format": "summary"}
+    mode = thinking_mode or ("Fast" if effort == "low" else "Auto")
+    return {
+        "thinking_enabled": True,
+        "output_schema": "phase",
+        "research_mode": "normal",
+        "auto_thinking": mode == "Auto",
+        "thinking_mode": mode,
+        "thinking_format": "summary",
+        "auto_search": True,
+    }
+
+
+def build_prompt(request: ChatRequest) -> str:
+    """The single user text Qwen receives for ``request``.
+
+    A new chat gets the tool prompt injected and its whole history merged; a
+    follow-up merges only its new messages. With tools, the format reminder is
+    appended either way.
+    """
+    from . import tools as tool_text
+
+    messages = list(request.messages)
+    if request.tools and not request.followup:
+        messages = tool_text.inject_tools(messages, request.tools)
+    prompt = tool_text.render_history(tool_text.preprocess(messages))
+    if request.tools:
+        prompt = f"{prompt}\n\n{tool_text.tool_reminder(request.tools)}"
+    return prompt
+
+
+def new_chat_body(*, model: str, chat_type: str, chat_mode: ChatMode, project_id: str | None) -> JsonDict:
+    """Body of ``POST /api/v2/chats/new``."""
+    return {
+        "chatId": "",
+        "models": [model],
+        "project_id": project_id or "",
+        "timestamp": int(time.time() * 1000),
+        "chat_type": chat_type,
+        "chat_mode": chat_mode,
+    }
+
+
+def completion_payload(request: ChatRequest, *, chat_id: str, prompt: str, chat_mode: ChatMode) -> dict:
+    """Body of ``POST /api/v2/chat/completions``; always a stream (``stream:false`` is refused upstream)."""
+    parent = request.parent_id
+    now = int(time.time())
+    chat_type = request.chat_type
+    message: dict[str, Any] = {
+        "id": None,
+        "fid": str(uuid.uuid4()),
+        "parentId": parent,
+        "childrenIds": [str(uuid.uuid4())],
+        "role": "user",
+        "content": prompt,
+        "user_action": "chat",
+        "files": list(request.files),
+        "timestamp": now,
+        "models": [request.model],
+        "model": "",
+        "chat_type": chat_type,
+        "feature_config": feature_config(request.reasoning_effort, request.thinking_mode),
+        "extra": {"meta": {"subChatType": chat_type}},
+        "sub_chat_type": chat_type,
+        "parent_id": parent,
+    }
+    body: dict[str, Any] = {
+        "stream": True,
+        "version": "2.1",
+        "incremental_output": True,
+        "chatId": chat_id,
+        "parentId": parent or "",
+        "chat_id": chat_id,
+        "chat_mode": chat_mode,
+        "model": request.model,
+        "parent_id": parent,
+        "messages": [message],
+        "timestamp": now,
+    }
+    if request.aspect_ratio:
+        body["size"] = request.aspect_ratio
+    return body
+
+
+def tts_payload(chat_id: str, response_id: str, *, voice: str | None = None) -> dict:
+    """Body of ``POST /api/v2/tts/completions``: voice the assistant reply ``response_id``."""
+    body: dict[str, Any] = {
+        "chat_id": chat_id,
+        "timestamp": int(time.time() * 1000),
+        "messages": [{"id": response_id, "role": "assistant", "sub_chat_type": "tts"}],
+    }
+    if voice:
+        # Not confirmed against live Qwen; the web UI's speaker choice may travel elsewhere.
+        body["voice"] = voice
+    return body

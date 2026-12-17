@@ -1,0 +1,52 @@
+[
+ {
+  "text": "",
+  "padded": "4===",
+  "encoded": "4"
+ },
+ {
+  "text": "a",
+  "padded": "eID=",
+  "encoded": "eID"
+ },
+ {
+  "text": "ab",
+  "padded": "eKeTD===",
+  "encoded": "eKeTD"
+ },
+ {
+  "text": "hello world",
+  "padded": "GK3qjO0kDY01oitqGQx=",
+  "encoded": "GK3qjO0kDY01oitqGQx"
+ },
+ {
+  "text": "1^2^3",
+  "padded": "eql4Ri0Q4===",
+  "encoded": "eql4Ri0Q4"
+ },
+ {
+  "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "padded": "eKLNIID=",
+  "encoded": "eKLNIID"
+ },
+ {
+  "text": "84985177a19a010dea49^websdk-2.3.15d^1765348410850",
+  "padded": "GqAxgQi=iQ0==Yjpx4GOaxmx3qzDzxCyKG7DupxjKidDRDB40QXdoOstD9meTWGEA_D=",
+  "encoded": "GqAxgQi=iQ0==Yjpx4GOaxmx3qzDzxCyKG7DupxjKidDRDB40QXdoOstD9meTWGEA_D"
+ },
+ {
+  "text": "zh-CN^-480^MacIntel^ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)|Google Inc. (Apple)",
+  "padded": "A5iq6DqxtxzOD=DCD00D=x4qQKYoGkDnxWKDkQDxEDCeDTDPxD4D3vD0aT3404C8kjPrG0i4KDEegxDO_DYvTDSnMFt7Fz0qiazDQH=r8DmKDu4dboQDFgmk7DXgxi3DBTpkyDtLS5=DCOI=BYbC4D==",
+  "encoded": "A5iq6DqxtxzOD=DCD00D=x4qQKYoGkDnxWKDkQDxEDCeDTDPxD4D3vD0aT3404C8kjPrG0i4KDEegxDO_DYvTDSnMFt7Fz0qiazDQH=r8DmKDu4dboQDFgmk7DXgxi3DBTpkyDtLS5=DCOI=BYbC4D"
+ },
+ {
+  "text": "中文测试",
+  "padded": "c_Tg0RRb6PaXAD==",
+  "encoded": "c_Tg0RRb6PaXAD"
+ },
+ {
+  "text": "~!@#$%^&*()_+{}|:\"<>?",
+  "padded": "B54xDxwDmDpDzxQxA4DPi3GXDLD9qn5DsDSDY4DND/DlwD==",
+  "encoded": "B54xDxwDmDpDzxQxA4DPi3GXDLD9qn5DsDSDY4DND/DlwD"
+ }
+]
