@@ -20,7 +20,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from ..errors import ErrorInfo, QuotaExhausted, QwenError, classify
+from ..errors import ErrorInfo, QuotaExhausted, QwenBlocked, QwenError, classify
 
 __all__ = ["install_handlers", "error_response", "sse_error_frame", "retry_after"]
 
@@ -52,7 +52,10 @@ def error_response(exc: BaseException) -> JSONResponse:
 
 
 def retry_after(exc: BaseException) -> int | None:
-    """Seconds for ``Retry-After``: until Qwen's chat limit is back (:class:`QuotaExhausted`), else None."""
+    """Seconds for ``Retry-After``: until Qwen's chat limit is back (:class:`QuotaExhausted`) or its captcha block
+    ends (:class:`QwenBlocked`), else None."""
+    if isinstance(exc, QwenBlocked):
+        return max(1, math.ceil(exc.retry_after))
     if not isinstance(exc, QuotaExhausted):
         return None
     if exc.recovers_at is None:

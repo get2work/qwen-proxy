@@ -157,6 +157,15 @@ export function createRequests(panel) {
     row.tr.classList.toggle("is-error", kind === "bad");
   }
 
+  function tabText(tab) {
+    const shown = tab.window === "minimized" || tab.hidden ? "hidden" : tab.hidden === false ? "visible" : "unknown";
+    const parts = [`${shown}${tab.window ? ` (window ${tab.window})` : ""}`];
+    if (typeof tab.focus === "boolean") parts.push(tab.focus ? "focused" : "not focused");
+    if (tab.input_s != null) parts.push(`last input ${tab.input_s} s before`);
+    if (tab.tick_s != null) parts.push(`last proxy mouse move ${tab.tick_s} s before`);
+    return parts.join(", ");
+  }
+
   function detailFor(req) {
     const items = [
       ["Request id", el("span", { class: "mono", text: req.id ?? "" })],
@@ -170,10 +179,16 @@ export function createRequests(panel) {
       ["Status", req.status ? String(req.status) : "running"],
       ["Duration", fmtDuration(req.duration_ms) || none("n/a")],
     ];
+    if (req.backend) {
+      const route = req.backend === "code" ? "Qwen Code" : "web (chat.qwen.ai)";
+      items.push(["Route", req.backend_reason ? `${route}: ${req.backend_reason}` : route]);
+    }
+    if (req.tab) items.push(["Qwen tab at send", tabText(req.tab)]);
     const t = req.timing;
     if (t) {
       items.push(
         ["Time split", timingDetail(t)],
+        ["Thinking mode", t.thinking_mode ? el("span", { class: "mono", text: t.thinking_mode }) : none("not recorded")],
         ["Attempts", t.retry_ms ? `${fmtInt(t.attempts)} (${fmtDuration(t.retry_ms)} before the one that counts)` : fmtInt(t.attempts)],
         ["Captcha wait", t.captcha_ms ? `${fmtDuration(t.captcha_ms)} (inside the phase it interrupted)` : none()],
         ["Characters", `${fmtInt(t.reasoning_chars)} reasoning, ${fmtInt(t.answer_chars)} answer`],

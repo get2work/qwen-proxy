@@ -102,7 +102,7 @@ class FakeTransport:
                                             "max_bytes": max_bytes, "follow_redirects": follow_redirects}))
         return RawResponse(200, {}, b"")
 
-    async def logged_in(self) -> bool:
+    async def logged_in(self, *, relogin: bool = False) -> bool:
         return self._logged_in
 
     async def refresh_tokens(self, refresh_token: str) -> TokenPair:

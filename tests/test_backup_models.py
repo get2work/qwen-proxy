@@ -353,10 +353,13 @@ def test_bad_values_at_start_are_logged_and_turn_the_feature_off(caplog):
 
 @pytest.mark.parametrize(("model", "size", "reused", "why"), [
     ("qwen3.5-omni-plus", 228_000, True, None),       # 2 chars a token: 2 x (262,144 - 65,536 - 82,000) = 229,216
-    ("qwen3.5-omni-plus", 230_000, False, "the context window of"),
-    ("qwen4-max", 790_000, True, None),               # QWEN_REUSE_MAX_CHARS (800,000) is the smaller
+    ("qwen3.5-omni-plus", 230_000, False, "(the context window of qwen3.5-omni-plus)"),
+    # QWEN_REUSE_MAX_CHARS (1,500,000) is the smaller of it and qwen4-max's own 2 x (1,000,000 - 131,072 - 82,000)
+    # = 1,573,856; 1,490,000 rolled over at the old 800,000 default
+    ("qwen4-max", 1_490_000, True, None),
+    ("qwen4-max", 1_510_000, False, "(QWEN_REUSE_MAX_CHARS)"),
     ("some-new-model", 390_000, True, None),          # an unknown window: 400,000
-    ("some-new-model", 410_000, False, "the cap for a model of unknown size,"),
+    ("some-new-model", 410_000, False, "(the cap for a model of unknown size, some-new-model)"),
 ])
 async def test_reuse_is_capped_by_the_models_context_window(model, size, reused, why, caplog):
     cache = ChatCache()
@@ -368,7 +371,7 @@ async def test_reuse_is_capped_by_the_models_context_window(model, size, reused,
                                                                          {"role": "user", "content": "more"}]), backend))
     assert backend.requests[-1].followup is reused
     if not reused:
-        assert cache.last_reason == "too large" and f"{why} {model}" in caplog.text
+        assert cache.last_reason == "too large" and why in caplog.text
 
 
 # ---------------------------------------------------------------------------

@@ -54,8 +54,20 @@ def test_thinking_sets_high_effort_and_stacks_with_a_chat_type():
         assert parse_model_id(model) == ModelRef("qwen4-max", "search", "high", None)
 
 
+@pytest.mark.parametrize(("model", "ref"), [
+    ("qwen4-max-fast", ModelRef("qwen4-max", None, "low", None)),
+    ("qwen4-max-nothink", ModelRef("qwen4-max", None, "none", None)),
+    ("qwen4-max-fast@rt_sp", ModelRef("qwen4-max", None, "low", "rt_sp")),
+    ("qwen4-max-search-nothink@rt_sp", ModelRef("qwen4-max", "search", "none", "rt_sp")),
+    ("qwen4-max-FAST-search", ModelRef("qwen4-max", "search", "low", None)),
+])
+def test_fast_and_nothink_set_the_effort_like_thinking(model, ref):
+    assert parse_model_id(model) == ref
+
+
 def test_outermost_chat_type_suffix_wins():
     assert parse_model_id("m-search-web-dev").chat_type == "web_dev"
+    assert parse_model_id("m-thinking-nothink").reasoning_effort == "none"
 
 
 def test_project_splits_at_first_at_sign_before_suffixes():
@@ -83,7 +95,8 @@ def test_expand_variants_lists_base_then_every_suffix_without_duplicates():
     assert result[: 1 + len(VARIANT_SUFFIXES)] == ["a", *(f"a{s}" for s in VARIANT_SUFFIXES)]
     assert len(result) == 2 * (1 + len(VARIANT_SUFFIXES))
     assert set(VARIANT_SUFFIXES) == {
-        "-search", "-thinking", "-search-thinking", "-web-dev", "-deep-research", "-artifacts", "-slides",
+        "-search", "-thinking", "-search-thinking", "-fast", "-nothink", "-web-dev", "-deep-research", "-artifacts",
+        "-slides",
     }
 
 

@@ -1,6 +1,7 @@
 """Qwen request bodies and prompt construction (spec §2.4).
 
-Public API: feature_config, build_prompt, prompt_style, completion_payload, tts_payload, new_chat_body.
+Public API: feature_config, thinking_mode_of, build_prompt, prompt_style, completion_payload, tts_payload,
+new_chat_body.
 """
 
 from __future__ import annotations
@@ -13,28 +14,40 @@ from .contracts import ChatMode, ChatRequest, JsonDict
 from .errors import InvalidRequest
 
 MEDIA_CHAT_TYPES = ("t2i", "image_edit", "t2v")
+# reasoning_effort -> the site's thinking mode; "none" sends no mode at all.
+_MODES = {"minimal": "Fast", "low": "Fast", "medium": "Auto", "high": "Thinking"}
 
 
 def feature_config(reasoning_effort: str | None, thinking_mode: str | None) -> dict:
     """The ``feature_config`` of a user message. ``None`` effort counts as ``medium``.
 
-    ``thinking_budget`` is never sent.
+    A mode gets the shape chat.qwen.ai's page builds for it (FE 0.3.65): thinking is on only for Thinking and
+    Auto, so Fast is thinking off too, and ``thinking_format`` goes only with thinking on (the page adds it only
+    for ``thinking_enabled || auto_thinking``), so never with ``none``. ``thinking_budget`` is never sent.
     """
     effort = (reasoning_effort or "medium").lower()
-    if effort not in ("none", "low", "medium", "high"):
-        raise InvalidRequest("reasoning_effort must be one of none, low, medium, high")
+    if effort != "none" and effort not in _MODES:
+        raise InvalidRequest("reasoning_effort must be one of none, minimal, low, medium, high")
     if effort == "none":
-        return {"thinking_enabled": False, "output_schema": "phase", "thinking_format": "summary"}
-    mode = thinking_mode or ("Fast" if effort == "low" else "Auto")
-    return {
-        "thinking_enabled": True,
+        return {"thinking_enabled": False, "output_schema": "phase"}
+    mode = thinking_mode or _MODES[effort]
+    thinking = mode in ("Thinking", "Auto")
+    config: dict[str, Any] = {
+        "thinking_enabled": thinking,
         "output_schema": "phase",
         "research_mode": "normal",
         "auto_thinking": mode == "Auto",
         "thinking_mode": mode,
-        "thinking_format": "summary",
-        "auto_search": True,
     }
+    if thinking:
+        config["thinking_format"] = "summary"
+    config["auto_search"] = True
+    return config
+
+
+def thinking_mode_of(config: dict) -> str:
+    """The thinking mode a ``feature_config`` asks for: ``Auto``, ``Thinking``, ``Fast`` or ``off``."""
+    return config.get("thinking_mode") or "off"
 
 
 def build_prompt(request: ChatRequest) -> str:

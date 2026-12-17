@@ -40,7 +40,7 @@ CHAT_TYPES: tuple[str, ...] = (
     "t2i", "image_edit", "t2v", "travel", "learn", "slides",
 )
 ASPECT_RATIOS: tuple[str, ...] = ("1:1", "4:3", "3:4", "16:9", "9:16")
-REASONING_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high")
+REASONING_EFFORTS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high")
 THINKING_MODES: tuple[str, ...] = ("Auto", "Thinking", "Fast")
 # ``user_action`` of a user message, as chat.qwen.ai's front end sends it (FE 0.3.65).
 USER_ACTIONS: tuple[str, ...] = ("recommendation", "chat", "retry", "edit", "ask", "explain", "translate")
@@ -332,6 +332,24 @@ class CaptchaSolverSnapshot(TypedDict):
     last: str | None
 
 
+class CaptchaBlockSnapshot(TypedDict):
+    """``/health.captcha.blocked``: a hard block in force (``QWEN_PROXY_BLOCK_BACKOFF``)."""
+
+    since: float
+    until: float
+    remaining: float
+    code: str            # "300" (nc.js verdict 300/69634) or "waf_nc_block" (the WAF block page)
+    detail: str | None   # nc.js's "(error:XXXXXX)" code
+
+
+class CaptchaTabCounts(TypedDict):
+    """``/health.captcha.tab``: captchas by how the Qwen tab was when it appeared."""
+
+    hidden: int
+    visible: int
+    unknown: int
+
+
 class CaptchaSnapshot(TypedDict):
     """``/health.captcha`` (spec §2.8)."""
 
@@ -341,6 +359,11 @@ class CaptchaSnapshot(TypedDict):
     remaining: float
     count: int
     last_outcome: str | None
+    state: NotRequired[str]                              # none, waiting, solving or blocked
+    blocked: NotRequired[CaptchaBlockSnapshot | None]
+    blocks: NotRequired[int]
+    tab: NotRequired[CaptchaTabCounts]
+    last_tab: NotRequired[dict[str, Any] | None]        # tab_state.read at the last captcha
     solver: NotRequired[CaptchaSolverSnapshot]  # captcha.py adds it after building the rest
 
 
@@ -656,8 +679,12 @@ class Transport(Protocol):
         """
         ...
 
-    async def logged_in(self) -> bool:
-        """Whether the transport has its own Qwen login (browser: ``localStorage.token``)."""
+    async def logged_in(self, *, relogin: bool = False) -> bool:
+        """Whether the transport has its own Qwen login (browser: ``localStorage.token``).
+
+        Only asks, unless ``relogin``: then a logged-out browser tab is logged back in first
+        (QWEN_PROXY_AUTO_LOGIN). Only a caller about to send a chat passes it.
+        """
         ...
 
     async def refresh_tokens(self, refresh_token: str) -> TokenPair:

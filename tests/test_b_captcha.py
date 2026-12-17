@@ -34,7 +34,8 @@ def test_state_snapshot_and_refcount():
     clock = Clock()
     state = CaptchaState(clock)
     assert state.snapshot() == {"pending": False, "since": None, "waited": 0.0, "remaining": 0.0,
-                                "count": 0, "last_outcome": None,
+                                "count": 0, "last_outcome": None, "state": "none", "blocked": None, "blocks": 0,
+                                "tab": {"hidden": 0, "visible": 0, "unknown": 0}, "last_tab": None,
                                 "solver": {"enabled": False, "solving": False, "attempts": 0, "solved": 0, "failed": 0,
                                            "handed_to_human": 0, "last": None}}
     state.begin(timeout=180)
@@ -110,9 +111,9 @@ async def test_solved_captcha_focuses_alerts_and_records_outcome(fast):
 async def test_toggles_are_read_at_each_captcha(fast):
     notify.set_sound(False)
     notify.set_focus(False)
-    page = FakePage(["block", None])
+    page = FakePage(["puzzle", None])                  # ("block" is a hard block: tests/test_hidden_tab.py)
     await wait_for_human(page, timeout=5)
-    assert page.sent == [] and fast == []
+    assert page.sent == ["Browser.getWindowForTarget"] and fast == []   # the tab is read; no focus, no beep
 
 
 async def test_unsolved_captcha_times_out_as_captcha_required():

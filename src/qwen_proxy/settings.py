@@ -171,6 +171,11 @@ def _check_jitter(value: float) -> None:
         raise ValueError("must be from 0 (off) to 60 seconds")
 
 
+def _check_block_backoff(value: int) -> None:
+    if not 0 <= value <= 86400:
+        raise ValueError("must be from 0 (off) to 86400 seconds")
+
+
 def _check_solve_attempts(value: int) -> None:
     if not 1 <= value <= 2:
         raise ValueError("must be 1 or 2")
@@ -181,10 +186,34 @@ def _check_retries(value: int) -> None:
         raise ValueError("must be 0 (off) or more; at most 3 are used")
 
 
+def _check_auto_login(value: str) -> None:
+    from .relogin import check_method
+
+    check_method(value)
+
+
 def _check_update_repo(value: str) -> None:
     from .updates import parse_repo
 
     parse_repo(value)
+
+
+def _check_code_mode(value: str) -> None:
+    from .code.router import parse_mode
+
+    parse_mode(value)
+
+
+def _check_code_reserve(value: int) -> None:
+    from .code.router import check_reserve
+
+    check_reserve(value)
+
+
+def _check_code_models(value: str) -> None:
+    from .code.router import parse_models
+
+    parse_models(value)
 
 
 def _check_project_names(value: str | tuple[str, ...] | Mapping[str, str] | None) -> None:
@@ -201,6 +230,12 @@ def _check_project_names(value: str | tuple[str, ...] | Mapping[str, str] | None
 SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_API_KEY", "secret", "api_key", help="Qwen API key: base64(access|refresh), access|refresh or a JWT"),
     SettingSpec("QWEN_TOKEN", "secret", "token", help="alias of QWEN_API_KEY (QWEN_API_KEY wins)"),
+    SettingSpec("QWEN_PROXY_AUTO_LOGIN", "str", "auto_login", "off",
+                "log the Chrome tab back in after a logout: off, google (Chrome's Google session, nothing typed) or "
+                "password (Qwen's own form)", check=_check_auto_login, off="off", soft=True),
+    SettingSpec("QWEN_PROXY_LOGIN_EMAIL", "secret", "login_email", help="Qwen account email for QWEN_PROXY_AUTO_LOGIN=password"),
+    SettingSpec("QWEN_PROXY_LOGIN_PASSWORD", "secret", "login_password",
+                help="its password (never logged; once refused, never sent again)"),
     SettingSpec("QWEN_HOST", "str", "host", "127.0.0.1", "address the server binds"),
     SettingSpec("QWEN_PORT", "int", "port", 8090, "port; when it is the default and busy, the next free one up to +100"),
     SettingSpec("QWEN_DEBUG", "bool", "debug", False, "debug logging"),
@@ -225,7 +260,7 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROXY_LIST_PROJECT_MODELS", "bool", "list_project_models", True,
                 "with QWEN_PROJECT_HEADER, /v1/models also lists model@project for the known project names"),
     SettingSpec("QWEN_REUSE_CHATS", "bool", "reuse_chats", True, "continue Qwen chats instead of resending history"),
-    SettingSpec("QWEN_REUSE_MAX_CHARS", "int", "reuse_max_chars", 800_000,
+    SettingSpec("QWEN_REUSE_MAX_CHARS", "int", "reuse_max_chars", 1_500_000,
                 "largest chat that is reused (each model is also capped by its context window)"),
     SettingSpec("QWEN_PROXY_CHAT_TITLE", "str", "chat_title", "{project}{first}",
                 "title of new chats: {project} {first} {model} {date} {time}; 0 = keep Qwen's own title"),
@@ -238,6 +273,10 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROXY_VIDEO_TIMEOUT", "int", "video_timeout", 600, "how long to wait for a video to render (s)"),
     SettingSpec("QWEN_PROXY_BACKOFF", "int", "backoff", 5,
                 "after a captcha or two lost requests: seconds between browser requests for 5 min (0 = off)"),
+    SettingSpec("QWEN_PROXY_BLOCK_BACKOFF", "int", "block_backoff", 300,
+                "after Qwen hard-blocks its captcha: seconds every request is answered 503 at once, without "
+                "sending it (a reload of the Qwen tab ends it sooner; 0 = off, wait for you as for other captchas)",
+                check=_check_block_backoff, off=300, soft=True),
     SettingSpec("QWEN_PROXY_ACTIVITY", "int", "activity", 4,
                 "mouse movements a minute over the Qwen tab (and a focus event a minute) that keep its anti-bot "
                 "behaviour log fed; never a click or a key (0 = off)", check=_check_activity, off=4, soft=True),
@@ -277,6 +316,19 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROXY_UPDATE_REPO", "str", "update_repo", "https://github.com/get2work/qwen-proxy",
                 "GitHub repository the update check compares with (its main branch)", check=_check_update_repo,
                 off="https://github.com/get2work/qwen-proxy"),
+    SettingSpec("QWEN_CODE_MODE", "str", "code_mode", "off",
+                "Qwen Code route (api.qwen.ai, draws on the weekly Agent limit): off, explicit (code/<model> "
+                "ids only), prefer (first, down to QWEN_CODE_RESERVE) or fallback (only while the web route "
+                "has a captcha or a block)", check=_check_code_mode, off="off", soft=True),
+    SettingSpec("QWEN_CODE_RESERVE", "int", "code_reserve", 20,
+                "% of the weekly Agent limit kept for you: at or below it turns stay on the web route",
+                check=_check_code_reserve, off=20, soft=True),
+    SettingSpec("QWEN_CODE_MODELS", "str", "code_models", "qwen4-max,qwen3.8-max,qwen3.8-flash",
+                "models the Qwen Code route takes: 'id' or 'web-id=code-id', comma-separated",
+                check=_check_code_models, off="qwen4-max,qwen3.8-max,qwen3.8-flash", soft=True),
+    SettingSpec("QWEN_CODE_USER_AGENT", "str", "code_user_agent", "",
+                "User-Agent for auth.qwen.ai and api.qwen.ai (empty = qwen-proxy/<version> "
+                "(QwenCode-compatible; <platform>; <arch>))"),
     SettingSpec("QWEN_PROXY_CAPTCHA_SOUND", "bool", "captcha_sound", True, "beep while a captcha waits"),
     SettingSpec("QWEN_PROXY_CAPTCHA_FOCUS", "bool", "captcha_focus", True, "bring the browser to the front for a captcha"),
     SettingSpec("QWEN_PROXY_CAPTCHA_SOLVE", "bool", "captcha_solve", False,
@@ -316,6 +368,9 @@ class Settings:
 
     api_key: str | None = None
     token: str | None = None
+    auto_login: str = "off"
+    login_email: str | None = field(default=None, repr=False)
+    login_password: str | None = field(default=None, repr=False)
     host: str = "127.0.0.1"
     port: int = 8090
     debug: bool = False
@@ -334,12 +389,13 @@ class Settings:
     projects_allowed: tuple[str, ...] = ()
     list_project_models: bool = True
     reuse_chats: bool = True
-    reuse_max_chars: int = 800_000
+    reuse_max_chars: int = 1_500_000
     chat_title: str = "{project}{first}"
     title_skip: str = ""
     prompt_style: str = "labeled"
     video_timeout: int = 600
     backoff: int = 5
+    block_backoff: int = 300
     activity: int = 4
     refusal_retries: int = 1
     refusal_detect: str = "all"
@@ -356,6 +412,10 @@ class Settings:
     allow_api_reset: bool = False
     update_check: bool = True
     update_repo: str = "https://github.com/get2work/qwen-proxy"
+    code_mode: str = "off"
+    code_reserve: int = 20
+    code_models: str = "qwen4-max,qwen3.8-max,qwen3.8-flash"
+    code_user_agent: str = ""
     captcha_sound: bool = True
     captcha_focus: bool = True
     captcha_solve: bool = False

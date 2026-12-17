@@ -250,6 +250,8 @@ class CaptchaPage:
         self.script = ["slider", "slider", None]
 
     async def evaluate(self, expression, *, await_promise=True, timeout=60):
+        if expression != captcha._VISIBLE_JS:  # the tab read and the hard-block check: nothing to report
+            return None
         self.clock.now += 5.0
         return self.script.pop(0) if len(self.script) > 1 else self.script[0]
 
@@ -317,7 +319,7 @@ def test_one_timing_line_is_logged_per_chat_request(clock, caplog):
         http.get("/v1/models")
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("timing ")]
     assert len(lines) == 1 and "= wait 0.0 + first byte 1.5 + thinking 6.0 + answer 1.2" in lines[0]
-    assert lines[0].startswith("timing qwen4-max: total ") and lines[0].endswith("(attempts 1, captcha 0.0)")
+    assert lines[0].startswith("timing qwen4-max: total ") and lines[0].endswith("(attempts 1, captcha 0.0, mode Auto)")
 
 
 def test_health_has_medians_of_the_last_50_chat_requests(clock):
@@ -357,6 +359,8 @@ def test_the_summary_and_the_log_never_contain_text(clock, caplog):
     for word in ("MAGENTA", "TURQUOISE", "OCHRE", "VERMILION"):
         assert word not in dumped
     assert set(summary["timing"]) == {"total_ms", "queued_ms", "retry_ms", "first_byte_ms", "thinking_ms",
-                                      "answer_ms", "captcha_ms", "attempts", "reasoning_chars", "answer_chars"}
+                                      "answer_ms", "captcha_ms", "attempts", "reasoning_chars", "answer_chars",
+                                      "thinking_mode"}
+    assert summary["timing"].pop("thinking_mode") == "Auto"  # the one string: a fixed name, never text
     assert all(type(value) is int for value in summary["timing"].values())
     assert summary["timing"]["reasoning_chars"] == len("MAGENTA reasoning")

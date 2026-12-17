@@ -14,6 +14,7 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 | RateLimited           | 429  | rate_limit_error      | rate_limit_exceeded      |
 | QuotaExhausted        | 429  | rate_limit_error      | quota_exhausted          |
 | CaptchaRequired       | 503  | server_error          | captcha_required         |
+| QwenBlocked           | 503  | server_error          | qwen_blocked (Retry-After) |
 | UpstreamTimeout, TimeoutError | 504 | server_error     | upstream_timeout         |
 | other QwenError, ConnectionError, aiohttp errors | 502 | server_error | upstream_error |
 | anything else (a bug) | 500  | server_error          | internal_error           |
@@ -36,6 +37,7 @@ __all__ = [
     "QuotaExhausted",
     "ModelUnavailable",
     "CaptchaRequired",
+    "QwenBlocked",
     "UpstreamTimeout",
     "UpstreamRejected",
     "WafBlocked",
@@ -138,6 +140,17 @@ class CaptchaRequired(QwenError):
 
     http_status = 503
     code = "captcha_required"
+
+
+class QwenBlocked(CaptchaRequired):
+    """Qwen hard-blocked its captcha (nc.js verdict 300/69634, or the WAF block page): nothing is sent to Qwen
+    until the block ends. ``retry_after`` is the seconds left, for the ``Retry-After`` header."""
+
+    code = "qwen_blocked"
+
+    def __init__(self, message: str = "", *, retry_after: float, status: int | None = None, details: Any = None):
+        super().__init__(message, status=status, details=details)
+        self.retry_after = retry_after
 
 
 class UpstreamTimeout(QwenError):

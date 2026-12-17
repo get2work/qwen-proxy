@@ -38,12 +38,10 @@ def fake_tools(monkeypatch):
 
 
 def test_effort_none_disables_thinking():
-    assert feature_config("none", None) == {
-        "thinking_enabled": False, "output_schema": "phase", "thinking_format": "summary",
-    }
+    assert feature_config("none", None) == {"thinking_enabled": False, "output_schema": "phase"}
 
 
-@pytest.mark.parametrize("effort, mode", [("medium", "Auto"), ("high", "Auto"), (None, "Auto"), ("low", "Fast")])
+@pytest.mark.parametrize("effort, mode", [("medium", "Auto"), ("high", "Thinking"), (None, "Auto")])
 def test_thinking_shapes(effort, mode):
     assert feature_config(effort, None) == {
         "thinking_enabled": True,
@@ -52,6 +50,17 @@ def test_thinking_shapes(effort, mode):
         "auto_thinking": mode == "Auto",
         "thinking_mode": mode,
         "thinking_format": "summary",
+        "auto_search": True,
+    }
+
+
+def test_low_is_fast_with_thinking_off_as_the_site_sends_it():
+    assert feature_config("low", None) == {
+        "thinking_enabled": False,
+        "output_schema": "phase",
+        "research_mode": "normal",
+        "auto_thinking": False,
+        "thinking_mode": "Fast",
         "auto_search": True,
     }
 

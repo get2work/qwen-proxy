@@ -17,7 +17,7 @@ from aiohttp.test_utils import TestServer
 from qwen_proxy import browser as browser_mod
 from qwen_proxy import captcha as captcha_mod
 from qwen_proxy import cdp as cdp_mod
-from qwen_proxy import notify
+from qwen_proxy import notify, tab_state
 from qwen_proxy.browser import REFRESH_URL, BrowserTransport
 from qwen_proxy.contracts import TokenPair, Transport, completion_path, tts_path
 from qwen_proxy.errors import (
@@ -93,6 +93,14 @@ class FakeTab:
         self.focuses = 0
         self.inputs: list[tuple[str, dict]] = []
         self.events: list[tuple] = []   # ("gate", ready) and ("start", url), in order
+        self.hidden = False             # document.hidden / visibilityState
+        self.has_focus = True
+        self.input_s: float | None = 3.0
+        self.window = "normal"           # Browser.getWindowForTarget bounds.windowState
+
+    def tab_state(self) -> dict:
+        return {"state": "hidden" if self.hidden else "visible", "hidden": self.hidden, "focus": self.has_focus,
+                "input_s": self.input_s}
 
     def target(self) -> dict:
         port = self.chrome.port
@@ -123,7 +131,9 @@ class FakeTab:
             if self.unready > 0:
                 self.unready -= 1
             self.events.append(("gate", ready))
-            return {"page": self.load, "ready": ready}
+            return {"page": self.load, "ready": ready, "tab": self.tab_state()}
+        if expression == tab_state.TAB_JS:
+            return self.tab_state()
         if expression == browser_mod.PAGE_ENV_JS:
             return {"locale": self.locale, "offset": self.offset}
         if expression == browser_mod.FOCUS_JS:
@@ -242,7 +252,7 @@ class FakeTab:
         elif method == "Fetch.continueRequest":
             self.continue_request(params)
         elif method == "Browser.getWindowForTarget":
-            return {"windowId": 7, "bounds": {"windowState": "normal"}}
+            return {"windowId": 7, "bounds": {"windowState": self.window}}
         return {}
 
 
@@ -492,7 +502,7 @@ async def test_headless_challenge_fails_fast(chrome):
 
 async def test_captcha_while_polling_is_waited_for(chrome, transport):
     tab = chrome.tab()
-    tab.captcha, tab.solve_after = "block", 3
+    tab.captcha, tab.solve_after = "puzzle", 3                 # (a "block" is a hard block: test_hidden_tab.py)
     chrome.routes["/api/v2/x"] = Resp(text='{"ok": 1}', parked=True)
     assert await transport.fetch_json("/api/v2/x") == {"ok": 1}
     assert len(tab.started) == 1

@@ -43,8 +43,13 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _reset_process_state() -> None:
-    from qwen_proxy import account, client, concurrency, fallback, model_info, updates, usage
+    from qwen_proxy import account, captcha, client, concurrency, fallback, model_info, relogin, updates, usage
+    from qwen_proxy.code import router as code_router
 
+    # A hard block would answer every later test's requests with 503. A test's fake state (test_f_server's
+    # FakeCaptcha) is still patched in at this teardown and has no block.
+    if isinstance(captcha.CAPTCHA, captcha.CaptchaState):
+        captcha.CAPTCHA.unblock()
     usage.USAGE.clear()
     updates.UPDATES.clear()
     account.ACCOUNT.clear()
@@ -52,6 +57,8 @@ def _reset_process_state() -> None:
     client.REFUSALS.clear()
     model_info.LIVE.clear()
     concurrency.TURNS.clear()
+    relogin.RELOGIN.clear()
+    code_router.CODE.clear()
 
 
 @pytest.fixture(autouse=True)

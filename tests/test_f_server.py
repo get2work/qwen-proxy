@@ -316,7 +316,9 @@ def test_tool_choice_none_drops_tools(client, backend):
 @pytest.mark.parametrize(
     ("model", "body", "chat_type", "effort"),
     [
-        ("qwen4-max-search-thinking", {"reasoning_effort": "low"}, "search", "high"),
+        ("qwen4-max-search-thinking", {}, "search", "high"),
+        ("qwen4-max-search-thinking", {"reasoning_effort": "low"}, "search", "low"),
+        ("qwen4-max-fast", {"reasoning_effort": "minimal"}, "t2t", "minimal"),  # sent as Fast, like low
         ("qwen4-max-search", {"chat_type": "deep_research"}, "deep_research", "medium"),
         ("qwen4-max-search", {"chat_type": "t2t"}, "search", "medium"),
         ("qwen4-max", {"reasoning_effort": "none"}, "t2t", "none"),

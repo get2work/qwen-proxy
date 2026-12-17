@@ -1,11 +1,15 @@
 """Captcha detection, the slider auto-solver, and waiting for a human (spec §2.8).
 
-Public API: CAPTCHA, CaptchaState, CHALLENGE_MARKERS, is_challenge, visible_captcha, wait_for_human, solve_attempts.
+Public API: CAPTCHA, CaptchaState, CHALLENGE_MARKERS, is_challenge, visible_captcha, wait_for_human, solve_attempts,
+block_seconds, block_error, clear_block.
 
 With ``QWEN_PROXY_CAPTCHA_SOLVE`` on, the baxia punish slider (Aliyun NoCaptcha, ``nc_<i>_n1z`` in the
 ``#baxia-dialog-content`` iframe) is dragged once with CDP mouse events, then left alone: on a pass the
 page itself stores ``x5sec`` and resends the original request. Anything else, and any failed drag, goes
 to the person as before. Only the slider handle is ever pressed; nothing is typed or clicked.
+
+A hard block (nc.js verdict 300/69634, or the WAF block page) cannot be solved: every waiter, and every request
+for ``QWEN_PROXY_BLOCK_BACKOFF`` seconds, fails at once with :class:`QwenBlocked` (503 + Retry-After).
 """
 
 from __future__ import annotations
@@ -14,13 +18,15 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import random
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
+from . import tab_state
 from .contracts import CaptchaSnapshot
-from .errors import CaptchaRequired
+from .errors import CaptchaRequired, QwenBlocked
 from .settings import get_settings
 
 if TYPE_CHECKING:
@@ -28,7 +34,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CHALLENGE_MARKERS", "is_challenge", "CaptchaState", "CAPTCHA", "visible_captcha", "wait_for_human",
-    "solve_attempts",
+    "solve_attempts", "block_seconds", "block_error", "clear_block",
 ]
 
 log = logging.getLogger(__name__)
@@ -41,15 +47,20 @@ _HEAD = 800
 _POLL = 0.25
 _BEEP_EVERY = 30.0
 _FOCUS_TIMEOUT = 5.0
+_BLOCK_CHECK = 2.0       # during the wait for a person, how often the slider is checked for a hard block
 
 # Solver timing (seconds). _PACE scales every pause of the drag itself; tests shrink it.
 _MAX_ATTEMPTS = 2
 _WIDGET_WAIT = 8.0       # for the punish page to mount the slider
 _VERDICT_WAIT = 10.0     # for nc.js to answer after the drag
 _GONE_WAIT = 10.0        # after a pass, for baxia to close its dialog
+_ESCALATION_WAIT = 3.0   # after a failed drag, for nc.js to show which harder challenge it chose
 _SOLVE_POLL = 0.2
 _PACE = 1.0
 _OVERSHOOT = 1.0         # px past the end; nc.js clamps to the end, and a fractional clientX would fall short
+
+# nc_pc.js onScaleReadyCallback: every non-zero analyze code escalates; none is a plain retry.
+ESCALATIONS = {100: "click the characters", 200: "type the image code", 260: "pick the images", 300: "hard block"}
 
 # Selectors are Qwen's/Aliyun's and may change; only verifiable live (spec §15).
 _VISIBLE_JS = """(() => {
@@ -70,7 +81,9 @@ _KINDS = ("puzzle", "slider", "block")
 
 # The NoCaptcha slider as nc.js renders it: in baxia's same-origin iframe, or (renderNC) in the page.
 # A = null reads its state; A = {fx, fy} also measures the press point at that fraction of the handle,
-# in top-viewport CSS px, and checks that the handle is what is under it.
+# in top-viewport CSS px, and checks that the handle is what is under it. A failed state carries the harder
+# challenge nc.js went on to (nc_pc.js: #nc_<i>_clickCaptcha 100, #nc_<i>_imgCaptcha 200, #nc_<i>_cc's
+# .nc-cc-body 260), once it shows; null before.
 _NC_JS = r"""((A) => {
   const out = (state, extra) => Object.assign({state}, extra || {});
   const frame = document.getElementById('baxia-dialog-content');
@@ -87,19 +100,24 @@ _NC_JS = r"""((A) => {
   if (err && /\(error:/.test(err.textContent || '')) {
     return out('blocked', {code: ((err.textContent || '').match(/\(error:([^)]*)\)/) || [])[1] || ''});
   }
+  const shown = (el) => { if (!el) return false; const st = (doc.defaultView || window).getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && (el.offsetWidth > 0 || el.offsetHeight > 0); };
+  const escalation = shown(doc.querySelector('[id^="nc_"][id$="_clickCaptcha"]')) ? 100
+    : shown(doc.querySelector('[id^="nc_"][id$="_imgCaptcha"]')) ? 200
+    : doc.querySelector('[id^="nc_"][id$="_cc"] .nc-cc-body') ? 260 : null;
   let handle = null, index = null;
   for (const el of doc.querySelectorAll('[id^="nc_"][id$="_n1z"]')) {
     const m = /^nc_(\d+)_n1z$/.exec(el.id);
     if (m && el.offsetWidth > 0) { handle = el; index = m[1]; break; }
   }
-  if (!handle) return out('none');
+  if (!handle) return escalation ? out('failed', {escalation}) : out('none');
   const track = doc.getElementById('nc_' + index + '_n1t');
   if (!track) return out('none', {index: +index});
   const cls = ' ' + (handle.className || '') + ' ';
   const parent = ' ' + ((handle.parentNode && handle.parentNode.className) || '') + ' ';
   const base = {index: +index, distance: track.offsetWidth - handle.offsetWidth, left: parseFloat(handle.style.left) || 0};
   if (cls.includes(' btn_ok ')) return out('passed', base);
-  if (cls.includes(' btn_warn ') || parent.includes(' nc_err ')) return out('failed', base);
+  if (escalation || cls.includes(' btn_warn ') || parent.includes(' nc_err ')) return out('failed', Object.assign(base, {escalation}));
   if (!A) return out('waiting', base);
   if (base.left !== 0 || cls.includes(' button_move ') || base.distance < 20) return out('busy', base);
   let sx = 1, sy = 1, ox = 0, oy = 0;
@@ -142,13 +160,22 @@ def solve_attempts() -> int:
     return max(1, min(_MAX_ATTEMPTS, wanted))
 
 
+def block_seconds() -> int:
+    """``QWEN_PROXY_BLOCK_BACKOFF`` (read now): how long a hard block answers 503 at once; 0 = off."""
+    try:
+        return max(0, int(getattr(get_settings(), "block_backoff", 300)))
+    except (TypeError, ValueError):
+        return 300
+
+
 class CaptchaState:
     """Process-wide view of a pending captcha, for ``/health``.
 
     Refcounted: several requests can wait on the same captcha; ``count`` grows
     only when the first one starts waiting, and the state clears when the last ends.
     The waiters share one auto-solve; ``attempts``/``solved``/``failed`` count drags,
-    ``handed_to_human`` the captchas left to a person.
+    ``handed_to_human`` the captchas left to a person. ``tab`` counts captchas by how the Qwen tab was when
+    they appeared; :meth:`block` starts a hard block, which :attr:`blocked` reports until it ends.
     """
 
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
@@ -166,6 +193,11 @@ class CaptchaState:
         self._drags = 0              # this captcha's
         self._handed = False
         self._solve: asyncio.Future | None = None
+        self.tab = {"hidden": 0, "visible": 0, "unknown": 0}
+        self.last_tab: dict[str, Any] | None = None
+        self.blocks = 0
+        self._block: dict[str, Any] | None = None
+        self._alert: asyncio.Future | None = None
 
     def begin(self, timeout: float = 180) -> None:
         if self._waiters == 0:
@@ -189,6 +221,33 @@ class CaptchaState:
         if not self._handed:
             self._handed = True
             self.handed_to_human += 1
+
+    def note_tab(self, tab: dict[str, Any] | None) -> None:
+        hidden = tab_state.is_hidden(tab)
+        self.tab["unknown" if hidden is None else "hidden" if hidden else "visible"] += 1
+        self.last_tab = tab
+
+    def block(self, seconds: float, code: str, detail: str | None = None) -> bool:
+        """Start a hard block of ``seconds``; False when one is already in force (it is not lengthened)."""
+        if self.blocked:
+            return False
+        now = self._clock()
+        self._block = {"since": now, "until": now + seconds, "code": code, "detail": detail}
+        self.blocks += 1
+        return True
+
+    def unblock(self) -> None:
+        self._block = None
+        alert, self._alert = self._alert, None
+        if alert is not None:
+            alert.cancel()
+
+    @property
+    def blocked(self) -> bool:
+        return self._block is not None and self._clock() < self._block["until"]
+
+    def block_remaining(self) -> float:
+        return max(0.0, self._block["until"] - self._clock()) if self.blocked and self._block else 0.0
 
     def record(self, result: str) -> None:
         self.attempts += 1
@@ -216,6 +275,11 @@ class CaptchaState:
             remaining=round(max(0.0, self._timeout - waited), 1) if self.pending else 0.0,
             count=self.count,
             last_outcome=self.last_outcome,
+            state="blocked" if self.blocked else "solving" if self.solving else "waiting" if self.pending else "none",
+            blocked={**self._block, "remaining": round(self.block_remaining(), 1)} if self.blocked and self._block else None,
+            blocks=self.blocks,
+            tab=dict(self.tab),
+            last_tab=self.last_tab,
         )
         snap["solver"] = {
             "enabled": solve_attempts() > 0, "solving": self.solving, "attempts": self.attempts,
@@ -243,13 +307,79 @@ async def _alert_loop() -> None:
         await asyncio.sleep(_BEEP_EVERY)
 
 
+def block_error() -> QwenBlocked | None:
+    """The error every request gets while a hard block is in force; None when there is none."""
+    if not CAPTCHA.blocked or CAPTCHA._block is None:
+        return None
+    remaining = CAPTCHA.block_remaining()
+    code = CAPTCHA._block["code"]
+    what = "its block page" if code == "waf_nc_block" else f"verdict {code}"
+    return QwenBlocked(f"Qwen is blocking requests from this browser for now (a hard block on its captcha, {what}); "
+                       f"retry later, in about {math.ceil(remaining)} s", retry_after=remaining)
+
+
+def clear_block(why: str) -> None:
+    """End a hard block early (the Qwen tab was reloaded)."""
+    if CAPTCHA.blocked:
+        log.info("captcha hard block cleared: %s; sending to Qwen again", why)
+    CAPTCHA.unblock()
+
+
+async def _block_alert(page: CDPPage) -> None:
+    """While a hard block lasts: the browser to the front once, and the beep every ``_BEEP_EVERY`` s."""
+    from . import notify
+
+    if notify.focus_enabled():
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(notify.focus_chrome(page), _FOCUS_TIMEOUT)
+    while CAPTCHA.blocked:
+        if notify.sound_enabled():
+            notify.beep()
+        await asyncio.sleep(_BEEP_EVERY)
+
+
+async def _hard_block(page: CDPPage, kind: CaptchaKind) -> bool:
+    """True when a hard block is in force, or the captcha on the page is one (which starts it)."""
+    if CAPTCHA.blocked:
+        return True
+    seconds = block_seconds()
+    if not seconds or kind == "puzzle":
+        return False
+    detail = None
+    if kind == "slider":
+        try:
+            state = await _probe(page, None)
+        except Exception:  # a read only; the wait goes on
+            return False
+        if state.get("state") != "blocked":
+            return False
+        code, detail = "300", str(state.get("code") or "") or None
+    else:
+        code = "waf_nc_block"
+    if CAPTCHA.block(seconds, code, detail):
+        log.warning("captcha: Qwen hard-blocked it (%s%s); every request gets 503 at once for %d s, or until the "
+                    "Qwen tab is reloaded", "its block page" if code == "waf_nc_block" else "verdict 300/69634",
+                    f", error:{detail}" if detail else "", seconds)
+        CAPTCHA._alert = asyncio.ensure_future(_block_alert(page))
+    return True
+
+
+async def _note_tab(page: CDPPage, kind: CaptchaKind) -> None:
+    tab = await tab_state.read(page)
+    CAPTCHA.note_tab(tab)
+    log.info("captcha (%s) appeared: %s", kind, tab_state.describe(tab))
+
+
 async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: float = 180) -> None:
     """Wait for the captcha to go: auto-solved when that is on and it is the slider, else by a person in Chrome.
 
-    Raises CaptchaRequired when none appears or time runs out.
+    Raises CaptchaRequired when none appears or time runs out, QwenBlocked at once during a hard block.
     """
     from . import notify, timing
 
+    blocked = block_error()
+    if blocked is not None:
+        raise blocked
     started = timing.clock()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + appear_timeout
@@ -260,26 +390,44 @@ async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: f
         await asyncio.sleep(_POLL)
         kind = await visible_captcha(page)
 
+    first = not CAPTCHA.pending
     CAPTCHA.begin(timeout)
     outcome = "error"
     alerts: asyncio.Task | None = None
     try:
+        if first:  # read before anything here brings the window forward
+            await _note_tab(page, kind)
         deadline = loop.time() + timeout
         attempts = solve_attempts()
-        if kind == "slider" and attempts and await _auto_solve(page, attempts):
-            outcome = "auto-solved"
-            return
+        if await _hard_block(page, kind):
+            raise _blocked()
+        if kind == "slider" and attempts:
+            if await _auto_solve(page, attempts):
+                outcome = "auto-solved"
+                return
+            if await _hard_block(page, kind):
+                raise _blocked()
         CAPTCHA.hand_to_human()
         if notify.focus_enabled():
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(notify.focus_chrome(page), _FOCUS_TIMEOUT)
         alerts = asyncio.ensure_future(_alert_loop())
+        checked = loop.time()
         while await visible_captcha(page) is not None:
+            if CAPTCHA.blocked:  # another waiter saw it
+                raise _blocked()
+            if loop.time() - checked >= _BLOCK_CHECK:  # a person's drag can end in a block too
+                checked = loop.time()
+                if await _hard_block(page, kind):
+                    raise _blocked()
             if loop.time() >= deadline:
                 outcome = "timeout"
                 raise CaptchaRequired(f"a {kind} captcha is waiting in Chrome and was not solved within {timeout:g} s")
             await asyncio.sleep(_POLL)
         outcome = "solved"
+    except QwenBlocked:
+        outcome = "blocked"
+        raise
     except asyncio.CancelledError:
         outcome = "cancelled"
         raise
@@ -288,6 +436,12 @@ async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: f
             alerts.cancel()
         CAPTCHA.end(outcome)
         timing.note_captcha(started)  # from the challenge on; a challenge that never showed a captcha is not counted
+
+
+def _blocked() -> QwenBlocked:
+    error = block_error()
+    # The block can only have ended in between when its whole backoff passed; that still answers like a block.
+    return error if error is not None else QwenBlocked("Qwen blocked its captcha; retry later", retry_after=1)
 
 
 # -- the slider auto-solver --------------------------------------------------------------
@@ -318,9 +472,11 @@ async def _solve(page: CDPPage, attempts: int) -> str:
             widget = await _find_widget(page, rng)
             if widget.get("state") != "ready":
                 state = str(widget.get("state"))
-                result = {"none": "no_widget"}.get(state, state if state in ("gone", "blocked", "failed") else f"skipped:{state}")
+                result = ("no_widget" if state == "none" else "blocked:300" if state == "blocked"
+                          else _failed(widget) if state == "failed" else state if state == "gone" else f"skipped:{state}")
                 if result != "gone":
-                    log.warning("captcha auto-solve: no drag (%s); leaving it to a person", result)
+                    log.warning("captcha auto-solve: no drag (%s)%s", _said(result),
+                                "" if result.startswith("blocked") else "; leaving it to a person")
                 break
             CAPTCHA._drags += 1
             began = loop.time()
@@ -330,9 +486,10 @@ async def _solve(page: CDPPage, attempts: int) -> str:
                 log.warning("captcha auto-solve: the drag failed: %s", exc)
                 result = "error"
             CAPTCHA.record(result)
-            log.warning("captcha auto-solve: %s (slider nc_%s, distance %d px, %.1f s)%s", result, widget["index"],
+            log.warning("captcha auto-solve: %s (slider nc_%s, distance %d px, %.1f s)%s", _said(result), widget["index"],
                         widget["distance"], loop.time() - began,
-                        "" if result == "solved" else "; leaving it to a person" if CAPTCHA._drags >= attempts else "")
+                        "" if result == "solved" or result.startswith("blocked")
+                        else "; leaving it to a person" if CAPTCHA._drags >= attempts else "")
             if result == "solved":
                 CAPTCHA._drags = 0  # that widget is gone; a later one gets its own attempt
                 break
@@ -342,6 +499,18 @@ async def _solve(page: CDPPage, attempts: int) -> str:
         log.warning("captcha auto-solve failed: %s; leaving it to a person", exc)
         result = "error"
     return result
+
+
+def _failed(state: dict[str, Any]) -> str:
+    """``escalated:<code>`` for the harder challenge nc.js went on to; ``failed`` while none shows."""
+    code = state.get("escalation")
+    return f"escalated:{code}" if code in ESCALATIONS else "failed"
+
+
+def _said(result: str) -> str:
+    """A solver result for the log: ``escalated:260 (pick the images)``."""
+    _, _, code = result.partition(":")
+    return f"{result} ({ESCALATIONS[int(code)]})" if code.isdigit() and int(code) in ESCALATIONS else result
 
 
 async def _probe(page: CDPPage, args: dict[str, float] | None) -> dict[str, Any]:
@@ -451,8 +620,10 @@ async def _verdict(page: CDPPage) -> str:
         kind = state.get("state")
         if kind == "passed":
             return await _closed(page)
-        if kind in ("failed", "blocked"):
-            return str(kind)
+        if kind == "blocked":
+            return "blocked:300"
+        if kind == "failed":
+            return await _escalation(page, state)
         if kind == "waiting" and float(state.get("left") or 0) <= 0:
             return "short"            # released before the end: nc.js snapped the handle back
         if kind == "none" and await visible_captcha(page) is None:
@@ -470,3 +641,15 @@ async def _closed(page: CDPPage) -> str:
             return "stuck"
         await asyncio.sleep(_SOLVE_POLL)
     return "solved"
+
+
+async def _escalation(page: CDPPage, state: dict[str, Any]) -> str:
+    """After nc.js said no: which harder challenge it shows (it loads it first), within ``_ESCALATION_WAIT``."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _ESCALATION_WAIT
+    while not state.get("escalation") and loop.time() < deadline:
+        await asyncio.sleep(_SOLVE_POLL)
+        state = await _probe(page, None)
+        if state.get("state") == "blocked":
+            return "blocked:300"
+    return _failed(state)

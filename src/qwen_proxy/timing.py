@@ -40,6 +40,7 @@ class Timing:
     ended: float | None = None
     reasoning_chars: int = 0
     answer_chars: int = 0
+    thinking: str | None = None   # the thinking mode sent: Auto, Thinking, Fast or off (payload.thinking_mode_of)
 
     def failed(self) -> None:
         """The open attempt, if any, did not answer: its time so far is retry time."""
@@ -50,11 +51,12 @@ class Timing:
     def attempt(self) -> None:
         self.attempts += 1
         self.began = clock()
-        self.sent = self.first_byte = self.thought = self.answered = self.ended = None
+        self.sent = self.first_byte = self.thought = self.answered = self.ended = self.thinking = None
         self.reasoning_chars = self.answer_chars = 0
 
-    def send(self) -> None:
+    def send(self, thinking: str | None = None) -> None:
         self.sent = clock()
+        self.thinking = thinking
 
     def chunk(self, events: Iterable[StreamEvent], answering: Any = False) -> None:
         """One upstream SSE chunk and the events decoded from it; ``answering``: the chunk is part of the answer
@@ -77,7 +79,7 @@ class Timing:
     def end(self) -> None:
         self.ended = clock()
 
-    def as_dict(self, total_ms: int) -> dict[str, int]:
+    def as_dict(self, total_ms: int) -> dict[str, Any]:
         end = self.ended
         return {
             "total_ms": total_ms,
@@ -90,6 +92,7 @@ class Timing:
             "attempts": self.attempts,
             "reasoning_chars": self.reasoning_chars,
             "answer_chars": self.answer_chars,
+            "thinking_mode": self.thinking,
         }
 
 
