@@ -43,15 +43,21 @@ async def warmup(settings: Settings) -> int:
     port = DEFAULT_PORT
     if not settings.browser:
         print("note: QWEN_BROWSER=0, so the server will not use this Chrome", file=sys.stderr)
-    if await probe(port):
-        print(f"Chrome is already running with DevTools on port {port}.")
+    running = await probe(port)
+    if running:
+        print(f"{running.get('Browser') or 'A browser'} is already running with DevTools on port {port}.")
+        if settings.browser_choice:
+            print(f"note: attaching to it; QWEN_PROXY_BROWSER_PATH={settings.browser_choice} is not used", file=sys.stderr)
     else:
         if settings.browser_headless:
             print("note: QWEN_BROWSER_HEADLESS is ignored here; logging in needs a window", file=sys.stderr)
         try:
-            await launch_chrome(port=port, profile=settings.browser_profile, headless=False, executable=settings.chrome)
+            await launch_chrome(
+                port=port, profile=settings.browser_profile, headless=False, executable=settings.browser_choice,
+            )
         except (OSError, TransportError) as exc:
-            print(f"error: could not start Chrome: {exc} (set QWEN_CHROME to its path)", file=sys.stderr)
+            print(f"error: could not start the browser: {exc} (QWEN_PROXY_BROWSER_PATH or --browser picks it)",
+                  file=sys.stderr)
             return 1
         deadline = time.monotonic() + _LAUNCH_WAIT
         while not await probe(port):

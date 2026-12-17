@@ -1,0 +1,22 @@
+data: {"response.created":{"chat_id": "82973b6d-998e-4adc-bae6-90ca14c73ad9", "parent_id": "3c1d4e29-7108-4b74-b7f4-c3282f67c764", "response_id":"96d413a8-27f6-4abd-bc03-6ba7a92701df", "response_index": "0"}} 
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "82973b6d-998e-4adc-bae6-90ca14c73ad9", "response_id": "96d413a8-27f6-4abd-bc03-6ba7a92701df", "timestamp": 1797498589}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "82973b6d-998e-4adc-bae6-90ca14c73ad9", "response_id": "96d413a8-27f6-4abd-bc03-6ba7a92701df", "timestamp": 1797498599}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "82973b6d-998e-4adc-bae6-90ca14c73ad9", "response_id": "96d413a8-27f6-4abd-bc03-6ba7a92701df", "timestamp": 1797498609}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "82973b6d-998e-4adc-bae6-90ca14c73ad9", "response_id": "96d413a8-27f6-4abd-bc03-6ba7a92701df", "timestamp": 1797498619}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "82973b6d-998e-4adc-bae6-90ca14c73ad9", "response_id": "96d413a8-27f6-4abd-bc03-6ba7a92701df", "timestamp": 1797498629}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "82973b6d-998e-4adc-bae6-90ca14c73ad9", "response_id": "96d413a8-27f6-4abd-bc03-6ba7a92701df", "timestamp": 1797498639}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "82973b6d-998e-4adc-bae6-90ca14c73ad9", "response_id": "96d413a8-27f6-4abd-bc03-6ba7a92701df", "timestamp": 1797498649}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "82973b6d-998e-4adc-bae6-90ca14c73ad9", "response_id": "96d413a8-27f6-4abd-bc03-6ba7a92701df", "timestamp": 1797498659}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "82973b6d-998e-4adc-bae6-90ca14c73ad9", "response_id": "96d413a8-27f6-4abd-bc03-6ba7a92701df", "timestamp": 1797498669}}
+
+data: {"choices": [{"delta": {"role": "assistant", "content": "https://cdn.qwenlm.ai/output/3d7e5a31-5cfa-4e60-9ac2-047d55780225/image_edit/96d413a8-27f6-4abd-bc03-6ba7a92701df/tsk_3ebc5c961e687a644eb972dc233617d9.png?key=[redacted-jwt]", "phase": "image_gen", "status": "finished", "function_call": {"name": "edit_image", "arguments": "{\"prompt\": \"[User]\\nadd a small white circle in the middle\", \"ref_images\": [{\"url\": \"https://cdn.qwenlm.ai/3d7e5a31-5cfa-4e60-9ac2-047d55780225/ecd34332-336c-47da-b324-1e1c6c3c87f1_image.png?key=[redacted-jwt]\", \"referType\": \"reference_image\"}], \"biz_data\": {\"bizScene\": \"editImage\", \"req\": {\"params\": {}}}}"}, "extra": {"tool_result": {"record_id": "tsk_3ebc5c961e687a644eb972dc233617d9", "status": "finish", "resource_infos": [{"type": "ref_image", "image": "https://cdn.qwenlm.ai/3d7e5a31-5cfa-4e60-9ac2-047d55780225/ecd34332-336c-47da-b324-1e1c6c3c87f1_image.png?key=[redacted-jwt]"}, {"type": "generate_image", "image": "https://cdn.qwenlm.ai/output/3d7e5a31-5cfa-4e60-9ac2-047d55780225/image_edit/96d413a8-27f6-4abd-bc03-6ba7a92701df/tsk_3ebc5c961e687a644eb972dc233617d9.png?key=[redacted-jwt]", "invisible_watermark": true}], "output_image_hw": []}, "wanx": {"status": "finish", "chat_type": "image_edit", "real_chat_type": "image_edit", "model": "qwen-image-3.0-pro", "proxy_request_id": "req_130dff705466421fa95307f009b9b003", "tool_result": {"record_id": "tsk_3ebc5c961e687a644eb972dc233617d9", "status": "finish", "resource_infos": [{"type": "ref_image", "image": "https://cdn.qwenlm.ai/3d7e5a31-5cfa-4e60-9ac2-047d55780225/ecd34332-336c-47da-b324-1e1c6c3c87f1_image.png?key=[redacted-jwt]"}, {"type": "generate_image", "image": "https://cdn.qwenlm.ai/output/3d7e5a31-5cfa-4e60-9ac2-047d55780225/image_edit/96d413a8-27f6-4abd-bc03-6ba7a92701df/tsk_3ebc5c961e687a644eb972dc233617d9.png?key=[redacted-jwt]", "invisible_watermark": true}], "output_image_hw": []}, "response_protocol": "legacy_media", "sub_chat_type": "image_edit", "size": "origin"}, "output_image_hw": [], "quota": {"consume_amount": 1, "entitlement": {"deducted": false, "record_id": "253948155217856512", "transaction_id": "a157e300-14f4-48e5-99a6-c0c6f12f0724", "code": "image_generation", "biz_code": "create", "create_credits": 1, "country_code": "", "via": "credits", "chat_id": "82973b6d-998e-4adc-bae6-90ca14c73ad9", "message_id": "96d413a8-27f6-4abd-bc03-6ba7a92701df", "preflight_deducted": true, "degraded": false}, "state": "settled"}, "intent": {"source": "legacy", "confidence": 1.0}}, "chat_type": "image_edit", "sub_chat_type": "image_edit", "size": "origin"}}], "response_id": "96d413a8-27f6-4abd-bc03-6ba7a92701df", "usage": {}, "timestamp": 1797498676}
+

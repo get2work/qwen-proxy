@@ -246,10 +246,12 @@ async def test_launch_uses_profile_flags_and_waits_for_devtools(monkeypatch, tmp
 
     monkeypatch.setattr(cdp, "probe", probe)
     profile = tmp_path / "prof"
-    proc = await cdp.launch_chrome(port=9333, profile=profile, headless=True, executable=Path("chrome.exe"))
+    exe = tmp_path / "chrome.exe"
+    exe.write_bytes(b"")
+    proc = await cdp.launch_chrome(port=9333, profile=profile, headless=True, executable=exe)
     assert proc is FakeProc.last and profile.is_dir()
     args = proc.args
-    assert args[0] == "chrome.exe" and args[-1] == "about:blank"
+    assert args[0] == str(exe) and args[-1] == "about:blank"
     for flag in ("--remote-debugging-port=9333", f"--user-data-dir={profile}", "--no-first-run",
                  "--no-default-browser-check", "--disable-blink-features=AutomationControlled",
                  "--disable-background-networking", "--headless=new"):
@@ -264,13 +266,15 @@ async def test_failed_launch_terminates_the_process(monkeypatch, tmp_path):
         return None
 
     monkeypatch.setattr(cdp, "probe", probe)
+    exe = tmp_path / "chrome.exe"
+    exe.write_bytes(b"")
     with pytest.raises(TransportError, match="did not open DevTools"):
-        await cdp.launch_chrome(port=9333, profile=tmp_path / "p", headless=False, executable=Path("chrome.exe"))
+        await cdp.launch_chrome(port=9333, profile=tmp_path / "p", headless=False, executable=exe)
     assert FakeProc.last.terminated
     assert "--headless=new" not in FakeProc.last.args
 
 
-async def test_launch_without_any_browser_says_set_qwen_chrome(monkeypatch, tmp_path):
+async def test_launch_without_any_browser_names_the_setting(monkeypatch, tmp_path):
     monkeypatch.setattr(cdp, "chrome_candidates", lambda: [])
-    with pytest.raises(TransportError, match="QWEN_CHROME"):
+    with pytest.raises(TransportError, match="QWEN_PROXY_BROWSER_PATH"):
         await cdp.launch_chrome(port=9333, profile=tmp_path / "p", headless=False, executable=None)

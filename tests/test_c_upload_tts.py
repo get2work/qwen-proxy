@@ -15,6 +15,7 @@ from fakes import FakeBackend, FakeTransport
 from qwen_proxy.contracts import DoneEvent, RawResponse, SpeechRequest, UploadSource
 from qwen_proxy.errors import AuthError, EmptyReply, InvalidRequest, QwenError, UpstreamRejected
 from qwen_proxy.tts import TTS_CONFIG_PATH, speech, tts_config, wav_wrap
+from qwen_proxy import upload as upload_mod
 from qwen_proxy.upload import file_object, oss_put_headers, upload
 
 STS = {
@@ -125,10 +126,15 @@ async def test_upload_data_url():
     assert transport.called("send_raw")[0]["body"] == b"pixels"
 
 
-async def test_upload_http_url_downloads_via_transport():
+async def test_upload_http_url_downloads_via_transport(monkeypatch):
+    async def resolve(host, port):
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(upload_mod, "_resolve", resolve)
+
     class Downloading(FakeTransport):
-        async def send_raw(self, method, url, *, headers=None, body=None):
-            await super().send_raw(method, url, headers=headers, body=body)
+        async def send_raw(self, method, url, *, headers=None, body=None, **kw):
+            await super().send_raw(method, url, headers=headers, body=body, **kw)
             if method == "GET":
                 return RawResponse(200, {"Content-Type": "image/jpeg; q=1"}, b"\xff\xd8\xffjpeg")
             return RawResponse(200, {}, b"")
@@ -159,7 +165,7 @@ async def test_upload_sts_refused():
 
 async def test_upload_oss_failure():
     class Failing(FakeTransport):
-        async def send_raw(self, method, url, *, headers=None, body=None):
+        async def send_raw(self, method, url, *, headers=None, body=None, **kw):
             return RawResponse(403, {}, b"<Error>SignatureDoesNotMatch</Error>")
 
     transport = Failing(json_routes={STS_ROUTE: {"success": True, "data": STS}})

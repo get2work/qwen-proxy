@@ -1,0 +1,20 @@
+data: {"response.created":{"chat_id": "67e8f23a-d357-464a-8ecf-718c3d734d5a", "parent_id": "c698c5c4-46fa-4c4c-b785-c74bdf4df3ee", "response_id":"aa81a011-4d9e-41d3-81f9-340073d8e107", "response_index": "0"}} 
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "67e8f23a-d357-464a-8ecf-718c3d734d5a", "response_id": "aa81a011-4d9e-41d3-81f9-340073d8e107", "timestamp": 1797498453}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "67e8f23a-d357-464a-8ecf-718c3d734d5a", "response_id": "aa81a011-4d9e-41d3-81f9-340073d8e107", "timestamp": 1797498463}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "67e8f23a-d357-464a-8ecf-718c3d734d5a", "response_id": "aa81a011-4d9e-41d3-81f9-340073d8e107", "timestamp": 1797498473}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "67e8f23a-d357-464a-8ecf-718c3d734d5a", "response_id": "aa81a011-4d9e-41d3-81f9-340073d8e107", "timestamp": 1797498483}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "67e8f23a-d357-464a-8ecf-718c3d734d5a", "response_id": "aa81a011-4d9e-41d3-81f9-340073d8e107", "timestamp": 1797498493}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "67e8f23a-d357-464a-8ecf-718c3d734d5a", "response_id": "aa81a011-4d9e-41d3-81f9-340073d8e107", "timestamp": 1797498503}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "67e8f23a-d357-464a-8ecf-718c3d734d5a", "response_id": "aa81a011-4d9e-41d3-81f9-340073d8e107", "timestamp": 1797498513}}
+
+data: {"response.info": {"action": "keep_alive", "chat_id": "67e8f23a-d357-464a-8ecf-718c3d734d5a", "response_id": "aa81a011-4d9e-41d3-81f9-340073d8e107", "timestamp": 1797498523}}
+
+data: {"choices": [{"delta": {"role": "assistant", "content": "https://cdn.qwenlm.ai/output/3d7e5a31-5cfa-4e60-9ac2-047d55780225/t2i/aa81a011-4d9e-41d3-81f9-340073d8e107/tsk_6ce0197a8171a463cfd97822af7c5e95.png?key=[redacted-jwt]", "phase": "image_gen", "status": "finished", "function_call": {"name": "generate_image", "arguments": "{\"prompt\": \"[User]\\na small red apple on a white table\", \"biz_data\": {\"bizScene\": \"genImage\", \"req\": {\"params\": {\"size\": \"2048*2048\"}}}}"}, "extra": {"tool_result": {"record_id": "tsk_6ce0197a8171a463cfd97822af7c5e95", "status": "finish", "resource_infos": [{"type": "generate_image", "image": "https://cdn.qwenlm.ai/output/3d7e5a31-5cfa-4e60-9ac2-047d55780225/t2i/aa81a011-4d9e-41d3-81f9-340073d8e107/tsk_6ce0197a8171a463cfd97822af7c5e95.png?key=[redacted-jwt]", "invisible_watermark": true}], "output_image_hw": []}, "wanx": {"status": "finish", "chat_type": "t2i", "real_chat_type": "t2i", "model": "qwen-image-3.0-pro", "proxy_request_id": "req_55ea24357ad84e0dabdd0e761559b811", "tool_result": {"record_id": "tsk_6ce0197a8171a463cfd97822af7c5e95", "status": "finish", "resource_infos": [{"type": "generate_image", "image": "https://cdn.qwenlm.ai/output/3d7e5a31-5cfa-4e60-9ac2-047d55780225/t2i/aa81a011-4d9e-41d3-81f9-340073d8e107/tsk_6ce0197a8171a463cfd97822af7c5e95.png?key=[redacted-jwt]", "invisible_watermark": true}], "output_image_hw": []}, "response_protocol": "legacy_media", "sub_chat_type": "t2i", "size": "1:1"}, "output_image_hw": [], "quota": {"consume_amount": 1, "entitlement": {"deducted": false, "record_id": "253947016464310272", "transaction_id": "76efbdbb-97fc-44ec-b11a-0cb1006307d0", "code": "image_generation", "biz_code": "create", "create_credits": 1, "country_code": "", "via": "credits", "chat_id": "67e8f23a-d357-464a-8ecf-718c3d734d5a", "message_id": "aa81a011-4d9e-41d3-81f9-340073d8e107", "preflight_deducted": true, "degraded": false}, "state": "settled"}, "intent": {"source": "legacy", "confidence": 1.0}}, "chat_type": "t2i", "sub_chat_type": "t2i", "size": "1:1"}}], "response_id": "aa81a011-4d9e-41d3-81f9-340073d8e107", "usage": {}, "timestamp": 1797498524}
+

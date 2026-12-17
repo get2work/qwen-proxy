@@ -66,7 +66,9 @@ async def _voice_target(backend: ChatBackend, request: SpeechRequest) -> tuple[s
         messages=[{"role": "user", "content": _REPEAT_PROMPT.format(text=request.text)}],
         reasoning_effort="none",
         token=request.token,
+        account=request.account,
         project_id=request.project_id,
+        title_text=request.text,
     )
     done: DoneEvent | None = None
     async for event in backend.create_chat(turn):

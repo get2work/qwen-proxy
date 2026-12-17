@@ -1,0 +1,19 @@
+* text=auto eol=lf
+
+# Images
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.bmp binary
+
+# Audio and video
+*.wav binary
+*.mp3 binary
+*.ogg binary
+*.flac binary
+*.pcm binary
+*.mp4 binary
+*.webm binary

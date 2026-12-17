@@ -61,7 +61,7 @@ async def test_launches_with_profile_and_chrome_setting(cdp, tmp_path, capsys):
     settings = Settings(browser_profile=tmp_path / "profile", chrome=tmp_path / "chrome.exe", browser_headless=True)
     assert await warmup.warmup(settings) == 0
     assert fake.launched == [{"port": 9222, "profile": tmp_path / "profile", "headless": False,
-                              "executable": tmp_path / "chrome.exe"}]
+                              "executable": str(tmp_path / "chrome.exe")}]
     assert fake.tabs == [9222]
     captured = capsys.readouterr()
     assert "chat.qwen.ai" in captured.out and "HEADLESS" in captured.err
@@ -70,7 +70,7 @@ async def test_launches_with_profile_and_chrome_setting(cdp, tmp_path, capsys):
 async def test_launch_failure(cdp, capsys):
     cdp(FakeCdp(up_after=None, launch_error=TransportError("no Chrome found")))
     assert await warmup.warmup(Settings()) == 1
-    assert "QWEN_CHROME" in capsys.readouterr().err
+    assert "QWEN_PROXY_BROWSER_PATH" in capsys.readouterr().err
 
 
 async def test_devtools_never_comes_up(cdp, capsys):

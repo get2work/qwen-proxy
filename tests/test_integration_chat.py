@@ -86,7 +86,7 @@ def settings() -> Settings:
 
 def serve(qwen: FakeQwen) -> TestClient:
     backend = QwenClient(qwen)
-    return TestClient(create_app(backend_factory=lambda: backend))
+    return TestClient(create_app(backend_factory=lambda: backend), base_url="http://127.0.0.1:8090")
 
 
 def frames(text: str) -> list:
@@ -114,7 +114,7 @@ def test_chat_non_stream_through_every_lane(settings):
     [stream] = qwen.called("stream")
     assert stream["path"] == "/api/v2/chat/completions?chat_id=chat-1"
     user = stream["payload"]["messages"][0]
-    assert user["content"] == "[User]\n[System]\nBe brief.\n\nhi"
+    assert user["content"] == "[System]\nBe brief.\n\n[User]\nhi"
     assert user["feature_config"]["thinking_enabled"] is True and stream["payload"]["model"] == "qwen4-max"
 
 

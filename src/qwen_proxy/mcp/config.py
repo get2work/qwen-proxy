@@ -336,6 +336,27 @@ def set_disabled(path: Path, name: str, disabled: bool) -> bool:
     return True
 
 
+def set_auto_approve(path: Path, name: str, tools: Sequence[str], approve: bool) -> list[str] | None:
+    """Add ``tools`` to (or remove them from) ``name``'s autoApprove in place; the new list, or None if not there."""
+    if not path.exists():
+        return None
+    doc = _read_doc(path)
+    raw = doc["mcpServers"].get(name)
+    if not isinstance(raw, dict):
+        return None
+    current = _str_list(name, "autoApprove", raw.get("autoApprove", []))
+    if approve:
+        current += [t for t in dict.fromkeys(tools) if t not in current]
+    else:
+        current = [t for t in current if t not in tools]
+    if current:
+        raw["autoApprove"] = current
+    else:
+        raw.pop("autoApprove", None)
+    _write_doc(path, doc)
+    return current
+
+
 # ---------------------------------------------------------------------------
 # ${VAR} expansion
 

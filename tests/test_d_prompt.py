@@ -100,14 +100,16 @@ def test_preprocess_full_tool_round_trip():
     ]
     out = preprocess(messages)
     assert out == [
-        {"role": "user", "content": "[System]\nEres útil.\n\nLee a.py"},
+        {"role": "system", "content": "Eres útil."},
+        {"role": "user", "content": "Lee a.py"},
         {"role": "assistant", "content": json.dumps({"tool_calls": [
             {"name": "read_file", "arguments": {"path": "a.py"}},
             {"name": "run_shell", "arguments": "not json"}]}, ensure_ascii=False)},
         {"role": "user", "content": "[Tool response: read_file (id=call_1)]\nprint('hola')"},
         {"role": "user", "content": "[Tool response: explicit (id=call_2)]\nok"},
         {"role": "assistant", "content": "Listo."},
-        {"role": "user", "content": "[System]\nAnswer in Spanish.\n\nGracias"},
+        {"role": "system", "content": "Answer in Spanish."},
+        {"role": "user", "content": "Gracias"},
     ]
 
 
@@ -137,7 +139,7 @@ def test_preprocess_legacy_function_role_and_call():
 def test_preprocess_trailing_system_and_joined_systems():
     out = preprocess([{"role": "user", "content": "q"}, {"role": "system", "content": "a"},
                       {"role": "system", "content": "b"}, {"role": "system", "content": "  "}])
-    assert out == [{"role": "user", "content": "q"}, {"role": "user", "content": "[System]\na\nb"}]
+    assert out == [{"role": "user", "content": "q"}, {"role": "system", "content": "a\nb"}]
 
 
 def test_preprocess_user_content_parts_and_input():
@@ -150,13 +152,14 @@ def test_preprocess_user_content_parts_and_input():
 
 def test_render_history():
     text = render_history([
-        {"role": "user", "content": "[System]\nS\n\nhola"},
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "hola"},
         {"role": "assistant", "content": "¿Qué?"},
         {"role": "assistant", "content": "   "},
-        {"role": "system", "content": "ignored"},
+        {"role": "tool", "content": "ignored"},
         {"role": "user", "content": [{"type": "text", "text": "más"}]},
     ])
-    assert text == "[User]\n[System]\nS\n\nhola\n\n[Assistant]\n¿Qué?\n\n[User]\nmás"
+    assert text == "[System]\nS\n\n[User]\nhola\n\n[Assistant]\n¿Qué?\n\n[User]\nmás"
 
 
 def test_render_single_message_is_still_tagged_and_empty_is_empty():

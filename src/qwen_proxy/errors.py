@@ -6,6 +6,7 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 | Exception             | HTTP | type                  | code                     |
 |-----------------------|------|-----------------------|--------------------------|
 | InvalidRequest        | 400  | invalid_request_error | invalid_request          |
+| UnsupportedMediaType  | 415  | invalid_request_error | unsupported_media_type   |
 | ProjectError (+subs)  | 400  | invalid_request_error | project_error / ...      |
 | AuthError, KeyExpired | 401  | authentication_error  | invalid_api_key          |
 | ModelUnavailable      | 404  | invalid_request_error | model_not_found          |
@@ -25,6 +26,7 @@ from typing import Any
 __all__ = [
     "QwenError",
     "InvalidRequest",
+    "UnsupportedMediaType",
     "AuthError",
     "KeyExpired",
     "RateLimited",
@@ -70,6 +72,13 @@ class InvalidRequest(QwenError):
     http_status = 400
     error_type = "invalid_request_error"
     code = "invalid_request"
+
+
+class UnsupportedMediaType(InvalidRequest):
+    """A JSON endpoint got a body that is not declared ``application/json``."""
+
+    http_status = 415
+    code = "unsupported_media_type"
 
 
 class AuthError(QwenError):

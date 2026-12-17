@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import inspect
 import json
 import logging
@@ -27,7 +28,6 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import Any, TypeVar
 
 from fastapi import FastAPI, Request
@@ -57,14 +57,15 @@ from ..errors import (
     EmptyReply,
     InvalidRequest,
     KeyExpired,
-    ModelUnavailable,
     ProjectError,
     QwenError,
+    UnsupportedMediaType,
     classify,
 )
 from ..models import DEFAULT_MODEL, FALLBACK_MODELS, ModelRef, expand_variants, parse_model_id
 from ..settings import get_settings
 from .errors import install_handlers, sse_error_frame
+from .guard import RequestGuard
 
 __all__ = ["create_app", "app"]
 
@@ -103,6 +104,10 @@ _END = _Marker("END")
 
 
 async def _json_body(request: Request) -> dict[str, Any]:
+    # A cross-site page can send text/plain or a form without a CORS preflight, never application/json.
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type != "application/json" and not media_type.endswith("+json"):
+        raise UnsupportedMediaType("Content-Type must be application/json")
     try:
         body = await request.json()
     except (ValueError, UnicodeDecodeError):
@@ -184,7 +189,7 @@ def _aspect_ratio(size: str | None) -> str:
 
 
 def _image_source(value: str) -> UploadSource:
-    """A JSON ``image`` string: a ``data:`` URL, an http(s) URL or a local path."""
+    """A JSON ``image`` string: a ``data:`` URL or an http(s) URL. Local paths are refused."""
     if value.startswith("data:"):
         header, _, payload = value.partition(",")
         content_type = header[5:].split(";", 1)[0] or "image/png"
@@ -196,10 +201,7 @@ def _image_source(value: str) -> UploadSource:
         return UploadSource(data=data, filename=f"image.{extension}", content_type=content_type)
     if value.startswith(("http://", "https://")):
         return UploadSource(url=value)
-    path = Path(value).expanduser()
-    if not path.is_file():
-        raise InvalidRequest(f"image file not found: {value}")
-    return UploadSource(path=path)
+    raise InvalidRequest("image must be an http(s) URL, a data: URL or a multipart file upload")
 
 
 # ---------------------------------------------------------------------------
@@ -216,11 +218,15 @@ class _Login:
     refreshed: bool = False
 
     async def refresh(self, backend: ChatBackend) -> bool:
-        if self.key is None or self.refreshed:
+        if self.refreshed:
             return False
+        self.refreshed = True
+        if self.key is None:
+            # No API key: the transport's own login (the Chrome tab's) is what expired.
+            log.info("Qwen answered 401; renewing the transport's own login and retrying once")
+            return await backend.transport.renew_login()
         from ..apikey import KEYS
 
-        self.refreshed = True
         log.info("Qwen answered 401; refreshing the API key and retrying once")
         pair = await KEYS.access_token(self.key, backend.transport, force_refresh=True)
         self.token = pair.access
@@ -271,18 +277,6 @@ async def _resolve_project(
     )
 
 
-async def _explain_model_error(exc: ModelUnavailable, backend: ChatBackend, token: str | None) -> ModelUnavailable:
-    try:
-        logged_in = await backend.logged_in(token)
-    except Exception:  # best effort: the original error is what matters
-        return exc
-    if logged_in:
-        hint = "the account is logged in, but Qwen does not offer this model to it"
-    else:
-        hint = "not logged in: guests get a reduced model list; log in to chat.qwen.ai in the proxy's Chrome or set QWEN_API_KEY"
-    return ModelUnavailable(f"{exc.message or 'model not found'} ({hint})", status=exc.status, details=exc.details)
-
-
 # ---------------------------------------------------------------------------
 # Running a turn
 
@@ -316,10 +310,6 @@ async def _turn_events(
             if yielded or not await login.refresh(backend):
                 raise
             request = replace(request, token=login.token)
-        except ModelUnavailable as exc:
-            if yielded:
-                raise
-            raise await _explain_model_error(exc, backend, login.token) from exc
         finally:
             await _aclose(events)
 
@@ -580,6 +570,25 @@ async def _default_backend() -> ChatBackend:
     return await get_backend()
 
 
+async def _start_browser() -> None:
+    """At startup: attach to or launch the browser and report the login. Sends nothing to Qwen's chat."""
+    try:
+        transport = (await _default_backend()).transport
+        if transport.kind != "browser":
+            return
+        await transport.start()
+        logged_in = await transport.logged_in()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # serving goes on; the first request tries again
+        log.error("could not start the browser: %s; it is tried again on the first request", exc)
+        return
+    if logged_in:
+        log.info("browser ready: logged in as user")
+    else:
+        log.warning("not logged in: open the browser window and sign in; requests run as guest until then")
+
+
 # ---------------------------------------------------------------------------
 # The app
 
@@ -589,7 +598,13 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # In the background, so the server answers at once; a request meanwhile waits for the same browser.
+        starting = asyncio.ensure_future(_start_browser()) if backend_factory is None else None
         yield
+        if starting is not None and not starting.done():
+            starting.cancel()
+            with contextlib.suppress(BaseException):
+                await starting
         try:
             if backend_factory is None:
                 from ..client import close_backend
@@ -599,10 +614,14 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
                 await app.state.backend.close()
         except Exception as exc:  # shutdown must finish
             log.warning("closing the Qwen backend failed: %s", exc)
+        from ..chat_log import CHATS
+
+        CHATS.flush_quietly()
 
     app = FastAPI(title="qwen-proxy", lifespan=lifespan)
     app.state.backend = None
     install_handlers(app)
+    app.add_middleware(RequestGuard)
 
     async def get_backend() -> ChatBackend:
         result = (backend_factory or _default_backend)()
@@ -610,7 +629,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         app.state.backend = backend
         return backend
 
-    @app.get("/health")
+    @app.api_route("/health", methods=["GET", "HEAD"])
     async def health() -> dict[str, Any]:
         settings = get_settings()
         return {
@@ -637,6 +656,12 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
                 raise EmptyReply("the live model list is empty")
             if DEFAULT_MODEL not in ids:
                 log.warning("the live model list lacks %s: the account is probably not logged in", DEFAULT_MODEL)
+        except AuthError as exc:
+            log.warning(
+                "Qwen refused the login while listing models (%s); serving the built-in list. Log in to "
+                "chat.qwen.ai in the proxy's Chrome again or use a fresh QWEN_API_KEY", exc.message,
+            )
+            ids = list(FALLBACK_MODELS)
         except Exception as exc:
             if classify(exc).is_bug:
                 raise
@@ -842,7 +867,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         project_id = await _resolve_project(request, ref, messages, login, backend)
         speech = SpeechRequest(
             text=text, model=ref.base, voice=_opt_str(body, "voice"), token=login.token,
-            project_id=project_id, wav=audio_format == "wav",
+            project_id=project_id, wav=audio_format == "wav", account=login.account,
         )
         result = await _with_refresh(login, backend, lambda t: backend.speech(replace(speech, token=t)))
         media_type = "audio/wav" if result.format == "wav" else "audio/pcm"

@@ -28,10 +28,12 @@ from .contracts import (
     RawResponse,
     TokenPair,
     TransportKind,
+    refuse_delete_all,
 )
 from .errors import (
     AuthError,
     CaptchaRequired,
+    InvalidRequest,
     KeyExpired,
     QwenError,
     RateLimited,
@@ -212,6 +214,7 @@ class HttpTransport:
         method: HttpMethod = "POST",
         token: str | None = None,
     ) -> JsonDict:
+        refuse_delete_all(method, path)
         session = await self._ready()
         headers = await self._headers(token)
         try:
@@ -290,20 +293,32 @@ class HttpTransport:
         *,
         headers: Mapping[str, str] | None = None,
         body: bytes | None = None,
+        max_bytes: int | None = None,
+        follow_redirects: bool = True,
     ) -> RawResponse:
         session = await self._ready()
         try:
             async with session.request(
                 method, self._url(url), headers=dict(headers or {}), data=body,
-                timeout=aiohttp.ClientTimeout(total=300),
+                timeout=aiohttp.ClientTimeout(total=300), allow_redirects=follow_redirects,
             ) as response:
-                return RawResponse(response.status, dict(response.headers), await response.read())
+                if max_bytes is None:
+                    return RawResponse(response.status, dict(response.headers), await response.read())
+                data = bytearray()
+                async for piece in response.content.iter_chunked(1 << 16):
+                    data += piece
+                    if len(data) > max_bytes:
+                        raise InvalidRequest(f"{url.split('?', 1)[0]} is larger than {max_bytes} bytes")
+                return RawResponse(response.status, dict(response.headers), bytes(data))
         except _TIMEOUTS:
             raise UpstreamTimeout(f"{method} {url} timed out") from None
         except aiohttp.ClientError as exc:
             raise TransportError(f"{method} {url} failed: {exc}") from exc
 
     async def logged_in(self) -> bool:
+        return False
+
+    async def renew_login(self) -> bool:
         return False
 
     async def refresh_tokens(self, refresh_token: str) -> TokenPair:

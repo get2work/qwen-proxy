@@ -21,6 +21,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol, TypedDict, Union, runtime_checkable
+from urllib.parse import urlsplit
 
 from .errors import InvalidRequest, QwenError
 
@@ -60,6 +61,15 @@ def completion_path(chat_id: str) -> str:
 def tts_path(chat_id: str) -> str:
     """Path of the TTS SSE endpoint for ``chat_id``."""
     return f"/api/v2/tts/completions?chat_id={chat_id}"
+
+
+def refuse_delete_all(method: str, path: str) -> None:
+    """Raise InvalidRequest for a DELETE of the chat collection: Qwen deletes EVERY chat of the account for it."""
+    if method.upper() != "DELETE":
+        return
+    segments = [s for s in urlsplit(path).path.split("/") if s]
+    if not segments or segments[-1].lower() == "chats":
+        raise InvalidRequest(f"refusing DELETE {path}: it would delete all of the account's Qwen chats")
 
 
 def new_call_id() -> str:
@@ -226,6 +236,7 @@ class ChatRequest:
     None = the browser's login); chat reuse and projects key on it. ``followup`` posts only
     ``messages`` into ``conversation_id`` under ``parent_id`` (chat reuse, spec §4).
     With ``emit_tool_calls`` the backend returns parsed calls instead of running them.
+    ``title_text`` replaces the first user line as ``{first}`` of a new chat's title (TTS).
     """
 
     model: str
@@ -243,6 +254,7 @@ class ChatRequest:
     aspect_ratio: str | None = None
     followup: bool = False
     emit_tool_calls: bool = True
+    title_text: str | None = None
 
     def __post_init__(self) -> None:
         if not self.model:
@@ -290,6 +302,7 @@ class SpeechRequest:
     token: str | None = None
     project_id: str | None = None
     wav: bool = True
+    account: str | None = None
 
     def __post_init__(self) -> None:
         if not self.text.strip():
@@ -349,7 +362,8 @@ class Transport(Protocol):
 
         A 200 JSON answer is returned as is (normally ``{"success": ..., "data": ...}``).
         Any other status returns ``{"success": False, "status": n, "raw": text}``.
-        Raises CaptchaRequired, WafBlocked, UpstreamTimeout or TransportError.
+        Raises CaptchaRequired, WafBlocked, UpstreamTimeout or TransportError, and
+        InvalidRequest for ``DELETE /api/v2/chats/`` (:func:`refuse_delete_all`).
         """
         ...
 
@@ -382,8 +396,14 @@ class Transport(Protocol):
         *,
         headers: Mapping[str, str] | None = None,
         body: bytes | None = None,
+        max_bytes: int | None = None,
+        follow_redirects: bool = True,
     ) -> RawResponse:
-        """Send an arbitrary request (no Qwen auth headers added), e.g. the OSS upload PUT."""
+        """Send an arbitrary request (no Qwen auth headers added), e.g. the OSS upload PUT.
+
+        A response body over ``max_bytes`` raises InvalidRequest while it streams;
+        ``follow_redirects=False`` fails on a redirect (for user-supplied URLs).
+        """
         ...
 
     async def logged_in(self) -> bool:
@@ -394,6 +414,14 @@ class Transport(Protocol):
         """Trade a refresh token for a new pair via ``auth.qwen.ai/api/v2/auths/refresh``.
 
         Raises KeyExpired when refused, CaptchaRequired when challenged.
+        """
+        ...
+
+    async def renew_login(self) -> bool:
+        """After a 401 on the transport's own login (``token=None``): make it usable again.
+
+        True means "send once more"; False means there is no own login to renew
+        (a guest, or the HTTP transport). Raises KeyExpired when the renewal is refused.
         """
         ...
 

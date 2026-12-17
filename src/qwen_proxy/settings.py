@@ -100,9 +100,13 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_HOST", "str", "host", "127.0.0.1", "address the server binds"),
     SettingSpec("QWEN_PORT", "int", "port", 8090, "port; when it is the default and busy, the next free one up to +100"),
     SettingSpec("QWEN_DEBUG", "bool", "debug", False, "debug logging"),
-    SettingSpec("QWEN_PUBLIC_URL", "str", "public_url", help="base URL shown in the banner, if behind a proxy"),
-    SettingSpec("QWEN_BROWSER", "bool", "browser", True, "1 = Chrome transport, 0 = plain HTTP (needs QWEN_API_KEY)"),
-    SettingSpec("QWEN_BROWSER_HEADLESS", "bool", "browser_headless", False, "headless Chrome (captchas cannot be solved)"),
+    SettingSpec("QWEN_PUBLIC_URL", "str", "public_url", help="base URL shown in the banner, if behind a proxy (its host is allowed)"),
+    SettingSpec("QWEN_PROXY_ALLOWED_HOSTS", "list", "allowed_hosts", (),
+                help="extra Host header values the server answers ('name' or 'name:port'; '*' = any)"),
+    SettingSpec("QWEN_PROXY_ALLOWED_ORIGINS", "list", "allowed_origins", (),
+                help="web page origins allowed to call the server besides loopback ('*' = any)"),
+    SettingSpec("QWEN_BROWSER", "bool", "browser", True, "1 = browser transport, 0 = plain HTTP (needs QWEN_API_KEY)"),
+    SettingSpec("QWEN_BROWSER_HEADLESS", "bool", "browser_headless", False, "headless browser (captchas cannot be solved)"),
     SettingSpec("QWEN_PROXY_DUMP_SSE", "path", "dump_sse", help="folder to dump raw SSE streams to (secrets redacted)"),
     SettingSpec("QWEN_PROJECT", "str", "project", help="default Qwen project name, created if missing"),
     SettingSpec("QWEN_PROJECT_ID", "str", "project_id", help="pinned existing project id; beats QWEN_PROJECT"),
@@ -113,16 +117,23 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROJECTS_ALLOWED", "list", "projects_allowed", (), help="project names that header/suffix/prompt may create"),
     SettingSpec("QWEN_REUSE_CHATS", "bool", "reuse_chats", True, "continue Qwen chats instead of resending history"),
     SettingSpec("QWEN_REUSE_MAX_CHARS", "int", "reuse_max_chars", 400_000, "largest chat that is reused"),
+    SettingSpec("QWEN_PROXY_CHAT_TITLE", "str", "chat_title", "{project}{first}",
+                "title of new chats: {project} {first} {model} {date} {time}; 0 = keep Qwen's own title"),
+    SettingSpec("QWEN_PROXY_VIDEO_TIMEOUT", "int", "video_timeout", 600, "how long to wait for a video to render (s)"),
+    SettingSpec("QWEN_PROXY_BACKOFF", "int", "backoff", 5,
+                "after a captcha or two lost requests: seconds between browser requests for 5 min (0 = off)"),
     SettingSpec("QWEN_PROXY_CAPTCHA_SOUND", "bool", "captcha_sound", True, "beep while a captcha waits"),
-    SettingSpec("QWEN_PROXY_CAPTCHA_FOCUS", "bool", "captcha_focus", True, "bring Chrome to the front for a captcha"),
+    SettingSpec("QWEN_PROXY_CAPTCHA_FOCUS", "bool", "captcha_focus", True, "bring the browser to the front for a captcha"),
     SettingSpec("QWEN_PROXY_MCP_CONFIG", "path", "mcp_config", help="MCP servers file",
                 default_factory=lambda: config_dir() / "mcp.json"),
     SettingSpec("QWEN_PROXY_URL", "str", "proxy_url", "http://127.0.0.1:8090", "server URL used by qwen-proxy-mcp"),
     SettingSpec("QWEN_PROXY_MCP_MODEL", "str", "mcp_model", DEFAULT_MODEL, "default model for qwen-proxy-mcp"),
     SettingSpec("QWEN_PROXY_MCP_TIMEOUT", "int", "mcp_timeout", 300, "qwen-proxy-mcp request timeout (s)"),
     SettingSpec("QWEN_PROXY_MCP_LOG_LEVEL", "str", "mcp_log_level", "INFO", "qwen-proxy-mcp log level"),
-    SettingSpec("QWEN_CHROME", "path", "chrome", help="Chrome/Chromium/Edge executable"),
-    SettingSpec("QWEN_BROWSER_PROFILE", "path", "browser_profile", help="Chrome user-data-dir",
+    SettingSpec("QWEN_PROXY_BROWSER_PATH", "str", "browser_path",
+                help="browser to launch: chrome, edge, brave, chromium or a Chromium-based executable (unset = auto)"),
+    SettingSpec("QWEN_CHROME", "path", "chrome", help="older name of QWEN_PROXY_BROWSER_PATH (that one wins)"),
+    SettingSpec("QWEN_BROWSER_PROFILE", "path", "browser_profile", help="browser profile folder (user-data-dir)",
                 default_factory=lambda: Path.home() / ".qwen" / "browser-profile"),
 )
 SPECS_BY_KEY: dict[str, SettingSpec] = {s.key: s for s in SETTINGS}
@@ -150,6 +161,8 @@ class Settings:
     port: int = 8090
     debug: bool = False
     public_url: str | None = None
+    allowed_hosts: tuple[str, ...] = ()
+    allowed_origins: tuple[str, ...] = ()
     browser: bool = True
     browser_headless: bool = False
     dump_sse: Path | None = None
@@ -161,6 +174,9 @@ class Settings:
     projects_allowed: tuple[str, ...] = ()
     reuse_chats: bool = True
     reuse_max_chars: int = 400_000
+    chat_title: str = "{project}{first}"
+    video_timeout: int = 600
+    backoff: int = 5
     captcha_sound: bool = True
     captcha_focus: bool = True
     mcp_config: Path = field(default_factory=lambda: config_dir() / "mcp.json")
@@ -168,6 +184,7 @@ class Settings:
     mcp_model: str = DEFAULT_MODEL
     mcp_timeout: int = 300
     mcp_log_level: str = "INFO"
+    browser_path: str | None = None
     chrome: Path | None = None
     browser_profile: Path = field(default_factory=lambda: Path.home() / ".qwen" / "browser-profile")
     sources: dict[str, Source] = field(default_factory=dict, repr=False, compare=False)
@@ -177,6 +194,13 @@ class Settings:
     def effective_api_key(self) -> str | None:
         """QWEN_API_KEY, else its alias QWEN_TOKEN."""
         return self.api_key or self.token
+
+    @property
+    def browser_choice(self) -> str | None:
+        """QWEN_PROXY_BROWSER_PATH, else the older QWEN_CHROME; None = auto-detect."""
+        if self.browser_path:
+            return self.browser_path
+        return str(self.chrome) if self.chrome else None
 
     def source_of(self, key: str) -> Source:
         """Where KEY's value came from."""
