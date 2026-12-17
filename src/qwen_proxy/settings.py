@@ -1,0 +1,393 @@
+"""Settings registry, the :class:`Settings` object and the precedence loader (spec §7).
+
+Precedence, highest first::
+
+    flags  >  real environment  >  .env (cwd, then each parent)  >  config file  >  defaults
+
+The config file is ``~/.qwen-proxy/config.env``, or ``$QWEN_PROXY_CONFIG`` when set.
+
+Typical use::
+
+    settings = load_settings({"QWEN_PORT": "9000"})   # flags as KEY -> raw string
+    set_settings(settings)                             # the CLI does this once
+    ...
+    get_settings().reuse_chats                         # lanes read it at use time
+
+Lanes read settings at USE time through :func:`get_settings` (never cache a value
+in a module global), so a live update (``settings.project = "x"``) takes effect.
+Writing the config file (``config set``), masking and ``config list`` belong to
+lane G (``settings_store.py``); it builds on :data:`SETTINGS`, :func:`parse_value`,
+:func:`format_value` and :func:`read_layers` here.
+
+Nothing here mutates ``os.environ``.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any, Literal
+
+from dotenv import dotenv_values
+
+from .contracts import DEFAULT_MODEL
+from .errors import ConfigError
+
+__all__ = [
+    "Kind",
+    "Source",
+    "SettingSpec",
+    "SETTINGS",
+    "SPECS_BY_KEY",
+    "Settings",
+    "Layers",
+    "CONFIG_ENV_VAR",
+    "KEY_PATTERN",
+    "config_dir",
+    "config_file_path",
+    "find_dotenv_file",
+    "parse_value",
+    "format_value",
+    "read_layers",
+    "load_settings",
+    "get_settings",
+    "set_settings",
+    "reset_settings",
+    "legacy_env_vars",
+]
+
+Kind = Literal["str", "secret", "int", "bool", "list", "map", "path"]
+Source = Literal["flag", "env", ".env", "config", "default"]
+SOURCES: tuple[Source, ...] = ("flag", "env", ".env", "config", "default")
+
+CONFIG_ENV_VAR = "QWEN_PROXY_CONFIG"
+KEY_PATTERN = re.compile(r"[A-Z_][A-Z0-9_]*")
+
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
+
+
+def config_dir() -> Path:
+    """``~/.qwen-proxy`` (resolved now, so tests that move HOME see the move)."""
+    return Path.home() / ".qwen-proxy"
+
+
+@dataclass(frozen=True)
+class SettingSpec:
+    """One known setting: env/config key, value kind, default, and the Settings attribute."""
+
+    key: str
+    kind: Kind
+    attr: str
+    default: Any = None
+    help: str = ""
+    default_factory: Callable[[], Any] | None = None
+
+    def default_value(self) -> Any:
+        return self.default_factory() if self.default_factory else self.default
+
+    @property
+    def is_secret(self) -> bool:
+        return self.kind == "secret"
+
+
+SETTINGS: tuple[SettingSpec, ...] = (
+    SettingSpec("QWEN_API_KEY", "secret", "api_key", help="Qwen API key: base64(access|refresh), access|refresh or a JWT"),
+    SettingSpec("QWEN_TOKEN", "secret", "token", help="alias of QWEN_API_KEY (QWEN_API_KEY wins)"),
+    SettingSpec("QWEN_HOST", "str", "host", "127.0.0.1", "address the server binds"),
+    SettingSpec("QWEN_PORT", "int", "port", 8090, "port; when it is the default and busy, the next free one up to +100"),
+    SettingSpec("QWEN_DEBUG", "bool", "debug", False, "debug logging"),
+    SettingSpec("QWEN_PUBLIC_URL", "str", "public_url", help="base URL shown in the banner, if behind a proxy"),
+    SettingSpec("QWEN_BROWSER", "bool", "browser", True, "1 = Chrome transport, 0 = plain HTTP (needs QWEN_API_KEY)"),
+    SettingSpec("QWEN_BROWSER_HEADLESS", "bool", "browser_headless", False, "headless Chrome (captchas cannot be solved)"),
+    SettingSpec("QWEN_PROXY_DUMP_SSE", "path", "dump_sse", help="folder to dump raw SSE streams to (secrets redacted)"),
+    SettingSpec("QWEN_PROJECT", "str", "project", help="default Qwen project name, created if missing"),
+    SettingSpec("QWEN_PROJECT_ID", "str", "project_id", help="pinned existing project id; beats QWEN_PROJECT"),
+    SettingSpec("QWEN_PROJECT_HEADER", "bool", "project_header", False, "allow X-Qwen-Project and model@project"),
+    SettingSpec("QWEN_PROJECT_FROM_PROMPT", "bool", "project_from_prompt", False, "read 'project directory:' from the system prompt"),
+    SettingSpec("QWEN_PROJECT_MAP", "map", "project_map", help="'DIR=NAME;DIR=NAME' directory to project name",
+                default_factory=dict),
+    SettingSpec("QWEN_PROJECTS_ALLOWED", "list", "projects_allowed", (), help="project names that header/suffix/prompt may create"),
+    SettingSpec("QWEN_REUSE_CHATS", "bool", "reuse_chats", True, "continue Qwen chats instead of resending history"),
+    SettingSpec("QWEN_REUSE_MAX_CHARS", "int", "reuse_max_chars", 400_000, "largest chat that is reused"),
+    SettingSpec("QWEN_PROXY_CAPTCHA_SOUND", "bool", "captcha_sound", True, "beep while a captcha waits"),
+    SettingSpec("QWEN_PROXY_CAPTCHA_FOCUS", "bool", "captcha_focus", True, "bring Chrome to the front for a captcha"),
+    SettingSpec("QWEN_PROXY_MCP_CONFIG", "path", "mcp_config", help="MCP servers file",
+                default_factory=lambda: config_dir() / "mcp.json"),
+    SettingSpec("QWEN_PROXY_URL", "str", "proxy_url", "http://127.0.0.1:8090", "server URL used by qwen-proxy-mcp"),
+    SettingSpec("QWEN_PROXY_MCP_MODEL", "str", "mcp_model", DEFAULT_MODEL, "default model for qwen-proxy-mcp"),
+    SettingSpec("QWEN_PROXY_MCP_TIMEOUT", "int", "mcp_timeout", 300, "qwen-proxy-mcp request timeout (s)"),
+    SettingSpec("QWEN_PROXY_MCP_LOG_LEVEL", "str", "mcp_log_level", "INFO", "qwen-proxy-mcp log level"),
+    SettingSpec("QWEN_CHROME", "path", "chrome", help="Chrome/Chromium/Edge executable"),
+    SettingSpec("QWEN_BROWSER_PROFILE", "path", "browser_profile", help="Chrome user-data-dir",
+                default_factory=lambda: Path.home() / ".qwen" / "browser-profile"),
+)
+SPECS_BY_KEY: dict[str, SettingSpec] = {s.key: s for s in SETTINGS}
+_SPECS_BY_ATTR: dict[str, SettingSpec] = {s.attr: s for s in SETTINGS}
+
+# QWEN_PORTAL_* names are NOT read (spec §16); the CLI warns once if any is set.
+_LEGACY_SUFFIXES = (
+    "CONFIG", "DUMP_SSE", "CAPTCHA_SOUND", "CAPTCHA_FOCUS", "MCP_CONFIG",
+    "URL", "MCP_MODEL", "MCP_TIMEOUT", "MCP_LOG_LEVEL",
+)
+
+
+@dataclass
+class Settings:
+    """Typed settings. Attribute names are listed in :data:`SETTINGS` (``spec.attr``).
+
+    Mutable on purpose: live updates assign attributes. ``sources`` records where
+    each KEY's value came from (``"flag"``, ``"env"``, ``".env"``, ``"config"``,
+    ``"default"``); a default-constructed object reports ``"default"`` for all.
+    """
+
+    api_key: str | None = None
+    token: str | None = None
+    host: str = "127.0.0.1"
+    port: int = 8090
+    debug: bool = False
+    public_url: str | None = None
+    browser: bool = True
+    browser_headless: bool = False
+    dump_sse: Path | None = None
+    project: str | None = None
+    project_id: str | None = None
+    project_header: bool = False
+    project_from_prompt: bool = False
+    project_map: dict[str, str] = field(default_factory=dict)
+    projects_allowed: tuple[str, ...] = ()
+    reuse_chats: bool = True
+    reuse_max_chars: int = 400_000
+    captcha_sound: bool = True
+    captcha_focus: bool = True
+    mcp_config: Path = field(default_factory=lambda: config_dir() / "mcp.json")
+    proxy_url: str = "http://127.0.0.1:8090"
+    mcp_model: str = DEFAULT_MODEL
+    mcp_timeout: int = 300
+    mcp_log_level: str = "INFO"
+    chrome: Path | None = None
+    browser_profile: Path = field(default_factory=lambda: Path.home() / ".qwen" / "browser-profile")
+    sources: dict[str, Source] = field(default_factory=dict, repr=False, compare=False)
+    config_path: Path | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def effective_api_key(self) -> str | None:
+        """QWEN_API_KEY, else its alias QWEN_TOKEN."""
+        return self.api_key or self.token
+
+    def source_of(self, key: str) -> Source:
+        """Where KEY's value came from."""
+        if key not in SPECS_BY_KEY:
+            raise KeyError(key)
+        return self.sources.get(key, "default")
+
+    def get(self, key: str) -> Any:
+        """Value by setting KEY (``"QWEN_PORT"``)."""
+        return getattr(self, SPECS_BY_KEY[key].attr)
+
+    def set(self, key: str, raw: str, source: Source = "flag") -> None:
+        """Parse and assign a raw string for KEY (live apply). Raises ConfigError."""
+        spec = SPECS_BY_KEY.get(key)
+        if spec is None:
+            raise ConfigError(f"unknown setting {key}")
+        setattr(self, spec.attr, parse_value(spec, raw))
+        self.sources[key] = source
+
+
+def _settings_attrs_match_registry() -> None:
+    names = {f.name for f in fields(Settings)} - {"sources", "config_path"}
+    if names != set(_SPECS_BY_ATTR):
+        raise RuntimeError(f"Settings fields and SETTINGS differ: {sorted(names ^ set(_SPECS_BY_ATTR))}")
+
+
+_settings_attrs_match_registry()
+
+
+def parse_value(spec: SettingSpec, raw: str) -> Any:
+    """Convert a raw string to the setting's type. Raises ConfigError with the key in the message."""
+    value = raw.strip()
+    if "\n" in value or "\r" in value:
+        raise ConfigError(f"{spec.key}: value must be one line")
+    if spec.kind == "bool":
+        low = value.lower()
+        if low in _TRUE:
+            return True
+        if low in _FALSE:
+            return False
+        raise ConfigError(f"{spec.key}: expected 1/0/true/false/yes/no/on/off, got {raw!r}")
+    if spec.kind == "int":
+        try:
+            return int(value)
+        except ValueError:
+            raise ConfigError(f"{spec.key}: expected an integer, got {raw!r}") from None
+    if spec.kind == "list":
+        return tuple(part.strip() for part in value.split(",") if part.strip())
+    if spec.kind == "map":
+        result: dict[str, str] = {}
+        for item in value.split(";"):
+            if not item.strip():
+                continue
+            if "=" not in item:
+                raise ConfigError(f"{spec.key}: item {item.strip()!r} needs KEY=VALUE")
+            k, v = item.split("=", 1)
+            result[k.strip()] = v.strip()
+        return result
+    if spec.kind == "path":
+        return Path(os.path.expanduser(value))
+    return value
+
+
+def format_value(spec: SettingSpec, value: Any) -> str:
+    """Inverse of :func:`parse_value`: the string stored in config.env (bool as 1/0)."""
+    if value is None:
+        return ""
+    if spec.kind == "bool":
+        return "1" if value else "0"
+    if spec.kind == "list":
+        return ",".join(value)
+    if spec.kind == "map":
+        return ";".join(f"{k}={v}" for k, v in value.items())
+    return str(value)
+
+
+def config_file_path(environ: Mapping[str, str] | None = None) -> Path:
+    """``$QWEN_PROXY_CONFIG`` if set, else ``~/.qwen-proxy/config.env``."""
+    env = os.environ if environ is None else environ
+    override = env.get(CONFIG_ENV_VAR)
+    return Path(os.path.expanduser(override)) if override else config_dir() / "config.env"
+
+
+def find_dotenv_file(cwd: Path | None = None) -> Path | None:
+    """The nearest ``.env`` in ``cwd`` or one of its parents."""
+    start = Path.cwd() if cwd is None else Path(cwd)
+    for folder in (start, *start.parents):
+        candidate = folder / ".env"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _read_env_file(path: Path | None, *, interpolate: bool) -> dict[str, str]:
+    if path is None or not path.is_file():
+        return {}
+    return {k: v for k, v in dotenv_values(path, interpolate=interpolate).items() if v is not None}
+
+
+@dataclass(frozen=True)
+class Layers:
+    """Raw strings for known keys per source, before typing. For ``config list --all``."""
+
+    flag: dict[str, str]
+    env: dict[str, str]
+    dotenv: dict[str, str]
+    config: dict[str, str]
+    dotenv_path: Path | None
+    config_path: Path
+
+    def winner(self, key: str) -> tuple[str | None, Source]:
+        """The raw value that wins for KEY and its source (``(None, "default")`` if unset)."""
+        for source, layer in (("flag", self.flag), ("env", self.env), (".env", self.dotenv), ("config", self.config)):
+            if key in layer:
+                return layer[key], source  # type: ignore[return-value]
+        return None, "default"
+
+
+def read_layers(
+    flags: Mapping[str, str | None] | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+    config_path: Path | None = None,
+) -> Layers:
+    """Collect raw values for known keys from every source.
+
+    Empty strings count as unset (Windows cannot hold an empty env var anyway).
+    Unknown keys in a flag mapping raise ConfigError; unknown keys in files are ignored.
+    The config file is read without ``${VAR}`` interpolation; ``.env`` with it.
+    """
+    env = os.environ if environ is None else environ
+    flag_values: dict[str, str] = {}
+    for key, value in (flags or {}).items():
+        if key not in SPECS_BY_KEY:
+            raise ConfigError(f"unknown setting {key}")
+        if value is not None and value != "":
+            flag_values[key] = str(value)
+
+    def known(src: Mapping[str, str]) -> dict[str, str]:
+        return {k: v for k, v in src.items() if k in SPECS_BY_KEY and v != ""}
+
+    dotenv_path = find_dotenv_file(cwd)
+    path = config_path if config_path is not None else config_file_path(env)
+    return Layers(
+        flag=flag_values,
+        env=known(env),
+        dotenv=known(_read_env_file(dotenv_path, interpolate=True)),
+        config=known(_read_env_file(path, interpolate=False)),
+        dotenv_path=dotenv_path,
+        config_path=path,
+    )
+
+
+def load_settings(
+    flags: Mapping[str, str | None] | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+    config_path: Path | None = None,
+) -> Settings:
+    """Build Settings from all sources (see module docstring for precedence).
+
+    ``flags`` maps setting KEYs to raw strings (None = flag not given); the CLI
+    converts its options to keys. ``environ``/``cwd``/``config_path`` default to the
+    real process values and exist for tests. Raises ConfigError naming the key and
+    source of a bad value.
+    """
+    layers = read_layers(flags, environ=environ, cwd=cwd, config_path=config_path)
+    values: dict[str, Any] = {}
+    sources: dict[str, Source] = {}
+    for spec in SETTINGS:
+        raw, source = layers.winner(spec.key)
+        if raw is None:
+            values[spec.attr] = spec.default_value()
+        else:
+            try:
+                values[spec.attr] = parse_value(spec, raw)
+            except ConfigError as exc:
+                raise ConfigError(f"{exc} (from {source})") from None
+        sources[spec.key] = source
+    return Settings(**values, sources=sources, config_path=layers.config_path)
+
+
+_current: Settings | None = None
+
+
+def get_settings() -> Settings:
+    """The process-wide Settings; loaded from the real sources on first use."""
+    global _current
+    if _current is None:
+        _current = load_settings()
+    return _current
+
+
+def set_settings(settings: Settings | None) -> None:
+    """Install the process-wide Settings (the CLI, after parsing flags; tests)."""
+    global _current
+    _current = settings
+
+
+def reset_settings() -> None:
+    """Forget the process-wide Settings so the next :func:`get_settings` reloads."""
+    set_settings(None)
+
+
+def legacy_env_vars(environ: Mapping[str, str] | None = None) -> list[tuple[str, str]]:
+    """``(old, new)`` for each ``QWEN_PORTAL_*`` variable set; they are not read."""
+    env = os.environ if environ is None else environ
+    return [
+        (f"QWEN_PORTAL_{suffix}", f"QWEN_PROXY_{suffix}")
+        for suffix in _LEGACY_SUFFIXES
+        if f"QWEN_PORTAL_{suffix}" in env
+    ]

@@ -1,0 +1,195 @@
+"""Error hierarchy shared by every lane, and its mapping to OpenAI-style HTTP errors.
+
+Raise the most specific class. The server turns any exception into a response
+with :func:`classify`; the body is always ``{"error": {"message", "type", "code"}}``.
+
+| Exception             | HTTP | type                  | code                     |
+|-----------------------|------|-----------------------|--------------------------|
+| InvalidRequest        | 400  | invalid_request_error | invalid_request          |
+| ProjectError (+subs)  | 400  | invalid_request_error | project_error / ...      |
+| AuthError, KeyExpired | 401  | authentication_error  | invalid_api_key          |
+| ModelUnavailable      | 404  | invalid_request_error | model_not_found          |
+| RateLimited           | 429  | rate_limit_error      | rate_limit_exceeded      |
+| CaptchaRequired       | 503  | server_error          | captcha_required         |
+| UpstreamTimeout, TimeoutError | 504 | server_error     | upstream_timeout         |
+| other QwenError, ConnectionError, aiohttp errors | 502 | server_error | upstream_error |
+| anything else (a bug) | 500  | server_error          | internal_error           |
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from typing import Any
+
+__all__ = [
+    "QwenError",
+    "InvalidRequest",
+    "AuthError",
+    "KeyExpired",
+    "RateLimited",
+    "ModelUnavailable",
+    "CaptchaRequired",
+    "UpstreamTimeout",
+    "UpstreamRejected",
+    "WafBlocked",
+    "EmptyReply",
+    "TransportError",
+    "ConnectionLost",
+    "ProjectError",
+    "ProjectNotFound",
+    "ProjectLimitReached",
+    "ProjectRoutingDisabled",
+    "ConfigError",
+    "ErrorInfo",
+    "classify",
+]
+
+
+class QwenError(Exception):
+    """Base for every expected failure. Unclassified subclasses map to 502 upstream_error.
+
+    ``status`` is the upstream HTTP status when there was one; ``details`` is
+    free-form context for logs (never sent to clients).
+    """
+
+    http_status: int = 502
+    error_type: str = "server_error"
+    code: str = "upstream_error"
+
+    def __init__(self, message: str = "", *, status: int | None = None, details: Any = None):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.details = details
+
+
+class InvalidRequest(QwenError):
+    """The client's request is malformed (bad field, n != 1, missing prompt...)."""
+
+    http_status = 400
+    error_type = "invalid_request_error"
+    code = "invalid_request"
+
+
+class AuthError(QwenError):
+    """Qwen answered 401, or the API key is unusable."""
+
+    http_status = 401
+    error_type = "authentication_error"
+    code = "invalid_api_key"
+
+
+class KeyExpired(AuthError):
+    """The refresh token was refused; the user must fetch a new key (bookmarklet)."""
+
+
+class RateLimited(QwenError):
+    """Qwen answered 429."""
+
+    http_status = 429
+    error_type = "rate_limit_error"
+    code = "rate_limit_exceeded"
+
+
+class ModelUnavailable(QwenError):
+    """Qwen answered Not_Found for the model (guests get a reduced catalog)."""
+
+    http_status = 404
+    error_type = "invalid_request_error"
+    code = "model_not_found"
+
+
+class CaptchaRequired(QwenError):
+    """A captcha is pending and was not solved by a human in time (or cannot be: headless)."""
+
+    http_status = 503
+    code = "captcha_required"
+
+
+class UpstreamTimeout(QwenError):
+    """Qwen or the browser went silent past the idle limit."""
+
+    http_status = 504
+    code = "upstream_timeout"
+
+
+class UpstreamRejected(QwenError):
+    """Qwen refused the request before any output (HTTP 4xx or ``success:false``).
+
+    Chat reuse falls back once to a new chat on this.
+    """
+
+
+class WafBlocked(QwenError):
+    """The Aliyun WAF answered with an HTML/challenge body instead of JSON/SSE."""
+
+
+class EmptyReply(QwenError):
+    """The stream ended with no events at all (often a captcha in the browser window)."""
+
+
+class TransportError(QwenError):
+    """The transport itself failed (CDP, Chrome launch, socket)."""
+
+
+class ConnectionLost(TransportError):
+    """The DevTools websocket or HTTP connection died mid-operation."""
+
+
+class ProjectError(QwenError):
+    """Qwen Projects resolution failed. Always a 400; subclasses refine ``code``."""
+
+    http_status = 400
+    error_type = "invalid_request_error"
+    code = "project_error"
+
+
+class ProjectNotFound(ProjectError):
+    code = "project_not_found"
+
+
+class ProjectLimitReached(ProjectError):
+    code = "project_limit_reached"
+
+
+class ProjectRoutingDisabled(ProjectError):
+    code = "project_routing_disabled"
+
+
+class ConfigError(Exception):
+    """Bad configuration (settings value, mcp.json). Not an HTTP error; the CLI reports it."""
+
+
+@dataclass(frozen=True)
+class ErrorInfo:
+    """What the server sends for an exception."""
+
+    http_status: int
+    error_type: str
+    code: str
+    message: str
+
+    def body(self) -> dict[str, dict[str, str]]:
+        return {"error": {"message": self.message, "type": self.error_type, "code": self.code}}
+
+    @property
+    def is_bug(self) -> bool:
+        return self.http_status == 500
+
+
+def _is_aiohttp_error(exc: BaseException) -> bool:
+    # Checked by module so this file does not import aiohttp.
+    return any(cls.__module__.startswith("aiohttp") for cls in type(exc).__mro__)
+
+
+def classify(exc: BaseException) -> ErrorInfo:
+    """Map any exception to its HTTP status, OpenAI error type and code."""
+    if isinstance(exc, QwenError):
+        message = exc.message or exc.__class__.__name__
+        return ErrorInfo(exc.http_status, exc.error_type, exc.code, message)
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return ErrorInfo(504, "server_error", "upstream_timeout", str(exc) or "upstream timed out")
+    if isinstance(exc, ConnectionError) or _is_aiohttp_error(exc):
+        return ErrorInfo(502, "server_error", "upstream_error", str(exc) or exc.__class__.__name__)
+    return ErrorInfo(500, "server_error", "internal_error", "internal error: " + (str(exc) or exc.__class__.__name__))
