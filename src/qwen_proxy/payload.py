@@ -73,7 +73,12 @@ def new_chat_body(*, model: str, chat_type: str, chat_mode: ChatMode, project_id
 
 
 def completion_payload(request: ChatRequest, *, chat_id: str, prompt: str, chat_mode: ChatMode) -> dict:
-    """Body of ``POST /api/v2/chat/completions``; always a stream (``stream:false`` is refused upstream)."""
+    """Body of ``POST /api/v2/chat/completions``; always a stream (``stream:false`` is refused upstream).
+
+    One NEW user message (``id`` null, a fresh ``fid``) under ``request.parent_id``. With
+    ``user_action="edit"`` and the parent of an earlier turn, it is an edit-style branch: the
+    earlier turn stays behind as an unused sibling (chat.qwen.ai FE 0.3.65; not live-verified).
+    """
     parent = request.parent_id
     now = int(time.time())
     chat_type = request.chat_type
@@ -88,7 +93,7 @@ def completion_payload(request: ChatRequest, *, chat_id: str, prompt: str, chat_
         "childrenIds": [str(uuid.uuid4())],
         "role": "user",
         "content": prompt,
-        "user_action": "chat",
+        "user_action": request.user_action,
         "files": list(request.files),
         "timestamp": now,
         "models": [request.model],

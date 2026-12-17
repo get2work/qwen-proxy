@@ -25,15 +25,15 @@ def test_chats_json_lives_next_to_the_config_file(isolated_home, monkeypatch, tm
 def test_round_trip(tmp_path):
     path = tmp_path / "chats.json"
     log = ChatLog(path, flush_every=0, clock=lambda: 2000.0)
-    log.add(record("c-1", account="acc"))
-    log.add(record("c-2"))
-    log.touch("c-1")
-    log.set_title("c-2", "my-app: hello")
+    log.add(record("c-1-chat-id", account="acc"))
+    log.add(record("c-2-chat-id"))
+    log.touch("c-1-chat-id")
+    log.set_title("c-2-chat-id", "my-app: hello")
     log.touch("not-ours")  # a chat the user made: ignored
 
     again = ChatLog(path).records()
-    assert [r.id for r in again] == ["c-2", "c-1"]  # least recently used first
-    assert again[1] == ChatRecord("c-1", "acc", "p-1", "my-app", None, "qwen4-max", 990.0, 2000.0)
+    assert [r.id for r in again] == ["c-2-chat-id", "c-1-chat-id"]  # least recently used first
+    assert again[1] == ChatRecord("c-1-chat-id", "acc", "p-1", "my-app", None, "qwen4-max", 990.0, 2000.0)
     assert again[0].title == "my-app: hello"
     assert json.loads(path.read_text(encoding="utf-8"))["version"] == 1
 
@@ -41,22 +41,22 @@ def test_round_trip(tmp_path):
 def test_writes_are_debounced_until_flush(tmp_path):
     path = tmp_path / "chats.json"
     log = ChatLog(path, flush_every=3600)
-    log.add(record("c-1"))  # the first change writes at once
-    log.add(record("c-2"))
-    assert [r["id"] for r in json.loads(path.read_text(encoding="utf-8"))["chats"]] == ["c-1"]
+    log.add(record("c-1-chat-id"))  # the first change writes at once
+    log.add(record("c-2-chat-id"))
+    assert [r["id"] for r in json.loads(path.read_text(encoding="utf-8"))["chats"]] == ["c-1-chat-id"]
     log.flush()
-    assert [r.id for r in ChatLog(path).records()] == ["c-1", "c-2"]
+    assert [r.id for r in ChatLog(path).records()] == ["c-1-chat-id", "c-2-chat-id"]
 
 
 async def test_a_pending_write_is_flushed_by_the_timer(tmp_path):
     path = tmp_path / "chats.json"
     log = ChatLog(path, flush_every=0.05)
-    log.add(record("c-1"))
-    log.add(record("c-2"))
+    log.add(record("c-1-chat-id"))
+    log.add(record("c-2-chat-id"))
     deadline = time.monotonic() + 2
     while len(ChatLog(path).records()) < 2 and time.monotonic() < deadline:
         await asyncio.sleep(0.02)
-    assert [r.id for r in ChatLog(path).records()] == ["c-1", "c-2"]
+    assert [r.id for r in ChatLog(path).records()] == ["c-1-chat-id", "c-2-chat-id"]
 
 
 @pytest.mark.parametrize("content", ["{not json", "[]", '{"chats": 5}'])
@@ -66,46 +66,46 @@ def test_a_corrupt_file_is_moved_aside_and_a_new_record_started(tmp_path, caplog
     log = ChatLog(path, flush_every=0)
     with caplog.at_level(logging.WARNING, logger="qwen_proxy.chat_log"):
         assert log.records() == []
-        log.add(record("c-1"))
+        log.add(record("c-1-chat-id"))
     aside = [p for p in tmp_path.iterdir() if p.name.startswith("chats.json.corrupt-")]
     assert len(aside) == 1 and aside[0].read_text(encoding="utf-8") == content
     assert any("unreadable" in r.getMessage() for r in caplog.records)
-    assert [r.id for r in ChatLog(path).records()] == ["c-1"]
+    assert [r.id for r in ChatLog(path).records()] == ["c-1-chat-id"]
 
 
 def test_bad_entries_are_skipped_not_fatal(tmp_path):
     path = tmp_path / "chats.json"
-    path.write_text(json.dumps({"chats": [{"id": "ok", "last_used": 5}, {"title": "no id"}, "x", {"id": "c", "created": "x"}]}),
+    path.write_text(json.dumps({"chats": [{"id": "ok-chat-id", "last_used": 5}, {"title": "no id"}, "x", {"id": "c-chat-id", "created": "x"}]}),
                     encoding="utf-8")
-    assert [r.id for r in ChatLog(path).records()] == ["ok"]
+    assert [r.id for r in ChatLog(path).records()] == ["ok-chat-id"]
 
 
 def test_the_record_is_capped_dropping_the_least_recently_used(tmp_path):
     path = tmp_path / "chats.json"
     log = ChatLog(path, flush_every=0, max_records=3)
     for n in range(5):
-        log.add(record(f"c-{n}", used=1000.0 + n))
-    assert [r.id for r in ChatLog(path).records()] == ["c-2", "c-3", "c-4"]
+        log.add(record(f"c-{n}-chat-id", used=1000.0 + n))
+    assert [r.id for r in ChatLog(path).records()] == ["c-2-chat-id", "c-3-chat-id", "c-4-chat-id"]
 
 
 def test_a_server_write_does_not_bring_back_chats_pruned_meanwhile(tmp_path):
     path = tmp_path / "chats.json"
     server = ChatLog(path, flush_every=3600, clock=lambda: 5000.0)
-    server.add(record("old"))
-    server.add(record("kept"))
+    server.add(record("old-chat-id"))
+    server.add(record("kept-chat-id"))
     server.flush()
-    server.touch("old")              # pending in the server
-    server.add(record("new"))        # pending in the server
+    server.touch("old-chat-id")              # pending in the server
+    server.add(record("new-chat-id"))        # pending in the server
     cli = ChatLog(path)
-    assert cli.remove(["old"]) == 1  # `chats prune` in another process
+    assert cli.remove(["old-chat-id"]) == 1  # `chats prune` in another process
     server.flush()
-    assert sorted(r.id for r in ChatLog(path).records()) == ["kept", "new"]
+    assert sorted(r.id for r in ChatLog(path).records()) == ["kept-chat-id", "new-chat-id"]
 
 
 def test_remove_counts_only_recorded_ids(tmp_path):
     log = ChatLog(tmp_path / "chats.json", flush_every=0)
-    log.add(record("c-1"))
-    assert log.remove(["c-1", "unknown"]) == 1
+    log.add(record("c-1-chat-id"))
+    assert log.remove(["c-1-chat-id", "unknown"]) == 1
     assert log.records() == []
 
 

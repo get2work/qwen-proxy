@@ -4,17 +4,19 @@ Public API: chat_path, rename_chat, delete_chats, DeleteReport, BATCH_LIMIT.
 
 Paths are from chat.qwen.ai FE 0.3.65 (``updateChatById``, ``deleteChatById``,
 ``batchDeleteChatsByIds``). ``DELETE /api/v2/chats/`` deletes every chat of the
-account; :func:`chat_path` refuses an id that would produce it, and both
-transports refuse that request outright (``contracts.refuse_delete_all``).
+account; :func:`chat_path` accepts only a plain chat id (``contracts.CHAT_ID``), and
+both transports refuse that request outright (``contracts.refuse_delete_all``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .errors import AuthError, CaptchaRequired, InvalidRequest, QwenError, WafBlocked
+from .contracts import check_chat_id
+from .errors import AuthError, CaptchaRequired, QwenError, WafBlocked
 from .sse import raise_for_answer
 
 if TYPE_CHECKING:
@@ -26,15 +28,14 @@ log = logging.getLogger(__name__)
 
 BATCH_LIMIT = 200  # what the web app's batch manager sends at most
 BATCH_DELETE_PATH = "/api/v2/chats/batch_delete"
+PAUSE = 1.0  # seconds between single-chat requests, so a fallback is not a burst (tests set 0)
 # Errors that would fail every following call too: stop instead of trying each chat.
 _FATAL = (AuthError, CaptchaRequired, WafBlocked)
 
 
 def chat_path(chat_id: str) -> str:
-    """``/api/v2/chats/{id}``; an empty id or one with URL syntax is refused (it could address all chats)."""
-    if not isinstance(chat_id, str) or not chat_id.strip() or any(c in chat_id for c in "/?#\\ ") or chat_id in (".", ".."):
-        raise InvalidRequest(f"not a Qwen chat id: {chat_id!r}")
-    return f"/api/v2/chats/{chat_id}"
+    """``/api/v2/chats/{id}``; anything but a plain chat id is refused (it could address all chats)."""
+    return f"/api/v2/chats/{check_chat_id(chat_id)}"
 
 
 def _code(answer: JsonDict) -> str:
@@ -105,8 +106,9 @@ async def _delete_one(transport: Transport, chat_id: str, token: str | None, rep
 async def delete_chats(transport: Transport, chat_ids: list[str], *, token: str | None) -> DeleteReport:
     """Delete ``chat_ids`` with ``batch_delete`` in chunks of :data:`BATCH_LIMIT`.
 
-    A chunk whose batch call fails is deleted one chat at a time instead, so one
-    chat that is already gone cannot block the rest. A refused login, a captcha or
+    A batch that fails with Not_Found is sent once more without the chats that are
+    gone (see :func:`_skip_gone`). A chunk whose batch still fails is deleted one
+    chat at a time, :data:`PAUSE` seconds apart. A refused login, a captcha or
     a WAF block stops the run (``report.stopped``); what was done until then is kept.
     """
     report = DeleteReport()
@@ -119,22 +121,59 @@ async def delete_chats(transport: Transport, chat_ids: list[str], *, token: str 
     return report
 
 
+async def _pause(n: int) -> None:
+    if n and PAUSE > 0:
+        await asyncio.sleep(PAUSE)
+
+
+async def _batch(transport: Transport, ids: list[str], token: str | None) -> tuple[JsonDict | None, Any]:
+    """One ``batch_delete``: (answer, why); the answer is None when the call itself failed."""
+    try:
+        answer = await transport.fetch_json(BATCH_DELETE_PATH, {"ids": ids}, method="POST", token=token)
+    except _FATAL:
+        raise
+    except QwenError as exc:
+        return None, exc.message
+    if not _ok(answer):
+        _raise_fatal(answer, "deleting chats")
+    return answer, _why(answer)
+
+
+async def _skip_gone(transport: Transport, ids: list[str], token: str | None, report: DeleteReport) -> list[str]:
+    """``ids`` from the first one Qwen still has; the gone ones before it go to ``report.gone``.
+
+    ``batch_delete`` is not atomic: it deletes the ids before the first one that is already
+    gone, then answers Not_Found. So the leading ids are gone now (deleted by that batch or
+    before it), and the first one that still exists is where a retry starts.
+    """
+    for n, chat_id in enumerate(ids):
+        await _pause(n)
+        try:
+            answer = await transport.fetch_json(chat_path(chat_id), method="GET", token=token)
+        except _FATAL:
+            raise
+        except QwenError:
+            return ids[n:]
+        if not _gone(answer):
+            _raise_fatal(answer, f"checking chat {chat_id}")
+            return ids[n:]
+        report.gone.append(chat_id)
+    return []
+
+
 async def _delete_all(transport: Transport, chat_ids: list[str], token: str | None, report: DeleteReport) -> None:
     for start in range(0, len(chat_ids), BATCH_LIMIT):
         chunk = chat_ids[start:start + BATCH_LIMIT]
-        why: Any
-        try:
-            answer = await transport.fetch_json(BATCH_DELETE_PATH, {"ids": chunk}, method="POST", token=token)
-        except _FATAL:
-            raise
-        except QwenError as exc:
-            why = exc.message
-        else:
-            if _ok(answer):
-                report.deleted.extend(chunk)
+        answer, why = await _batch(transport, chunk, token)
+        if answer is not None and not _ok(answer) and _gone(answer):
+            chunk = await _skip_gone(transport, chunk, token, report)
+            if not chunk:
                 continue
-            _raise_fatal(answer, "deleting chats")
-            why = _why(answer)
+            answer, why = await _batch(transport, chunk, token)  # once only; then one by one
+        if answer is not None and _ok(answer):
+            report.deleted.extend(chunk)
+            continue
         log.warning("batch delete of %d chat(s) failed (%s); deleting them one by one", len(chunk), why)
-        for chat_id in chunk:
+        for n, chat_id in enumerate(chunk):
+            await _pause(n)
             await _delete_one(transport, chat_id, token, report)

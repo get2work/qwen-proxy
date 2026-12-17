@@ -114,8 +114,8 @@ def test_new_chat_body_carries_project_id():
 
 
 def test_tts_payload():
-    body = tts_payload("chat-1", "resp-1")
-    assert body["chat_id"] == "chat-1" and body["timestamp"] > 10**12
+    body = tts_payload("chat-0001", "resp-1")
+    assert body["chat_id"] == "chat-0001" and body["timestamp"] > 10**12
     assert body["messages"] == [{"id": "resp-1", "role": "assistant", "sub_chat_type": "tts"}]
     assert "voice" not in body
     assert tts_payload("c", "r", voice="Cherry")["voice"] == "Cherry"

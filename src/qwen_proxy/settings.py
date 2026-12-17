@@ -57,6 +57,8 @@ __all__ = [
     "set_settings",
     "reset_settings",
     "legacy_env_vars",
+    "check_value",
+    "check_settings",
 ]
 
 Kind = Literal["str", "secret", "int", "bool", "list", "map", "path"]
@@ -85,6 +87,10 @@ class SettingSpec:
     default: Any = None
     help: str = ""
     default_factory: Callable[[], Any] | None = None
+    check: Callable[[str], object] | None = None
+    """Raises ValueError for a value the feature cannot use (``config set`` refuses it)."""
+    off: Any = None
+    """What the server uses instead of a value ``check`` refuses at start: the feature turned off."""
 
     def default_value(self) -> Any:
         return self.default_factory() if self.default_factory else self.default
@@ -92,6 +98,41 @@ class SettingSpec:
     @property
     def is_secret(self) -> bool:
         return self.kind == "secret"
+
+
+def _check_fallback_models(value: str) -> None:
+    from .fallback import parse_chain
+
+    parse_chain(value)
+
+
+def _check_fallback_on(value: str) -> None:
+    from .fallback import parse_reasons
+
+    parse_reasons(value)
+
+
+def _check_refusal_patterns(value: str) -> None:
+    from .refusals import parse_patterns
+
+    parse_patterns(value)
+
+
+def _check_refusal_detect(value: str) -> None:
+    from .refusals import parse_detect
+
+    parse_detect(value)
+
+
+def _check_context_length(value: str) -> None:
+    from .model_info import parse_overrides
+
+    parse_overrides(value)
+
+
+def _check_not_negative(value: int) -> None:
+    if value < 0:
+        raise ValueError("must be 0 (unlimited) or more")
 
 
 SETTINGS: tuple[SettingSpec, ...] = (
@@ -116,12 +157,29 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 default_factory=dict),
     SettingSpec("QWEN_PROJECTS_ALLOWED", "list", "projects_allowed", (), help="project names that header/suffix/prompt may create"),
     SettingSpec("QWEN_REUSE_CHATS", "bool", "reuse_chats", True, "continue Qwen chats instead of resending history"),
-    SettingSpec("QWEN_REUSE_MAX_CHARS", "int", "reuse_max_chars", 400_000, "largest chat that is reused"),
+    SettingSpec("QWEN_REUSE_MAX_CHARS", "int", "reuse_max_chars", 800_000,
+                "largest chat that is reused (each model is also capped by its context window)"),
     SettingSpec("QWEN_PROXY_CHAT_TITLE", "str", "chat_title", "{project}{first}",
                 "title of new chats: {project} {first} {model} {date} {time}; 0 = keep Qwen's own title"),
     SettingSpec("QWEN_PROXY_VIDEO_TIMEOUT", "int", "video_timeout", 600, "how long to wait for a video to render (s)"),
     SettingSpec("QWEN_PROXY_BACKOFF", "int", "backoff", 5,
                 "after a captcha or two lost requests: seconds between browser requests for 5 min (0 = off)"),
+    SettingSpec("QWEN_PROXY_REFUSAL_RETRIES", "int", "refusal_retries", 1,
+                "same-model retries after a refusal no backup model takes (0 = off, at most 3)"),
+    SettingSpec("QWEN_PROXY_REFUSAL_DETECT", "str", "refusal_detect", "all", "refusal detection: all, tools or off",
+                check=_check_refusal_detect, off="off"),
+    SettingSpec("QWEN_PROXY_REFUSAL_PATTERNS", "str", "refusal_patterns", "", "extra refusal regexes, separated by ';;'",
+                check=_check_refusal_patterns, off=""),
+    SettingSpec("QWEN_PROXY_REFUSAL_UNDO", "bool", "refusal_undo", True,
+                "re-send a refused or failed turn as an edit in the same Qwen chat; 0 = always a new chat"),
+    SettingSpec("QWEN_PROXY_FALLBACK_MODELS", "str", "fallback_models", "",
+                "backup models: 'a,b' for every model, or 'model=a,b;other=c;*=d'", check=_check_fallback_models, off=""),
+    SettingSpec("QWEN_PROXY_FALLBACK_ON", "str", "fallback_on", "unavailable,rate_limit,upstream,refusal",
+                "when to move to a backup model; 'off' disables", check=_check_fallback_on, off="off"),
+    SettingSpec("QWEN_PROXY_CONTEXT_LENGTH", "str", "context_length", "",
+                "context window overrides, e.g. 'qwen4-max=962000;*=200000'", check=_check_context_length, off=""),
+    SettingSpec("QWEN_PROXY_MAX_CONCURRENT", "int", "max_concurrent", 4,
+                "chat turns sent to Qwen at once; more wait in order (0 = unlimited)", check=_check_not_negative, off=0),
     SettingSpec("QWEN_PROXY_CAPTCHA_SOUND", "bool", "captcha_sound", True, "beep while a captcha waits"),
     SettingSpec("QWEN_PROXY_CAPTCHA_FOCUS", "bool", "captcha_focus", True, "bring the browser to the front for a captcha"),
     SettingSpec("QWEN_PROXY_MCP_CONFIG", "path", "mcp_config", help="MCP servers file",
@@ -173,10 +231,18 @@ class Settings:
     project_map: dict[str, str] = field(default_factory=dict)
     projects_allowed: tuple[str, ...] = ()
     reuse_chats: bool = True
-    reuse_max_chars: int = 400_000
+    reuse_max_chars: int = 800_000
     chat_title: str = "{project}{first}"
     video_timeout: int = 600
     backoff: int = 5
+    refusal_retries: int = 1
+    refusal_detect: str = "all"
+    refusal_patterns: str = ""
+    refusal_undo: bool = True
+    fallback_models: str = ""
+    fallback_on: str = "unavailable,rate_limit,upstream,refusal"
+    context_length: str = ""
+    max_concurrent: int = 4
     captcha_sound: bool = True
     captcha_focus: bool = True
     mcp_config: Path = field(default_factory=lambda: config_dir() / "mcp.json")
@@ -405,6 +471,32 @@ def set_settings(settings: Settings | None) -> None:
 def reset_settings() -> None:
     """Forget the process-wide Settings so the next :func:`get_settings` reloads."""
     set_settings(None)
+
+
+def check_value(spec: SettingSpec, value: Any) -> None:
+    """Raise ConfigError when ``spec.check`` refuses a parsed value."""
+    if spec.check is None:
+        return
+    try:
+        spec.check(value)
+    except ValueError as exc:
+        raise ConfigError(f"{spec.key}: {exc}") from None
+
+
+def check_settings(settings: Settings) -> list[str]:
+    """Turn off each feature whose setting its ``check`` refuses; returns one message per value replaced.
+
+    The server calls this at start: a bad backup-model or refusal setting must not stop it.
+    """
+    problems = []
+    for spec in SETTINGS:
+        try:
+            check_value(spec, getattr(settings, spec.attr))
+        except ConfigError as exc:
+            setattr(settings, spec.attr, spec.off)
+            problems.append(f"{exc} ({settings.source_of(spec.key)}); using {format_value(spec, spec.off) or 'nothing'} "
+                            "until it is fixed")
+    return problems
 
 
 def legacy_env_vars(environ: Mapping[str, str] | None = None) -> list[tuple[str, str]]:

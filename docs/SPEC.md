@@ -220,6 +220,7 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
 |---|---|---|---|
 | ProjectError | 400 | invalid_request_error | `project_error` / `project_not_found` / `project_limit_reached` / `project_routing_disabled` |
 | Auth | 401 | authentication_error | `invalid_api_key` |
+| KeyRevoked (Qwen refused an unexpired refresh token; logged once at WARNING) | 401 | authentication_error | `key_revoked`. `/v1/models` raises it too instead of serving the built-in list. |
 | RateLimit | 429 | rate_limit_error | `rate_limit_exceeded` |
 | ModelUnavailable | 404 | invalid_request_error | `model_not_found`. The message explains guest vs logged-in, using `/api/v1/auths/`. |
 | Captcha | 503 | server_error | `captcha_required` |
@@ -258,7 +259,10 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 ## 5. Tool calls (OpenAI `tools` → Qwen text protocol) [T] test_tool_parsing, test_tools, test_tool_handling
 
 - **Prompt** (prepended to the first system/developer message, or as a new system message):
-  > You can call tools. To call tools, reply with a JSON object in exactly this format: `{"tool_calls": [{"name": "TOOL_NAME", "arguments": {"param": "value"}}]}` … Use only the tools listed below. Their results come back in the next message as [Tool response: NAME (id=...)]. When no tool is needed, answer normally (Markdown is fine). / Available tools: a, b / Parameter schemas (JSON Schema): {name: schema}
+  > Tool interface of this conversation: the calling application provides the functions listed below and runs them on its side. They are separate from the assistant's built-in tools, so a call is written in the reply text as a JSON object of this form: `{"tool_calls": [{"name": "TOOL_NAME", "arguments": {"param": "value"}}]}` / A reply may contain any number of calls. Each result arrives in a later message headed [Tool response: NAME (id=...)]. A reply that needs no function is plain text (Markdown is fine). / Available tools: a, b / Calls without parameters: `{"tool_calls": [{"name": "b", "arguments": {}}]}` / Parameter schemas (JSON Schema): {name: schema}
+
+  Declarative on purpose: `qwen4-max` called an imperative version a "prompt injection" and answered without a call (live, 2026-12-17).
+- **Refusal retry**: a new-chat turn with tools whose reply has no call and matches `tools.looks_like_tool_refusal` is sent again in a new chat, `QWEN_PROXY_REFUSAL_RETRIES` times (default 1, 0..3), chosen by `client.next_attempt`. Never for media, follow-ups or a client-chosen `conversation_id`, and never once anything was yielded (reasoning is held while a retry is possible). The last attempt's reply is returned as is, with `done.reusable` false when it refused. `/health.tool_refusals` = `{seen, retried, recovered}`.
 - **Reminder**, appended to the prompt text of every turn that has tools: `[Tool format] To call tools (a, b), reply with {…}, listing one or more calls. Otherwise answer normally.`
 - With tools present, content is buffered and parsed once at done. Without tools, content streams token by token.
 - **Parser** (`parse_tool_response`). It runs on the full reply and accepts:

@@ -15,7 +15,7 @@ def write(path: Path, text: str) -> Path:
 
 def test_defaults(isolated_home):
     st = s.load_settings()
-    assert (st.host, st.port, st.browser, st.reuse_max_chars, st.mcp_model) == ("127.0.0.1", 8090, True, 400_000, "qwen4-max")
+    assert (st.host, st.port, st.browser, st.reuse_max_chars, st.mcp_model) == ("127.0.0.1", 8090, True, 800_000, "qwen4-max")
     assert st.mcp_config == isolated_home / ".qwen-proxy" / "mcp.json"
     assert st.browser_profile == isolated_home / ".qwen" / "browser-profile"
     assert st.project_map == {} and st.projects_allowed == ()

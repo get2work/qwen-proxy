@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .contracts import TokenPair
-from .errors import AuthError, KeyExpired
+from .errors import AuthError, KeyExpired, KeyRevoked
 
 if TYPE_CHECKING:
     from .contracts import Transport
@@ -123,6 +123,7 @@ def account_id(key: str) -> str:
 @dataclass
 class _Entry:
     pair: TokenPair
+    revoked: str | None = None  # why Qwen refused the refresh token; it is not asked again
     lock: asyncio.Lock | None = None
     loop: asyncio.AbstractEventLoop | None = field(default=None, repr=False)
 
@@ -172,7 +173,8 @@ class KeyStore:
         """The current pair for ``key``, refreshed through ``transport`` when due.
 
         Raises AuthError for a key that does not parse, and KeyExpired when a
-        forced refresh is impossible (no refresh token) or the refresh is refused.
+        forced refresh is impossible (no refresh token) or the refresh is refused;
+        KeyRevoked (logged once) when Qwen refuses a refresh token that has not expired.
         """
         key = _strip_bearer(key)
         entry = self._entry(key)
@@ -187,11 +189,34 @@ class KeyStore:
                 if force_refresh:
                     raise KeyExpired("the API key has no refresh token; fetch a new key with the bookmarklet")
                 return current
-            fresh = await transport.refresh_tokens(current.refresh)
+            if entry.revoked:
+                raise KeyRevoked(entry.revoked)
+            try:
+                fresh = await transport.refresh_tokens(current.refresh)
+            except KeyExpired as exc:
+                raise self._refused(key, entry, exc) from exc
             # The refresh token is not rotated, so an answer without one keeps ours.
             entry.pair = TokenPair(fresh.access, fresh.refresh or current.refresh)
             log.info("refreshed the Qwen access token for key ...%s", key[-6:])
             return entry.pair
+
+    def _refused(self, key: str, entry: _Entry, exc: KeyExpired) -> KeyExpired:
+        """Name why Qwen refused the refresh token: expired by date, or revoked."""
+        exp = jwt_expiry(entry.pair.refresh or "")
+        if exp is not None and exp <= self._clock():
+            when = time.strftime("%Y-%m-%d", time.localtime(exp))
+            return KeyExpired(f"the API key's refresh token expired on {when}; copy a new key with the bookmarklet",
+                              status=exc.status, details=exc.message)
+        if exc.status not in (200, 401, 403):
+            return exc  # no answer about the key itself (e.g. HTTP 500)
+        # Seen live: HTTP 200 {success:false, data:{code:"Unauthorized", details:"Token is revoked, please login again."}}
+        entry.revoked = (
+            "Qwen revoked the refresh token of this API key; it does that when the browser session the key "
+            "was copied from renews its login or logs out. Copy a new key with the bookmarklet, or use "
+            "browser mode (QWEN_BROWSER=1)"
+        )
+        log.warning("%s (key ...%s)", entry.revoked, key[-6:])
+        return KeyRevoked(entry.revoked, status=exc.status, details=exc.message)
 
 
 KEYS = KeyStore()

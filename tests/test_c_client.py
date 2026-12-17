@@ -90,12 +90,12 @@ async def test_basic_turn(fake_tools):
     usage = {"usage": {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5}}
     transport = SequenceTransport([sse(content("Hel"), content("lo"), usage)])
     events = await collect(QwenClient(transport).create_chat(request(project_id="proj-9", token="tok")))
-    assert events == [ContentEvent("Hel"), ContentEvent("lo"), UsageEvent(2, 3, 5), DoneEvent("chat-1", "resp-1", True)]
+    assert events == [ContentEvent("Hel"), ContentEvent("lo"), UsageEvent(2, 3, 5), DoneEvent("chat-0001", "resp-1", True)]
     [created] = transport.called("create_chat")
     assert created == {"model": "qwen4-max", "chat_type": "t2t", "chat_mode": "normal", "token": "tok",
                        "project_id": "proj-9"}
     [stream] = transport.called("stream")
-    assert stream["path"] == "/api/v2/chat/completions?chat_id=chat-1" and stream["token"] == "tok"
+    assert stream["path"] == "/api/v2/chat/completions?chat_id=chat-0001" and stream["token"] == "tok"
     assert stream["payload"]["messages"][0]["content"] == "[user] hi"
 
 
@@ -125,18 +125,18 @@ async def test_video_with_token_yields_video_media(fake_tools):
 
 async def test_followup_posts_into_its_chat(fake_tools):
     transport = SequenceTransport([sse(content("ok", "r2"))])
-    req = request(followup=True, conversation_id="chat-7", parent_id="r1")
+    req = request(followup=True, conversation_id="chat-0007", parent_id="r1")
     events = await collect(QwenClient(transport).create_chat(req))
-    assert events[-1] == DoneEvent("chat-7", "r2", True)
+    assert events[-1] == DoneEvent("chat-0007", "r2", True)
     assert transport.called("create_chat") == []
     assert transport.called("stream")[0]["payload"]["parent_id"] == "r1"
 
 
-async def test_429_before_output_retries_in_a_new_chat(fake_tools, no_delay):
+async def test_429_before_output_is_sent_again_into_the_same_chat(fake_tools, no_delay):
     transport = SequenceTransport(RateLimited("429"), RateLimited("429"), [sse(content("ok"))])
     events = await collect(QwenClient(transport).create_chat(request()))
-    assert events[-1] == DoneEvent("chat-3", "resp-1", True)
-    assert len(transport.called("create_chat")) == 3
+    assert events[-1] == DoneEvent("chat-0001", "resp-1", True)
+    assert len(transport.called("create_chat")) == 1 and len(transport.called("stream")) == 3
 
 
 async def test_429_gives_up_after_three_sends(fake_tools, no_delay):
@@ -148,12 +148,13 @@ async def test_429_gives_up_after_three_sends(fake_tools, no_delay):
 
 async def test_429_on_a_followup_stays_in_its_chat(fake_tools, no_delay):
     transport = SequenceTransport(RateLimited("a"), [sse(content("ok"))])
-    req = request(followup=True, conversation_id="chat-7")
+    req = request(followup=True, conversation_id="chat-0007")
     events = await collect(QwenClient(transport).create_chat(req))
-    assert events[-1].conversation_id == "chat-7" and transport.called("create_chat") == []
+    assert events[-1].conversation_id == "chat-0007" and transport.called("create_chat") == []
 
 
 async def test_429_after_output_becomes_error_event(fake_tools, no_delay):
+    set_settings(Settings(refusal_detect="tools"))  # no refusal hold: "partial" reaches the caller at once
     transport = SequenceTransport(["data: " + json.dumps(content("partial")) + "\n\n", RateLimited("late")])
     events = await collect(QwenClient(transport).create_chat(request()))
     assert events[0] == ContentEvent("partial")
@@ -201,7 +202,7 @@ async def test_tools_hold_content_and_emit_calls_before_done(fake_tools):
 async def test_tools_without_calls_give_one_content_event(fake_tools):
     transport = SequenceTransport([sse(content("plain "), content("answer"))])
     events = await collect(QwenClient(transport).create_chat(request(tools=[TOOL])))
-    assert events == [ContentEvent("plain answer"), DoneEvent("chat-1", "resp-1", True)]
+    assert events == [ContentEvent("plain answer"), DoneEvent("chat-0001", "resp-1", True)]
 
 
 async def test_emit_tool_calls_false_streams_content(fake_tools):
@@ -214,7 +215,7 @@ async def test_ab_reply_reports_reusable_false(fake_tools):
     alt = {"response.created": {"response_id": "alt", "response_index": 1}}
     transport = SequenceTransport([sse(alt, content("A", "alt"))])
     events = await collect(QwenClient(transport).create_chat(request()))
-    assert events[-1] == DoneEvent("chat-1", "alt", False)
+    assert events[-1] == DoneEvent("chat-0001", "alt", False)
 
 
 async def test_closing_early_closes_the_upstream_stream(fake_tools):

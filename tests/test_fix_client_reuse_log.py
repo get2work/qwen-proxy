@@ -15,14 +15,14 @@ def lines(caplog) -> list[str]:
 
 async def test_new_then_reused_chat_are_logged(caplog):
     cache = ChatCache()
-    backend = FakeBackend(replies=[[ContentEvent("4"), DoneEvent("chat-7", "resp-1")],
-                                   [ContentEvent("6"), DoneEvent("chat-7", "resp-2")]])
+    backend = FakeBackend(replies=[[ContentEvent("4"), DoneEvent("chat-0007", "resp-1")],
+                                   [ContentEvent("6"), DoneEvent("chat-0007", "resp-2")]])
     first = [{"role": "user", "content": "2+2?"}]
     with caplog.at_level(logging.INFO, logger="qwen_proxy.chat_cache"):
         await collect(cache.chat(ChatRequest(model="m", messages=first), backend))
         second = [*first, {"role": "assistant", "content": "4"}, {"role": "user", "content": "3+3?"}]
         await collect(cache.chat(ChatRequest(model="m", messages=second), backend))
-    assert lines(caplog) == ["Chat reuse: new chat (no cached chat)", "Chat reuse: reused chat chat-7 (1 new message(s))"]
+    assert lines(caplog) == ["Chat reuse: new chat (no cached chat)", "Chat reuse: reused chat chat-0007 (1 new message(s))"]
 
 
 async def test_requests_the_cache_does_not_apply_to_are_logged_with_the_reason(caplog):

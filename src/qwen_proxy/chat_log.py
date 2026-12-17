@@ -21,13 +21,15 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
-from .settings import config_file_path
+from .contracts import is_chat_id, is_chat_uuid
+from .settings import config_dir, config_file_path
 
 __all__ = [
     "ChatRecord", "ChatLog", "CHATS", "chats_path", "build_title", "first_line", "title_source", "parse_age", "TITLE_MAX",
@@ -43,11 +45,21 @@ _PLACEHOLDER = re.compile(r"\{(project|first|model|date|time)\}")
 _TITLE_OFF = ("", "0", "off", "false", "no", "none")
 _AGE = re.compile(r"(\d+)\s*([dhm])")
 _AGE_UNITS = {"d": 86400, "h": 3600, "m": 60}
+_AGE_DIGITS = 9  # a float holds any sum of these; hundreds of digits overflowed
 
 
 def chats_path() -> Path:
     """``chats.json`` next to the config file (``$QWEN_PROXY_CONFIG``'s folder, else ``~/.qwen-proxy``)."""
     return config_file_path().parent / "chats.json"
+
+
+# pytest imports this module before any fixture moves HOME, so these are the user's real folders.
+_REAL_DIRS: tuple[Path, ...] = (config_dir(), chats_path().parent) if "pytest" in sys.modules else ()
+
+
+def _is_real(path: Path) -> bool:
+    target = path.resolve()
+    return any(target.is_relative_to(folder.resolve()) for folder in _REAL_DIRS)
 
 
 @dataclass
@@ -65,7 +77,7 @@ class ChatRecord:
 
     @classmethod
     def from_json(cls, item: Any) -> ChatRecord | None:
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
+        if not isinstance(item, dict) or not is_chat_id(item.get("id")):
             return None
         names = {f.name for f in fields(cls)}
         values = {k: v for k, v in item.items() if k in names}
@@ -94,9 +106,11 @@ class ChatLog:
         self._new: set[str] = set()       # created here and not yet on disk
         self._dirty: set[str] = set()     # changed here since the last write
         self._removed: set[str] = set()
+        self._warned: set[str] = set()
         self._last_write = 0.0
         self._timer: asyncio.TimerHandle | None = None
         self._atexit = False
+        self._under_test = "pytest" in sys.modules
 
     @property
     def path(self) -> Path:
@@ -127,11 +141,20 @@ class ChatLog:
                 log.warning("%s is unreadable (%s) and could not be moved aside (%s); starting a new record",
                             path, exc, move_error)
             return {}
+        bad = [item["id"] for item in items if isinstance(item, dict) and "id" in item and not is_chat_id(item["id"])]
+        if bad:
+            log.warning("%s: ignoring %d record(s) whose id is not a Qwen chat id: %s",
+                        path, len(bad), ", ".join(repr(i) for i in bad[:5]))
         records: dict[str, ChatRecord] = {}
         for item in items:
             record = ChatRecord.from_json(item)
             if record is not None:
                 records[record.id] = record
+        odd = [i for i in records if not is_chat_uuid(i) and i not in self._warned]
+        if odd:
+            self._warned.update(odd)
+            log.warning("%s: %d recorded chat id(s) are not UUIDs, as real Qwen chat ids are; `chats prune` never "
+                        "deletes them: %s", path, len(odd), ", ".join(repr(i) for i in odd[:5]))
         return records
 
     def _ensure(self) -> dict[str, ChatRecord]:
@@ -157,6 +180,9 @@ class ChatLog:
 
     def add(self, record: ChatRecord) -> None:
         """Record a chat this proxy just created."""
+        if not is_chat_id(record.id):
+            log.warning("not recording chat %r: not a Qwen chat id", record.id)
+            return
         self._ensure()[record.id] = record
         self._new.add(record.id)
         self._dirty.add(record.id)
@@ -198,7 +224,7 @@ class ChatLog:
     def _changed(self) -> None:
         if not self._atexit:
             self._atexit = True
-            atexit.register(self.flush_quietly)
+            atexit.register(self._at_exit)
         wait = self._last_write + self.flush_every - time.monotonic()
         if wait <= 0:
             self.flush_quietly()
@@ -215,10 +241,10 @@ class ChatLog:
         self._timer = None
         self.flush_quietly()
 
-    def _merge_disk(self) -> dict[str, ChatRecord]:
+    def _merge_disk(self, path: Path | None = None) -> dict[str, ChatRecord]:
         """Disk state with this process's changes applied; becomes the in-memory state."""
         mine = self._ensure()
-        merged = self._read(self.path)
+        merged = self._read(path or self.path)
         for chat_id in self._dirty:
             record = mine.get(chat_id)
             if record is None:
@@ -239,20 +265,26 @@ class ChatLog:
         return merged
 
     def flush(self) -> None:
-        """Write pending changes now (atomic). Raises OSError."""
+        """Write pending changes now (atomic) to the file they were loaded from. Raises OSError.
+
+        Under pytest a write into the user's real ``~/.qwen-proxy`` raises RuntimeError instead.
+        """
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
-        if self._loaded_from is None or not (self._dirty or self._removed):
+        target = self._loaded_from
+        if target is None or not (self._dirty or self._removed):
             return
-        if self._loaded_from != self.path:
+        if target != self.path:
             self._ensure()  # the file moved under us: the old changes belong to the old file
             return
+        if self._under_test and _is_real(target):
+            raise RuntimeError(f"refusing to write {target} under pytest: a test leaked the real home")
         from .settings_store import _write_atomic
 
-        merged = self._merge_disk()
+        merged = self._merge_disk(target)
         items = [asdict(r) for r in sorted(merged.values(), key=lambda r: r.created)]
-        _write_atomic(self.path, json.dumps({"version": _FORMAT, "chats": items}, ensure_ascii=False, indent=1) + "\n")
+        _write_atomic(target, json.dumps({"version": _FORMAT, "chats": items}, ensure_ascii=False, indent=1) + "\n")
         self._new.clear()
         self._dirty.clear()
         self._removed.clear()
@@ -264,6 +296,30 @@ class ChatLog:
             self.flush()
         except OSError as exc:
             log.warning("could not write %s: %s", self.path, exc)
+
+    def _at_exit(self) -> None:
+        # At exit a test's HOME is restored and its temp folder may be gone: write nothing then.
+        target = self._loaded_from
+        if self._under_test or target is None or not target.parent.is_dir():
+            return
+        self.flush_quietly()
+
+    def close(self) -> None:
+        """Write pending changes, then forget the file and every state (tests: while HOME is still theirs)."""
+        try:
+            self.flush_quietly()
+        finally:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            if self._atexit:
+                atexit.unregister(self._at_exit)
+                self._atexit = False
+            self._loaded_from = None
+            self._records = {}
+            for state in (self._new, self._dirty, self._removed, self._warned):
+                state.clear()
+            self._last_write = 0.0
 
 
 CHATS = ChatLog()
@@ -332,5 +388,7 @@ def parse_age(text: str) -> float:
     compact = text.strip().lower()
     parts = _AGE.findall(compact)
     if not parts or _AGE.sub("", compact).strip():
-        raise ValueError(f"age {text!r}: use a number with d, h or m, e.g. 7d, 12h, 30m")
+        raise ValueError(f"age {text[:40]!r}: use a number with d, h or m, e.g. 7d, 12h, 30m")
+    if any(len(n) > _AGE_DIGITS for n, _ in parts):
+        raise ValueError(f"age {text[:20]!r}...: a number has more than {_AGE_DIGITS} digits")
     return float(sum(int(n) * _AGE_UNITS[unit] for n, unit in parts))

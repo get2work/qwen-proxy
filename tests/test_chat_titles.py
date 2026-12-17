@@ -20,7 +20,7 @@ from qwen_proxy.http_transport import HttpTransport
 from qwen_proxy.settings import Settings, set_settings
 from test_integration_chat import FakeQwen, fresh_state, qwen_sse, serve  # noqa: F401  (fresh_state is autouse)
 
-RENAME = ("POST", "/api/v2/chats/chat-1")
+RENAME = ("POST", "/api/v2/chats/chat-0001")
 
 
 def renames(qwen: FakeTransport) -> list[dict]:
@@ -57,13 +57,13 @@ def test_a_new_chat_is_recorded_and_titled_once_and_a_reuse_is_not(settings, iso
         assert http.post("/v1/chat/completions", json={"messages": first}).status_code == 200
         wait_for(lambda: renames(qwen))
         second = [*first, {"role": "assistant", "content": "4"}, {"role": "user", "content": "And 3+3?"}]
-        assert http.post("/v1/chat/completions", json={"messages": second}).json()["conversation_id"] == "chat-1"
+        assert http.post("/v1/chat/completions", json={"messages": second}).json()["conversation_id"] == "chat-0001"
         time.sleep(0.1)
     assert len(qwen.called("create_chat")) == 1
-    assert renames(qwen) == [{"path": "/api/v2/chats/chat-1", "payload": {"title": "What is 2+2?"}, "method": "POST",
+    assert renames(qwen) == [{"path": "/api/v2/chats/chat-0001", "payload": {"title": "What is 2+2?"}, "method": "POST",
                               "token": None}]
     [chat] = CHATS.records()
-    assert (chat.id, chat.title, chat.account, chat.model) == ("chat-1", "What is 2+2?", None, "qwen4-max")
+    assert (chat.id, chat.title, chat.account, chat.model) == ("chat-0001", "What is 2+2?", None, "qwen4-max")
     assert chat.last_used >= chat.created
     assert (isolated_home / ".qwen-proxy" / "chats.json").is_file()  # written by the shutdown flush at the latest
 
@@ -76,10 +76,10 @@ def test_a_rename_failure_does_not_fail_the_request(settings, caplog):
     with caplog.at_level(logging.WARNING, logger="qwen_proxy.client"), serve(qwen) as http:
         response = http.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
         wait_for(lambda: renames(qwen))
-        wait_for(lambda: any("Could not set the title of chat chat-1" in r.getMessage() for r in caplog.records))
+        wait_for(lambda: any("Could not set the title of chat chat-0001" in r.getMessage() for r in caplog.records))
     assert response.status_code == 200 and response.json()["choices"][0]["message"]["content"] == "hello"
     [chat] = CHATS.records()
-    assert chat.id == "chat-1" and chat.title is None
+    assert chat.id == "chat-0001" and chat.title is None
 
 
 class HangingRename(FakeQwen):
@@ -105,7 +105,7 @@ def test_renaming_off(settings):
     with serve(qwen) as http:
         http.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
         time.sleep(0.1)
-    assert renames(qwen) == [] and [c.id for c in CHATS.records()] == ["chat-1"]
+    assert renames(qwen) == [] and [c.id for c in CHATS.records()] == ["chat-0001"]
 
 
 # ---------------------------------------------------------------------------
@@ -123,7 +123,7 @@ async def test_tool_result_turns_and_explicit_chats_get_no_title(settings):
                                                  conversation_id="users-own-chat")))
     await settle(client)
     assert renames(qwen) == []
-    assert [c.id for c in CHATS.records()] == ["chat-1"]  # the user's own chat is not recorded
+    assert [c.id for c in CHATS.records()] == ["chat-0001"]  # the user's own chat is not recorded
 
 
 async def test_image_chat_is_titled_from_the_prompt_with_the_project(settings):
@@ -146,7 +146,7 @@ async def test_a_reuse_through_the_cache_touches_last_used(settings, monkeypatch
     first = [{"role": "user", "content": "2+2?"}]
     events = await collect(cache.chat(ChatRequest(model="m", messages=first), client))
     assert isinstance(events[-1], DoneEvent)
-    created = CHATS.get("chat-1").created
+    created = CHATS.get("chat-0001").created
     monkeypatch.setattr(CHATS, "_clock", lambda: created + 3600)
     second = [*first, {"role": "assistant", "content": "4"}, {"role": "user", "content": "3+3?"}]
     await collect(cache.chat(ChatRequest(model="m", messages=second), client))

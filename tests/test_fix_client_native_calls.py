@@ -53,7 +53,7 @@ async def test_native_function_call_becomes_a_tool_call_and_stops_the_stream():
     text = "".join(e.text for e in events if isinstance(e, ContentEvent))
     assert "does not exist" not in text and "It appears" not in text
     # The chat now holds Qwen's failed run of the tool: the next turn must not continue it.
-    assert events[-1] == DoneEvent("chat-1", "ff6737be-bba7-490c-8137-0aaba0e10b00", False)
+    assert events[-1] == DoneEvent("chat-0001", "ff6737be-bba7-490c-8137-0aaba0e10b00", False)
     assert transport.sent < len(pieces)  # stopped at Qwen's first own attempt, not after its apology
 
 

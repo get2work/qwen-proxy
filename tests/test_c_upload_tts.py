@@ -205,20 +205,20 @@ def _tts_stream(*pcm_parts: bytes) -> list[str]:
 
 async def test_speech_runs_a_turn_then_voices_it():
     transport = FakeTransport(streams={"/api/v2/tts/completions": _tts_stream(b"\x01\x00", b"\x02\x00")})
-    backend = FakeBackend(replies=[[DoneEvent("chat-5", "resp-5")]], fake_transport=transport)
+    backend = FakeBackend(replies=[[DoneEvent("chat-0005", "resp-5")]], fake_transport=transport)
     result = await speech(backend, SpeechRequest(text="Hello there", token="tok", project_id="p1"))
     [turn] = backend.requests
     assert "Hello there" in turn.messages[0]["content"] and turn.reasoning_effort == "none"
     assert turn.token == "tok" and turn.project_id == "p1"
     [call] = transport.called("stream")
-    assert call["path"] == "/api/v2/tts/completions?chat_id=chat-5" and call["token"] == "tok"
+    assert call["path"] == "/api/v2/tts/completions?chat_id=chat-0005" and call["token"] == "tok"
     assert call["payload"]["messages"] == [{"id": "resp-5", "role": "assistant", "sub_chat_type": "tts"}]
     assert result.format == "wav" and result.audio[44:] == b"\x01\x00\x02\x00" and result.sample_rate == 24000
 
 
 async def test_speech_raw_pcm():
     transport = FakeTransport(streams={"/api/v2/tts/completions": _tts_stream(b"\x05\x00")})
-    backend = FakeBackend(replies=[[DoneEvent("c", "r")]], fake_transport=transport)
+    backend = FakeBackend(replies=[[DoneEvent("chat-0001", "r")]], fake_transport=transport)
     result = await speech(backend, SpeechRequest(text="x", wav=False))
     assert result.format == "pcm16" and result.audio == b"\x05\x00"
 
@@ -226,6 +226,6 @@ async def test_speech_raw_pcm():
 async def test_speech_without_audio_or_reply_id_fails():
     transport = FakeTransport(streams={"/api/v2/tts/completions": ["data: [DONE]\n\n"]})
     with pytest.raises(EmptyReply):
-        await speech(FakeBackend(replies=[[DoneEvent("c", "r")]], fake_transport=transport), SpeechRequest(text="x"))
+        await speech(FakeBackend(replies=[[DoneEvent("chat-0001", "r")]], fake_transport=transport), SpeechRequest(text="x"))
     with pytest.raises(EmptyReply):
-        await speech(FakeBackend(replies=[[DoneEvent("c", None)]], fake_transport=transport), SpeechRequest(text="x"))
+        await speech(FakeBackend(replies=[[DoneEvent("chat-0001", None)]], fake_transport=transport), SpeechRequest(text="x"))

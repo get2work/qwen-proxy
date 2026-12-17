@@ -1,0 +1,149 @@
+{
+ "source": "GET /api/v1/tasks/status/{task_id} on chat.qwen.ai FE 0.3.65, 2026-12-17 05:46-05:49 (UTC-05:00), polled every ~46 s from Chrome; key= JWTs redacted",
+ "task_id": "zds_63d80ff432ef5602a77fea39f4cce272",
+ "polls": [
+  {
+   "t": "05:46:41",
+   "answer": {
+    "chat_type": "t2v",
+    "task_status": "running",
+    "message": "",
+    "remaining_time": "86361",
+    "content": "",
+    "quota": {
+     "consume_amount": 30,
+     "entitlement": {
+      "deducted": true,
+      "record_id": "253996661446020096",
+      "transaction_id": "f4b7044f-520d-43a5-a113-1548b9bd7267",
+      "code": "video_generation",
+      "biz_code": "create",
+      "create_credits": 30,
+      "country_code": "US",
+      "via": "credits",
+      "chat_id": "da61f672-2a3b-4cc7-9149-b0d933e6b4ec",
+      "message_id": "348531b9-8078-4631-8193-5d491a0fe015",
+      "degraded": false,
+      "recovery_transaction_id": "f4b7044f-520d-43a5-a113-1548b9bd7267"
+     },
+     "state": "deducted"
+    },
+    "tool_result": {
+     "record_id": "zds_63d80ff432ef5602a77fea39f4cce272",
+     "status": "processing"
+    },
+    "display_list": [],
+    "sub_chat_type": "t2v"
+   }
+  },
+  {
+   "t": "05:47:27",
+   "answer": {
+    "chat_type": "t2v",
+    "task_status": "running",
+    "message": "",
+    "remaining_time": "86315",
+    "content": "",
+    "quota": {
+     "consume_amount": 30,
+     "entitlement": {
+      "deducted": true,
+      "record_id": "253996661446020096",
+      "transaction_id": "f4b7044f-520d-43a5-a113-1548b9bd7267",
+      "code": "video_generation",
+      "biz_code": "create",
+      "create_credits": 30,
+      "country_code": "US",
+      "via": "credits",
+      "chat_id": "da61f672-2a3b-4cc7-9149-b0d933e6b4ec",
+      "message_id": "348531b9-8078-4631-8193-5d491a0fe015",
+      "degraded": false,
+      "recovery_transaction_id": "f4b7044f-520d-43a5-a113-1548b9bd7267"
+     },
+     "state": "deducted"
+    },
+    "tool_result": {
+     "record_id": "zds_63d80ff432ef5602a77fea39f4cce272",
+     "status": "processing"
+    },
+    "display_list": [],
+    "sub_chat_type": "t2v"
+   }
+  },
+  {
+   "t": "05:48:13",
+   "answer": {
+    "chat_type": "t2v",
+    "task_status": "running",
+    "message": "Media watermark processing has not completed. Please query this task again.",
+    "remaining_time": "",
+    "content": "",
+    "quota": {
+     "consume_amount": 30,
+     "entitlement": {
+      "deducted": true,
+      "record_id": "253996661446020096",
+      "transaction_id": "f4b7044f-520d-43a5-a113-1548b9bd7267",
+      "code": "video_generation",
+      "biz_code": "create",
+      "create_credits": 30,
+      "country_code": "US",
+      "via": "credits",
+      "chat_id": "da61f672-2a3b-4cc7-9149-b0d933e6b4ec",
+      "message_id": "348531b9-8078-4631-8193-5d491a0fe015",
+      "degraded": false,
+      "recovery_transaction_id": "f4b7044f-520d-43a5-a113-1548b9bd7267"
+     },
+     "state": "deducted"
+    },
+    "tool_result": {},
+    "display_list": [],
+    "sub_chat_type": "t2v",
+    "generation_status": "success",
+    "media_status": "processing",
+    "error_code": "watermark_processing",
+    "retryable": true,
+    "retry_after": 5
+   }
+  },
+  {
+   "t": "05:49:00",
+   "answer": {
+    "chat_type": "t2v",
+    "task_status": "success",
+    "message": "",
+    "remaining_time": "",
+    "content": "https://cdn.qwenlm.ai/output/3d7e5a31-5cfa-4e60-9ac2-047d55780225/t2v/348531b9-8078-4631-8193-5d491a0fe015/zds_63d80ff432ef5602a77fea39f4cce272.mp4?key=[JWT-REDACTED]",
+    "quota": {
+     "consume_amount": 30,
+     "entitlement": {
+      "deducted": true,
+      "record_id": "253996661446020096",
+      "transaction_id": "f4b7044f-520d-43a5-a113-1548b9bd7267",
+      "code": "video_generation",
+      "biz_code": "create",
+      "create_credits": 30,
+      "country_code": "US",
+      "via": "credits",
+      "chat_id": "da61f672-2a3b-4cc7-9149-b0d933e6b4ec",
+      "message_id": "348531b9-8078-4631-8193-5d491a0fe015",
+      "degraded": false,
+      "recovery_transaction_id": "f4b7044f-520d-43a5-a113-1548b9bd7267"
+     },
+     "state": "settled"
+    },
+    "tool_result": {
+     "record_id": "zds_63d80ff432ef5602a77fea39f4cce272",
+     "status": "finish",
+     "resource_infos": [
+      {
+       "type": "generate_video",
+       "video": "https://cdn.qwenlm.ai/output/3d7e5a31-5cfa-4e60-9ac2-047d55780225/t2v/348531b9-8078-4631-8193-5d491a0fe015/zds_63d80ff432ef5602a77fea39f4cce272.mp4?key=[JWT-REDACTED]"
+      }
+     ]
+    },
+    "_cut": "the capture ended inside tool_result.resource_infos[0].video; the closing brackets were added"
+   }
+  }
+ ]
+}

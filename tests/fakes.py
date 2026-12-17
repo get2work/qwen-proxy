@@ -63,7 +63,7 @@ class FakeTransport:
         self.calls: list[Call] = []
         self.started = False
         self.closed = False
-        self._chat_ids = (f"chat-{n}" for n in itertools.count(1))
+        self._chat_ids = (f"chat-{n:04d}" for n in itertools.count(1))
 
     async def start(self) -> None:
         self.started = True
@@ -147,7 +147,7 @@ class FakeBackend:
         if callable(script):
             script = script(request)
         if script is None:
-            script = [ContentEvent("ok"), DoneEvent(request.conversation_id or "chat-1", "resp-1")]
+            script = [ContentEvent("ok"), DoneEvent(request.conversation_id or "chat-0001", "resp-1")]
         for event in script:
             yield event
 

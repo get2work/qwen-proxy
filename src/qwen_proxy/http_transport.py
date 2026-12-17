@@ -19,6 +19,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any
 
 import aiohttp
+from yarl import URL
 
 from .contracts import (
     QWEN_BASE_URL,
@@ -28,7 +29,7 @@ from .contracts import (
     RawResponse,
     TokenPair,
     TransportKind,
-    refuse_delete_all,
+    request_url,
 )
 from .errors import (
     AuthError,
@@ -201,8 +202,9 @@ class HttpTransport:
             headers["Authorization"] = f"Bearer {token}"
         return headers
 
-    def _url(self, path: str) -> str:
-        return path if path.startswith(("http://", "https://")) else self.base_url + path
+    def _target(self, method: str, path: str, body: Any = None) -> URL:
+        """Every request's URL comes from here: the destructive-call guard runs on the URL and body actually sent."""
+        return request_url(method, path, self.base_url, body)
 
     # -- Transport ---------------------------------------------------------
 
@@ -214,13 +216,13 @@ class HttpTransport:
         method: HttpMethod = "POST",
         token: str | None = None,
     ) -> JsonDict:
-        refuse_delete_all(method, path)
+        url = self._target(method, path, payload if method != "GET" else None)
         session = await self._ready()
         headers = await self._headers(token)
         try:
             async with session.request(
                 method,
-                self._url(path),
+                url,
                 json=payload if method != "GET" else None,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=self.json_timeout),
@@ -260,11 +262,12 @@ class HttpTransport:
         return str(chat_id)
 
     async def stream(self, path: str, payload: JsonDict, *, token: str | None = None) -> AsyncIterator[str]:
+        url = self._target("POST", path, payload)
         session = await self._ready()
         headers = await self._headers(token, accept="text/event-stream")
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=self.idle_timeout)
         try:
-            async with session.post(self._url(path), json=payload, headers=headers, timeout=timeout) as response:
+            async with session.post(url, json=payload, headers=headers, timeout=timeout) as response:
                 content_type = response.headers.get("Content-Type", "")
                 if response.status >= 400 or "text/html" in content_type:
                     raise _status_error(response.status, content_type, await response.text(errors="replace"))
@@ -296,10 +299,11 @@ class HttpTransport:
         max_bytes: int | None = None,
         follow_redirects: bool = True,
     ) -> RawResponse:
+        target = self._target(method, url, body)
         session = await self._ready()
         try:
             async with session.request(
-                method, self._url(url), headers=dict(headers or {}), data=body,
+                method, target, headers=dict(headers or {}), data=body,
                 timeout=aiohttp.ClientTimeout(total=300), allow_redirects=follow_redirects,
             ) as response:
                 if max_bytes is None:

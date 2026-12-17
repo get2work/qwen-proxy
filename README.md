@@ -8,6 +8,7 @@ By default every request runs inside a real Chrome tab on chat.qwen.ai that qwen
 - **[Tool calling](#tool-calling)** for OpenAI clients (`tools` / `tool_calls`).
 - **[Images, video and speech](#images-video-and-speech):** text-to-image, image edits, text-to-video and text-to-speech on OpenAI-style endpoints.
 - **[Chat reuse](#chat-reuse):** a follow-up turn continues the same Qwen chat instead of resending the whole history.
+- **[Backup models and refusals](#backup-models-and-refusals):** a failed or refused turn goes to another model before anything reaches your client, in the same Qwen chat.
 - **[Chat titles and cleanup](#chat-titles-and-cleanup):** new chats get readable titles, and `qwen-proxy chats prune` deletes old ones that qwen-proxy created.
 - **[Qwen Projects](#qwen-projects):** file chats under a project, chosen per request by header, `model@project` or the system prompt's project folder.
 - **[MCP](#mcp) both ways:** `qwen-proxy-mcp` lets other agents ask Qwen, and Qwen can use the tools of your MCP servers.
@@ -221,9 +222,17 @@ Precedence, highest first: command-line flags > environment variables > `.env` >
 | `QWEN_PROJECT_MAP` | none | `DIR=NAME;DIR=NAME`: project name for a prompt directory |
 | `QWEN_PROJECTS_ALLOWED` | none | Comma-separated project names that header, suffix and prompt may create |
 | `QWEN_REUSE_CHATS` | `1` | [Chat reuse](#chat-reuse); `0` sends every request to a new chat |
-| `QWEN_REUSE_MAX_CHARS` | `400000` | Start a new chat once a reused one would grow past this many characters |
+| `QWEN_REUSE_MAX_CHARS` | `800000` | Start a new chat once a reused one would grow past this many characters. Each model is also capped by its [context window](#models) |
 | `QWEN_PROXY_CHAT_TITLE` | `{project}{first}` | [Title](#chat-titles-and-cleanup) of each new chat; `0` keeps Qwen's own title |
 | `QWEN_PROXY_VIDEO_TIMEOUT` | `600` | Seconds to wait for a [video](#video) to render |
+| `QWEN_PROXY_FALLBACK_MODELS` | none | [Backup models](#backup-models-and-refusals): `qwen3.7-max,qwen3.8-max` for every model, or rules per base model `qwen4-max=qwen3.7-max,qwen3.8-max;*=qwen3.8-max` (`model=` alone: no backups for it) |
+| `QWEN_PROXY_FALLBACK_ON` | `unavailable,rate_limit,upstream,refusal` | When to move to a backup model; `off` = never |
+| `QWEN_PROXY_REFUSAL_DETECT` | `all` | Which refusals are caught: `all` (ordinary refusals and rejected tool instructions), `tools` (only the latter) or `off` |
+| `QWEN_PROXY_REFUSAL_PATTERNS` | none | Extra refusal phrases: regular expressions separated by `;;`, case-insensitive |
+| `QWEN_PROXY_REFUSAL_RETRIES` | `1` | Same-model retries after a refusal when no backup model takes it (`0` = off, at most `3`) |
+| `QWEN_PROXY_REFUSAL_UNDO` | `1` | Send a refused or failed turn again as an edit in the same Qwen chat; `0` = always in a new chat with the whole history |
+| `QWEN_PROXY_CONTEXT_LENGTH` | none | Context window overrides for `/v1/models`, `model=tokens` pairs: `qwen4-max=962000;*=200000` (`k` and `m` work; `*` = models with no known window) |
+| `QWEN_PROXY_MAX_CONCURRENT` | `4` | Chat, image and video turns sent to Qwen at once; more wait in order (`0` = unlimited). See [Running several agents at once](#running-several-agents-at-once) |
 | `QWEN_PROXY_BACKOFF` | `5` | After a [captcha](#captchas), or when the tab reloaded under two requests within 5 minutes: seconds between Qwen requests for the next 5 minutes (`0` = off) |
 | `QWEN_PROXY_CAPTCHA_SOUND` | `1` | Beep while a [captcha](#captchas) waits |
 | `QWEN_PROXY_CAPTCHA_FOCUS` | `1` | Bring the browser window to the front for a captcha |
@@ -287,6 +296,7 @@ Any of them may start with `Bearer `.
 
 - qwen-proxy refreshes the access token 2 minutes before it expires, and once after a 401. Refreshed tokens are kept in memory only.
 - The refresh token lasts about 30 days and is not rotated. When it has expired, requests fail with 401 `invalid_api_key`: run the bookmarklet again and replace the key.
+- Qwen also revokes the refresh token early, apparently when the browser session the key was copied from renews its login or logs out. Requests then fail with 401 `key_revoked`, and the server log says so once at WARNING. Copy a new key, or use the Chrome login.
 - In Chrome mode the refresh runs inside the chat.qwen.ai tab.
 
 **Per-request keys.** A client can send a Qwen key as its OpenAI API key (`Authorization: Bearer <key>` or `x-api-key: <key>`), or as a `token` field in the request body. Precedence: body `token` > header > `QWEN_API_KEY` > the Chrome tab's login. Header values that are not Qwen keys, such as `qwen-proxy` or `sk-...`, are ignored.
@@ -303,7 +313,7 @@ qwen-proxy config set QWEN_API_KEY <key from the bookmarklet>
 qwen-proxy
 ```
 
-<!-- BROWSERLESS-STATUS -->
+**Tested status (2026-12-17).** Chrome mode is the supported and tested way to run qwen-proxy. Browser-less mode was tried with one `QWEN_API_KEY`, and it worked only while the key's own access token was valid (about 15 minutes). By the time we tested further, Qwen had already revoked that key's refresh token, apparently because the browser session it was copied from had renewed its login, so every request failed with 401 `key_revoked`. A full chat in browser-less mode was not completed in that test. No firewall challenge was seen on the direct calls that were made. If you use this mode, expect to copy a new key often, or use Chrome mode.
 
 - Without a key in the settings, qwen-proxy prints a note at startup, and each request must carry its own key; a request with none runs as a guest.
 - Nobody can solve a captcha in this mode. When Qwen's WAF answers with a challenge, the request fails with 502 `upstream_error` ("browser-less mode cannot pass a challenge, try QWEN_BROWSER=1"); a challenged token refresh fails with 503 `captcha_required`.
@@ -347,8 +357,9 @@ Set `QWEN_PROJECT_FROM_PROMPT=1` and qwen-proxy looks for `project directory: <p
 OpenAI clients resend the whole conversation every turn. When a request continues a conversation qwen-proxy already answered (the same earlier messages, followed by the reply it returned), it posts only the new messages (a user message or tool results) into the same Qwen chat.
 
 - Applies to `/v1/chat/completions` in the normal and search modes, without `files` and without an explicit `conversation_id`.
-- A new chat starts when anything earlier differs: an edited or regenerated message, another model or suffix, other tools, system prompt, project or login, a chat still busy with another request, or a chat that would grow past `QWEN_REUSE_MAX_CHARS` (400000 characters).
+- A new chat starts when anything earlier differs: an edited or regenerated message, another model or suffix, other tools, system prompt, project or login, a chat still busy with another request, or a chat that would grow past `QWEN_REUSE_MAX_CHARS` (800000 characters) or the model's own cap: its context window less its answer length (32000 when unknown) and 82000 for the prompt, counting one character per token. That is about 115000 characters for `qwen3.5-omni-plus` and 17000 for a model whose window is unknown (131072). The log says when a chat is left for its size.
 - If Qwen refuses a follow-up before answering, the request is sent once more as a new chat with the full history.
+- A reply from a [backup model](#backup-models-and-refusals) does not break reuse: the next request (same requested model) continues the same chat, starting from the requested model again.
 - The cache is in memory: up to 256 chats, each forgotten after 2 hours idle, all cleared on restart.
 - `QWEN_REUSE_CHATS=0` sends every request to a new chat.
 
@@ -382,9 +393,9 @@ qwen-proxy chats prune --older-than 12h --project my-app --yes
 qwen-proxy chats forget <id>                # drop a chat from the record, keep it on chat.qwen.ai
 ```
 
-- `prune` selects only recorded chats of the current login (`QWEN_API_KEY` when set, else the browser's login) whose last use is older than `--older-than` (default `7d`; `d`, `h` and `m` work). It never lists your account's chats to delete them.
+- `prune` selects only recorded chats of the current login (`QWEN_API_KEY` when set, else the browser's login) whose last use is older than `--older-than` (default `7d`; `d`, `h` and `m` work; an empty or unitless age is an error, and `0m` selects every recorded chat). It never lists your account's chats to delete them.
 - It shows the chats and asks `Delete N chats? [y/N]`. `--yes` skips the question; without a terminal (a script, a pipe) it refuses unless `--yes` is given.
-- It deletes up to 200 chats per request, and one at a time if a batch is refused. A chat that is already gone counts as deleted. Deleted chats leave the record.
+- It deletes up to 200 chats per request. Qwen's batch delete stops at the first chat that is already gone, so prune then checks the chats in order, skips the gone ones and sends the batch once more. If that also fails, it deletes the chats one at a time, a second apart. A chat that is already gone counts as deleted. Deleted chats leave the record.
 - It uses the same browser (or API key) as the server, so it works while the server runs. Chats the server is still continuing were used recently, so the age filter skips them.
 - `forget` takes a chat id or a unique start of one, as shown by `list`.
 
@@ -395,10 +406,33 @@ Send OpenAI `tools` as usual. qwen-proxy describes them to Qwen in the prompt, r
 - Several calls in one reply are returned together. Call ids look like `call_<24 hex digits>`.
 - While tools are offered, the reply text is held until Qwen finishes, so that a call is never streamed as plain text. A streaming client receives `: keep-alive` comments meanwhile, then the text and the calls.
 - `tool_choice: "none"` sends the request without tools.
+- `qwen4-max` sometimes takes the tool instructions for a prompt injection and answers without calling a tool. A reply with no tool call that shows that (it calls the instructions an injection, or says an offered tool does not exist) counts as a refusal and is sent again as described in [Backup models and refusals](#backup-models-and-refusals). While that is still possible, the reasoning is held back too, so nothing of a refused attempt reaches the client. If the last attempt refuses too, that reply is returned as it is, and that chat is not reused.
 - Calls to tool names that were not offered are dropped.
 - A tool result longer than 30000 characters is uploaded to Qwen as a text file, with the first 2000 characters kept inline.
 
 With [chat reuse](#chat-reuse), the follow-up turn posts only the tool results.
+
+## Backup models and refusals
+
+Before any of the answer reaches your client, qwen-proxy can send a turn again: to a backup model when the model fails, and to a backup model (or the same one) when the model refuses.
+
+```powershell
+qwen-proxy config set QWEN_PROXY_FALLBACK_MODELS "qwen3.7-max,qwen3.8-max"
+```
+
+- **Errors.** A model that is unavailable, Qwen's rate limit (after 3 tries 2 s apart) or another Qwen rejection before output moves the turn to the next backup (`QWEN_PROXY_FALLBACK_ON`). Login errors, captchas, invalid requests and content-safety rejections never do.
+- **Refusals.** An answer that opens with a refusal ("I can't help with that", "抱歉，我无法……", or one of your `QWEN_PROXY_REFUSAL_PATTERNS`), and a reply that rejects the tool instructions, go to the next backup model. With no backups, the same model is asked again `QWEN_PROXY_REFUSAL_RETRIES` times (default 1). `QWEN_PROXY_REFUSAL_DETECT` chooses which refusals count.
+- **In the same chat.** The turn is sent again as an edit of the refused message, under the same parent, the way chat.qwen.ai's "edit" works: the refused reply stays behind as an unused branch and the conversation continues from the new reply. If Qwen rejects that, the turn goes once to a new chat with the whole history, and later re-sends use new chats until qwen-proxy restarts. `QWEN_PROXY_REFUSAL_UNDO=0` always uses a new chat.
+- **Streaming.** Without tools, the first characters of the answer (up to 200) are held until they are clearly not a refusal; reasoning streams at once. If the model is switched after some reasoning was sent, a reasoning line `[switched to <model>]` marks it. Once any answer text was sent, nothing is switched.
+- **Which model answered.** The response's `model` is the one you asked for, so OpenAI clients stay happy. The `X-Qwen-Model` header and the extra body field `qwen_model` (in the last chunk of a stream) name the model that answered. For a stream, the header names the model answering when the stream started; `qwen_model` is the final word. Each switch is logged at WARNING.
+- Images, video and speech are never sent again or to another model.
+- Every request starts from the requested model again.
+
+`/health` shows `fallback: {by_reason, retries, last}` and `refusals: {seen, tool, text, retried, recovered, undo_in_chat}`.
+
+## Running several agents at once
+
+Several agents can use one qwen-proxy at the same time. Each conversation gets its own Qwen chat. At most `QWEN_PROXY_MAX_CONCURRENT` turns (default 4) are sent to Qwen at once; the others wait in order, and a waiting stream already receives its role chunk and `: keep-alive` comments. A client that disconnects while it waits leaves the queue. `/health` shows `concurrency: {limit, active, queued, peak}`. The practical ceiling is Qwen's rate limiting and captchas, which has not been tested; lower the limit if captchas appear.
 
 ## Images, video and speech
 
@@ -421,8 +455,8 @@ Chat requests can include images as OpenAI `image_url` parts (`data:` or http(s)
 
 `POST /v1/videos/generations` takes `{prompt, model, size}` and returns `{created, data: [{url}]}`. It needs a logged-in account (guests get 401).
 
-- **Each video costs Qwen credits**, charged as soon as Qwen accepts the request.
-- Qwen renders the video in the background. qwen-proxy polls it every 10 s for up to `QWEN_PROXY_VIDEO_TIMEOUT` seconds (default 600) and answers when the video is ready. Give your HTTP client a timeout at least that long.
+- **Each video costs Qwen credits**, charged when the request is sent, whether or not you wait for the result.
+- Qwen renders the video in the background; in testing it took about 3 minutes. qwen-proxy polls it every 10 s for up to `QWEN_PROXY_VIDEO_TIMEOUT` seconds (default 600) and answers when the video is ready. Give your HTTP client a timeout at least that long. A status it cannot read does not end the wait early.
 - If the wait runs out, the request fails with 504 `upstream_timeout`, and the message names the Qwen task and chat. The video was paid for, so do not resend: open the chat on chat.qwen.ai to get it.
 
 ### Text to speech
@@ -527,7 +561,7 @@ Approved tools run with your user permissions, so approve only what you would ru
 - **CORS for allowed origins only.** Origins listed in `QWEN_PROXY_ALLOWED_ORIGINS` get CORS: their preflight `OPTIONS` requests are answered and responses carry `Access-Control-Allow-Origin`, so a web page you trust can call the API. Other origins get no CORS headers.
 - **JSON only.** JSON endpoints refuse any other `Content-Type` with 415 `unsupported_media_type`, so a web page cannot post a form or plain text to them. The only multipart endpoint is `/v1/images/edits`.
 - **No local file paths.** Images are accepted as uploads, `data:` URLs or http(s) URLs, never as paths on your disk. An http(s) URL is downloaded only from public addresses, up to 64 MB. In browser mode the download runs in the chat.qwen.ai tab and does not follow redirects, since their targets cannot be checked there: pass the final URL. In browser-less mode each redirect is checked like the first URL.
-- **Chats are deleted only on request.** `qwen-proxy chats prune` deletes only chats in `chats.json` for the current login, and qwen-proxy refuses to send `DELETE /api/v2/chats/`, which would delete every chat of the account.
+- **Chats are deleted only on request.** `qwen-proxy chats prune` deletes only chats in `chats.json` for the current login, and qwen-proxy refuses to send `DELETE /api/v2/chats/`, which would delete every chat of the account. Only plain chat ids (8-64 of `A-Z a-z 0-9 _ -`) are put into a URL, and both transports check every DELETE after URL normalisation (`%2e`, `.`, `..`, whitespace).
 
 To expose the server on purpose, for example to another machine on your network, bind it to that interface and allow the name clients will use:
 
@@ -583,14 +617,15 @@ qwen-proxy-mcp [--url URL] [--model MODEL] [--timeout S] [--start-server] [--log
 |---|---|
 | `POST /v1/chat/completions` | Streaming (`"stream": true`) and non-streaming; `reasoning_content`; [tool calls](#tool-calling); `image_url` parts. Extra body fields: `reasoning_effort` (`none`, `low`, `medium`, `high`; default `medium`), `thinking_mode` (`Auto`, `Thinking`, `Fast`), `chat_type`, `conversation_id`, `parent_id`, `files`, `aspect_ratio`, `token`. Optional `X-Qwen-Project` header |
 | `POST /v1/completions` | Legacy completions: one prompt, `n=1`, reasoning off |
-| `GET /v1/models` | The account's live catalog with the [suffix variants](#models) |
+| `GET /v1/models` | The account's live catalog with the [suffix variants](#models) and each model's context window |
+| `GET /v1/models/{id}` | One model card; 404 for a model not in the catalog |
 | `POST /v1/embeddings` | Zero vectors (`dimensions` 1 to 4096, default 1536), so clients that probe it do not fail. Not real embeddings |
 | `POST /v1/images/generations` | [Text to image](#images) |
 | `POST /v1/images/edits` | [Image edit](#images), multipart or JSON |
 | `POST /v1/videos/generations` | [Text to video](#video) |
 | `POST /v1/audio/speech` | [Text to speech](#text-to-speech) |
 | `GET /v1/audio/voices` | Qwen's speech configuration and speakers |
-| `GET /health` | `status`, `service`, and the `captcha`, `chat_reuse` and `project` objects |
+| `GET /health` | `status`, `service`, and the `captcha`, `chat_reuse`, `project`, `refusals`, `fallback`, `models` (`largest: {id, context}`) and `concurrency` objects |
 
 Streaming responses start with a role chunk. If Qwen fails within the first half second, you get a plain HTTP error. After that the response is a `200` event stream: a later failure arrives as `data: {"error": {...}}` followed by `data: [DONE]`, and while Qwen is silent the server sends `: keep-alive` every 10 s.
 
@@ -610,6 +645,8 @@ Each base model is listed with these variants:
 | `-artifacts` | artifacts |
 | `-slides` | slides |
 
+**Context window.** Each model card carries the model's context window from Qwen's live list under the names clients read: `context_length`, `context_window`, `max_context_length`, `max_input_tokens` and `top_provider.context_length`, plus `max_output_tokens` when known (`qwen4-max`: 1000000 and 131072). Models without a known window get 131072. `QWEN_PROXY_CONTEXT_LENGTH` overrides them, and `context_source` says where a number came from (`live`, `builtin`, `override`, `default`). Enma Studio fills in the context window when a model is added, so re-add or edit models you added before this version.
+
 These suffixes also work but are not listed: `-learn`, `-travel`, `-image` / `-t2i` (text to image), `-video` / `-t2v` (text to video, [costs credits](#video)), and the aliases `-deepresearch`, `-webdev`, `-full-stack`, `-fullstack`, `-artifact`, `-slide`. Suffixes combine (`qwen4-max-search-thinking`) and can be followed by [`@project`](#per-request-projects). A `chat_type` in the body other than `t2t` beats the suffix; the suffix's `-thinking` beats the body's `reasoning_effort`.
 
 ### Errors
@@ -628,6 +665,7 @@ Errors use the OpenAI shape:
 | 400 | `project_routing_disabled` | `model@project` without `QWEN_PROJECT_HEADER=1` |
 | 400 | `project_error` | Any other unusable project, such as a bare `@` or a name over 150 characters |
 | 401 | `invalid_api_key` | Qwen refused the login: log in again in Chrome, or get a new API key |
+| 401 | `key_revoked` | Qwen revoked the API key's refresh token: copy a new key, or use the Chrome login |
 | 403 | `forbidden_host` | The `Host` header is not allowed (see [Security](#security)) |
 | 403 | `forbidden_origin` | A web page's `Origin` is not allowed |
 | 404 | `model_not_found` | The model is not available to this login (see [Troubleshooting](#troubleshooting)) |
@@ -645,6 +683,8 @@ Errors use the OpenAI shape:
 
 **401 `invalid_api_key`.** The login expired. In Chrome mode, log in to chat.qwen.ai in the proxy's window again (`qwen-proxy warmup` opens it). With an API key, run the bookmarklet again and replace the key.
 
+**401 `key_revoked`.** Qwen revoked the refresh token of your API key, which happens when the browser session the key came from renews its login or logs out. `/v1/models` fails the same way instead of showing the built-in list. Copy a new key with the bookmarklet, or use the Chrome login (`QWEN_BROWSER=1`).
+
 **503 `captcha_required`.** Solve the captcha in the browser window, then retry. See [Captchas](#captchas).
 
 **Replies follow instructions you did not write.** Your account's custom instructions (chat.qwen.ai personalization settings) apply to every chat, including qwen-proxy's. Turn them off there if they interfere. A project's instruction does the same inside that project.
@@ -658,6 +698,17 @@ Errors use the OpenAI shape:
 **`warning: QWEN_PORTAL_... is no longer read`.** Rename the variable as the warning says, or remove it. See [Coming from qwen-portal](#coming-from-qwen-portal).
 
 **Old behaviour after upgrading.** Another install may shadow the new one. Check `where.exe qwen-proxy` and `pip show qwen-proxy`, uninstall until none is left, and install again.
+
+**Known limitations.**
+
+- `qwen4-max` occasionally ignores the tool instructions on the first try. qwen-proxy sends the turn again (see [Backup models and refusals](#backup-models-and-refusals)), but a retry can be refused too.
+- Refusal detection holds back the first ~200 characters of a streamed answer, so text starts a little later.
+- Re-sending a turn as an edit in the same chat follows chat.qwen.ai's own front end and has not been checked against live Qwen yet.
+- Use either a copied API key or the browser login for an account, not both: using an old key may sign the browser out (seen once; the cause is not proven).
+- Captchas can appear on the first requests after a start. Solve them in the browser window; see [Captchas](#captchas).
+- `QWEN_PROXY_ALLOWED_HOSTS=*` turns off the DNS rebinding protection of the `Host` check. Name the hosts instead.
+- A video takes about 3 minutes, and its credits are charged when the request is sent.
+- Browser-less mode is only lightly tested, and API keys can be revoked early; see [Browser-less mode](#browser-less-mode).
 
 ### Development
 

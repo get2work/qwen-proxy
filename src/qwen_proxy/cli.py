@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import re
 import socket
 import sys
 import time
@@ -566,7 +567,7 @@ def _select_chats(args: argparse.Namespace, account: str | None) -> list:
     from .chat_log import CHATS, parse_age
 
     older = None
-    if args.older_than:
+    if args.older_than is not None:  # "" is an error, not "no age filter"; zero must be written (0m)
         try:
             older = parse_age(args.older_than)
         except ValueError as exc:
@@ -608,9 +609,18 @@ def _chats(args: argparse.Namespace) -> int:
 
 def _chats_prune(args: argparse.Namespace, settings: Settings, key: str | None, chats: list) -> int:
     from .chat_log import CHATS
+    from .contracts import is_chat_uuid
 
+    # Only UUID-shaped ids are ever deleted: a hand-edited id such as `batch_delete` could name a route.
+    skipped = [r.id for r in chats if not is_chat_uuid(r.id)]
+    for chat_id in skipped:
+        _err(f"skipped {chat_id!r}: not a Qwen chat id (a UUID), nothing was sent for it "
+             "(`qwen-proxy chats forget ID` drops a chat from the record)")
+    chats = [r for r in chats if is_chat_uuid(r.id)]
     count = len(chats)
     print(f"{count} chat(s) unused for {args.older_than} or longer")
+    if not chats:
+        return 1 if skipped else 0
     if args.dry_run:
         print("dry run: nothing was deleted")
         return 0
@@ -633,12 +643,13 @@ def _chats_prune(args: argparse.Namespace, settings: Settings, key: str | None, 
         return 1
     CHATS.remove(report.removed)
     print(f"deleted {len(report.deleted)}, already gone {len(report.gone)}, failed {len(report.failed)}"
+          + (f", skipped {len(skipped)}" if skipped else "")
           + (f", not tried {count - len(report.removed) - len(report.failed)}" if report.stopped else ""))
     for chat_id, why in report.failed.items():
         _err(f"  {chat_id}: {why}")
     if report.stopped:
         _err(f"stopped: {report.stopped}")
-    return 1 if report.failed or report.stopped else 0
+    return 1 if report.failed or report.stopped or skipped else 0
 
 
 async def _delete_recorded(settings: Settings, key: str | None, ids: list[str]):
@@ -660,6 +671,10 @@ def _chats_forget(args: argparse.Namespace) -> int:
     known = [r.id for r in CHATS.records()]
     ids, problems = [], 0
     for given in args.ids:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", given):
+            _err(f"{given!r}: not a Qwen chat id")
+            problems += 1
+            continue
         matches = [given] if given in known else [i for i in known if i.startswith(given)]
         if len(matches) != 1:
             _err(f"{given}: {'matches several recorded chats' if matches else 'not a recorded chat'}")

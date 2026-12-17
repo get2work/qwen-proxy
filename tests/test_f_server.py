@@ -49,7 +49,7 @@ from qwen_proxy.settings import Settings, set_settings
 
 JWT = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig"
 BASE = "http://127.0.0.1:8090"  # a loopback Host with the server's port passes the request guard
-DONE = DoneEvent("chat-9", "resp-9")
+DONE = DoneEvent("chat-0009", "resp-9")
 
 
 # ---------------------------------------------------------------------------
@@ -292,7 +292,7 @@ def test_chat_returns_content_reasoning_usage_and_conversation(client, backend):
     assert choice["message"] == {"role": "assistant", "content": "Hello", "reasoning_content": "thinking"}
     assert choice["finish_reason"] == "stop"
     assert body["usage"] == {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
-    assert (body["conversation_id"], body["parent_id"]) == ("chat-9", "resp-9")
+    assert (body["conversation_id"], body["parent_id"]) == ("chat-0009", "resp-9")
 
 
 def test_chat_passes_request_fields_to_the_backend(client, backend):
@@ -444,7 +444,7 @@ def test_stream_sends_role_chunk_then_events_then_done(client, backend):
     assert deltas[6]["tool_calls"][0]["index"] == 1 and deltas[6]["tool_calls"][0]["function"]["name"] == "g"
     assert re.fullmatch(r"call_[0-9a-f]{24}", deltas[5]["tool_calls"][0]["id"])
     final = chunks[-1]
-    assert final["choices"][0]["finish_reason"] == "tool_calls" and final["conversation_id"] == "chat-9"
+    assert final["choices"][0]["finish_reason"] == "tool_calls" and final["conversation_id"] == "chat-0009"
 
 
 def test_stream_without_tool_calls_finishes_with_stop(client, backend):

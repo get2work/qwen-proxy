@@ -16,6 +16,16 @@ from test_integration_chat import jwt
 DAY = 86400.0
 BATCH = ("POST", "/api/v2/chats/batch_delete")
 OK = {"success": True, "data": {"status": True}}
+# Real Qwen chat ids are UUIDs, and only those are ever deleted; OLD1/OLD2 share the start "01d0".
+OLD1 = "01d00001-0000-4000-8000-000000000000"
+OLD2 = "01d00002-0000-4000-8000-000000000000"
+FRESH = "f2e50000-0000-4000-8000-000000000000"
+OTHER = "07e40000-0000-4000-8000-000000000000"
+IN_APP = "1a990000-0000-4000-8000-000000000000"
+
+
+def nth(n: int) -> str:
+    return f"00000000-0000-4000-8000-{n:012d}"
 
 
 def seed(*chats: dict) -> None:
@@ -36,11 +46,11 @@ def recorded() -> list[str]:
 
 def standard() -> None:
     seed(
-        {"id": "old-1", "age": 30 * DAY},
-        {"id": "old-2", "age": 10 * DAY},
-        {"id": "fresh", "age": 3600},
-        {"id": "other-login", "age": 40 * DAY, "account": "f" * 64},
-        {"id": "in-app", "age": 8 * DAY, "project": "app", "project_id": "p-1"},
+        {"id": OLD1, "age": 30 * DAY},
+        {"id": OLD2, "age": 10 * DAY},
+        {"id": FRESH, "age": 3600},
+        {"id": OTHER, "age": 40 * DAY, "account": "f" * 64},
+        {"id": IN_APP, "age": 8 * DAY, "project": "app", "project_id": "p-1"},
     )
 
 
@@ -61,8 +71,8 @@ def batches(qwen: FakeTransport) -> list[list[str]]:
 def test_prune_deletes_only_old_chats_of_the_current_login(qwen, capsys):
     standard()
     assert cli.main(["chats", "prune", "--yes"]) == 0
-    assert batches(qwen) == [["old-1", "old-2", "in-app"]]
-    assert recorded() == ["fresh", "other-login"]
+    assert batches(qwen) == [[OLD1, OLD2, IN_APP]]
+    assert recorded() == sorted([FRESH, OTHER])
     assert qwen.closed
     out = capsys.readouterr().out
     assert "3 chat(s) unused for 7d" in out and "deleted 3, already gone 0, failed 0" in out
@@ -72,20 +82,20 @@ def test_prune_deletes_only_old_chats_of_the_current_login(qwen, capsys):
 def test_older_than_and_project_filters(qwen):
     standard()
     assert cli.main(["chats", "prune", "--older-than", "20d", "--yes"]) == 0
-    assert batches(qwen) == [["old-1"]]
+    assert batches(qwen) == [[OLD1]]
     assert cli.main(["chats", "prune", "--older-than", "1h", "--project", "app", "--yes"]) == 0
-    assert batches(qwen)[1] == ["in-app"]
-    assert recorded() == ["fresh", "old-2", "other-login"]
+    assert batches(qwen)[1] == [IN_APP]
+    assert recorded() == sorted([FRESH, OLD2, OTHER])
 
 
 def test_prune_with_an_api_key_touches_only_that_logins_chats(qwen, monkeypatch):
     key = jwt(tag="k")
     monkeypatch.setenv("QWEN_API_KEY", key)
-    seed({"id": "mine", "age": 9 * DAY, "account": account_id(key)}, {"id": "browser", "age": 9 * DAY})
+    seed({"id": nth(1), "age": 9 * DAY, "account": account_id(key)}, {"id": nth(2), "age": 9 * DAY})
     assert cli.main(["chats", "prune", "-y"]) == 0
     [call] = [c for c in qwen.called("fetch_json") if c["path"] == BATCH[1]]
-    assert call["payload"] == {"ids": ["mine"]} and call["token"] == key
-    assert recorded() == ["browser"]
+    assert call["payload"] == {"ids": [nth(1)]} and call["token"] == key
+    assert recorded() == [nth(2)]
 
 
 def test_confirmation(qwen, monkeypatch, capsys):
@@ -98,7 +108,7 @@ def test_confirmation(qwen, monkeypatch, capsys):
     assert "nothing was deleted" in capsys.readouterr().out
     monkeypatch.setattr("builtins.input", lambda prompt: "y")
     assert cli.main(["chats", "prune"]) == 0
-    assert batches(qwen) == [["old-1", "old-2", "in-app"]]
+    assert batches(qwen) == [[OLD1, OLD2, IN_APP]]
 
 
 def test_a_non_terminal_without_yes_is_refused(qwen, monkeypatch, capsys):
@@ -114,12 +124,12 @@ def test_dry_run_deletes_nothing(qwen, capsys):
     standard()
     assert cli.main(["chats", "prune", "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "dry run" in out and "title of old-1" in out and "title of fresh" not in out
+    assert "dry run" in out and f"title of {OLD1}" in out and f"title of {FRESH}" not in out
     assert qwen.made == [] and len(recorded()) == 5
 
 
 def test_batches_hold_at_most_200_ids(qwen):
-    seed(*({"id": f"c-{n:03d}", "age": 8 * DAY + n} for n in range(450)))
+    seed(*({"id": nth(n), "age": 8 * DAY + n} for n in range(450)))
     assert cli.main(["chats", "prune", "--yes"]) == 0
     assert [len(b) for b in batches(qwen)] == [200, 200, 50]
     assert recorded() == []
@@ -129,20 +139,20 @@ def test_a_failed_batch_falls_back_to_single_deletes(qwen, capsys):
     standard()
     qwen.json_routes.update({
         BATCH: {"success": False, "status": 500, "raw": "server error"},
-        ("DELETE", "/api/v2/chats/old-1"): OK,
-        ("DELETE", "/api/v2/chats/old-2"): {"success": False, "data": {"code": "Not_Found", "details": "chat not found"}},
-        ("DELETE", "/api/v2/chats/in-app"): {"success": False, "data": {"code": "Bad_Request", "details": "nope"}},
+        ("DELETE", f"/api/v2/chats/{OLD1}"): OK,
+        ("DELETE", f"/api/v2/chats/{OLD2}"): {"success": False, "data": {"code": "Not_Found", "details": "chat not found"}},
+        ("DELETE", f"/api/v2/chats/{IN_APP}"): {"success": False, "data": {"code": "Bad_Request", "details": "nope"}},
     })
     assert cli.main(["chats", "prune", "--yes"]) == 1
     singles = [c["path"] for c in qwen.called("fetch_json") if c["method"] == "DELETE"]
-    assert singles == ["/api/v2/chats/old-1", "/api/v2/chats/old-2", "/api/v2/chats/in-app"]
-    assert recorded() == ["fresh", "in-app", "other-login"]  # Not_Found counts as removed; the failure stays
+    assert singles == [f"/api/v2/chats/{OLD1}", f"/api/v2/chats/{OLD2}", f"/api/v2/chats/{IN_APP}"]
+    assert recorded() == sorted([FRESH, IN_APP, OTHER])  # Not_Found counts as removed; the failure stays
     captured = capsys.readouterr()
-    assert "deleted 1, already gone 1, failed 1" in captured.out and "in-app: nope" in captured.err
+    assert "deleted 1, already gone 1, failed 1" in captured.out and f"{IN_APP}: nope" in captured.err
 
 
 def test_a_refused_login_stops_and_keeps_what_was_done(qwen, capsys):
-    seed(*({"id": f"c-{n:03d}", "age": 8 * DAY + n} for n in range(250)))
+    seed(*({"id": nth(n), "age": 8 * DAY + n} for n in range(250)))
     answers = iter([OK, {"success": False, "status": 401, "raw": "unauthorized"}])
     qwen.json_routes[BATCH] = lambda payload, token: next(answers)
     assert cli.main(["chats", "prune", "--yes"]) == 1
@@ -155,16 +165,16 @@ def test_list_and_forget(qwen, capsys):
     standard()
     assert cli.main(["chats", "list"]) == 0
     out = capsys.readouterr().out
-    assert "4 chat(s) of the browser login" in out and "other-login"[:8] not in out
-    assert out.index("old-1") < out.index("fresh")  # least recently used first
+    assert "4 chat(s) of the browser login" in out and OTHER[:8] not in out
+    assert out.index(OLD1) < out.index(FRESH)  # least recently used first
     assert cli.main(["chats", "list", "--all", "--older-than", "9d"]) == 0
     out = capsys.readouterr().out
-    assert "key ffffff" in out and "fresh" not in out and "in-app" not in out
-    assert cli.main(["chats", "forget", "old-", "fresh", "nope"]) == 1
+    assert "key ffffff" in out and FRESH not in out and IN_APP not in out
+    assert cli.main(["chats", "forget", "01d0", FRESH, "nope"]) == 1
     err = capsys.readouterr().err
-    assert "old-: matches several" in err and "nope: not a recorded chat" in err
-    assert cli.main(["chats", "forget", "old-1"]) == 0
-    assert recorded() == ["in-app", "old-2", "other-login"]
+    assert "01d0: matches several" in err and "nope: not a recorded chat" in err
+    assert cli.main(["chats", "forget", OLD1]) == 0
+    assert recorded() == sorted([IN_APP, OLD2, OTHER])
     assert qwen.made == [] and qwen.calls == []
 
 
