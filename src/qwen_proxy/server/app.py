@@ -467,10 +467,11 @@ def _frame(payload: dict[str, Any]) -> str:
 class _ChatChunks:
     """Renders events as ``chat.completion.chunk`` SSE frames."""
 
-    def __init__(self, model: str) -> None:
+    def __init__(self, model: str, *, reasoning: bool = True) -> None:
         self.base = {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion.chunk",
                      "created": int(time.time()), "model": model}
         self.tool_calls = 0
+        self.reasoning = reasoning  # QWEN_PROXY_REASONING
 
     def _chunk(self, delta: dict[str, Any], finish: str | None = None, **extra: Any) -> str:
         return _frame({**self.base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **extra})
@@ -483,7 +484,7 @@ class _ChatChunks:
         if isinstance(event, ContentEvent):
             return [self._chunk({"content": event.text})], False
         if isinstance(event, ReasoningEvent):
-            return [self._chunk({"reasoning_content": event.text})], False
+            return ([self._chunk({"reasoning_content": event.text})] if self.reasoning else []), False
         if isinstance(event, MediaEvent):
             return [self._chunk({"content": _media_markdown(event)})], False
         if isinstance(event, UsageEvent):
@@ -903,11 +904,13 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         )
         use_cache = chat.chat_type in _REUSABLE_CHAT_TYPES and not chat.files and not chat.conversation_id
         events = _turn_events(backend, login, chat, use_cache=use_cache)
+        reasoning = get_settings().reasoning
         if stream:
-            return await _sse(events, _ChatChunks(model), answering)
+            return await _sse(events, _ChatChunks(model, reasoning=reasoning), answering)
         reply = await _collect_while_connected(request, events)
         message: dict[str, Any] = {
-            "role": "assistant", "content": reply.text or None, "reasoning_content": "".join(reply.reasoning) or None,
+            "role": "assistant", "content": reply.text or None,
+            "reasoning_content": ("".join(reply.reasoning) or None) if reasoning else None,
         }
         if reply.calls:
             message["tool_calls"] = [call.to_openai() for call in reply.calls]

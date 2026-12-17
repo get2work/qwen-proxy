@@ -9,8 +9,10 @@ calls are parsed back out of the reply text. The parser accepts, in any mix:
 * JSON: a ``{"tool_calls": [...]}`` wrapper or a bare ``{"name", "arguments"}`` object,
   found by scanning balanced braces (a reply that is a JSON list works too).
 
-Examples are not calls: JSON must start a statement, a fenced block followed by
-long prose is an example, and long prose after the last JSON call drops the JSON calls.
+Examples are not calls: JSON must start a statement (a ``tool_calls`` wrapper may also
+end a line of prose), a fenced block followed by long prose is an example, and long
+prose after the last JSON call drops the JSON calls. Anything left in the text that
+still looks like a call to an offered tool is logged as a WARNING.
 """
 
 from __future__ import annotations
@@ -56,6 +58,8 @@ _LEGACY = re.compile(r"\[Tool call:\s*([^\]\s]+)\]\s*(?:\(id=[^)\n]*\))?\s*Argum
 _FENCE = re.compile(r"^[ \t]*```[^\n]*$", re.MULTILINE)
 _STRAY_TAG = re.compile(r"</?tool_call>|</?function(?:=[^>\s]*)?>|</?parameter(?:=[^>\s]*)?>")
 _TRAILING_COMMA = re.compile(r",(\s*[}\]])")
+_FENCE_OPENER = re.compile(r"[ \t]*```[\w+-]*[ \t]*")
+_LINE_END = re.compile(r"[ \t]*(?:```[ \t]*)?(?:\r?\n|\Z)")
 
 _CALL_KEYS = frozenset({"name", "tool", "arguments", "parameters", "id", "type", "function"})
 
@@ -428,7 +432,14 @@ def _starts_statement(text: str, pos: int) -> bool:
     i = pos - 1
     while i >= 0 and text[i] in " \t":
         i -= 1
-    return i < 0 or text[i] in "\r\n[,>"
+    if i < 0 or text[i] in "\r\n[,>":
+        return True
+    # A one-line fence: ```json {...}```
+    return bool(_FENCE_OPENER.fullmatch(text, text.rfind("\n", 0, pos) + 1, pos))
+
+
+def _is_wrapper(value: Any) -> bool:
+    return isinstance(value, dict) and isinstance(value.get("tool_calls"), list)
 
 
 def _layout_trim(value: str) -> str:
@@ -499,7 +510,9 @@ def _legacy_calls(text: str, names: set[str], blocked: list[tuple[int, int]]) ->
     return found
 
 
-def _json_calls(text: str, names: set[str], blocked: list[tuple[int, int]]) -> list[_Found]:
+def _json_calls(
+    text: str, names: set[str], blocked: list[tuple[int, int]], rejected: list[tuple[int, int, str]],
+) -> list[_Found]:
     found = []
     pos = text.find("{")
     while pos != -1:
@@ -513,9 +526,13 @@ def _json_calls(text: str, names: set[str], blocked: list[tuple[int, int]]) -> l
             continue
         end, value = read
         # A whole object is consumed even when it is no call, so nothing nested in an example matches.
-        if _starts_statement(text, pos):
-            for name, args in _calls_in(value, names) or []:
-                found.append(_Found(pos, end, name, args))
+        calls = _calls_in(value, names) or []
+        # The wrapper is the format the prompt asks for: after prose on the same line it still counts
+        # when it ends the line (qwen4-max wrote "...conventions: {"tool_calls": [...]}", 2026-12-17).
+        if _starts_statement(text, pos) or (_is_wrapper(value) and _LINE_END.match(text, end)):
+            found.extend(_Found(pos, end, name, args) for name, args in calls)
+        elif calls:
+            rejected.append((pos, end, "it sits mid-sentence, so it was taken for an example"))
         pos = text.find("{", end)
     return found
 
@@ -542,29 +559,33 @@ def _prose_after(text: str, pos: int, markup: list[tuple[int, int]]) -> int:
     return len(" ".join(rest.split()))
 
 
-def _find(text: str, tools: list[OpenAITool]) -> tuple[list[_Found], list[tuple[int, int]]]:
-    """Kept calls in text order, and every span of call markup (for content stripping)."""
+def _find(
+    text: str, tools: list[OpenAITool],
+) -> tuple[list[_Found], list[tuple[int, int]], list[tuple[int, int, str]]]:
+    """Kept calls in text order, every span of call markup (for content stripping), and
+    ``(start, end, reason)`` of each call that was found but not kept."""
     names = set(tool_names(tools))
     if not names or not text:
-        return [], []
+        return [], [], []
     schemas = _schemas(tools)
+    rejected: list[tuple[int, int, str]] = []
     native, native_spans = _native_calls(text, names, schemas)
     legacy = _legacy_calls(text, names, native_spans)
     blocked = native_spans + [(f.start, f.end) for f in legacy]
-    calls = native + legacy + _json_calls(text, names, blocked)
+    calls = native + legacy + _json_calls(text, names, blocked, rejected)
     markup = native_spans + [(f.start, f.end) for f in calls]
 
     for start, end in _fences(text):
         inside = [c for c in calls if start <= c.start and c.end <= end]
         if inside and _prose_after(text, end, markup) > PROSE_LIMIT:
-            log.warning("ignoring %d tool call(s) in a fenced example followed by prose", len(inside))
+            rejected += [(c.start, c.end, "it is in a fenced example followed by prose") for c in inside]
             calls = [c for c in calls if c not in inside]
 
     loose = [c for c in calls if not c.native]
     if loose:
         last = max(c.end for c in loose)
         if _prose_after(text, last, markup) > PROSE_LIMIT:
-            log.warning("ignoring %d JSON tool call(s) followed by more than %d chars of prose", len(loose), PROSE_LIMIT)
+            rejected += [(c.start, c.end, f"more than {PROSE_LIMIT} chars of prose follow it") for c in loose]
             calls = [c for c in calls if c.native]
 
     calls.sort(key=lambda c: c.start)
@@ -575,7 +596,30 @@ def _find(text: str, tools: list[OpenAITool]) -> tuple[list[_Found], list[tuple[
         if key not in seen:
             seen.add(key)
             unique.append(call)
-    return unique, markup
+    return unique, markup, rejected
+
+
+def _call_signs(names: list[str]) -> re.Pattern[str]:
+    """What a call to one of ``names`` looks like in text, in any of the parsed forms."""
+    alt = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    return re.compile(rf'"(?:name|tool|function)"\s*:\s*"(?:{alt})"|<function=(?:{alt})[>\s]|\[Tool call:\s*(?:{alt})\]')
+
+
+def _warn_leftovers(text: str, names: list[str], removed: list[tuple[int, int]],
+                    rejected: list[tuple[int, int, str]]) -> None:
+    """Log what still looks like a call to an offered tool after parsing, so a leak into the answer shows."""
+    left = [m for m in _call_signs(names).finditer(text) if not _inside(m.start(), removed)]
+    if not left:
+        return
+    first = left[0].start()
+    reason = next((why for start, end, why in rejected if start <= first < end),
+                  "it is not valid JSON in a call shape")
+    from .sse import redact
+
+    start = max(0, first - 40)
+    excerpt = redact(" ".join(text[start:start + 160].split()))
+    log.warning("tool call left in the reply text (%d place(s)), not returned as tool_calls: %s. Excerpt: %s",
+                len(left), reason, excerpt)
 
 
 def native_tool_call(name: str, arguments: str, tools: list[OpenAITool]) -> ToolCall | None:
@@ -614,13 +658,19 @@ def split_tool_calls(text: str, tools: list[OpenAITool]) -> tuple[list[ToolCall]
     """Calls in a full reply plus the reply text with the call markup removed.
 
     Native markup is always removed (even for unknown tools). JSON calls that were
-    judged examples stay in the text. When no call is found the text is returned as is.
+    judged examples stay in the text, and anything there that still looks like a call
+    to an offered tool is logged (WARNING). When no call is found the text is returned as is.
     """
-    calls, markup = _find(text, tools)
+    calls, markup, rejected = _find(text, tools)
     native_spans = [s for s in markup if _NATIVE.fullmatch(text, *s)]
+    # Every kept call and every duplicate of one; a call the guards dropped stays as text.
+    dropped = {(start, end) for start, end, _ in rejected}
+    removed = sorted({s for s in markup if s not in dropped})
+    names = tool_names(tools)
+    if text and names:
+        _warn_leftovers(text, names, removed, rejected)
     if not calls and not native_spans:
         return [], text
-    removed = sorted(native_spans + [(c.start, c.end) for c in calls])
     pieces, cursor = [], 0
     for start, end in removed:
         if start >= cursor:
@@ -631,5 +681,6 @@ def split_tool_calls(text: str, tools: list[OpenAITool]) -> tuple[list[ToolCall]
     pieces.append(text[cursor:])
     content = _STRAY_TAG.sub("", "".join(pieces))
     content = re.sub(r"^[ \t]*```[^\n]*\n\s*```[ \t]*$", "", content, flags=re.MULTILINE)
+    content = re.sub(r"[ \t]*```[\w+-]*[ \t]*```[ \t]*$", "", content, flags=re.MULTILINE)
     content = re.sub(r"\n{3,}", "\n\n", content).strip()
     return [ToolCall(c.name, c.arguments) for c in calls], content

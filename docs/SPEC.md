@@ -85,6 +85,7 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
   - reasoning_effort `none` → `{thinking_enabled:false, output_schema:"phase", thinking_format:"summary"}`.
   - Otherwise (`None` counts as `medium`): `{thinking_enabled:true, output_schema:"phase", research_mode:"normal", auto_thinking: mode=="Auto", thinking_mode: mode, thinking_format:"summary", auto_search:true}`, where mode is `thinking_mode` if given, else `Fast` for `low` and `Auto` otherwise.
   - Never send `thinking_budget`.
+  - As built: chat.qwen.ai's page sends `thinking_format` from the model's `info.meta.thinking_format` when thinking is on, and drops it on a retry with a changed thinking config. Every model in the live list that has the key says `summary`; the page's JS names no other value, and no request field sets the summary's language (the completion POST carries no `Accept-Language`). So `summary` stays, and the summaries can come in Chinese.
   - Levels are `none|low|medium|high`, case-insensitive. Anything else is an error.
 - Chat types: `t2t search artifacts web_dev deep_research t2i image_edit t2v travel learn slides`. Aspect ratios: `1:1 4:3 3:4 16:9 9:16`.
 - **Prompt construction** (`create_chat`). For a new chat:
@@ -208,7 +209,7 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
 - The first chunk is the role chunk `delta:{role:"assistant", content:""}`. This is required by AI SDK/OpenCode.
 - Then one chunk per event:
   - `delta.content`
-  - `delta.reasoning_content`
+  - `delta.reasoning_content` (as built: none with `QWEN_PROXY_REASONING=off`, read per request; the non-stream `reasoning_content` is then null)
   - usage chunks with `choices:[]`
   - tool calls: one chunk per call with `delta.tool_calls:[tc]` (each tc = `{index, id:"call_<24hex>", type:"function", function:{name, arguments-json}}`), then `finish_reason:"tool_calls"`, then `[DONE]`
   - done: `finish_reason:"stop"`, then `[DONE]`
@@ -273,10 +274,12 @@ OpenAI clients resend the whole history each turn. When a request continues a co
   3. A whole reply that is a JSON list (code fences allowed).
   4. Any balanced `{…}` that is a `{"tool_calls":[…]}` wrapper, or a bare `{"name","arguments"}` object whose keys are a subset of name/tool/arguments/parameters/id/type/function, with a known name and dict arguments.
 
-  Lenient JSON tolerates trailing commas and one missing final `}`.
+  Lenient JSON tolerates trailing commas (before any `]` or `}`) and one missing final `}`.
 
   Rules:
-  - A JSON call must start a statement: line start, or after `[`, `,` or `>`. A mid-sentence example is skipped whole.
+  - A JSON call must start a statement: line start, after `[`, `,` or `>`, or after a fence opener at the start of its line (```` ```json {...}``` ````). A mid-sentence example is skipped whole.
+  - As built: a `{"tool_calls":[…]}` wrapper also counts when only whitespace (or a closing ```` ``` ````) follows it to the end of its line, even after prose on that line. qwen4-max wrote `…conventions: {"tool_calls": […]}, ]}` and it leaked as text (2026-12-17).
+  - As built: after parsing, anything left that looks like a call to an offered tool (`"name"/"tool"/"function": "NAME"`, `<function=NAME`, `[Tool call: NAME]`) is logged once per reply as a WARNING with the reason (mid-sentence, fenced example, trailing prose, not valid JSON) and a 160-char excerpt passed through `sse.redact`. Duplicates of a kept call are removed from the content too.
   - **Fenced example rule**: a code fence followed by more than 1000 chars of prose (call markup does not count as prose) is an example. Calls inside it are ignored, with a WARNING.
   - **Trailing-prose guard**: if more than 1000 chars of prose follow the last non-native call, drop all non-native calls, with a WARNING. Native calls are always kept. Prose BEFORE a call never counts.
   - Unknown names are dropped. Duplicates (name+args) are removed. Order follows position.
@@ -332,6 +335,7 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 | QWEN_PROXY_LIST_PROJECT_MODELS | bool | 1 |
 | QWEN_PROXY_UI | bool | 1 |
 | QWEN_REUSE_CHATS | bool | 1 |
+| QWEN_PROXY_REASONING (as built) | bool | 1; `off` drops reasoning from /v1/chat/completions responses |
 | QWEN_REUSE_MAX_CHARS | int | 400000 |
 | QWEN_PROXY_CAPTCHA_SOUND / _FOCUS | bool | 1 |
 | QWEN_PROXY_MCP_CONFIG | | ~/.qwen-proxy/mcp.json |

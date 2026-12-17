@@ -212,6 +212,8 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 "backup models: 'a,b' for every model, or 'model=a,b;other=c;*=d'", check=_check_fallback_models, off=""),
     SettingSpec("QWEN_PROXY_FALLBACK_ON", "str", "fallback_on", "unavailable,rate_limit,upstream,refusal",
                 "when to move to a backup model; 'off' disables", check=_check_fallback_on, off="off"),
+    SettingSpec("QWEN_PROXY_REASONING", "bool", "reasoning", True,
+                "pass Qwen's thinking on as reasoning_content; off = the answer only"),
     SettingSpec("QWEN_PROXY_CONTEXT_LENGTH", "str", "context_length", "",
                 "context window overrides, e.g. 'qwen4-max=962000;*=200000'", check=_check_context_length, off=""),
     SettingSpec("QWEN_PROXY_MAX_CONCURRENT", "int", "max_concurrent", 4,
@@ -286,6 +288,7 @@ class Settings:
     refusal_undo: bool = True
     fallback_models: str = ""
     fallback_on: str = "unavailable,rate_limit,upstream,refusal"
+    reasoning: bool = True
     context_length: str = ""
     max_concurrent: int = 4
     min_interval: float = 1.0
