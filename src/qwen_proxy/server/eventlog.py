@@ -277,6 +277,7 @@ class RequestSummary:
     error: str | None = None
     backend: str | None = None            # "code" or "web" (code.router), and why
     backend_reason: str | None = None
+    rollover: str | None = None           # "summary" or "full": the conversation outgrew its chat (chat_cache)
     tab: dict[str, Any] | None = None    # the Qwen tab at the last send (browser.py, tab_state)
     started: float = field(default_factory=time.monotonic, repr=False)
     timing: timings.Timing = field(default_factory=timings.Timing, repr=False)
@@ -342,19 +343,22 @@ def note_error(exc: BaseException) -> None:
 def timing_line(summary: RequestSummary) -> str | None:
     """``timing MODEL@PROJECT: total 35.2s = wait 0.0 + first byte 4.1 + thinking 18.7 + answer 12.4 + other 0.0
     (attempts 1, captcha 0.0, mode Auto)``; ``mode`` is the thinking mode sent (left out when no turn was sent),
-    ``retry`` joins the sum when an earlier attempt failed. ``other`` is what no phase
+    ``retry`` joins the sum when an earlier attempt failed, ``rollover`` when the old chat was asked for a summary
+    (``rollover summary`` or ``rollover full`` goes in the brackets when the conversation moved). ``other`` is what no phase
     covers (chat creation, the readiness gate, a captcha on ``chats/new``), as on the page. None for a request that
     sent no chat turn."""
     times = summary.chat_timing
     if times is None:
         return None
     s = {key: times[key] / 1000 for key in times if key.endswith("_ms")}
-    phases = ("queued_ms", "retry_ms", "first_byte_ms", "thinking_ms", "answer_ms")
+    phases = ("queued_ms", "retry_ms", "rollover_ms", "first_byte_ms", "thinking_ms", "answer_ms")
     other = max(0, times["total_ms"] - sum(times[key] for key in phases)) / 1000
     model = summary.model_used or summary.model or "?"
     where = f"{model}@{summary.project}" if summary.project else model
     retry = f" + retry {s['retry_ms']:.1f}" if times["retry_ms"] else ""
+    retry += f" + rollover {s['rollover_ms']:.1f}" if times["rollover_ms"] else ""
     mode = f", mode {times['thinking_mode']}" if times["thinking_mode"] else ""
+    mode += f", rollover {summary.rollover}" if summary.rollover else ""
     return (f"timing {where}: total {s['total_ms']:.1f}s = wait {s['queued_ms']:.1f}{retry} + first byte "
             f"{s['first_byte_ms']:.1f} + thinking {s['thinking_ms']:.1f} + answer {s['answer_ms']:.1f} "
             f"+ other {other:.1f} (attempts {times['attempts']}, captcha {s['captcha_ms']:.1f}{mode})")

@@ -16,6 +16,8 @@ const COLUMNS = [
 ];
 
 const CHAT = { new: ["new", "accent"], reused: ["reused", "ok"], none: ["none", "outline"] };
+// The route that answered a chat request (code/router.py): [badge kind, name in the details].
+const ROUTE = { code: ["accent", "Qwen Code"], web: ["outline", "web (chat.qwen.ai)"] };
 
 // The timing segments, in time order; the colours are classes (seg-*) on theme variables, in app.css.
 const SEGMENTS = [
@@ -95,6 +97,13 @@ function tokensText(tokens) {
   return `${fmtInt(tokens.prompt ?? 0)} / ${fmtInt(tokens.completion ?? 0)}`;
 }
 
+function tokensDetail(tokens) {
+  const prompt = tokens.prompt ?? 0;
+  const cached = typeof tokens.cached === "number"
+    ? ` (${fmtInt(tokens.cached)} cached${prompt > 0 ? `, ${Math.round((tokens.cached / prompt) * 100)}%` : ""})` : "";
+  return `${fmtInt(prompt)} prompt${cached}, ${fmtInt(tokens.completion ?? 0)} completion`;
+}
+
 export function createRequests(panel) {
   const search = el("input", { class: "input input-search", type: "search", placeholder: "Filter: model, project, endpoint", "aria-label": "Filter requests", oninput: applyFilter });
   const errorsOnly = el("input", { type: "checkbox", onchange: applyFilter });
@@ -147,6 +156,10 @@ export function createRequests(panel) {
 
     const kind = statusKind(req);
     setBadge(c.status, req.status ? String(req.status) : "running", kind);
+    setBadge(c.route, req.backend ?? "", ROUTE[req.backend]?.[0] ?? "unknown");
+    c.route.classList.add("route-badge");
+    setTitle(c.route, req.backend ? `Answered by ${ROUTE[req.backend]?.[1] ?? req.backend}${req.backend_reason ? `: ${req.backend_reason}` : ""}` : null);
+    c.route.hidden = !req.backend;
     setText(c.error, req.error ?? "");
     setTitle(c.error, req.error);
     c.error.hidden = !req.error;
@@ -180,7 +193,7 @@ export function createRequests(panel) {
       ["Duration", fmtDuration(req.duration_ms) || none("n/a")],
     ];
     if (req.backend) {
-      const route = req.backend === "code" ? "Qwen Code" : "web (chat.qwen.ai)";
+      const route = ROUTE[req.backend]?.[1] ?? req.backend;
       items.push(["Route", req.backend_reason ? `${route}: ${req.backend_reason}` : route]);
     }
     if (req.tab) items.push(["Qwen tab at send", tabText(req.tab)]);
@@ -193,10 +206,10 @@ export function createRequests(panel) {
         ["Captcha wait", t.captcha_ms ? `${fmtDuration(t.captcha_ms)} (inside the phase it interrupted)` : none()],
         ["Characters", `${fmtInt(t.reasoning_chars)} reasoning, ${fmtInt(t.answer_chars)} answer`],
       );
+      if (typeof t.tool_calls === "number") items.push(["Tool calls", fmtInt(t.tool_calls)]);
+      if (t.finish_reason) items.push(["Finish reason", el("span", { class: "mono", text: t.finish_reason })]);
     }
-    items.push(
-      ["Tokens", req.tokens ? `${fmtInt(req.tokens.prompt ?? 0)} prompt, ${fmtInt(req.tokens.completion ?? 0)} completion` : none("not reported")],
-    );
+    items.push(["Tokens", req.tokens ? tokensDetail(req.tokens) : none("not reported")]);
     if (Array.isArray(req.switches) && req.switches.length) {
       items.push(["Model switches", el("ul", { class: "dialog-list" },
         req.switches.map((s) => el("li", {}, el("span", { class: "mono", text: s.from }), " to ", el("span", { class: "mono", text: s.to }), ` (${s.reason})`)))]);
@@ -230,6 +243,7 @@ export function createRequests(panel) {
       project: el("div", { class: "cell-name" }),
       chat: el("span", { class: "badge" }),
       status: el("span", { class: "badge" }),
+      route: el("span", { class: "badge", hidden: true }),
       error: el("span", { class: "cell-err" }),
       duration: el("span", { class: "nowrap" }),
       timing: el("span", { class: "cell-sub" }),
@@ -248,7 +262,7 @@ export function createRequests(panel) {
       el("td", { class: "cell-wide" }, cells.model, cells.modelUsed),
       el("td", { class: "hide-narrow" }, cells.project),
       el("td", { class: "hide-medium" }, cells.chat),
-      el("td", {}, cells.status, cells.error),
+      el("td", {}, cells.status, cells.route, cells.error),
       el("td", { class: "num hide-tiny" }, cells.duration, cells.timing),
       el("td", { class: "num hide-medium" }, cells.tokens),
     );
@@ -259,7 +273,7 @@ export function createRequests(panel) {
     if (errorsOnly.checked && statusKind(req) !== "bad") return false;
     const text = search.value.trim().toLowerCase();
     if (!text) return true;
-    return [req.endpoint, req.model, req.model_used, req.project, req.error, req.chat, String(req.status)]
+    return [req.endpoint, req.model, req.model_used, req.project, req.error, req.chat, req.backend, String(req.status)]
       .some((value) => value && String(value).toLowerCase().includes(text));
   }
 

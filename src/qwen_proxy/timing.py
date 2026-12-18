@@ -31,6 +31,7 @@ class Timing:
     queued: float = 0.0           # waiting for a concurrency slot and send pacing, every attempt
     retry: float = 0.0            # attempts that did not answer, and the waits between them
     captcha: float = 0.0          # waiting for a person to solve a captcha (inside the phase it interrupted)
+    rollover: float = 0.0         # asking the old chat for a summary before a new chat (chat_cache, QWEN_PROXY_ROLLOVER)
     attempts: int = 0
     began: float | None = None    # the open attempt, after its pacing
     sent: float | None = None     # its completion request
@@ -40,6 +41,8 @@ class Timing:
     ended: float | None = None
     reasoning_chars: int = 0
     answer_chars: int = 0
+    tool_calls: int = 0
+    finish_reason: str | None = None  # the upstream's own, where it gives one (the Qwen Code route)
     thinking: str | None = None   # the thinking mode sent: Auto, Thinking, Fast or off (payload.thinking_mode_of)
 
     def failed(self) -> None:
@@ -52,7 +55,8 @@ class Timing:
         self.attempts += 1
         self.began = clock()
         self.sent = self.first_byte = self.thought = self.answered = self.ended = self.thinking = None
-        self.reasoning_chars = self.answer_chars = 0
+        self.reasoning_chars = self.answer_chars = self.tool_calls = 0
+        self.finish_reason = None
 
     def send(self, thinking: str | None = None) -> None:
         self.sent = clock()
@@ -89,9 +93,12 @@ class Timing:
             "thinking_ms": _span(self.thought, self.answered if self.answered is not None else end),
             "answer_ms": _span(self.answered, end),
             "captcha_ms": _ms(self.captcha),
+            "rollover_ms": _ms(self.rollover),
             "attempts": self.attempts,
             "reasoning_chars": self.reasoning_chars,
             "answer_chars": self.answer_chars,
+            "tool_calls": self.tool_calls,
+            "finish_reason": self.finish_reason,
             "thinking_mode": self.thinking,
         }
 

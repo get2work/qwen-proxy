@@ -158,6 +158,7 @@ def test_a_tool_call_only_reply_times_the_call_as_the_answer(clock, calls):
         got = last_timing(http)
     assert '"tool_calls"' in out and '"finish_reason": "tool_calls"' in out
     assert (got["first_byte_ms"], got["thinking_ms"], got["answer_ms"]) == (1000, 2000, 3000)
+    assert got["tool_calls"] == 1
 
 
 def test_a_retry_counts_attempts_and_retry_time_and_first_byte_is_the_answering_attempts(clock):
@@ -360,7 +361,8 @@ def test_the_summary_and_the_log_never_contain_text(clock, caplog):
         assert word not in dumped
     assert set(summary["timing"]) == {"total_ms", "queued_ms", "retry_ms", "first_byte_ms", "thinking_ms",
                                       "answer_ms", "captcha_ms", "attempts", "reasoning_chars", "answer_chars",
-                                      "thinking_mode"}
+                                      "tool_calls", "finish_reason", "thinking_mode", "rollover_ms"}
     assert summary["timing"].pop("thinking_mode") == "Auto"  # the one string: a fixed name, never text
+    assert summary["timing"].pop("finish_reason") is None  # the web route has none
     assert all(type(value) is int for value in summary["timing"].values())
     assert summary["timing"]["reasoning_chars"] == len("MAGENTA reasoning")

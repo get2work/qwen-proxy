@@ -582,6 +582,7 @@ class QwenClient:
             yield ContentEvent(content)
         if native or calls:
             info.output = True
+            timing.tool_calls = len(native) + len(calls)
             yield ToolCallsEvent(tuple(native + calls))
         # A chat with Qwen's own failed tool run, or one where the model rejected the tools, is a poor base for a follow-up.
         yield DoneEvent(chat_id, decoder.response_id, decoder.reusable and not native and not info.refused,

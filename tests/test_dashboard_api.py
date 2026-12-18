@@ -147,7 +147,9 @@ def test_every_get_route_returns_the_contract_shape(ui_dir, tmp_path, monkeypatc
     assert {row["key"] for row in rows} == {spec.key for spec in SETTINGS}
     assert [g["settings"] for g in settings["groups"] if g["name"] == "Other"] == []  # every setting has its group
     assert all(set(row) == {"key", "label", "help", "kind", "value", "source", "default", "restart", "overridden",
-                            "locked"} for row in rows)
+                            "locked", "input", "choices", "min", "max", "step", "unit", "placeholder", "separator",
+                            "pending"} for row in rows)
+    assert all(set(group) == {"name", "description", "settings"} for group in settings["groups"])
     assert all(row["kind"] in ("bool", "int", "str", "list", "map", "secret") for row in rows)
     port = next(row for row in rows if row["key"] == "QWEN_PORT")
     assert port == {**port, "value": "8090", "source": "default", "default": "8090", "restart": True, "overridden": False,
@@ -549,7 +551,11 @@ async def test_log_stream_ends_when_the_server_stops_and_keeps_alive(monkeypatch
     eventlog.install()
 
     async def until(sent, disconnect):
-        await asyncio.sleep(0.3)
+        # Waits for the keep-alive rather than a fixed 0.3 s, which a slow moment of the full suite overran.
+        for _ in range(250):
+            if b": keep-alive" in b"".join(sent):
+                break
+            await asyncio.sleep(0.02)
         eventlog.uninstall()   # what the app's shutdown (or uvicorn's Ctrl+C) does
 
     text = await run_stream(app, until)

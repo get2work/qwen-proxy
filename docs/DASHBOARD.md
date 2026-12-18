@@ -55,23 +55,43 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   | `total_ms` | the request's whole duration (`duration_ms`) |
   | `queued_ms` | as above |
   | `retry_ms` | attempts that did not answer (429 re-sends, backup models, refusal re-sends, the run before a 401 re-run) and the waits between them, pacing excluded |
+  | `rollover_ms` | asking the outgrown chat for a handoff summary before the new chat's turn (`QWEN_PROXY_ROLLOVER`); 0 when the conversation did not move or `QWEN_PROXY_ROLLOVER` is `full` (a summary that failed still counts the time it took). That turn's sends are not counted in `attempts`; a captcha in it is in `captcha_ms` |
   | `attempts` | sends of the turn to Qwen |
   | `first_byte_ms` | the answering attempt: from its completion request to Qwen's first SSE data line |
   | `thinking_ms` | first reasoning event to the first answer event; 0 without reasoning |
   | `answer_ms` | first content, tool call (Qwen's own `function_call` included), or image/video generation chunk to the end of the stream; for a video, the task polling too |
   | `captcha_ms` | time spent in `captcha.wait_for_human` during this request; it is inside the phase it interrupted, not added to the others |
   | `reasoning_chars`, `answer_chars` | characters decoded (counts only, never text) |
+  | `tool_calls` | tool calls in the answering attempt's reply (on the Qwen Code route told apart by `index`, else `id`) |
+  | `finish_reason` | the upstream's own `finish_reason` of the answering attempt (`stop`, `tool_calls`, `length`, ...); only the Qwen Code route gives one, else null |
+  | `thinking_mode` | the thinking mode sent (`Auto`, `Thinking`, `Fast`, `off`; on the Qwen Code route `code off` or `code budget N`) |
 
   What no field covers (creating a new chat, the readiness gate, a captcha on `chats/new`, uploads, the proxy's own
   work) is `total_ms` minus the others, never below 0; the page shows it as "other". Each finished chat request also
   logs one INFO line whose phases add up to the total, e.g.
   `timing qwen4-max@rt_sp: total 35.2s = wait 0.0 + first byte 4.1 + thinking 18.7 + answer 12.4 + other 0.0 (attempts 1, captcha 0.0, mode Auto)`
-  (`+ retry N` joins the sum when an earlier attempt failed). `/health.timing` is
+  (`+ retry N` joins the sum when an earlier attempt failed, `+ rollover N` when the old chat was asked for a
+  summary, and `, rollover summary` or `, rollover full` closes the brackets when the conversation moved to a new
+  chat). `/health.timing` is
   `{"requests", "total", "first_byte", "thinking", "answer", "wait"}`: medians in ms over the latest 50 requests with a
   `timing` (failed ones included), null before the first.
   `"backend"` and `"backend_reason"` **(addition)**: for a chat request, the route that answered (`"code"`, the
   Qwen Code route, or `"web"`) and why (`code/router.py`), e.g. `"weekly Agent limit 80% left > 20% reserve"`;
-  null for the other endpoints.
+  null for the other endpoints. A reason can gain a suffix: `"; asked again after an empty reply"` when the first
+  Qwen Code reply had no content and no tool call and it was sent once more, or `"; without the project's
+  instruction: WHY"`. A turn that moved to the web route before any answer reads `"backend": "web"`,
+  `"backend_reason": "Qwen Code failed before output: REASON"`; REASON is `"empty reply"` after a second empty
+  reply, `"empty reply, finish_reason length"` after one that ran out of tokens (never asked again: it would end the
+  same way), or `"the retry after an empty reply failed: CODE"` (a `code/` id is never moved: its client gets the
+  empty reply). A streamed turn moves inside the response it began: its client already has Qwen Code's
+  `X-Qwen-Backend: code` header and reasoning, and the web route's answer goes on in that stream with its `id` and
+  `model` and no second role chunk.
+  `"rollover"` **(addition)**: `"summary"` or `"full"` when the conversation outgrew its chat and this request
+  moved it to a new one (with a handoff summary, or with the whole history: `QWEN_PROXY_ROLLOVER=full`, a failed
+  summary, or a summary asked fewer than 3 turns before), else null.
+  `"tokens"`: `{"prompt", "completion"}` from the upstream's usage, plus `"cached"` **(addition)** on the Qwen Code
+  route when the gateway reports `prompt_tokens_details.cached_tokens` (the prompt tokens its prompt cache served,
+  see `QWEN_CODE_CACHE`); set back to null when an empty Qwen Code reply is dropped.
   `"tab"` **(addition)**: how the Qwen tab was at the request's last send in browser mode (`tab_state.py`, read by
   the readiness gate's own evaluate), else null: `{"state": visibilityState, "hidden", "focus": document.hasFocus(),
   "input_s": seconds since the page's last trusted input (a person's or the proxy's mouse moves; null = none since
@@ -96,9 +116,32 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   `--key`/`--token`-like flag, `KEY=value` with a secret-looking key, known key prefixes (`sk-`, `ghp_`, ...), and in
   every URL the userinfo password (or a bare userinfo), every query value, the fragment, path segments of 16+
   characters with at least 2 letters and 2 digits, and the segment after one named like key/token/secret.
-- `GET /ui/api/settings` → as in the contract. `kind` is `"str"` for path and decimal (`QWEN_PROXY_MIN_INTERVAL`)
-  settings **(deviation)**. Secrets show `"set"` or null and their `default` is null. Each row also has
-  `"locked": bool` **(addition)**: true for the settings the dashboard may not change (see `POST /ui/api/settings`).
+- `GET /ui/api/settings` → `{"path", "groups": [{"name", "description", "settings": [row]}]}`. `kind` is `"str"` for path
+  and decimal (`QWEN_PROXY_MIN_INTERVAL`) settings **(deviation)**. Secrets show `"set"` or null and their `default` is
+  null. Each row also has `"locked": bool` **(addition)**: true for the settings the dashboard may not change (see
+  `POST /ui/api/settings`). **(Addition)** What the page needs to draw a fitting control, all from `settings.SETTINGS`
+  (`SettingSpec.choices`, `minimum`, `maximum`, `step`, `unit`, `placeholder`, `input_type`):
+
+  | field | what |
+  |---|---|
+  | `input` | `toggle` (a bool), `select` (a fixed set of values), `number`, `text`, `secret`, `list` (comma-, `;`- or `;;`-separated values) |
+  | `choices` | for `select`: `[{"value", "label", "hint"}]` in display order (`hint`: one sentence on what picking it does); else null. On/off settings are bool toggles stored as `"1"`/`"0"`, never selects |
+  | `min`, `max`, `step`, `unit` | for `number` (each may be null; `unit` is `s`, `%`, `chars` or `per min`); all null otherwise |
+  | `placeholder` | a short example for `text`/`list` inputs, or null |
+  | `separator` | for `list`: what the items are separated by, as the setting is parsed (`SettingSpec.list_separator`): `","`, `";;"` (`QWEN_PROXY_TITLE_SKIP`, `QWEN_PROXY_REFUSAL_PATTERNS`, whose regexes may hold commas) or `";"` (`QWEN_PROJECT_MAP`); null otherwise |
+  | `pending` | the value config.env holds when the running server uses another one (a restart-only setting saved since the start, or one a flag, the environment or `.env` overrides), in `value`'s form; a key the file no longer holds while the running value came from it shows its default. Secrets show `"set"`, or `""` for a value removed. Null when nothing is pending. Values are compared parsed, so `~/x` or `on` vs `1` are not pending |
+
+  `description` is one sentence about what the group is for. Every setting is in a named group (no "Other").
+  Choices and ranges are checked by `settings.check_value`, the same check `qwen-proxy config set` and server start use.
+- `GET /ui/api/code` → the `/health.code` object (`mode`, `logged_in`, `plan`, `reserve`, `remaining_pct`,
+  `remaining_read_at`, `remaining_pct_age_s`, `exhausted_until`, `cooldown_until`, `requests`, `fallbacks`,
+  `empty_replies` (Qwen Code replies that finished with no text and no tool call), `last_error`, `prompt_tokens`
+  (the prompt tokens of every Qwen Code attempt since the start), `cached_tokens` (the part of them its prompt cache
+  served))
+  plus `"login"`: the dashboard's Qwen Code login (`code/login_flow.LOGIN.snapshot()`):
+  `{"state": "idle"|"pending"|"ok"|"failed"|"expired", "user_code", "authorization_url", "expires_at" (epoch s),
+  "opened": "chrome"|"browser"|"none"|null, "plan", "error"}` **(addition)**. Read from memory and the login file; nothing
+  is sent to auth.qwen.ai, api.qwen.ai or Qwen. No token is ever in it.
 - `GET /ui/api/usage` → the `/v1/usage` object as last read **(addition)**. It never reads Qwen (no GET does); the
   page reads with `POST /ui/api/usage/refresh`. `available` is null until the first read.
 - `GET /ui/api/update` → `{"enabled","repo","installed": {"version","commit","short","kind","where"},"latest": {"sha","short","date","message"}|null,"behind","ahead","checked_at","error","command"}`
@@ -114,7 +157,10 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   `{"candidates": [{"key","name","transport","target","source","status","note"}]}` **(deviation: was
   `GET /ui/api/mcp/import/claude`)**. Each listing makes new keys (a hash of a random listing id, the source, the
   name and the target); keys of an earlier listing stop working, and every key expires after 5 minutes.
-- `POST /ui/api/settings` `{"key","value"|null}` → `{"ok", "applied", "restart", "note"}`.
+- `POST /ui/api/settings` `{"key","value"|null}` → `{"ok", "applied", "restart", "note"}`. A value outside the
+  setting's `choices` (compared case-insensitively) or its `min`/`max` is 400 `invalid_request`, e.g.
+  `QWEN_CODE_MODE: must be one of off, explicit, prefer, fallback` or `QWEN_CODE_RESERVE: must be from 0 to 100%`,
+  and nothing is stored.
   The settings that widen who can reach the server or choose a program, profile, folder or config it uses are
   refused with 403 `setting_locked` ("… change this with `qwen-proxy config set`"), set or unset:
   `QWEN_HOST`, `QWEN_PUBLIC_URL`, `QWEN_PROXY_ALLOWED_HOSTS`, `QWEN_PROXY_ALLOWED_ORIGINS`, `QWEN_PROXY_UI`,
@@ -137,6 +183,16 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   says (that setting is for `POST /v1/usage/reset` only, and is locked here) **(addition)**.
 - `POST /ui/api/update/check` → the update object after asking GitHub (at most every 30 s; otherwise the last check)
   **(addition)**.
+- `POST /ui/api/code/login` → the login object of `GET /ui/api/code` **(addition)**. Starts Qwen Code's device login
+  (`LOGIN.start()`): asks auth.qwen.ai for a code, opens the approval page in a new Chrome window (`code/tab.py`, so the Qwen tab
+  is not hidden) and polls in the
+  background; it answers once the code is shown. While one is pending it returns that one. Already logged in: `state`
+  `ok` without a request.
+- `POST /ui/api/code/login/cancel` → the login object, after a pending login is stopped **(addition)**.
+- `POST /ui/api/code/logout` → the `GET /ui/api/code` object plus `"logged_out"` (false: there was no login) and
+  `"error"` **(addition)**. Stops a pending login, forgets the stored login and revokes its refresh token at
+  auth.qwen.ai (`CodeAuth.logout`, as `qwen-proxy code logout`). When the revoke fails the login is still forgotten here
+  and `error` says so (200).
 - `POST /ui/api/account/recheck` → a bare JSON array of doctor rows **(deviation: not wrapped in an object)**;
   reads Qwen at most once per 30 s.
 

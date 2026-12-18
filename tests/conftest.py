@@ -45,6 +45,7 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _reset_process_state() -> None:
     from qwen_proxy import account, captcha, client, concurrency, fallback, model_info, relogin, updates, usage
     from qwen_proxy.code import router as code_router
+    from qwen_proxy.code.login_flow import LOGIN as code_login
 
     # A hard block would answer every later test's requests with 503. A test's fake state (test_f_server's
     # FakeCaptcha) is still patched in at this teardown and has no block.
@@ -59,6 +60,7 @@ def _reset_process_state() -> None:
     concurrency.TURNS.clear()
     relogin.RELOGIN.clear()
     code_router.CODE.clear()
+    code_login.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -70,6 +72,20 @@ def no_github(monkeypatch: pytest.MonkeyPatch) -> None:
         raise ConnectionError(f"no network in tests: {url}")
 
     monkeypatch.setattr(updates.UPDATES, "_fetch", offline)
+
+
+@pytest.fixture(autouse=True)
+def no_real_tabs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Nothing opens a page in the user's Chrome (DevTools 9222) or default browser; tests of code.tab give it their
+    own port and webbrowser.open. Returns the URLs webbrowser.open was asked for."""
+    import webbrowser
+
+    from qwen_proxy.code import tab
+
+    asked: list[str] = []
+    monkeypatch.setattr(tab, "devtools_port", lambda: None)
+    monkeypatch.setattr(webbrowser, "open", lambda url, *a, **k: (asked.append(url), False)[1])
+    return asked
 
 
 @pytest.fixture(autouse=True)

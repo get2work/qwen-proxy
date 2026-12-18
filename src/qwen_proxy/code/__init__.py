@@ -4,7 +4,8 @@ Public API: snapshot, close.
 
 ``auth`` (device-flow login, rotating refresh, ``~/.qwen-proxy/code_credentials.json``), ``backend`` (the
 OpenAI-compatible pass-through to ``https://api.qwen.ai/compatible-mode/v1``) and ``router`` (which turns go
-there, QWEN_CODE_MODE). The route draws on the weekly Agent limit that ``usage.py`` reads; web chat does not.
+there, QWEN_CODE_MODE), ``login_flow`` (a device login run in the background: startup offer, dashboard) and ``tab``
+(opens the approval page in the proxy's Chrome). The route draws on the weekly Agent limit that ``usage.py`` reads; web chat does not.
 """
 
 from __future__ import annotations

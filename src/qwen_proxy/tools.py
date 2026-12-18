@@ -17,6 +17,7 @@ still looks like a call to an offered tool is logged as a WARNING.
 
 from __future__ import annotations
 
+import bisect
 import json
 import logging
 import re
@@ -68,6 +69,10 @@ _LINE_END = re.compile(r"[ \t]*(?:```[ \t]*)?(?:\r?\n|\Z)")
 _CALL_KEYS = frozenset({"name", "tool", "arguments", "parameters", "id", "type", "function"})
 _UNWRAP = 2
 """Wrapper levels around a call that are removed ({"name": "UseTool", "arguments": {CALL}})."""
+_REPAIRS = 3
+"""Missing brackets added to a ``{"tool_calls": ...}`` envelope; more and it is not taken for a call."""
+_CLOSER = {"{": "}", "[": "]"}
+_ARGUMENT_KEYS = ("arguments", "parameters", "function")
 
 
 # ---------------------------------------------------------------------------
@@ -327,31 +332,79 @@ class _Found:
     native: bool = False
 
 
-def _scan_object(text: str, start: int) -> tuple[int, int] | None:
-    """End (exclusive) of the ``{...}`` at ``start`` and how many ``}`` are missing at the end of text.
+_SCANNED = re.compile(r'["\\{}]')
+_OUT, _IN, _ESC = 0, 1, 2  # outside a string, inside one, after a backslash inside one
 
-    None when the text ends inside a string.
-    """
-    depth = 0
-    in_string = escaped = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return i + 1, 0
-    return None if in_string else (len(text), depth)
+
+class _Scanner:
+    """The bracket scans of one reply. Every ``{`` is tried as a start, and from inside an unclosed object or
+    envelope each scan would run to the end of the text: quadratic (a cut 96 KB reply took 41 s, 2026-12-17).
+
+    :meth:`object_end` answers from a table built in one backward pass; :meth:`envelope` remembers the envelope
+    starts that a failed scan proved fail too."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.failed: set[int] = set()
+        self._pos: list[int] | None = None
+
+    def envelope(self, start: int) -> tuple[int, str] | None:
+        if start in self.failed:
+            return None
+        return _balanced(self.text, start, self.failed)
+
+    def object_end(self, start: int) -> tuple[int, int] | None:
+        """End (exclusive) of the ``{...}`` at ``start`` and how many ``}`` are missing at the end of text.
+
+        None when the text ends inside a string."""
+        if self._pos is None:
+            self._build()
+        assert self._pos is not None
+        succ = self._succ[3 * bisect.bisect_left(self._pos, start) + _OUT]
+        if succ < 0:
+            return len(self.text), 1
+        close = self._close[succ]
+        if close >= 0:
+            return self._pos[close // 3] + 1, 0
+        return None if self._in_string[succ] else (len(self.text), 1 + self._sum[succ])
+
+    def _build(self) -> None:
+        """For each (bracket/quote/backslash, string state) node: the next node, the ``{``-minus-``}`` sum from
+        it to the end, whether the text ends in a string, and the first node where that sum reaches -1."""
+        text = self.text
+        pos = [m.start() for m in _SCANNED.finditer(text)]
+        size = 3 * len(pos)
+        succ, total, close, in_string = [-1] * size, [0] * size, [-1] * size, [False] * size
+        for k in range(len(pos) - 1, -1, -1):
+            ch = text[pos[k]]
+            last = k + 1 == len(pos)
+            adjacent = not last and pos[k + 1] == pos[k] + 1  # an escape lasts one character
+            for state in (_OUT, _IN, _ESC):
+                weight = 0
+                if state == _OUT:
+                    after = _IN if ch == '"' else _OUT
+                    weight = 1 if ch == "{" else -1 if ch == "}" else 0
+                elif state == _IN:
+                    after = _OUT if ch == '"' else _ESC if ch == "\\" else _IN
+                else:
+                    after = _IN
+                if after == _ESC and not adjacent:
+                    after = _IN
+                node = 3 * k + state
+                if last:
+                    total[node], in_string[node] = weight, after != _OUT
+                    close[node] = node if weight < 0 else -1
+                    continue
+                nxt = succ[node] = 3 * (k + 1) + after
+                total[node], in_string[node] = weight + total[nxt], in_string[nxt]
+                if weight < 0:
+                    close[node] = node
+                elif weight == 0:
+                    close[node] = close[nxt]
+                else:  # past the ``}`` that closes this ``{``, the next one that goes below
+                    inner = close[nxt]
+                    close[node] = -1 if inner < 0 or succ[inner] < 0 else close[succ[inner]]
+        self._pos, self._succ, self._sum, self._close, self._in_string = pos, succ, total, close, in_string
 
 
 def _strip_commas(raw: str, *, slots: bool = False) -> str:
@@ -396,9 +449,121 @@ def _loads(raw: str) -> Any:
         return None
 
 
-def _read_object(text: str, start: int) -> tuple[int, Any] | None:
-    """Parse the JSON object at ``start``; returns (end, value). One missing final ``}`` is allowed."""
-    scanned = _scan_object(text, start)
+class _Frame:
+    """An open bracket in :func:`_balanced`."""
+
+    __slots__ = ("opener", "pos", "added", "inside", "key", "done", "call", "args")
+
+    def __init__(self, opener: str, pos: int, added: int, inside: bool, call: bool = False) -> None:
+        self.opener, self.pos, self.added, self.inside, self.call = opener, pos, added, inside, call
+        self.key: str | None = None  # the object's current key
+        self.done = False  # a call's arguments (or function) value is complete
+        self.args = False  # an "arguments" (or "parameters") key came, here or in its "function" object
+
+
+def _balanced(text: str, start: int, failed: set[int] | None = None) -> tuple[int, str] | None:
+    """End of the ``{"tool_calls": ...}`` envelope at ``start`` and its text with up to :data:`_REPAIRS` missing
+    ``}``/``]`` added: before a ``]`` or ``}`` that closes an outer bracket, before the ``,`` of a ``{`` that follows
+    a comma inside an object (the next call), and at the end. None when that is not enough or the text ends in a
+    string. Qwen closed only two of a wrapper call's three objects (``"}}, , ]}``, live 2026-12-17).
+
+    A reply cut inside the list is closed only when its last call has a complete ``arguments`` value: it would
+    otherwise become a call with no or half its arguments, so a last call without that key keeps it all text. A
+    closed list missing only the envelope's ``}`` is closed whatever its calls hold (tools with no arguments).
+    ``failed`` collects the ``{`` still open at the end of a failed scan whose own scan fails the same way."""
+    out: list[str] = []
+    stack: list[_Frame] = []
+    last_call: _Frame | None = None
+
+    def pop() -> _Frame:
+        nonlocal last_call
+        frame = stack.pop()
+        if frame.args and stack and stack[-1].key == "function":
+            stack[-1].args = True
+        if frame.call:
+            last_call = frame
+        return frame
+
+    added = 0
+    in_string = escaped = False
+    last = ""  # the last character outside strings and whitespace (a string counts as its closing ")
+    comma = 0  # where in ``out`` the last run of commas starts
+    opened = 0  # where the last string starts
+    said: str | None = None  # the last short string: a key when a ":" follows
+    for i in range(start, len(text)):
+        ch = text[i]
+        out.append(ch)
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+                said = text[opened + 1:i] if i - opened <= 20 else None
+            continue
+        if ch == '"':
+            in_string, opened = True, i
+        elif ch == ":" and stack and stack[-1].opener == "{":
+            stack[-1].key = said
+            if said in ("arguments", "parameters"):
+                stack[-1].args = True
+        elif ch == "," and last != ",":
+            comma = len(out) - 1
+            if stack and stack[-1].key in _ARGUMENT_KEYS:
+                stack[-1].done = True
+        elif ch == "{" and last == "," and stack[-1].opener == "{":
+            # A "{" can follow a comma in an object only as the next call: the one before was left open.
+            out.insert(comma, "}")
+            pop()
+            added += 1
+        elif ch in "}]":
+            opener = "{" if ch == "}" else "["
+            if not any(frame.opener == opener for frame in stack):
+                return None
+            while stack[-1].opener != opener:
+                out.insert(len(out) - 1, _CLOSER[pop().opener])
+                added += 1
+            pop()
+        if ch in "{[":
+            parent = stack[-1] if stack else None
+            inside = parent is not None and (parent.inside or parent.key in ("arguments", "parameters"))
+            call = ch == "{" and len(stack) == 2 and stack[1].opener == "["  # an item of the tool_calls list
+            stack.append(_Frame(ch, i, added, inside, call))
+        if added > _REPAIRS:
+            return None
+        if not ch.isspace():
+            last = ch
+        if not stack:
+            return i + 1, "".join(out)
+    if in_string or len(stack) + added > _REPAIRS:
+        if failed is not None:
+            failed.update(frame.pos for depth, frame in enumerate(stack)
+                          if in_string or len(stack) - depth + added - frame.added > _REPAIRS)
+        return None
+    inner = stack[-1]
+    if any(frame.inside for frame in stack) or (len(stack) > 1 and inner.opener == "{" and not (
+            inner.done or (inner.key in _ARGUMENT_KEYS and last not in ":,"))):
+        return None
+    open_call = next((depth for depth, frame in enumerate(stack) if frame.call), None)
+    if len(stack) > 1 and not (any(frame.args for frame in stack[open_call:]) if open_call is not None
+            else last_call is None or last_call.args):
+        return None
+    return len(text), "".join(out) + "".join(_CLOSER[frame.opener] for frame in reversed(stack))
+
+
+def _read_object(text: str, start: int, scanner: _Scanner | None = None) -> tuple[int, Any] | None:
+    """Parse the JSON object at ``start``; returns (end, value). One missing final ``}`` is allowed, and in a
+    ``{"tool_calls": ...}`` envelope a few missing brackets anywhere (:func:`_balanced`)."""
+    scanner = scanner or _Scanner(text)
+    if _ENVELOPE.match(text, start):
+        balanced = scanner.envelope(start)
+        if balanced is None:
+            return None
+        end, raw = balanced
+        value = _loads(raw)
+        return (end, value) if isinstance(value, dict) else None
+    scanned = scanner.object_end(start)
     if scanned is None:
         return None
     end, missing = scanned
@@ -569,12 +734,12 @@ def _inside(pos: int, spans: list[tuple[int, int]]) -> tuple[int, int] | None:
     return None
 
 
-def _legacy_calls(text: str, names: set[str], blocked: list[tuple[int, int]]) -> list[_Found]:
+def _legacy_calls(text: str, names: set[str], blocked: list[tuple[int, int]], scanner: _Scanner) -> list[_Found]:
     found = []
     for match in _LEGACY.finditer(text):
         if _inside(match.start(), blocked):
             continue
-        read = _read_object(text, match.end())
+        read = _read_object(text, match.end(), scanner)
         name = _resolve(match.group(1), names) if read else None
         if name:
             found.append(_Found(match.start(), read[0], name, read[1]))
@@ -583,7 +748,7 @@ def _legacy_calls(text: str, names: set[str], blocked: list[tuple[int, int]]) ->
 
 def _json_calls(
     text: str, names: set[str], blocked: list[tuple[int, int]], rejected: list[tuple[int, int, str]],
-    dropped: list[tuple[int, int, str]],
+    dropped: list[tuple[int, int, str]], scanner: _Scanner,
 ) -> list[_Found]:
     found = []
     pos = text.find("{")
@@ -592,7 +757,7 @@ def _json_calls(
         if span:
             pos = text.find("{", span[1])
             continue
-        read = _read_object(text, pos)
+        read = _read_object(text, pos, scanner)
         if read is None:
             pos = text.find("{", pos + 1)
             continue
@@ -670,9 +835,10 @@ def _find(
     rejected: list[tuple[int, int, str]] = []
     dropped: list[tuple[int, int, str]] = []
     native, native_spans = _native_calls(text, names, schemas)
-    legacy = _legacy_calls(text, names, native_spans)
+    scanner = _Scanner(text)
+    legacy = _legacy_calls(text, names, native_spans, scanner)
     blocked = native_spans + [(f.start, f.end) for f in legacy]
-    calls = native + legacy + _json_calls(text, names, blocked, rejected, dropped)
+    calls = native + legacy + _json_calls(text, names, blocked, rejected, dropped, scanner)
     markup = native_spans + [(f.start, f.end) for f in calls]
 
     for start, end in _fences(text):

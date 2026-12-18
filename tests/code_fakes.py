@@ -125,8 +125,9 @@ class FakeQwenCode:
         assert record["form"] == {"client_id": CLIENT_ID, "scope": "model:invoke profile:read"}
         return web.json_response({
             "device_code": "dev-SECRET-1", "user_code": "ABCD-1234",
-            "verification_uri": "https://chat.qwen.ai/authorize",
-            "verification_uri_complete": "https://chat.qwen.ai/authorize?user_code=ABCD-1234",
+            # what auth.qwen.ai sent live; opening it shows no approval page
+            "verification_uri": "https://chat.qwen.ai/device",
+            "verification_uri_complete": "https://chat.qwen.ai/device?user_code=ABCD-1234",
             "expires_in": 600, "interval": 5,
         })
 

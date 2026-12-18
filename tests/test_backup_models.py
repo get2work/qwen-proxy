@@ -328,7 +328,7 @@ def test_health_has_the_new_parts(settings):
     ("QWEN_PROXY_FALLBACK_ON", "timeout", "unknown 'timeout'"),
     ("QWEN_PROXY_REFUSAL_PATTERNS", "(", "not a valid regex"),
     ("QWEN_PROXY_CONTEXT_LENGTH", "qwen4-max=lots", "bad context length"),
-    ("QWEN_PROXY_MAX_CONCURRENT", "-1", "0 (unlimited) or more"),
+    ("QWEN_PROXY_MAX_CONCURRENT", "-1", "must be 0 or more"),
 ])
 def test_config_set_refuses_bad_values(capsys, key, value, says):
     assert cli.main(["config", "set", key, value]) == 1

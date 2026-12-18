@@ -126,13 +126,11 @@ def test_ctrl_c_is_a_clean_exit(monkeypatch):
     assert cli.main([]) == 0
 
 
-def test_legacy_env_vars_warn_once_each(served, monkeypatch, capsys):
+def test_old_portal_env_vars_are_ignored_silently(served, monkeypatch, capsys):
     monkeypatch.setenv("QWEN_PORTAL_URL", "http://x")
     monkeypatch.setenv("QWEN_PORTAL_MCP_MODEL", "m")
-    cli.main([])
-    err = capsys.readouterr().err
-    assert err.count("QWEN_PORTAL_URL is no longer read; rename it to QWEN_PROXY_URL") == 1
-    assert err.count("QWEN_PORTAL_MCP_MODEL") == 1
+    assert cli.main([]) == 0
+    assert "QWEN_PORTAL" not in capsys.readouterr().err
     assert served[0]["settings"].proxy_url == "http://127.0.0.1:8090"
 
 

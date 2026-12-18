@@ -6,8 +6,9 @@ check_reserve, Route, UseWeb, CodeState, CodeRoute, CODE, should_use_code, injec
 Modes: ``off``; ``explicit`` (only ``code/<model>`` ids); ``prefer`` (every plain text turn whose model is in
 QWEN_CODE_MODELS while the weekly Agent limit is above QWEN_CODE_RESERVE %); ``fallback`` (the same, but only
 while the web route has a captcha pending or a hard block). A ``code/`` id always goes to Qwen Code and its
-errors reach the client; an automatic turn that fails before the gateway's first event goes back to the web route
-(:class:`UseWeb`). After a 402 the route is skipped until ``reset_at``, after a 429 for a cool-down.
+errors reach the client; an automatic turn that fails before the gateway's first event, or answers empty twice,
+goes back to the web route (:class:`UseWeb`; a streamed one that already began goes on in the same response).
+After a 402 the route is skipped until ``reset_at``, after a 429 for a cool-down.
 The weekly % is ``usage.USAGE``'s last read (the dashboard's "Agent limit ... % left"); when it is older than
 :data:`USAGE_MAX_AGE` one background read is started, never one per chat. A % last read more than
 :data:`PCT_MAX_AGE` ago is unknown: ``prefer`` then stays on the web route, ``fallback`` (the web route is down
@@ -18,9 +19,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -30,7 +33,8 @@ from ..contracts import DEFAULT_MODEL
 from ..errors import InvalidRequest, ProjectError, QwenError, classify
 from ..models import parse_model_id
 from .auth import CodeAuth
-from .backend import CodeAnswer, CodeBackend, CodeQuotaExhausted, CodeRateLimited, drop_reasoning, gateway_body
+from .backend import (CodeAnswer, CodeBackend, CodeQuotaExhausted, CodeRateLimited, CodeUnavailable, drop_reasoning,
+                      gateway_body)
 
 __all__ = [
     "MODES", "PREFIX", "DEFAULT_MODELS", "DEFAULT_RESERVE", "USAGE_MAX_AGE", "PCT_MAX_AGE", "parse_mode",
@@ -51,9 +55,12 @@ UNKNOWN_RESET = 3600.0
 SSE_HEADERS = {"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
 _DONE = b"data: [DONE]\n\n"
 _TEXT_PARTS = ("text", "input_text")
+_EVENT_END = re.compile(rb"\r?\n\r?\n")
 
 # The server's project lookup on the web route: None when the request names no project, else (project id, token).
 ProjectLookup = Callable[[], Awaitable["tuple[str | None, str | None] | None"]]
+# The web route's turn as SSE frames, for a stream that already began: (the stream's id and model, a role was sent).
+WebStream = Callable[["dict[str, str] | None", bool], AsyncIterator[Any]]
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +229,9 @@ class CodeState:
     def clear(self) -> None:
         self.requests = 0
         self.fallbacks = 0
+        self.empty_replies = 0  # gateway attempts that ended with no content and no tool call
+        self.prompt_tokens = 0  # every attempt's usage.prompt_tokens, and the part the prompt cache served
+        self.cached_tokens = 0
         self.last_error: str | None = None
         self.exhausted_until: float | None = None
         self.cooldown_until: float | None = None
@@ -342,12 +352,14 @@ class CodeRoute:
     # -- serving --------------------------------------------------------------------
 
     async def serve(self, body: Mapping[str, Any], *, project_id: str | None = None, transport: Any = None,
-                    token: str | None = None, project: ProjectLookup | None = None, request: Any = None) -> Any:
+                    token: str | None = None, project: ProjectLookup | None = None, request: Any = None,
+                    web: WebStream | None = None) -> Any:
         """The response when Qwen Code serves this turn, else None: the web route goes on (also after an
         automatic turn failed before any byte). A ``code/`` id's errors are raised.
 
         ``project`` (the server's) is called only for a Qwen Code turn, so deciding never waits on the web route.
-        ``request`` (Starlette's) stops a non-streamed turn when its client disconnects."""
+        ``request`` (Starlette's) stops a non-streamed turn when its client disconnects. ``web`` runs a streamed
+        turn on the web route inside the response already begun, after empty replies."""
         from ..server.eventlog import note
 
         route = self.decide(body, transport=transport)
@@ -356,7 +368,7 @@ class CodeRoute:
             return None
         try:
             return await self.run(body, route, project_id=project_id, transport=transport, token=token,
-                                  project=project, request=request)
+                                  project=project, request=request, web=web)
         except UseWeb as exc:
             self.state.fallbacks += 1
             note(backend="web", backend_reason=f"Qwen Code failed before output: {exc.reason}")
@@ -365,9 +377,14 @@ class CodeRoute:
 
     async def run(self, body: Mapping[str, Any], route: Route, *, project_id: str | None = None,
                   transport: Any = None, token: str | None = None, project: ProjectLookup | None = None,
-                  request: Any = None) -> Any:
+                  request: Any = None, web: WebStream | None = None) -> Any:
         """Serve ``route``; an automatic route raises :class:`UseWeb` for a failure before the gateway's first
-        event. After it the turn is metered: its errors reach the client and it never runs again on the web route."""
+        event. After it the turn is metered: its errors reach the client.
+
+        An empty reply (no content and no tool call, reasoning only included) is asked again once, unless it ended
+        on ``finish_reason: length`` (it would again); then an automatic turn goes to the web route and a ``code/``
+        id's client gets it as it came. A streamed turn begins at the gateway's first event and goes on in that
+        response (:meth:`_stream`)."""
         from ..server.eventlog import note
         from ..settings import get_settings
 
@@ -390,33 +407,48 @@ class CodeRoute:
             raise self._failed(exc, route, "the project's instruction could not be read") from None
         reasoning = get_settings().reasoning
         clock = timing.current()
-        clock.attempt()
-        clock.send(f"code {thinking}")
         headers = {"X-Qwen-Backend": "code", "X-Qwen-Model": str(route.model)}
-        streamed = body.get("stream") is True
-        answer = None if streamed else CodeAnswer()
-        if answer is not None:  # the gateway's own non-streamed answer comes only when finished: no idle limit fits
-            payload["stream_options"] = {"include_usage": True}
-        observe = _observer(clock, answer)
-        try:
-            relay = await self.backend.stream(payload, observe=observe, strip_reasoning=streamed and not reasoning)
-        except QwenError as exc:
-            clock.failed()
-            raise self._failed(exc, route, classify(exc).code) from None
-        if answer is None:
-            return _streaming(self._relay(relay, clock), {**SSE_HEADERS, **headers})
-        try:
-            await _while_connected(request, _drain(relay))
-            if relay.error is not None:
-                raise relay.error
-        except _ClientGone:
-            raise
-        except QwenError as exc:
-            self.state.note_failure(exc)
-            raise
-        finally:
-            clock.end()
-            relay.close()
+        if body.get("stream") is True:
+            clock.attempt()
+            clock.send(f"code {thinking}")
+            watch = _Watch(clock, None, self.state)
+            try:
+                # Qwen Code marks the conversation for the cache only on streamed requests: the others are one-offs.
+                relay = await self.backend.stream(payload, observe=watch, strip_reasoning=not reasoning)
+            except QwenError as exc:
+                clock.failed()
+                raise self._failed(exc, route, classify(exc).code) from None
+            turn = self._stream(relay, watch, route, payload, thinking, strip=not reasoning, web=web)
+            return _streaming(turn, {**SSE_HEADERS, **headers})
+        payload["stream_options"] = {"include_usage": True}  # the gateway's own answer comes only when finished
+        for tries in (1, 2):
+            clock.attempt()
+            clock.send(f"code {thinking}")
+            answer = CodeAnswer()
+            watch = _Watch(clock, answer, self.state)
+            try:
+                relay = await self.backend.stream(payload, observe=watch, history=False)
+            except QwenError as exc:
+                clock.failed()
+                raise self._failed(exc, route, classify(exc).code) from None
+            try:
+                await _while_connected(request, _drain(relay))
+                if relay.error is not None:
+                    raise relay.error
+            except BaseException as exc:
+                if isinstance(exc, QwenError) and not isinstance(exc, _ClientGone):
+                    self.state.note_failure(exc)
+                raise
+            finally:
+                clock.end()
+                relay.close()
+            if watch.answering():
+                break
+            then = self._empty(clock, watch, route, tries, web=True)
+            if then == "keep":
+                break
+            if then == "web":
+                raise UseWeb(CodeUnavailable("Qwen Code sent an empty reply"), _empty_reason(clock))
         value = answer.result()
         if not reasoning:
             drop_reasoning(value)
@@ -428,26 +460,148 @@ class CodeRoute:
             return exc
         return UseWeb(exc, reason)
 
-    async def _relay(self, relay: Any, clock: timing.Timing) -> Any:
-        from ..server.errors import sse_error_frame
+    def _empty(self, clock: timing.Timing, watch: _Watch, route: Route, tries: int, *, web: bool) -> str:
+        """Count and log an empty reply; what comes next: ``retry`` (the gateway once more), ``web`` (the web
+        route) or ``keep`` (the client gets it as it came: a code/ id, or no web route to go to)."""
+        from ..server.eventlog import note
 
-        noted = False
+        self.state.empty_replies += 1
+        length = clock.finish_reason == "length"
+        then = "retry" if tries == 1 and not length else "keep" if route.explicit or not web else "web"
+        why = {"retry": "asking again", "web": "the turn goes to the web route", "keep": "the client gets it"}[then]
+        log.warning("Qwen Code sent an empty reply: no content and no tool call (finish_reason %s, %s completion "
+                    "tokens, %d reasoning chars); %s%s", clock.finish_reason,
+                    "?" if watch.completion is None else watch.completion, clock.reasoning_chars, why,
+                    " without asking again: it ran out of tokens and would again" if length and tries == 1 else "")
+        if then != "keep":
+            clock.failed()
+            note(tokens=None)
+        if then == "retry":
+            note(backend_reason=f"{route.reason}; asked again after an empty reply")
+        return then
+
+    async def _stream(self, relay: Any, watch: _Watch, route: Route, payload: dict[str, Any], thinking: str, *,
+                      strip: bool, web: WebStream | None) -> AsyncIterator[Any]:
+        """A streamed turn, from the gateway's first event: thinking goes out live and ``: keep-alive`` comments
+        fill every silence of the web route's interval. An empty reply is asked again, then run on the web route
+        (``web``), in this same response: one stream with the first attempt's id and model, one role, one [DONE]."""
+        from ..server.errors import sse_error_frame
+        from ..server.eventlog import note
+
+        clock = watch.clock
+        sent = _Sent()
+        opening: asyncio.Future[Any] | None = None
+        why = "empty reply"
         try:
-            async for chunk in relay:
-                if relay.error is not None and not noted:  # the gateway's own error event: relayed, and marked
-                    noted = True
-                    self.state.note_failure(relay.error)
-                yield chunk
-            if relay.error is not None and not relay.done:
-                yield _DONE
+            for tries in (1, 2):
+                outcome: dict[str, list[bytes]] = {}
+                async for chunk in self._attempt(relay, sent, outcome, later=tries > 1):
+                    yield chunk
+                relay.close()
+                if "empty" not in outcome:
+                    clock.end()
+                    return
+                then = self._empty(clock, watch, route, tries, web=web is not None)
+                if then == "keep":
+                    yield b"".join(outcome["empty"])
+                    clock.end()
+                    return
+                if then == "web":
+                    why = _empty_reason(clock)
+                    break
+                clock.attempt()
+                clock.send(f"code {thinking}")
+                watch = _Watch(clock, None, self.state)
+                opening = asyncio.ensure_future(self.backend.stream(payload, observe=watch, strip_reasoning=strip))
+                async for beat in _beats(opening):
+                    yield beat
+                try:
+                    relay = opening.result()
+                except QwenError as exc:
+                    clock.failed()
+                    self.state.note_failure(exc)
+                    if route.explicit or web is None:
+                        yield sse_error_frame(exc).encode()
+                        yield _DONE
+                        return
+                    why = f"the retry after an empty reply failed: {classify(exc).code}"
+                    break
+            assert web is not None
+            self.state.fallbacks += 1
+            note(backend="web", backend_reason=f"Qwen Code failed before output: {why}")
+            log.info("Qwen Code sent no answer (%s); the turn goes on on the web route in the same response", why)
+            async with contextlib.aclosing(web(sent.head, sent.role)) as frames:
+                async for frame in frames:
+                    yield frame
         except Exception as exc:  # after the first byte: the stream ends with an error event, as on the web route
-            if isinstance(exc, QwenError):
-                self.state.note_failure(exc)
+            log.warning("the Qwen Code stream failed: %s", classify(exc).message)
             yield sse_error_frame(exc).encode()
             yield _DONE
         finally:
-            clock.end()
+            if opening is not None and not opening.done():
+                opening.cancel()
             relay.close()
+
+    async def _attempt(self, relay: Any, sent: _Sent, outcome: dict[str, list[bytes]], *,
+                       later: bool) -> AsyncIterator[Any]:
+        """One gateway attempt into the client's stream. Until its first content or tool call, an event that ends
+        it (a finish_reason, usage, [DONE]) is held: ``outcome["empty"]`` gets what was held when none came. A
+        ``later`` attempt is rewritten to continue the first one (:meth:`_Sent.continued`)."""
+        from ..server.errors import sse_error_frame
+
+        held: list[bytes] = []
+        live = noted = False
+        chunk: bytes | None = relay.first
+        reading: asyncio.Future[bytes | None] | None = None
+        try:
+            while True:
+                out: list[bytes] = []
+                for event in _events(chunk or b""):
+                    value = _payload(event)
+                    event = sent.continued(event, value) if later else sent.see(event, value)
+                    if not live:
+                        kind = _kind(value)
+                        if kind in ("answer", "error"):
+                            live, out, held = True, out + held, []
+                        elif kind == "end" or held:  # held from the first end on, so the order stays
+                            held.append(event)
+                            continue
+                    out.append(event)
+                if relay.error is not None and not noted:  # the gateway's own error event: relayed, and marked
+                    noted = True
+                    self.state.note_failure(relay.error)
+                if out:
+                    yield b"".join(out)
+                beat, keepalive = _heartbeat()
+                reading = reading or asyncio.ensure_future(relay.read())
+                done, _ = await asyncio.wait({reading}, timeout=beat)
+                if not done:
+                    chunk = None
+                    yield keepalive
+                    continue
+                finished, reading = reading, None
+                chunk = finished.result()
+                if chunk is None:
+                    break
+        except CodeUnavailable as exc:  # a break: after what came, as an error event
+            self.state.note_failure(exc)
+            yield b"".join(held) + sse_error_frame(exc).encode() + _DONE
+            return
+        finally:
+            if reading is not None:
+                reading.cancel()
+        if not live and relay.done:
+            outcome["empty"] = held
+            return
+        tail = b"".join(held)
+        if relay.error is not None:
+            yield tail + (b"" if relay.done else _DONE)
+        elif not relay.done:
+            exc = CodeUnavailable("the Qwen Code stream ended before [DONE]")
+            self.state.note_failure(exc)
+            yield tail + sse_error_frame(exc).encode() + _DONE
+        elif tail:
+            yield tail
 
     async def _carry_project(self, messages: list[Any], project: ProjectLookup, route: Route,
                              transport: Any) -> list[Any]:
@@ -511,7 +665,9 @@ class CodeRoute:
             "remaining_pct_age_s": None if (age := remaining_age()) is None else round(age),
             "exhausted_until": _iso(self.state.exhausted_until) if exhausted else None,
             "cooldown_until": _iso(self.state.cooldown_until) if self.state.cooling() else None,
-            "requests": self.state.requests, "fallbacks": self.state.fallbacks, "last_error": self.state.last_error,
+            "requests": self.state.requests, "fallbacks": self.state.fallbacks,
+            "empty_replies": self.state.empty_replies, "last_error": self.state.last_error,
+            "prompt_tokens": self.state.prompt_tokens, "cached_tokens": self.state.cached_tokens,
         }
 
 
@@ -554,36 +710,165 @@ def _consume(task: asyncio.Future[Any]) -> None:
         task.exception()
 
 
-def _observer(clock: timing.Timing, answer: CodeAnswer | None = None) -> Callable[[dict], None]:
-    """Fill the request's timing (and token counts) from the gateway's events; text is kept only in ``answer``."""
-    from ..server.eventlog import note
+class _Watch:
+    """One gateway attempt, event by event: fills the request's timing and token counts (counts, never text); the
+    text goes only into ``answer``. :meth:`answering`: content or a tool call has come."""
 
-    def observe(event: dict) -> None:
-        if answer is not None:
-            answer.add(event)
+    def __init__(self, clock: timing.Timing, answer: CodeAnswer | None = None, state: CodeState | None = None) -> None:
+        self.clock = clock
+        self.answer = answer
+        self.state = state
+        self.calls: set[tuple[int, Any]] = set()
+        self.completion: int | None = None
+        self._answering = False
+
+    def answering(self) -> bool:
+        return self._answering
+
+    def __call__(self, event: dict) -> None:
+        from ..server.eventlog import note
+
+        clock = self.clock
+        if self.answer is not None:
+            self.answer.add(event)
         now = timing.clock()
         if clock.first_byte is None:
             clock.first_byte = now
         for choice in event.get("choices") or []:
             if not isinstance(choice, dict):
                 continue
+            if isinstance(choice.get("finish_reason"), str) and choice["finish_reason"]:
+                clock.finish_reason = choice["finish_reason"]
             part = choice.get("delta") if isinstance(choice.get("delta"), dict) else choice.get("message")
             if not isinstance(part, dict):
                 continue
-            thought, said = part.get("reasoning_content"), part.get("content")
+            thought, said, calls = part.get("reasoning_content"), part.get("content"), part.get("tool_calls")
             if isinstance(thought, str) and thought:
                 clock.reasoning_chars += len(thought)
                 if clock.thought is None:
                     clock.thought = now
-            if (isinstance(said, str) and said) or part.get("tool_calls"):
+            if isinstance(calls, list):
+                self._count(choice.get("index"), calls)
+            if (isinstance(said, str) and said) or calls:
+                self._answering = True
                 clock.answer_chars += len(said) if isinstance(said, str) else 0
                 if clock.answered is None:
                     clock.answered = now
         usage = event.get("usage")
         if isinstance(usage, dict) and isinstance(usage.get("prompt_tokens"), int):
-            note(tokens={"prompt": usage["prompt_tokens"], "completion": int(usage.get("completion_tokens") or 0)})
+            self.completion = int(usage.get("completion_tokens") or 0)
+            tokens = {"prompt": usage["prompt_tokens"], "completion": self.completion}
+            details = usage.get("prompt_tokens_details")
+            cached = details.get("cached_tokens") if isinstance(details, dict) else None
+            if isinstance(cached, int) and not isinstance(cached, bool):
+                tokens["cached"] = cached  # DashScope's prompt-cache hits
+            if self.state is not None:
+                self.state.prompt_tokens += tokens["prompt"]
+                self.state.cached_tokens += tokens.get("cached", 0)
+            note(tokens=tokens)
 
-    return observe
+    def _count(self, choice: Any, calls: list[Any]) -> None:
+        """Calls are told apart by ``index`` (by ``id`` without one), as :class:`CodeAnswer` joins them."""
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            key = call["index"] if isinstance(call.get("index"), int) else call.get("id") or None
+            if key is None and not self.calls:
+                key = 0
+            if key is not None:
+                self.calls.add((choice, key))
+        self.clock.tool_calls = len(self.calls)
+
+
+class _Sent:
+    """What a streamed turn's client has had: the stream's ``id`` and ``model`` (of its first event that names
+    them) and whether a role came. A later attempt's events are made to continue that stream."""
+
+    def __init__(self) -> None:
+        self.head: dict[str, str] | None = None
+        self.role = False
+
+    def see(self, event: bytes, value: Any) -> bytes:
+        if isinstance(value, dict):
+            if self.head is None and isinstance(value.get("id"), str):
+                self.head = {key: value[key] for key in ("id", "model") if isinstance(value.get(key), str)}
+            self.role = self.role or any(isinstance(c, dict) and isinstance(c.get("delta"), dict) and "role" in c["delta"]
+                                         for c in value.get("choices") or [])
+        return event
+
+    def continued(self, event: bytes, value: Any) -> bytes:
+        if not isinstance(value, dict) or "choices" not in value or (self.head is None and not self.role):
+            return self.see(event, value)  # an error event (or anything but a chunk) goes as it came
+        value = {**value, **(self.head or {})}
+        for choice in value.get("choices") or []:
+            if self.role and isinstance(choice, dict) and isinstance(choice.get("delta"), dict):
+                choice["delta"] = {k: v for k, v in choice["delta"].items() if k != "role"}
+        return b"data: " + json.dumps(value, ensure_ascii=False).encode() + b"\n\n"
+
+
+def _events(chunk: bytes) -> list[bytes]:
+    """Whole SSE events, each with its blank line."""
+    out, start = [], 0
+    for end in _EVENT_END.finditer(chunk):
+        out.append(chunk[start:end.end()])
+        start = end.end()
+    if start < len(chunk):
+        out.append(chunk[start:])
+    return out
+
+
+_DONE_EVENT = object()
+
+
+def _payload(event: bytes) -> Any:
+    data = [line[5:].strip() for line in event.splitlines() if line.startswith(b"data:")]
+    if not data:
+        return None
+    if data == [b"[DONE]"]:
+        return _DONE_EVENT
+    try:
+        return json.loads(b"\n".join(data))
+    except ValueError:
+        return None
+
+
+def _kind(value: Any) -> str:
+    """``answer`` (content or a tool call, as :meth:`_Watch.answering` counts them), ``error``, ``end`` ([DONE], a
+    finish_reason or usage) or ``thinking`` (a role, reasoning, a comment: safe to send before the reply is known)."""
+    if value is _DONE_EVENT:
+        return "end"
+    if not isinstance(value, dict):
+        return "thinking"
+    if isinstance(value.get("error"), dict):
+        return "error"
+    choices = [c for c in value.get("choices") or [] if isinstance(c, dict)]
+    for choice in choices:
+        part = choice.get("delta") if isinstance(choice.get("delta"), dict) else choice.get("message")
+        if isinstance(part, dict) and ((isinstance(part.get("content"), str) and part["content"]) or part.get("tool_calls")):
+            return "answer"
+    if value.get("usage") is not None or any(c.get("finish_reason") for c in choices) or ("choices" in value and not choices):
+        return "end"
+    return "thinking"
+
+
+def _empty_reason(clock: timing.Timing) -> str:
+    return "empty reply" + (", finish_reason length" if clock.finish_reason == "length" else "")
+
+
+def _heartbeat() -> tuple[float, str]:
+    """The web route's keep-alive: its interval (read at use, so tests can shorten it) and its comment."""
+    from ..server import app
+
+    return app.HEARTBEAT_SECONDS, app._KEEPALIVE
+
+
+async def _beats(task: asyncio.Future[Any]) -> AsyncIterator[str]:
+    """Keep-alive comments until ``task`` is done."""
+    while not task.done():
+        beat, keepalive = _heartbeat()
+        done, _ = await asyncio.wait({task}, timeout=beat)
+        if not done:
+            yield keepalive
 
 
 def _streaming(body: Any, headers: dict[str, str]) -> Any:
