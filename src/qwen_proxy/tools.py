@@ -7,7 +7,8 @@ calls are parsed back out of the reply text. The parser accepts, in any mix:
   (the outer tags are optional);
 * the legacy history form ``[Tool call: NAME] (id=X)`` + ``Arguments: {json}``;
 * JSON: a ``{"tool_calls": [...]}`` wrapper or a bare ``{"name", "arguments"}`` object,
-  found by scanning balanced braces (a reply that is a JSON list works too).
+  found by scanning balanced braces (a reply that is a JSON list works too); a wrapper that does not parse
+  is read call by call only when it ends the reply, starting a line (:func:`_salvage`).
 
 Examples are not calls: JSON must start a statement (a ``tool_calls`` wrapper may also
 end a line of prose), a fenced block followed by long prose is an example, and long
@@ -65,6 +66,17 @@ _OPENER_LINE = re.compile(r"[ \t]*<tool_call>[ \t]*(?:\r?\n|\Z)")
 _ENVELOPE = re.compile(r'\{[\s,]*"tool_calls"\s*:')
 _FENCE_OPENER = re.compile(r"[ \t]*```[\w+-]*[ \t]*")
 _LINE_END = re.compile(r"[ \t]*(?:```[ \t]*)?(?:\r?\n|\Z)")
+_SPACE = re.compile(r"\s*")
+_GAP = re.compile(r"[\s,]*")
+_ITEM_GAP = re.compile(r"[\s,\]}]*")
+# Closers that end the reply after an envelope: Qwen wrote `]}}`, `}]` and a lone `}` line (live 2026-12-18).
+_SURPLUS = re.compile(r"\s*[}\]][\s}\]]*\Z")
+_FENCE_END = re.compile(r"```[ \t]*\s*\Z")
+_JSON_FENCE = re.compile(r"```(?:json\w*)?[ \t]*", re.IGNORECASE)
+_BRACKET = re.compile(r"[{}\[\]]")
+_LIST_CLOSE = re.compile(r"\s*</tool_calls>")
+_SALVAGES = 4
+"""Broken envelopes per reply read call by call: each read may run to the end of the text."""
 
 _CALL_KEYS = frozenset({"name", "tool", "arguments", "parameters", "id", "type", "function"})
 _UNWRAP = 2
@@ -573,6 +585,119 @@ def _read_object(text: str, start: int, scanner: _Scanner | None = None) -> tupl
     return (end, value) if isinstance(value, dict) else None
 
 
+def _no_constant(name: str) -> Any:
+    raise ValueError(name)
+
+
+_DECODER = json.JSONDecoder(strict=False, parse_constant=_no_constant)
+
+
+def _holds_object(value: Any) -> bool:
+    return isinstance(value, dict) or (isinstance(value, list) and any(_holds_object(v) for v in value))
+
+
+def _salvage_call(text: str, i: int) -> tuple[dict[str, Any], int] | None:
+    """The call object at ``i`` (a ``{``) read pair by pair, and where it ends. Its ``}`` may be missing (before the
+    next item or the ``]``), and a ``:`` may stand for the ``,`` between pairs (``"name": "x": "arguments"``,
+    live 2026-12-18). Each value must be valid JSON, without NaN/Infinity, and no key may come twice."""
+    obj: dict[str, Any] = {}
+    i += 1
+    while True:
+        try:
+            key, i = _DECODER.raw_decode(text, _SPACE.match(text, i).end())
+            i = _SPACE.match(text, i).end()
+            if not isinstance(key, str) or key not in _CALL_KEYS or key in obj or not text.startswith(":", i):
+                return None
+            obj[key], i = _DECODER.raw_decode(text, _SPACE.match(text, i + 1).end())
+        except ValueError:
+            return None
+        i = _SPACE.match(text, i).end()
+        sep = text[i:i + 1]
+        after = _SPACE.match(text, i + 1).end()
+        if sep == "}":
+            return obj, i + 1
+        if sep in (",", ":") and text.startswith('"', after):
+            i += 1
+        elif sep in (",", "]") and isinstance(args := obj.get("arguments"), dict) and not any(
+                _holds_object(v) for v in args.values()):
+            # Left open. With an object inside the arguments, a `}` lost in there would read the same, with the
+            # pairs after it moved into that object: other arguments than were written.
+            return obj, i
+        else:
+            return None
+
+
+def _salvage(text: str, start: int, names: set[str], fenced: bool) -> tuple[int, Any] | None:
+    """A ``{"tool_calls": [...]}`` envelope that does not parse, read call by call (:func:`_salvage_call`), when it
+    is the tail of the reply (see :func:`_salvage_site` for where it may start).
+
+    qwen3.8-max dropped every call's ``}``, wrote ``:`` for a ``,``, empty items and too many or too few closers
+    (``]}}``, ``]}}]``, ``]``; live 2026-12-18), always as the last thing in the reply. Only commas may lie between
+    the calls; after them the list's ``]`` must come, then only whitespace and closers to the end of the reply (or
+    of a ``fenced`` block that ends it). Every call must name an offered tool and have an ``arguments`` object;
+    otherwise None."""
+    head = _ENVELOPE.match(text, start)
+    i = _SPACE.match(text, head.end()).end() if head else -1
+    if not text.startswith("[", i):
+        return None
+    calls = []
+    end = i + 1
+    while True:
+        i = _GAP.match(text, end).end()
+        if not text.startswith("{", i):
+            break
+        read = _salvage_call(text, i)
+        if read is None:
+            return None
+        call, end = read
+        name = call.get("name")
+        if not isinstance(name, str) or not isinstance(call.get("arguments"), dict) or _resolve(name, names) is None:
+            return None
+        calls.append(call)
+    i = _ITEM_GAP.match(text, end).end()
+    gap = text[end:i]
+    if not calls or "]" not in gap or "," in gap[gap.index("]"):]:
+        return None
+    if i < len(text):
+        line = text.rfind("\n", end, i)
+        if not fenced or line < 0 or text[line:i].strip() or not _FENCE_END.match(text, i):
+            return None
+    while i > end and text[i - 1].isspace():
+        i -= 1
+    return i, {"tool_calls": calls}
+
+
+def _salvage_site(text: str, pos: int, fences: list[tuple[int, int]]) -> bool | None:
+    """Whether a broken envelope at ``pos`` may be read call by call, and if so whether it is in a fence; None if not.
+
+    It must begin its line (no quote, diff or list marker, no indentation) outside a fenced block, or begin the
+    line right below a ``` / ```json opener. A call only shown in an answer must never run."""
+    if pos and text[pos - 1] != "\n":
+        return None
+    k = bisect.bisect_left(fences, (pos,))
+    if k % 2 == 0:
+        return False
+    start, end = fences[k - 1]
+    if end + 1 != pos or not _JSON_FENCE.fullmatch(text[start:end].rstrip("\r")):
+        return None
+    return True
+
+
+def _brackets_closed(text: str, end: int, skip: list[tuple[int, int]]) -> bool:
+    """Whether ``text[:end]``, less the ``skip`` spans (parsed calls), closes every ``{`` and ``[`` it opens, in order."""
+    stack: list[str] = []
+    cursor = 0
+    for start, stop in [*sorted(span for span in skip if span[0] < end), (end, end)]:
+        for match in _BRACKET.finditer(text, cursor, max(cursor, start)):
+            ch = match.group()
+            if ch in _CLOSER:
+                stack.append(_CLOSER[ch])
+            elif not stack or stack.pop() != ch:
+                return False
+        cursor = max(cursor, stop)
+    return not stack
+
+
 def _name_args(obj: Any, *, bare: bool) -> tuple[str, dict[str, Any]] | None:
     """``(name, arguments)`` of a call-shaped object, whatever the name.
 
@@ -750,7 +875,9 @@ def _json_calls(
     text: str, names: set[str], blocked: list[tuple[int, int]], rejected: list[tuple[int, int, str]],
     dropped: list[tuple[int, int, str]], scanner: _Scanner,
 ) -> list[_Found]:
-    found = []
+    found: list[_Found] = []
+    fences: list[tuple[int, int]] | None = None
+    salvages = 0
     pos = text.find("{")
     while pos != -1:
         span = _inside(pos, blocked)
@@ -758,6 +885,16 @@ def _json_calls(
             pos = text.find("{", span[1])
             continue
         read = _read_object(text, pos, scanner)
+        if read is None and salvages < _SALVAGES and _ENVELOPE.match(text, pos):
+            if fences is None:
+                fences = [m.span() for m in _FENCE.finditer(text)]
+            fenced = _salvage_site(text, pos, fences)
+            if fenced is not None:
+                salvages += 1
+                read = _salvage(text, pos, names, fenced)
+                # Closers after it that close prose before it make it part of that code, not the reply's tail.
+                if read and not _brackets_closed(text, pos, blocked + [(f.start, f.end) for f in found]):
+                    read = None
         if read is None:
             pos = text.find("{", pos + 1)
             continue
@@ -774,6 +911,51 @@ def _json_calls(
             rejected.append((pos, end, "it sits mid-sentence, so it was taken for an example"))
         pos = text.find("{", end)
     return found
+
+
+def _tag_before(text: str, start: int) -> int:
+    """Start of a ``<tool_calls>`` (or a bare ``tool_calls>`` beginning its line) just before ``start``, else ``start``."""
+    i = start
+    while i > 0 and text[i - 1].isspace():
+        i -= 1
+    for tag in ("<tool_calls>", "tool_calls>"):
+        if text.endswith(tag, 0, i):
+            at = i - len(tag)
+            if tag[0] == "<" or not text[text.rfind("\n", 0, at) + 1:at].strip():
+                return at
+    return start
+
+
+def _frames(text: str, spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """What frames kept JSON calls: the brackets and commas of a list that holds only calls, and a ``<tool_calls>``
+    tag before them with its ``</tool_calls>``. Qwen wrote ``tool_calls>`` and a list of five calls, and
+    ``tool_calls>\\n[, , , , ]`` was left in the answer (live 2026-12-18)."""
+    ends = dict(spans)
+    out: list[tuple[int, int]] = []
+    for start, end in spans:
+        if out and start < out[-1][1]:
+            continue
+        i = start
+        while i > 0 and (text[i - 1].isspace() or text[i - 1] == ","):
+            i -= 1
+        if i > 0 and text[i - 1] == "[":
+            j = _GAP.match(text, end).end()
+            while j in ends:
+                j = _GAP.match(text, ends[j]).end()
+            if text.startswith("]", j):
+                start, end = i - 1, j + 1
+        close = _LIST_CLOSE.match(text, end)
+        out.append((_tag_before(text, start), close.end() if close else end))
+    return out
+
+
+def _surplus(text: str, loose: list[_Found], markup: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The closers after the last kept envelope when they end the reply and close nothing in the text before it
+    (live 2026-12-18: `}]` and a lone `}` line after a parsed envelope)."""
+    last = max(loose, key=lambda c: c.end, default=None)
+    if last is None or not _ENVELOPE.match(text, last.start) or not _SURPLUS.match(text, last.end):
+        return []
+    return [(last.end, len(text))] if _brackets_closed(text, last.start, markup) else []
 
 
 def _strip_lone_openers(text: str) -> str:
@@ -855,6 +1037,8 @@ def _find(
             calls = [c for c in calls if c.native]
 
     calls.sort(key=lambda c: c.start)
+    markup += _frames(text, sorted({(c.start, c.end) for c in calls if not c.native}))
+    markup += _surplus(text, [c for c in calls if not c.native], markup)
     unique: list[_Found] = []
     seen: set[tuple[str, str]] = set()
     for call in calls:

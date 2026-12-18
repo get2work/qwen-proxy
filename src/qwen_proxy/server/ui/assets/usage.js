@@ -6,6 +6,7 @@ import { el, fill, setText, setTitle, badge, none, fmtInt, fmtFull, plural, copy
 import { openDialog } from "./dialog.js";
 import { ring } from "./charts.js";
 import { icon } from "./icons.js";
+import { modelLimits, limitName, limitSummary, backText, anyDue, everySecond, liveText } from "./limits.js";
 
 const POLL_MS = 60000;
 const STALE_MS = 180000;
@@ -65,9 +66,21 @@ function stale(data) {
   return !at || Date.now() - at.getTime() > STALE_MS;
 }
 
+/** One model limit as a list item: the name, the countdown and the exact time, and Qwen's own message. */
+function limitItem(entry) {
+  return el("li", { class: "limit-item" },
+    el("div", { class: "limit-head" },
+      el("strong", { text: limitName(entry) }), el("span", { class: "mono muted small", text: entry.model }),
+      el("span", { class: "badge badge-warn" }, liveText((now) => backText(entry, now))),
+      entry.recovers_at ? el("span", { class: "muted small num", text: fmtFull(entry.recovers_at) }) : null),
+    entry.message ? el("div", { class: "limit-message", text: entry.message }) : null);
+}
+
 export function createUsage(slot) {
   let data = null;
   let failure = null;
+  let limits = [];
+  let dueAsked = false;
   const listeners = new Set();
 
   // ---- the strip ----
@@ -81,14 +94,31 @@ export function createUsage(slot) {
   const chatPill = el("span", { class: "usage-chat" });
   const chatText = el("span", { class: "usage-chat-when num" });
   chatPill.append(el("span", { class: "usage-dot", "aria-hidden": "true" }), el("span", { class: "usage-chat-word", text: "Chat" }), chatText);
+  // Beside the chat limit, not over it: one model being out says nothing about the others.
+  const modelSep = el("span", { class: "usage-sep", "aria-hidden": "true", hidden: true });
+  const modelWhat = el("span", { class: "usage-model-what" });
+  const modelWhen = el("span", { class: "usage-model-when" });
+  const modelPill = el("span", { class: "usage-model", hidden: true },
+    el("span", { class: "usage-dot", "aria-hidden": "true" }), modelWhat, modelWhen);
   const strip = el("button", { class: "usage-strip", type: "button", "aria-haspopup": "dialog", onclick: openPanel },
     el("span", { class: "usage-agent-block" },
       el("span", { class: "usage-label", text: "Agent limit" }), el("span", { class: "usage-agent-line" }, pct, bar), resets),
     el("span", { class: "usage-sep", "aria-hidden": "true" }),
     chatPill,
+    modelSep, modelPill,
     el("span", { class: "usage-sep usage-wide", "aria-hidden": "true" }),
     el("span", { class: "usage-wide usage-planline" }, planNode, creditsNode), cardsBadge);
   slot.append(strip);
+
+  // With a model limit the strip may not fit the top bar: drop its time first, then the Agent limit's reset time.
+  function fit() {
+    strip.classList.remove("is-tight", "is-tighter");
+    if (!limits.length || strip.scrollWidth <= strip.clientWidth) return;
+    strip.classList.add("is-tight");
+    if (strip.scrollWidth > strip.clientWidth) strip.classList.add("is-tighter");
+  }
+  // The slot's width comes from the top bar, not from the strip, so fit() cannot set this off again.
+  if (typeof ResizeObserver === "function") new ResizeObserver(() => fit()).observe(slot);
 
   function renderStrip() {
     const agent = data?.agent;
@@ -108,12 +138,22 @@ export function createUsage(slot) {
     setText(chatText, chat.exhausted ? (chat.recovers_at ? `limit reached, back at ${fmtAt(chat.recovers_at)}` : "limit reached") : data ? "available" : "...");
     strip.classList.toggle("is-low", agent?.low === true || (left !== null && left < 10));
     strip.dataset.tone = tone(agent, left) ?? "none";
+    const summary = limitSummary(limits);
+    modelPill.hidden = modelSep.hidden = !summary;
+    strip.classList.toggle("has-model-limit", Boolean(summary));
+    setText(modelWhat, summary?.[0] ?? "");
+    fill(modelWhen, summary ? liveText((now) => ` ${limitSummary(limits, now)?.[1] ?? ""}`, "num") : null);
+    fit();
     renderHero();
     const parts = [left === null ? "Agent limit unknown" : `Agent limit ${left}% left`];
     if (agent?.resets_at) parts.push(`resets ${fmtFull(agent.resets_at)}`);
     if (credits?.total !== null && credits?.total !== undefined) parts.push(`${fmtInt(credits.total)} credits`);
     if (cards) parts.push(plural(cards, "reset card"));
     if (chat.exhausted) parts.push(`chat limit reached${chat.recovers_at ? `, back at ${fmtFull(chat.recovers_at)}` : ""}`);
+    for (const entry of limits) {
+      parts.push(`${limitName(entry)} limit reached, ${entry.recovers_at ? `back at ${fmtFull(entry.recovers_at)}` : "reset time unknown"}`);
+    }
+    if (limits.length) parts.push("other models still work");
     if (failure) parts.push(`not updated: ${failure}`);
     setTitle(strip, `${parts.join("; ")}. Open the usage details.`);
     strip.setAttribute("aria-label", `Usage: ${parts.join("; ")}`);
@@ -162,6 +202,10 @@ export function createUsage(slot) {
         el("dt", { text: "Chat limit" }), el("dd", {}, chat.exhausted
           ? badge(`reached${chat.recovers_at ? `, back at ${fmtAt(chat.recovers_at)}` : ""}`, "bad")
           : el("span", { class: "muted", text: "not reached in the chats qwen-proxy sent" })),
+        el("dt", { text: "Model limits" }), el("dd", {}, limits.length
+          ? [el("ul", { class: "limit-list" }, limits.map(limitItem)),
+            el("div", { class: "inline-note", text: "Only these models are refused until then; the other models and the chat limit are not affected." })]
+          : el("span", { class: "muted", text: "none reached in the chats qwen-proxy sent" })),
         el("dt", { text: "Read at" }), el("dd", {}, data.updated_at ? fmtFull(data.updated_at) : none("never")),
       );
 
@@ -200,6 +244,15 @@ export function createUsage(slot) {
     for (const listener of listeners) listener();
   }
 
+  // A model whose reset time has passed: read once more, so its mark goes when the server no longer lists it.
+  everySecond(() => {
+    // the countdown's width changes as it ticks
+    if (limits.length && !strip.classList.contains("is-tight") && strip.scrollWidth > strip.clientWidth) fit();
+    if (dueAsked || !anyDue(limits)) return;
+    dueAsked = true;
+    load();
+  });
+
   // ---- loading ----
 
   async function load({ force = false } = {}) {
@@ -207,6 +260,8 @@ export function createUsage(slot) {
       let next = await get("/usage");
       if (force || stale(next)) next = await post("/usage/refresh", force ? { refresh: true } : {});
       data = next;
+      limits = modelLimits(data);
+      dueAsked = false;
       failure = null;
     } catch (error) {
       failure = error.message;
@@ -333,6 +388,14 @@ export function createUsage(slot) {
     heroRefresh.disabled = false;
     renderHero();
   });
+  // Per-model limits: a row across the hero, only while Qwen refuses some model.
+  const heroModelList = el("ul", { class: "limit-list" });
+  let heroShown = "[]";
+  const heroModels = el("div", { class: "hero-models", role: "group", "aria-labelledby": "hero-models-title", hidden: true },
+    el("div", { class: "hero-models-head" }, icon("alert", { size: 16 }),
+      el("h3", { id: "hero-models-title", class: "hero-models-title", text: "Model limits" }),
+      el("span", { class: "hero-models-note", text: "Qwen refuses these models until their reset; the others and the chat limit still work." })),
+    heroModelList);
   const hero = el("section", { class: "hero card", "aria-labelledby": "hero-title" },
     el("div", { class: "hero-gauge" }, gauge.node,
       el("div", { class: "hero-gauge-text" }, heroPct, heroUnit)),
@@ -343,7 +406,8 @@ export function createUsage(slot) {
       el("div", { class: "hero-actions" }, heroRefresh,
         el("button", { class: "btn btn-sm", type: "button", text: "Details", "aria-haspopup": "dialog", onclick: openPanel }),
         heroRead)),
-    el("div", { class: "hero-stats" }, heroChat.node, heroPlan.node, heroCredits.node, heroCards.node));
+    el("div", { class: "hero-stats" }, heroChat.node, heroPlan.node, heroCredits.node, heroCards.node),
+    heroModels);
 
   function renderHero() {
     const agent = data?.agent;
@@ -368,6 +432,12 @@ export function createUsage(slot) {
     const list = Array.isArray(data?.reset_cards) ? data.reset_cards : null;
     setText(heroCards.value, list ? fmtInt(list.length) : data ? "unknown" : "...");
     setText(heroCards.sub, list?.length ? "restore the Agent limit only" : "");
+    heroModels.hidden = !limits.length;
+    const shown = JSON.stringify(limits);
+    if (heroShown !== shown) {
+      heroShown = shown;
+      fill(heroModelList, limits.map(limitItem));
+    }
     if (!heroRefresh.disabled) setText(heroRead, failure ? `Not updated: ${failure}` : data?.updated_at ? `Read ${fmtAt(data.updated_at)}` : "");
   }
 
@@ -378,5 +448,14 @@ export function createUsage(slot) {
   renderStrip();
   if (!document.hidden) load().then(schedule);
 
-  return { section, hero, open: openPanel, reload: () => load({ force: true }), refresh: () => load() };
+  return {
+    section, hero, open: openPanel, reload: () => load({ force: true }), refresh: () => load(),
+    /** The models Qwen refuses now (limits.js modelLimits). */
+    limits: () => limits,
+    /** listener() after every read; returns a function that stops it. */
+    onChange(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
 }

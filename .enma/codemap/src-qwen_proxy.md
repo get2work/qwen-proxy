@@ -371,6 +371,20 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/sse.py"
+symbol: "_decode"
+ordinal: 0
+kind: "trap"
+text: "The limit marker is ANY boolean extra.update_member on an answer delta (FE 0.3.65 main.js WF @1209886: typeof === \"boolean\"); a Pro account's per-model limit came with update_member FALSE (live capture 2026-12-18, tests/fixtures/model_limit/qwen4_max_limit.sse). Checking `is True` (7781ded..2280c41) let the sentence through as a 200 answer. Since the 2026-12-18 fix round it raises WHEREVER the chunk arrives (the old `not self.events` guard let a limit after reasoning/text through with literal {time}); the client decides the outcome: nothing sent yet -> raise (429 / backup), answer already streamed -> client._turn notes the model and yields ErrorEvent (SSE error frame). quota_error picks ModelQuotaExhausted (whole text matches MODEL_LIMIT) or QuotaExhausted. recovery_epoch makes bad/far (> RECOVERY_MAX_SECONDS, 10 days) times None. Mutants: _scratch/model_limit/mutants.py (39/39)."
+evidence: "`if isinstance(extra.get(\"update_member\"), bool) and phase in (None, \"answer\"):`"
+hash: "span2:682e5cc5c94a1564"
+quote: "quote:7f3c285555b97fae"
+written: "2026-12-18"
+commit: "2280c41"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/stall.py"
 symbol: "StallWatch"
 ordinal: 0
@@ -480,15 +494,43 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/tools.py"
+symbol: "_frames"
+ordinal: 0
+kind: "how"
+text: "Called from _find after the example guards, on the spans of kept non-native calls: adds markup spans for a JSON list whose items are ALL kept calls (brackets + commas), a `<tool_calls>` tag (or a bare `tool_calls>` only at line start) right before, and `</tool_calls>` right after. Before it, `tool_calls>\\n[{call}x5]\\nprose` parsed 5 calls but left `tool_calls>\\n[, , , , ]`. A list with any non-call item keeps its brackets."
+evidence: "`out.append((_tag_before(text, start), close.end() if close else end))`"
+hash: "span2:6f9deb6da3e43a3d"
+quote: "quote:02f82b72d1ad4ac6"
+written: "2026-12-18"
+commit: "2280c41"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
 symbol: "_json_calls"
 ordinal: 0
 kind: "how"
-text: "JSON calls count when the object starts a statement (_starts_statement: line start, after [ , >, or after a ```lang fence opener at line start), OR when it is a {\"tool_calls\":[...]} wrapper followed only by whitespace/``` to end of line (_LINE_END). A call-shaped object that fails that goes into `rejected` with a reason (\"mid-sentence\"); wrapper chains that reached no tool go to `dropped` (statement position only). split_tool_calls -> _warn_leftovers logs ONE warning per reply for any declared-tool call sign not inside a removed or dropped span. Name resolution/unwrapping: see _as_call. Tests: tests/test_fix_tool_leak.py, tests/test_d_parse.py, tests/test_tool_envelopes.py."
-evidence: "`if _starts_statement(text, pos) or (_is_wrapper(value) and _LINE_END.match(text, end)):`"
-hash: "span2:bde70dc125bd5b5f"
-quote: "quote:2d36f14a2475ef62"
-written: "2026-12-17"
-commit: "de30113"
+text: "JSON calls count when the object starts a statement (_starts_statement: line start, after [ , >, or after a ```lang fence opener at line start), OR when it is a {\"tool_calls\":[...]} wrapper followed only by whitespace/``` to end of line (_LINE_END) - HEAD 2280c41 behaviour for well-formed envelopes, unchanged. An envelope start that _read_object rejects is retried with _salvage only at a _salvage_site, up to _SALVAGES times, and only if the text before is bracket-balanced. Surplus closers after the last kept envelope are NOT part of the call span (so they never affect the _LINE_END decision); _find's _surplus removes them from content only when they end the reply and the text before the envelope is balanced. Mid-sentence call-shaped objects go to `rejected`; wrapper chains reaching no tool go to `dropped`. Tests: tests/test_tool_leak_tag.py, test_fix_tool_leak.py, test_d_parse.py, test_tool_envelopes.py."
+evidence: "`fenced = _salvage_site(text, pos, fences)`"
+hash: "span2:87eaabd939511ba2"
+quote: "quote:a3099f12e6076880"
+written: "2026-12-18"
+commit: "2280c41"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_salvage"
+ordinal: 0
+kind: "how"
+text: "Call-by-call recovery of a {\"tool_calls\": [ envelope that _read_object rejects (qwen3.8-max shapes A-D). Gate in _json_calls: _salvage_site (envelope at column 0, i.e. text[pos-1]==\"\\n\" or pos 0; outside fences, or on the line right below a ``` / ```json* opener), at most _SALVAGES=4 attempts per reply, and _brackets_closed(text before it, less parsed-call spans). _salvage_call: keys in _CALL_KEYS, no key twice, values valid JSON without NaN (_DECODER parse_constant), `:` accepted for `,` between pairs, a call left open (no `}`) only before `,`/`]` and only if its arguments hold no object (else a `}` lost inside would move pairs). Between calls only commas; after them a `]`, no comma after it, then only whitespace/closers to the END of the reply (or to a closing fence that ends it). A cut list is NOT accepted. Every name via _resolve, arguments a dict. Tests: tests/test_tool_leak_tag.py (SHOWN/TAIL/OTHER tables, fuzz); mutants _scratch/tool_leak2/mutants.py (29/29 killed 2026-12-18)."
+evidence: "`if i < len(text):`"
+hash: "span2:71ea309b8d792e8a"
+quote: "quote:5dbbf192fad0bc8b"
+written: "2026-12-18"
+commit: "2280c41"
 by: "coder"
 ---
 
@@ -509,9 +551,9 @@ file: "src/qwen_proxy/usage.py"
 symbol: "UsageState"
 ordinal: 0
 kind: "how"
-text: "USAGE: read() gathers the 5 parts (_READS) in parallel through transport.fetch_entitlement, unwrap()s the {success, httpCode, data, errMsg} envelope, keeps each part's last good value when a later read of it fails (errors[part] names the failure), caches CACHE_SECONDS (180) per monotonic read_at. 'unavailable' when the transport has no fetch_entitlement, http transport without a key, or the browser is logged out. use_reset_card re-reads (card must be listed), POSTs once, treats 409 by its body like the FE, re-reads, logs WARNING. Chat limit: note_chat_limit/note_chat_ok called from client.py; chat() clears itself after recovers_at. GET /ui/api/usage returns summary() only (no Qwen call); POST /ui/api/usage/refresh reads."
-hash: "span2:7dc5ea0c6766e6b4"
-written: "2026-12-17"
-commit: "4bd6e9b"
+text: "USAGE: read() gathers the 5 parts (_READS) in parallel through transport.fetch_entitlement, unwrap()s the {success, httpCode, data, errMsg} envelope, keeps each part's last good value when a later read fails (errors[part]), caches CACHE_SECONDS (180). 'unavailable' without fetch_entitlement, http transport without a key, or a logged-out browser. use_reset_card re-reads, POSTs once, 409 read like the FE. Chat limit: note_chat_limit/note_chat_ok from client.py; chat() clears after recovers_at. Per-model limits: model_limits keyed by model_key (parse_model_id base, lower); note_model_limit (WARNING for a new limit or a changed reset time, INFO for a refused probe of the same one) / note_model_ok (any answered turn on the model, client._note_chat_ok) / model_limit(model) -> a fresh ModelQuotaExhausted while it holds (client.create_chat raises it without a send, so fallback.reason_for 'rate_limit' moves it to a backup), None after recovers_at, and once per MODEL_PROBE_SECONDS (900) whatever the reset time (probe; next_probe set at note time). server/errors.retry_after caps a model limit's Retry-After at MODEL_PROBE_SECONDS. summary()['models'] = models(). GET /ui/api/usage returns summary() only (no Qwen call). Wall clock = self._wall (tests monkeypatch it)."
+hash: "span2:2ebd967c7d902e07"
+written: "2026-12-18"
+commit: "2280c41"
 by: "coder"
 ---

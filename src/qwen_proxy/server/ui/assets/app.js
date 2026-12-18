@@ -153,6 +153,7 @@ const chat = createChat(panels.chat, {
     heartbeat.now();
   },
   onLimit: () => usage.refresh(),
+  usage,
   showRequests: () => select("requests"),
 });
 
@@ -164,7 +165,7 @@ const tabs = {
   projects: createProjects(panels.projects),
   chats: createChats(panels.chats),
   mcp: createMcp(panels.mcp),
-  models: createModels(panels.models),
+  models: createModels(panels.models, { usage }),
   settings: createSettings(panels.settings, { code }),
 };
 

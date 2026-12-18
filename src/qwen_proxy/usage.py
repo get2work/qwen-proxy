@@ -1,9 +1,9 @@
 """Qwen's usage and limits: the plan, the weekly Agent limit, credits and reset cards, read the way chat.qwen.ai
-(FE 0.3.65) reads them, and the chat limit as the last chat turn met it.
+(FE 0.3.65) reads them, and the chat limit and the per-model limits as the last chat turns met them.
 
-Public API: ENTITLEMENT, MEMBER, CACHE_SECONDS, PARTS, AGENT_ONLY, ResetConflict, ResetDisabled, UnknownResetCard,
-UsageState, USAGE,
-unwrap, parse_agent, parse_credits, parse_history, parse_cards, parse_plan, login_token.
+Public API: ENTITLEMENT, MEMBER, CACHE_SECONDS, MODEL_PROBE_SECONDS, PARTS, AGENT_ONLY, ResetConflict, ResetDisabled,
+UnknownResetCard, UsageState, USAGE,
+unwrap, parse_agent, parse_credits, parse_history, parse_cards, parse_plan, login_token, model_key.
 
 The services are ``sg-entitlement.qwen.com`` and ``sg-member.qwen.com``, not chat.qwen.ai; every request goes
 through the transport's ``fetch_entitlement``, which sends only ``contracts.ENTITLEMENT_CALLS``. Answers are wrapped
@@ -24,12 +24,13 @@ from typing import Any
 from urllib.parse import urlencode
 
 from .contracts import ENTITLEMENT_HOST, MEMBER_HOST, Transport
-from .errors import AuthError, InvalidRequest, QuotaExhausted, QwenError, UpstreamRejected
+from .errors import AuthError, InvalidRequest, ModelQuotaExhausted, QuotaExhausted, QwenError, UpstreamRejected
+from .models import parse_model_id
 
 __all__ = [
-    "ENTITLEMENT", "MEMBER", "CACHE_SECONDS", "PARTS", "AGENT_ONLY", "ResetConflict", "ResetDisabled", "UnknownResetCard",
-    "UsageState", "USAGE", "unwrap", "parse_agent", "parse_credits", "parse_history", "parse_cards", "parse_plan",
-    "login_token",
+    "ENTITLEMENT", "MEMBER", "CACHE_SECONDS", "MODEL_PROBE_SECONDS", "PARTS", "AGENT_ONLY", "ResetConflict",
+    "ResetDisabled", "UnknownResetCard", "UsageState", "USAGE", "unwrap", "parse_agent", "parse_credits",
+    "parse_history", "parse_cards", "parse_plan", "login_token", "model_key",
 ]
 
 log = logging.getLogger(__name__)
@@ -37,6 +38,9 @@ log = logging.getLogger(__name__)
 ENTITLEMENT = f"https://{ENTITLEMENT_HOST}"
 MEMBER = f"https://{MEMBER_HOST}"
 CACHE_SECONDS = 180.0
+# While a model is remembered as limited, one turn is sent to it this often, so a wrong or missing reset time heals
+# itself: a refused probe costs Qwen's sub-second limit reply, a good one clears the mark.
+MODEL_PROBE_SECONDS = 900.0
 HISTORY_SIZE = 20
 _FE_VERSION = "0.3.65"
 # part -> (method, URL, extra query parameters)
@@ -241,6 +245,11 @@ async def login_token(transport: Transport, settings: Any = None) -> str | None:
     return (await KEYS.access_token(key, transport)).access if key else None
 
 
+def model_key(model: str | None) -> str:
+    """The Qwen model id a per-model limit is kept under: ``qwen4-max-thinking@p`` -> ``qwen4-max``."""
+    return parse_model_id(model).base.strip().lower() if model else ""
+
+
 def _message(exc: BaseException) -> str:
     return getattr(exc, "message", None) or str(exc) or type(exc).__name__
 
@@ -267,6 +276,8 @@ class UsageState:
         self.available: bool | None = None
         self.chat_exhausted = False
         self.chat_recovers_at: float | None = None
+        # model_key -> recovers_at, seen_at, next_probe (wall times or None), said, message
+        self.model_limits: dict[str, dict[str, Any]] = {}
         self.reads = 0
 
     def _lock(self) -> asyncio.Lock:
@@ -420,10 +431,63 @@ class UsageState:
         return {"exhausted": self.chat_exhausted,
                 "recovers_at": _iso(self.chat_recovers_at) if self.chat_exhausted and self.chat_recovers_at else None}
 
+    # -- per-model limits -------------------------------------------------------------
+
+    def note_model_limit(self, exc: ModelQuotaExhausted) -> None:
+        """Qwen answered a turn with its limit for ``exc.model``: one WARNING, and later turns for it skip Qwen."""
+        key = model_key(exc.model)
+        if not key:
+            return
+        now = self._wall()
+        old = self.model_limits.get(key)
+        # A refused probe of the same limit is not news.
+        say = log.info if old is not None and old["recovers_at"] == exc.recovers_at else log.warning
+        say("Qwen's limit for %s is reached; %s; requests for it are not sent to Qwen (one every %g s is, to see "
+            "whether it is back)", key,
+            f"it is back at {_iso(exc.recovers_at)}" if exc.recovers_at else "Qwen did not say when it is back",
+            MODEL_PROBE_SECONDS)
+        self.model_limits[key] = {"recovers_at": exc.recovers_at, "seen_at": now, "next_probe": now + MODEL_PROBE_SECONDS,
+                                  "said": exc.said, "message": exc.message}
+
+    def note_model_ok(self, model: str | None) -> None:
+        """A turn on ``model`` was answered: its limit is over."""
+        if self.model_limits.pop(model_key(model), None) is not None:
+            log.info("Qwen's limit for %s is over: it answered again", model_key(model))
+
+    def model_limit(self, model: str | None) -> ModelQuotaExhausted | None:
+        """The error to answer a turn for ``model`` with, without sending it, while its limit holds; None once the
+        reset time passed, and once every :data:`MODEL_PROBE_SECONDS` (that turn is sent, as a probe)."""
+        key = model_key(model)
+        self._expire_models()
+        entry = self.model_limits.get(key)
+        if entry is None:
+            return None
+        if self._wall() >= entry["next_probe"]:
+            entry["next_probe"] = self._wall() + MODEL_PROBE_SECONDS
+            log.info("Qwen's limit for %s: sending one turn to see whether it is back", key)
+            return None
+        return ModelQuotaExhausted(f"{entry['message']}; not sent to Qwen", model=key, recovers_at=entry["recovers_at"],
+                                   said=entry["said"])
+
+    def _expire_models(self) -> None:
+        now = self._wall()
+        for key, entry in list(self.model_limits.items()):
+            if entry["recovers_at"] is not None and now >= entry["recovers_at"]:
+                del self.model_limits[key]
+                log.info("Qwen's limit for %s should be back now", key)
+
+    def models(self) -> list[dict[str, Any]]:
+        """The ``models`` list of the usage block: each model whose limit Qwen reported and that is not back."""
+        self._expire_models()
+        return [{"model": key, "exhausted": True, "recovers_at": _iso(entry["recovers_at"]),
+                 "seen_at": _iso(entry["seen_at"]), "message": entry["said"]}
+                for key, entry in sorted(self.model_limits.items())]
+
     # -- output ---------------------------------------------------------------------
 
     def summary(self, *, history: bool = True) -> dict[str, Any]:
-        """``/v1/usage``: plan, agent, credits, reset_cards, chat, updated_at, errors (``history=False``: /health)."""
+        """``/v1/usage``: plan, agent, credits, reset_cards, chat, models, updated_at, errors (``history=False``:
+        /health)."""
         parts = self.parts
         plan, agent = parts.get("plan"), parts.get("agent")
         credits_, ledger = parts.get("credits"), parts.get("credits_history")
@@ -441,6 +505,7 @@ class UsageState:
             "credits": credits_out,
             "reset_cards": None if parts.get("reset_cards") is None else [dict(c) for c in parts["reset_cards"]],
             "chat": self.chat(),
+            "models": self.models(),
             "updated_at": _iso(self.updated_at),
             "errors": dict(self.errors),
         }

@@ -8,6 +8,7 @@ import { el, fill, setText, copyButton, fmtInt, fmtDuration, fmtSpan, fmtBytes, 
 import { icon } from "./icons.js";
 import { render as markdown, settled } from "./markdown.js";
 import { MAX_DOCUMENTS, MAX_IMAGES, LIMITS_TEXT, attachment, filesFrom, read, cancel, part, chip, sentList, isText } from "./attachments.js";
+import { MODEL_LIMIT, baseOf, limitFor, limitName, untilText, backText, clockText, liveText } from "./limits.js";
 
 const MODEL_KEY = "qwen-proxy.chat.model";
 const PREFERRED = ["qwen3-max", "qwen3-coder-plus"];
@@ -77,7 +78,7 @@ function pastedName(file) {
   return `pasted-${stamp}.${(file.type.split("/")[1] || "png").replace("jpeg", "jpg")}`;
 }
 
-export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = null, showRequests = null } = {}) {
+export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = null, usage = null, showRequests = null } = {}) {
   const messages = [];
   const pending = [];
   const chips = new Map();
@@ -99,6 +100,7 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
       saveModel(picker.value);
       syncRoute();
       syncAttachments();
+      syncLimits();
     } });
   const pickerNote = el("span", { class: "inline-note" });
   const reloadModels = el("button", { class: "btn btn-sm", type: "button", text: "Try again", hidden: true, onclick: () => loadModels() });
@@ -123,9 +125,13 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
     } }),
     el("p", { class: "inline-note", id: "chat-key-note", text: "Only for a server with no Qwen login of its own (browser-less without "
       + "QWEN_API_KEY). Sent to /v1 as Authorization: Bearer; kept in this page's memory and gone on reload." }));
+  // Under the picker while the chosen model is one Qwen refuses now; it can still be sent (the limit may be over).
+  const limitText = el("span", { class: "chat-limit-text" });
+  const limitNote = el("div", { class: "chat-limit", id: "chat-limit", role: "note", hidden: true }, icon("alert", { size: 16 }), limitText,
+    el("button", { class: "btn-link", type: "button", text: "Pick another model", onclick: () => picker.focus() }));
   const routeBadge = el("span", { class: "badge" });
-  const limitText = el("span");
-  const notice = el("div", { class: "chat-notice", role: "note" }, icon("bolt", { size: 16 }), limitText,
+  const routeText = el("span");
+  const notice = el("div", { class: "chat-notice", role: "note" }, icon("bolt", { size: 16 }), routeText,
     showRequests ? el("button", { class: "btn-link", type: "button", text: "See them in Requests", onclick: showRequests }) : null);
 
   // ---- the conversation ----
@@ -181,6 +187,7 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
       el("div", { class: "panel-title" }, el("h2", { text: "Chat" })),
       el("div", { class: "chat-model" }, el("label", { class: "visually-hidden", for: "chat-model", text: "Model" }), picker, routeBadge, pickerNote, reloadModels),
       el("span", { class: "spacer" }), keyButton, newButton),
+    limitNote,
     keyRow,
     notice,
     el("div", { class: "chat-body" }, scroller, toBottom),
@@ -409,11 +416,11 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
     if (route === "code") {
       routeBadge.className = "badge badge-accent";
       setText(routeBadge, "Qwen Code");
-      setText(limitText, "Messages to code/ models go through api.qwen.ai and count against the weekly Agent limit, the same one your agents' Qwen Code turns use. It takes images and text files.");
+      setText(routeText, "Messages to code/ models go through api.qwen.ai and count against the weekly Agent limit, the same one your agents' Qwen Code turns use. It takes images and text files.");
     } else {
       routeBadge.className = "badge badge-outline";
       setText(routeBadge, route === "project" ? `project ${id.split("@")[1]}` : "web chat");
-      setText(limitText, "Messages here go to Qwen like your agents' turns: they count against the same Qwen chat limit and show up in Requests.");
+      setText(routeText, "Messages here go to Qwen like your agents' turns: they count against the same Qwen chat limit and show up in Requests.");
     }
     notice.classList.toggle("is-code", route === "code");
   }
@@ -443,7 +450,31 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
     picker.disabled = busy || !models.length;
     safely("showing the route", syncRoute);
     safely("checking the attachments", syncAttachments);
+    safely("marking the limited models", syncLimits);
   }
+
+  const limitsNow = () => usage?.limits() ?? [];
+
+  /** Marks the picker's options of models Qwen refuses now, and says so under the picker for the chosen one. */
+  function syncLimits() {
+    const limits = limitsNow();
+    for (const option of picker.querySelectorAll("option")) {
+      const entry = limitFor(option.value, limits);
+      const when = entry ? clockText(entry.recovers_at) : "";
+      setText(option, entry ? `${option.value} · limit reached${when ? `, back ${when}` : ""}` : option.value);
+      option.classList.toggle("is-limited", Boolean(entry));
+    }
+    const entry = picker.value ? limitFor(picker.value, limits) : null;
+    limitNote.hidden = !entry;
+    picker.classList.toggle("is-limited", Boolean(entry));
+    if (entry) picker.setAttribute("aria-describedby", "chat-limit");
+    else picker.removeAttribute("aria-describedby");
+    if (!entry) return;
+    fill(limitText, `${limitName(entry)} limit reached: Qwen refuses ${picker.value} `,
+      entry.recovers_at ? [`until ${clockText(entry.recovers_at)} (`, liveText((now) => backText(entry, now)), ")"] : "for now (reset time unknown)",
+      ". The other models still work.");
+  }
+  usage?.onChange(() => safely("marking the limited models", syncLimits));
 
   function fillPicker() {
     const groups = { web: [], project: new Map(), code: [] };
@@ -601,6 +632,51 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
     return message;
   }
 
+  /** Models to offer instead of one Qwen refuses: the same route, not limited, base ids first. */
+  function alternatives(failed, qwenModel) {
+    const limits = limitsNow();
+    const out = new Set([baseOf(failed), baseOf(qwenModel)].filter(Boolean));
+    const route = routeOf(failed);
+    const project = failed.split("@")[1];
+    return (models ?? [])
+      .filter((id) => routeOf(id) === route && id.split("@")[1] === project && !out.has(baseOf(id)) && !limitFor(id, limits))
+      .sort((a, b) => Number(/-(thinking|fast|nothink)(@|$)/.test(a)) - Number(/-(thinking|fast|nothink)(@|$)/.test(b)))
+      .slice(0, 2);
+  }
+
+  function switchTo(id, failed) {
+    picker.value = id;
+    saveModel(id);
+    syncRoute();
+    syncAttachments();
+    syncLimits();
+    retryFrom(failed);
+  }
+
+  /** The card for a model Qwen refuses: which one, when it is back, and other models to send to. */
+  function limitCard(message, retry, edit) {
+    const { text, model, recoversAt, retryAfter } = message.error;
+    const entry = { model: model || baseOf(message.model) || message.model, message: text,
+      recovers_at: recoversAt ?? (retryAfter ? new Date(Date.now() - (performance.now() - message.done) + retryAfter * 1000).toISOString() : null) };
+    const others = alternatives(message.model, model);
+    retry.title = "Send it to the same model again";
+    const pick = el("button", { class: "btn-link", type: "button", text: "Choose another model", onclick: () => picker.focus() });
+    return el("div", { class: "msg-error is-limit", role: "alert" },
+      el("div", { class: "msg-error-head" }, icon("alert", { size: 16 }), el("strong", { text: `${limitName(entry)} limit reached` }),
+        el("span", { class: "badge badge-warn num", text: "429" }), el("span", { class: "mono muted small", text: MODEL_LIMIT })),
+      el("div", { class: "msg-error-text", text }),
+      el("div", { class: "msg-error-when" }, entry.recovers_at
+        ? [`Back at ${clockText(entry.recovers_at)} (`, liveText((now) => {
+          const until = untilText(entry.recovers_at, now);
+          return until === "now" ? "now" : `in ${until}`;
+        }), ")."]
+        : "Qwen did not say when it resets.", " Other models still work."),
+      el("div", { class: "msg-error-actions" },
+        others.map((id, index) => el("button", { class: `btn btn-sm${index ? "" : " btn-primary"}`, type: "button", onclick: () => switchTo(id, message) },
+          "Send to ", el("span", { class: "mono", text: id }))),
+        pick, retry, edit));
+  }
+
   function renderError(message, body) {
     const { status, code, text, retryAfter } = message.error;
     const title = ERROR_TITLES[code] ?? (status ? `The proxy answered ${status}` : "The request failed");
@@ -609,6 +685,10 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
     // A refused request (a file the route cannot take, a bad id) is fixed in the message, not by sending it again.
     const edit = el("button", { class: "btn btn-sm", type: "button", title: "Put this message and its attachments back in the box; later turns are removed",
       onclick: () => editFrom(message) }, "Edit and send again");
+    if (code === MODEL_LIMIT) {
+      body.append(limitCard(message, retry, edit));
+      return;
+    }
     const key = status === 401 && !apiKey
       ? el("button", { class: "btn-link", type: "button", text: "Set an API key", onclick: () => showKey(true) }) : null;
     const card = el("div", { class: "msg-error", role: "alert" },
@@ -797,6 +877,8 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
           status: response.status, code: data?.error?.code ?? null,
           text: data?.error?.message ?? (typeof data?.detail === "string" ? data.detail : `HTTP ${response.status}`),
           retryAfter: Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null,
+          model: typeof data?.error?.model === "string" ? data.error.model : null,
+          recoversAt: typeof data?.error?.recovers_at === "string" ? data.error.recovers_at : null,
         };
         // The proxy now knows the chat limit is used up: the usage strip should say so too.
         if (response.status === 429) safely("refreshing the usage", () => onLimit?.());
@@ -872,7 +954,8 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
         if (!chunk || typeof chunk !== "object") continue;
         if (chunk.error) {
           const err = typeof chunk.error === "object" ? chunk.error : { message: String(chunk.error) };
-          reply.error = { status: null, code: err.code ?? null, text: err.message ?? "the stream ended with an error", retryAfter: null };
+          reply.error = { status: null, code: err.code ?? null, text: err.message ?? "the stream ended with an error", retryAfter: null,
+            model: typeof err.model === "string" ? err.model : null, recoversAt: typeof err.recovers_at === "string" ? err.recovers_at : null };
           continue;
         }
         if (chunk.usage) reply.usage = chunk.usage;

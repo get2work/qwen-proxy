@@ -13,6 +13,7 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 | ModelUnavailable      | 404  | invalid_request_error | model_not_found          |
 | RateLimited           | 429  | rate_limit_error      | rate_limit_exceeded      |
 | QuotaExhausted        | 429  | rate_limit_error      | quota_exhausted          |
+| ModelQuotaExhausted   | 429  | rate_limit_error      | model_quota_exhausted (+ model, recovers_at) |
 | CaptchaRequired       | 503  | server_error          | captcha_required         |
 | QwenBlocked           | 503  | server_error          | qwen_blocked (Retry-After) |
 | UpstreamTimeout (+UpstreamStalled), TimeoutError | 504 | server_error | upstream_timeout |
@@ -23,7 +24,9 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 __all__ = [
@@ -35,6 +38,7 @@ __all__ = [
     "KeyRevoked",
     "RateLimited",
     "QuotaExhausted",
+    "ModelQuotaExhausted",
     "ModelUnavailable",
     "CaptchaRequired",
     "QwenBlocked",
@@ -126,6 +130,21 @@ class QuotaExhausted(RateLimited):
                  details: Any = None):
         super().__init__(message, status=status, details=details)
         self.recovers_at = recovers_at
+
+
+class ModelQuotaExhausted(RateLimited):
+    """Qwen's limit for ONE model is used up ("You've reached the limit for Qwen4-Max ..."); other models still answer,
+    so a backup model may take the turn. ``model`` is the Qwen model id (set by the client, which knows it),
+    ``recovers_at`` epoch seconds or None, ``said`` Qwen's text with the time filled in."""
+
+    code = "model_quota_exhausted"
+
+    def __init__(self, message: str = "", *, model: str | None = None, recovers_at: float | None = None,
+                 said: str = "", status: int | None = None, details: Any = None):
+        super().__init__(message, status=status, details=details)
+        self.model = model
+        self.recovers_at = recovers_at
+        self.said = said
 
 
 class ModelUnavailable(QwenError):
@@ -231,13 +250,21 @@ class ErrorInfo:
     error_type: str
     code: str
     message: str
+    extra: Mapping[str, Any] | None = None  # more fields of the error object
 
-    def body(self) -> dict[str, dict[str, str]]:
-        return {"error": {"message": self.message, "type": self.error_type, "code": self.code}}
+    def body(self) -> dict[str, dict[str, Any]]:
+        return {"error": {"message": self.message, "type": self.error_type, "code": self.code, **(self.extra or {})}}
 
     @property
     def is_bug(self) -> bool:
         return self.http_status == 500
+
+
+def iso_time(epoch: float | None) -> str | None:
+    """Epoch seconds as an ISO time in the local zone, or None."""
+    if epoch is None:
+        return None
+    return datetime.fromtimestamp(epoch, timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
 def _is_aiohttp_error(exc: BaseException) -> bool:
@@ -249,7 +276,10 @@ def classify(exc: BaseException) -> ErrorInfo:
     """Map any exception to its HTTP status, OpenAI error type and code."""
     if isinstance(exc, QwenError):
         message = exc.message or exc.__class__.__name__
-        return ErrorInfo(exc.http_status, exc.error_type, exc.code, message)
+        extra = None
+        if isinstance(exc, ModelQuotaExhausted):
+            extra = {"model": exc.model, "recovers_at": iso_time(exc.recovers_at)}
+        return ErrorInfo(exc.http_status, exc.error_type, exc.code, message, extra)
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         return ErrorInfo(504, "server_error", "upstream_timeout", str(exc) or "upstream timed out")
     if isinstance(exc, ConnectionError) or _is_aiohttp_error(exc):

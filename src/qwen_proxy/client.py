@@ -48,6 +48,7 @@ from .errors import (
     AuthError,
     EmptyReply,
     InvalidRequest,
+    ModelQuotaExhausted,
     ModelUnavailable,
     QuotaExhausted,
     QwenError,
@@ -59,7 +60,7 @@ from .errors import (
 from .payload import build_prompt, completion_payload, thinking_mode_of
 from .refusals import decide_early, looks_like_refusal, parse_detect, parse_patterns
 from .settings import Settings, get_settings
-from .sse import ChunkDecoder, SseDump, iter_sse_json, raise_for_answer
+from .sse import ChunkDecoder, SseDump, iter_sse_json, may_be_model_limit, model_limit_name, quota_error, raise_for_answer
 
 logger = logging.getLogger(__name__)
 
@@ -279,6 +280,9 @@ class QwenClient:
         whole = None if request.followup else target.request
         rate_sends = refusals = 0
         moved_turn = moved_branch = shown = reasoned = stalled = False
+        # The requested model's own limit, and the backups found limited after it: the client hears of the first.
+        requested_limit: ModelQuotaExhausted | None = None
+        limited_backups: list[str] = []
         stall = float(getattr(settings, "stall_timeout", 0) or 0) if request.chat_type in STALL_CHAT_TYPES else 0.0
         untitled: dict[str, tuple[ChatRequest, str]] = {}  # chats this request made, not yet titled
         queued = timing.queued  # a re-run's first wait counts too
@@ -287,17 +291,20 @@ class QwenClient:
         try:
             while True:
                 timing.failed()
-                if not budget.take():
-                    # Only a re-run (the server's after a 401) starts with nothing left.
-                    failure = budget.last_error or QwenError(f"no sends left after {budget.limit} to Qwen")
-                    logger.warning("Gave up after %d sends to Qwen for one request: %s", budget.limit, failure.message)
-                    raise failure
-                # Every send, re-sends included, goes through the same pacing; a new chat with a random extra gap.
-                await slot.pace(new_chat=target.chat_id is None)
-                timing.queued = queued + slot.waited
-                _note_queued(timing.queued)
-                timing.attempt()
                 model = plan.current
+                known = _model_limit(model)  # Qwen said this model's limit is used up: it is not sent
+                if known is None:
+                    if not budget.take():
+                        # Only a re-run (the server's after a 401) starts with nothing left.
+                        failure = budget.last_error or QwenError(f"no sends left after {budget.limit} to Qwen")
+                        logger.warning("Gave up after %d sends to Qwen for one request: %s", budget.limit,
+                                       failure.message)
+                        raise failure
+                    # Every send, re-sends included, goes through the same pacing; a new chat with a random extra gap.
+                    await slot.pace(new_chat=target.chat_id is None)
+                    timing.queued = queued + slot.waited
+                    _note_queued(timing.queued)
+                    timing.attempt()
                 info = _TurnInfo(detect=detect, patterns=patterns, release=slot.release, timing=timing, stall=stall)
                 streamed = False
                 undo: str | None = None
@@ -305,6 +312,8 @@ class QwenClient:
                 if request.on_model is not None:
                     request.on_model(model)
                 try:
+                    if known is not None:
+                        raise known
                     if target.chat_id is None:
                         target.chat_id = await self._transport.create_chat(
                             model=model, chat_type=request.chat_type, chat_mode=chat_mode, token=request.token,
@@ -326,7 +335,7 @@ class QwenClient:
                                 # Before the yield: a consumer may close this generator as soon as it has the DoneEvent.
                                 self._turn_done(event)
                                 self._title_once(untitled, event.conversation_id)
-                                _note_chat_ok()
+                                _note_chat_ok(model)
                                 if target.action == "edit":
                                     REFUSALS.branch_accepted()
                                 if refusals and not info.refused:
@@ -350,6 +359,15 @@ class QwenClient:
                         REFUSALS.branch_failed(exc)
                     if isinstance(exc, QuotaExhausted):
                         _note_chat_limit(exc)  # the account's limit: never sent again, no backup model (reason_for)
+                    elif isinstance(exc, ModelQuotaExhausted):
+                        # One model's limit: never sent to it again now; a backup model may take it (reason_for).
+                        exc.model = exc.model or _model_key(model)
+                        if known is None:
+                            _note_model_limit(exc)
+                        if requested_limit is None and exc.model == _model_key(plan.requested):
+                            requested_limit = exc
+                        elif exc.model not in limited_backups and exc.model != _model_key(plan.requested):
+                            limited_backups.append(exc.model)
                     elif not budget.left:
                         pass
                     elif isinstance(exc, UpstreamStalled) and not exc.output:
@@ -399,6 +417,8 @@ class QwenClient:
                 next_model = plan.next(reason) if reason and undo and budget.left else None
                 if next_model is None:
                     failure = error or QwenError("the reply was a refusal and could not be sent again")
+                    if requested_limit is not None and isinstance(failure, ModelQuotaExhausted):
+                        failure = _limited_too(requested_limit, limited_backups)
                     if not budget.left:
                         logger.warning("Gave up after %d sends to Qwen for one request: %s", budget.limit,
                                        failure.message)
@@ -531,6 +551,8 @@ class QwenClient:
         reasoning: list[str] = []
         # Without tools, the opening of the answer is held until it is clearly not a refusal (REFUSAL_HOLD_CHARS at most).
         opening: list[ContentEvent] | None = [] if info.may_retry and info.detect == "all" and not hold_content else None
+        # An answer that may turn out to be, as a whole, Qwen's per-model limit sentence is held until it cannot.
+        limit_held: list[str] | None = None if hold_content else []
         folder = self.settings.dump_sse
         dump = SseDump(folder) if folder else None
         timing = info.timing
@@ -543,6 +565,11 @@ class QwenClient:
                 watch.fed()
                 timing.chunk(events, decoder.function_calls or decoder.generating)
                 for event in events:
+                    if limit_held is not None and isinstance(event, ContentEvent):
+                        limit_held.append(event.text)
+                        if may_be_model_limit("".join(limit_held)):
+                            continue
+                        event, limit_held = ContentEvent("".join(limit_held)), None
                     if isinstance(event, ReasoningEvent):
                         reasoning.append(event.text)
                         if hold_content and info.may_retry:
@@ -591,6 +618,9 @@ class QwenClient:
             else:
                 if isinstance(error, QuotaExhausted):
                     _note_chat_limit(error)
+                elif isinstance(error, ModelQuotaExhausted):
+                    error.model = error.model or _model_key(request.model)
+                    _note_model_limit(error)
                 yield ErrorEvent(error)
                 return
         finally:
@@ -599,6 +629,14 @@ class QwenClient:
             await _aclose(raw)
             if dump is not None:
                 dump.close()
+        if limit_held:
+            text = "".join(limit_held)
+            _raise_model_limit(text, decoder)
+            if opening is None:
+                info.output = True
+                yield ContentEvent(text)
+            else:
+                opening.append(ContentEvent(text))
         if opening:
             # The answer ended while its opening was still held.
             text = "".join(e.text for e in opening)
@@ -626,6 +664,8 @@ class QwenClient:
         calls: list[ToolCall] = []
         content = ""
         if hold_content:
+            if not native:
+                _raise_model_limit("".join(held), decoder)
             calls, content = split_tool_calls("".join(held), request.tools or [])
             if not native and not calls and info.detect != "off":
                 thinking = "".join(reasoning)
@@ -986,10 +1026,49 @@ def _note_chat_limit(exc: QuotaExhausted) -> None:
     USAGE.note_chat_limit(exc)
 
 
-def _note_chat_ok() -> None:
+def _note_chat_ok(model: str) -> None:
     from .usage import USAGE
 
     USAGE.note_chat_ok()
+    USAGE.note_model_ok(model)
+
+
+def _raise_model_limit(answer: str, decoder: ChunkDecoder) -> None:
+    """Raise when a whole answer is Qwen's per-model limit sentence: the backstop for a reply that came without the
+    marker the decoder knows (``extra.update_member``). Not with usage or a tool call: a real answer has them."""
+    if decoder.usage or decoder.function_calls or model_limit_name(answer) is None:
+        return
+    logger.debug("The whole answer is Qwen's per-model limit sentence, without its usual marker")
+    raise quota_error(answer, None)
+
+
+def _limited_too(requested: ModelQuotaExhausted, backups: list[str]) -> ModelQuotaExhausted:
+    """The requested model's limit, when every backup tried was limited too: it is the model the client asked for."""
+    if not backups:
+        return requested
+    many = len(backups) > 1
+    message = (f"{requested.message}; the backup model{'s' if many else ''} {', '.join(backups)} "
+               f"{'are' if many else 'is'} limited too")
+    return ModelQuotaExhausted(message, model=requested.model, recovers_at=requested.recovers_at, said=requested.said,
+                               details=requested.details)
+
+
+def _model_key(model: str) -> str:
+    from .usage import model_key
+
+    return model_key(model)
+
+
+def _model_limit(model: str) -> ModelQuotaExhausted | None:
+    from .usage import USAGE
+
+    return USAGE.model_limit(model)
+
+
+def _note_model_limit(exc: ModelQuotaExhausted) -> None:
+    from .usage import USAGE
+
+    USAGE.note_model_limit(exc)
 
 
 def _note_queued(seconds: float) -> None:
