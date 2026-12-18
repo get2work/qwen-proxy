@@ -1,8 +1,8 @@
 """The Qwen Code gateway (``https://api.qwen.ai/compatible-mode/v1``): OpenAI chat completions, passed through.
 
 Public API: API_BASE, EFFORTS, CACHE, CodeQuotaExhausted, CodeRateLimited, CodeBadRequest, CodeModelUnknown,
-CodeUnavailable, thinking_budget, gateway_body, caching, cache_markers, drop_reasoning, CodeStream, CodeAnswer,
-CodeBackend.
+CodeUnavailable, thinking_budget, gateway_body, caching, cache_markers, DEDUPE_MIN, deduping, dedupe_tool_results,
+drop_reasoning, CodeStream, CodeAnswer, CodeBackend.
 
 The body goes up almost as the client sent it (``tools``, ``tool_choice``, images, sampling), minus the proxy's own
 fields, with the bare model id and Qwen Code's thinking switch (``enable_thinking`` + ``thinking_budget``, never
@@ -14,6 +14,9 @@ non-streamed answer only when it is finished, which a long thinking turn would n
 
 Prompt caching (QWEN_CODE_CACHE): every send gets Qwen Code's ``cache_control`` markers (:func:`cache_markers`), so a
 turn that resends the history of the last one is billed for it as a cache hit.
+
+Duplicate tool results (QWEN_CODE_DEDUPE): a tool result whose text is the same as an earlier one's can go up as a
+pointer to it (:func:`dedupe_tool_results`); they are counted either way.
 """
 
 from __future__ import annotations
@@ -33,8 +36,8 @@ from .auth import LOGIN_HINT, CodeAuth, CodeAuthError, user_agent
 
 __all__ = [
     "API_BASE", "EFFORTS", "CACHE", "CodeQuotaExhausted", "CodeRateLimited", "CodeBadRequest", "CodeModelUnknown",
-    "CodeUnavailable", "thinking_budget", "gateway_body", "caching", "cache_markers", "drop_reasoning", "CodeStream",
-    "CodeAnswer", "CodeBackend",
+    "CodeUnavailable", "thinking_budget", "gateway_body", "caching", "cache_markers", "DEDUPE_MIN", "deduping",
+    "dedupe_tool_results", "drop_reasoning", "CodeStream", "CodeAnswer", "CodeBackend",
 ]
 
 log = logging.getLogger(__name__)
@@ -58,6 +61,9 @@ _MARKERS_NAMED = re.compile(r"cache_control|ephemeral", re.IGNORECASE)
 _CONTENT_SHAPE = re.compile(r"\bcontent\b.{0,60}\b(string|str|array|list)\b|\b(string|array|list)\b.{0,60}\bcontent\b",
                             re.IGNORECASE | re.DOTALL)
 _NOT_MARKERS = re.compile(r"image|video|audio|multimodal|download|url|file|inappropriate|policy|safety", re.IGNORECASE)
+DEDUPE_MIN = 2000  # shorter tool results stay whole: a pointer would save little
+_POINTER = "[Same output as the earlier result of tool call {id} ({name}), {size} characters, unchanged.]"
+_NAMEABLE = re.compile(r"[A-Za-z0-9_.:\-]{1,120}")  # an id or name the pointer can carry as it is
 
 
 class CodeQuotaExhausted(QuotaExhausted):
@@ -188,6 +194,110 @@ def cache_markers(body: Mapping[str, Any], *, history: bool) -> dict[str, Any] |
         out[index] = {**message, "content": parts}
         changed = True
     return {**body, "messages": out} if changed else None
+
+
+def deduping() -> bool:
+    """QWEN_CODE_DEDUPE is on: duplicate tool results go up as pointers."""
+    from ..settings import get_settings
+
+    return str(getattr(get_settings(), "code_dedupe", False)).strip().lower() in ("on", "1", "true")
+
+
+def _text_of(message: Mapping[str, Any]) -> str | tuple[str, ...] | None:
+    """A tool result's text: its string, or the texts of a list of plain text parts; None for anything else (images,
+    a part with more than type and text, a client's own cache marker)."""
+    if "cache_control" in message:
+        return None
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and content and all(
+            isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+            and part.keys() <= {"type", "text"} for part in content):
+        return tuple(part["text"] for part in content)
+    return None
+
+
+def _calls_of(message: Mapping[str, Any]) -> list[dict[str, Any]]:
+    calls = message.get("tool_calls")
+    return [call for call in calls if isinstance(call, dict)] if isinstance(calls, list) else []
+
+
+def _chars(message: Mapping[str, Any]) -> int:
+    """The text a message carries: content, reasoning and tool call arguments."""
+    content = message.get("content")
+    size = len(content) if isinstance(content, str) else 0
+    if isinstance(content, list):
+        size = sum(len(part["text"]) for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
+    if isinstance(message.get("reasoning_content"), str):
+        size += len(message["reasoning_content"])
+    for call in _calls_of(message):
+        function = call.get("function")
+        if isinstance(function, dict) and isinstance(function.get("arguments"), str):
+            size += len(function["arguments"])
+    return size
+
+
+def _pointer(first: tuple[int, Any], size: int, results: Mapping[str, int],
+             calls: Mapping[str, tuple[int, int, str | None]]) -> str | None:
+    """The pointer to the first copy (index, tool_call_id), or None when the messages so far do not name it
+    unambiguously: no other message before the repeat carries its id (the repeat itself may: a second result of the
+    same call still points at exactly one earlier result), exactly one assistant tool call before it has that id, and
+    both id and name can go in the pointer as they are."""
+    at, call_id = first
+    if not isinstance(call_id, str) or not _NAMEABLE.fullmatch(call_id) or results.get(call_id) != 1:
+        return None
+    count, where, name = calls.get(call_id, (0, at, None))
+    if count != 1 or where >= at or name is None or not _NAMEABLE.fullmatch(name):
+        return None
+    return _POINTER.format(id=call_id, name=name, size=size)
+
+
+def dedupe_tool_results(messages: list[Any], *, apply: bool) -> tuple[list[Any] | None, dict[str, int]]:
+    """Tool results that repeat an earlier one's text exactly, as pointers to it (``apply``), and the count.
+
+    Returns the new list (None when nothing was replaced; ``messages`` itself is never changed) and
+    ``{"chars": the text of every message, "duplicate": the text of the repeats, "deduped": what the pointers took
+    out}``. A repeat is a ``tool`` message of at least :data:`DEDUPE_MIN` characters whose text an earlier tool result
+    had. It becomes a pointer to the first copy only when the messages before it name that copy unambiguously
+    (:func:`_pointer`: tool call ids repeat in real traffic); otherwise it stays whole. Whether a message is replaced
+    depends only on it and the messages before it, so a message goes up in the same form on every later turn (the
+    prompt cache is a prefix cache)."""
+    first: dict[str | tuple[str, ...], tuple[int, Any]] = {}  # text -> (index, tool_call_id) of its first copy
+    results: dict[str, int] = {}  # tool_call_id -> how many messages so far carry it
+    calls: dict[str, tuple[int, int, str | None]] = {}  # call id -> (calls so far, index of the first, its name)
+    out: list[Any] | None = None
+    total = duplicate = removed = 0
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            continue
+        total += _chars(message)
+        text = _text_of(message) if message.get("role") == "tool" else None
+        size = 0 if text is None else len(text) if isinstance(text, str) else sum(map(len, text))
+        if size >= DEDUPE_MIN:
+            seen = first.get(text)  # one hash per result (str caches it); equal hashes are compared in full
+            if seen is None:
+                first[text] = (index, message.get("tool_call_id"))
+            else:
+                duplicate += size
+                pointer = _pointer(seen, size, results, calls) if apply else None
+                if pointer is not None:
+                    out = out if out is not None else list(messages)
+                    out[index] = {**message, "content": pointer}
+                    removed += size - len(pointer)
+        # what this message adds is seen only by the messages after it
+        call_id = message.get("tool_call_id")
+        if isinstance(call_id, str):
+            results[call_id] = results.get(call_id, 0) + 1
+        for call in _calls_of(message):
+            if isinstance(call.get("id"), str):
+                function = call.get("function")
+                name = function.get("name") if isinstance(function, dict) else None
+                count, where, known = calls.get(call["id"], (0, index, None))
+                if count == 0:
+                    known = name if isinstance(name, str) and message.get("role") == "assistant" else None
+                calls[call["id"]] = (count + 1, where, known)
+    return out, {"chars": total, "duplicate": duplicate, "deduped": removed}
 
 
 def _error_of(status: int, value: Any, retry: str | None = None) -> QwenError:

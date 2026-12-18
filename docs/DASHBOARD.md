@@ -54,27 +54,37 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   |---|---|
   | `total_ms` | the request's whole duration (`duration_ms`) |
   | `queued_ms` | as above |
-  | `retry_ms` | attempts that did not answer (429 re-sends, backup models, refusal re-sends, the run before a 401 re-run) and the waits between them, pacing excluded |
+  | `retry_ms` | attempts that did not answer (429 re-sends, backup models, refusal re-sends, attempts the stall guard ended, the run before a 401 re-run) and the waits between them, pacing excluded |
   | `rollover_ms` | asking the outgrown chat for a handoff summary before the new chat's turn (`QWEN_PROXY_ROLLOVER`); 0 when the conversation did not move or `QWEN_PROXY_ROLLOVER` is `full` (a summary that failed still counts the time it took). That turn's sends are not counted in `attempts`; a captcha in it is in `captcha_ms` |
+  | `upload_ms`, `uploads` | uploading the turn's tool results over 30 000 characters and its images, summed over the request (re-uploads for a move to a new chat included), and how many uploads were made |
   | `attempts` | sends of the turn to Qwen |
-  | `first_byte_ms` | the answering attempt: from its completion request to Qwen's first SSE data line |
-  | `thinking_ms` | first reasoning event to the first answer event; 0 without reasoning |
+  | `setup_ms` | the answering attempt: from its start (after pacing) to its completion request: creating the chat when there is none yet (with a captcha on `chats/new`), the prompt and payload; on a follow-up and on the Qwen Code route about 0 |
+  | `first_byte_ms` | the answering attempt: from its completion request to Qwen's first SSE data line (in browser mode the tab's login check and readiness gate before the in-page fetch included) |
+  | `waiting_ms` | from Qwen's first SSE data line to the first reasoning, answer or tool call (to the end of the stream when none came): the model reading the prompt and thinking in silence. On the web route Qwen shows its thinking only as a later summary, so most of a thinking turn's wait is here |
+  | `thinking_ms` | first reasoning event to the first answer event; 0 without reasoning, and 0 when the reasoning came with or after the first answer chunk; the silent time before it is `waiting_ms` |
   | `answer_ms` | first content, tool call (Qwen's own `function_call` included), or image/video generation chunk to the end of the stream; for a video, the task polling too |
   | `captcha_ms` | time spent in `captcha.wait_for_human` during this request; it is inside the phase it interrupted, not added to the others |
   | `reasoning_chars`, `answer_chars` | characters decoded (counts only, never text) |
   | `tool_calls` | tool calls in the answering attempt's reply (on the Qwen Code route told apart by `index`, else `id`) |
   | `finish_reason` | the upstream's own `finish_reason` of the answering attempt (`stop`, `tool_calls`, `length`, ...); only the Qwen Code route gives one, else null |
   | `thinking_mode` | the thinking mode sent (`Auto`, `Thinking`, `Fast`, `off`; on the Qwen Code route `code off` or `code budget N`) |
+  | `bytes` | bytes Qwen sent on the web route's completion streams, summed over the request's attempts (0 for a turn Qwen Code answered from the start) |
+  | `empty_chunks` | of those, SSE chunks of the reply in use that decoded to nothing: no reasoning, answer, tool call or media (Qwen's `response.created`, usage-only and empty deltas, search or memory phases) |
+  | `alternative_chunks` | chunks of another response than the reply in use (an A/B alternative), set aside |
+  | `stalls` | web attempts the stall guard ended (`QWEN_PROXY_STALL_TIMEOUT`): Qwen had sent nothing usable for that long after its first byte |
 
-  What no field covers (creating a new chat, the readiness gate, a captcha on `chats/new`, uploads, the proxy's own
-  work) is `total_ms` minus the others, never below 0; the page shows it as "other". Each finished chat request also
-  logs one INFO line whose phases add up to the total, e.g.
-  `timing qwen4-max@rt_sp: total 35.2s = wait 0.0 + first byte 4.1 + thinking 18.7 + answer 12.4 + other 0.0 (attempts 1, captcha 0.0, mode Auto)`
+  What no field covers is `total_ms` minus the others, never below 0; the page shows it as "other". It is the
+  proxy's work before the first attempt (the login check, an API-key token refresh that is due, the project lookup,
+  the chat-reuse lookup), the image upload of `/v1/images/edits`, and the end of the response after the stream.
+  Each finished chat request also logs one INFO line whose phases add up to the total, e.g.
+  `timing qwen4-max@rt_sp: total 35.2s = wait 0.0 + first byte 0.8 + waiting 3.3 + thinking 18.7 + answer 12.4 + other 0.0 (attempts 1, captcha 0.0, mode Auto)`
   (`+ retry N` joins the sum when an earlier attempt failed, `+ rollover N` when the old chat was asked for a
-  summary, and `, rollover summary` or `, rollover full` closes the brackets when the conversation moved to a new
-  chat). `/health.timing` is
-  `{"requests", "total", "first_byte", "thinking", "answer", "wait"}`: medians in ms over the latest 50 requests with a
-  `timing` (failed ones included), null before the first.
+  summary, `+ upload N` when the turn uploaded files (`, uploads N` in the brackets), `, stalls N` in the brackets
+  when the stall guard ended an attempt, `+ setup N` from 0.05 s on, and `, rollover summary` or `, rollover full`
+  closes the brackets when the conversation moved to a new chat).
+  `/health.timing` is
+  `{"requests", "total", "wait", "upload", "setup", "first_byte", "waiting", "thinking", "answer"}`: medians in ms
+  over the latest 50 requests with a `timing` (failed ones included; `wait` is `queued_ms`), null before the first.
   `"backend"` and `"backend_reason"` **(addition)**: for a chat request, the route that answered (`"code"`, the
   Qwen Code route, or `"web"`) and why (`code/router.py`), e.g. `"weekly Agent limit 80% left > 20% reserve"`;
   null for the other endpoints. A reason can gain a suffix: `"; asked again after an empty reply"` when the first
@@ -85,13 +95,23 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   same way), or `"the retry after an empty reply failed: CODE"` (a `code/` id is never moved: its client gets the
   empty reply). A streamed turn moves inside the response it began: its client already has Qwen Code's
   `X-Qwen-Backend: code` header and reasoning, and the web route's answer goes on in that stream with its `id` and
-  `model` and no second role chunk.
+  `model` and no second role chunk. After the web route stalled twice (`QWEN_PROXY_STALL_TIMEOUT`) a turn Qwen Code
+  takes reads `"backend": "code"`, `"backend_reason": "web route stalled, weekly Agent limit ..."` (a streamed one
+  goes on in the web route's stream the same way); one it may not take reads `"backend": "web"`,
+  `"backend_reason": "web route stalled; WHY"` (WHY as for any turn that stays on the web route). A resend after the
+  first stall is in `"switches"` as `{"from": M, "to": M, "reason": "stall"}`.
   `"rollover"` **(addition)**: `"summary"` or `"full"` when the conversation outgrew its chat and this request
   moved it to a new one (with a handoff summary, or with the whole history: `QWEN_PROXY_ROLLOVER=full`, a failed
   summary, or a summary asked fewer than 3 turns before), else null.
   `"tokens"`: `{"prompt", "completion"}` from the upstream's usage, plus `"cached"` **(addition)** on the Qwen Code
   route when the gateway reports `prompt_tokens_details.cached_tokens` (the prompt tokens its prompt cache served,
   see `QWEN_CODE_CACHE`); set back to null when an empty Qwen Code reply is dropped.
+  `"history"` **(addition)**: for a turn the Qwen Code route served (the gateway answered, and the turn did not
+  then go to the web route), `{"chars", "duplicate", "deduped"}`: the characters of the messages as the client sent
+  them (content, reasoning, tool call arguments), the part of them in tool results that repeat an earlier one
+  exactly (2000+ characters; counted whether or not `QWEN_CODE_DEDUPE` is on), and what the pointers took out (0
+  while it is off; a repeat whose first copy cannot be named unambiguously goes up whole and is not in it); null for
+  other requests, web-route requests included.
   `"tab"` **(addition)**: how the Qwen tab was at the request's last send in browser mode (`tab_state.py`, read by
   the readiness gate's own evaluate), else null: `{"state": visibilityState, "hidden", "focus": document.hasFocus(),
   "input_s": seconds since the page's last trusted input (a person's or the proxy's mouse moves; null = none since
@@ -137,7 +157,8 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   `remaining_read_at`, `remaining_pct_age_s`, `exhausted_until`, `cooldown_until`, `requests`, `fallbacks`,
   `empty_replies` (Qwen Code replies that finished with no text and no tool call), `last_error`, `prompt_tokens`
   (the prompt tokens of every Qwen Code attempt since the start), `cached_tokens` (the part of them its prompt cache
-  served))
+  served), `history_chars`, `duplicate_chars` and `deduped_chars` (the request record's `history` added up since the
+  start, once per turn; `duplicate_chars / history_chars` is the share `QWEN_CODE_DEDUPE` could remove))
   plus `"login"`: the dashboard's Qwen Code login (`code/login_flow.LOGIN.snapshot()`):
   `{"state": "idle"|"pending"|"ok"|"failed"|"expired", "user_code", "authorization_url", "expires_at" (epoch s),
   "opened": "chrome"|"browser"|"none"|null, "plan", "error"}` **(addition)**. Read from memory and the login file; nothing

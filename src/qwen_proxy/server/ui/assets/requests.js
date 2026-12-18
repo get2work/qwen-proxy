@@ -19,11 +19,17 @@ const CHAT = { new: ["new", "accent"], reused: ["reused", "ok"], none: ["none", 
 // The route that answered a chat request (code/router.py): [badge kind, name in the details].
 const ROUTE = { code: ["accent", "Qwen Code"], web: ["outline", "web (chat.qwen.ai)"] };
 
-// The timing segments, in time order; the colours are classes (seg-*) on theme variables, in app.css.
+// The timing segments, in the order of the server's timing log line; they and "other" add up to total_ms
+// (timing.Timing.as_dict). The colours are classes (seg-*) on theme variables, in app.css. Optional ones are
+// rare or come from newer servers: the details and the legend list them only above 0.
 const SEGMENTS = [
   ["queued_ms", "wait", "Waiting in the proxy: a concurrency slot and send pacing"],
   ["retry_ms", "retry", "Earlier attempts that did not answer (429s, backup models, refusals)"],
+  ["rollover_ms", "rollover", "Asking the old chat for a summary before the conversation moved to a new chat", true],
+  ["upload_ms", "upload", "Uploading the turn's large tool results and images, before the attempt", true],
+  ["setup_ms", "setup", "From the start of the answering attempt to the send: creating the chat, the prompt and payload", true],
   ["first_byte_ms", "first byte", "From the send to Qwen's first byte"],
+  ["waiting_ms", "model silent", "From Qwen's first byte to its first reasoning, answer or tool call: thinking it does not show, and reading the prompt", true],
   ["thinking_ms", "thinking", "From the first reasoning to the first answer"],
   ["answer_ms", "answer", "From the first answer (tool call, image or video) to the end"],
 ];
@@ -41,7 +47,7 @@ function svg(tag, attrs = {}, ...children) {
 
 const segClass = (name) => `seg seg-${name.replace(" ", "-")}`;
 
-/** A stacked bar scaled to the request's total; what no segment covers (new chat, uploads, the proxy) stays empty. */
+/** A stacked bar scaled to the request's total; what no segment covers ("other") stays empty. */
 function timingBar(timing, wide = false) {
   const parts = SEGMENTS.map(([key, name]) => [name, Math.max(0, Number(timing[key]) || 0)]);
   const total = Math.max(Number(timing.total_ms) || 0, parts.reduce((sum, [, ms]) => sum + ms, 0), 1);
@@ -61,21 +67,39 @@ function timingBar(timing, wide = false) {
     svg("rect", { class: "seg-track", width: 1000, height: 1 }), rects);
 }
 
+/** The legend, and its optional items by field so the summary can show them only when a request has them. */
 function legend() {
-  return el("span", { class: "tlegend" }, SEGMENTS.map(([, name, title]) =>
-    el("span", { class: "tlegend-item", title }, el("span", { class: `swatch ${segClass(name)}`, "aria-hidden": "true" }), name)));
+  const optional = new Map();
+  const node = el("span", { class: "tlegend" }, SEGMENTS.map(([key, name, title, isOptional]) => {
+    const item = el("span", { class: "tlegend-item", title, hidden: Boolean(isOptional) },
+      el("span", { class: `swatch ${segClass(name)}`, "aria-hidden": "true" }), name);
+    if (isOptional) optional.set(key, item);
+    return item;
+  }));
+  return { node, optional };
 }
 
-function timingDetail(timing) {
-  const parts = SEGMENTS.map(([key, name, title]) => [name, Number(timing[key]) || 0, title]);
-  const covered = parts.reduce((sum, [, ms]) => sum + ms, 0);
+/** A segment's note in the details: how many uploads, and how the conversation moved (`rollover` of the request). */
+function segmentNote(key, timing, rollover) {
+  if (key === "upload_ms") return ` (${plural(Number(timing.uploads) || 0, "upload")})`;
+  if (key === "rollover_ms" && rollover) return ` (${rollover})`;
+  return null;
+}
+
+function timingDetail(timing, rollover) {
+  const parts = SEGMENTS.map(([key, name, title, optional]) => [key, name, Number(timing[key]) || 0, title, optional]);
+  const covered = parts.reduce((sum, [, , ms]) => sum + ms, 0);
   const other = Math.max(0, (Number(timing.total_ms) || 0) - covered);
+  const setup = typeof timing.setup_ms === "number";
+  const shown = ([key, , ms, , optional]) => !optional || ms > 0 || (key === "upload_ms" && Number(timing.uploads) > 0);
   return el("div", { class: "tdetail" },
     timingBar(timing, true),
     el("ul", { class: "tnumbers" },
-      parts.map(([name, ms, title]) => el("li", { title },
-        el("span", { class: `swatch ${segClass(name)}`, "aria-hidden": "true" }), `${name} `, el("span", { class: "mono", text: fmtDuration(ms) }))),
-      el("li", { title: "New chat, uploads and the proxy's own work: the part of the total no segment covers" },
+      parts.filter(shown).map(([key, name, ms, title]) => el("li", { title },
+        el("span", { class: `swatch ${segClass(name)}`, "aria-hidden": "true" }), `${name} `, el("span", { class: "mono", text: fmtDuration(ms) }),
+        segmentNote(key, timing, rollover))),
+      el("li", { title: setup ? "The login and project lookup, the end of the response and the proxy's own work: the part of the total no segment covers"
+        : "New chat, uploads and the proxy's own work: the part of the total no segment covers" },
         el("span", { class: "swatch seg-track", "aria-hidden": "true" }), "other ", el("span", { class: "mono", text: fmtDuration(other) }))));
 }
 
@@ -104,6 +128,19 @@ function tokensDetail(tokens) {
   return `${fmtInt(prompt)} prompt${cached}, ${fmtInt(tokens.completion ?? 0)} completion`;
 }
 
+/** A Qwen Code turn's repeated tool results (`history`), or null when it had none and none were removed. */
+function historyDetail(history) {
+  const duplicate = Number(history.duplicate) || 0;
+  const deduped = Number(history.deduped) || 0;
+  if (duplicate <= 0 && deduped <= 0) return null;
+  const chars = Number(history.chars) || 0;
+  const parts = [];
+  const share = chars > 0 ? ` (${Math.round((duplicate / chars) * 100)}% of ${fmtInt(chars)})` : "";
+  if (duplicate > 0) parts.push(`${plural(duplicate, "character")} repeated${share}`);
+  if (deduped > 0) parts.push(`${plural(deduped, "character")} removed`);
+  return parts.join(", ");
+}
+
 export function createRequests(panel) {
   const search = el("input", { class: "input input-search", type: "search", placeholder: "Filter: model, project, endpoint", "aria-label": "Filter requests", oninput: applyFilter });
   const errorsOnly = el("input", { type: "checkbox", onchange: applyFilter });
@@ -116,7 +153,8 @@ export function createRequests(panel) {
     tbody);
   const wrap = el("div", { class: "table-wrap", hidden: true }, table);
   const summaryText = el("span");
-  const summary = el("div", { class: "timing-summary", hidden: true }, summaryText, legend());
+  const tlegend = legend();
+  const summary = el("div", { class: "timing-summary", hidden: true }, summaryText, tlegend.node);
   const foot = el("div", { class: "table-foot", hidden: true });
   const filteredEmpty = el("div", { class: "state", hidden: true, text: "No request matches the filter" });
 
@@ -200,7 +238,7 @@ export function createRequests(panel) {
     const t = req.timing;
     if (t) {
       items.push(
-        ["Time split", timingDetail(t)],
+        ["Time split", timingDetail(t, req.rollover)],
         ["Thinking mode", t.thinking_mode ? el("span", { class: "mono", text: t.thinking_mode }) : none("not recorded")],
         ["Attempts", t.retry_ms ? `${fmtInt(t.attempts)} (${fmtDuration(t.retry_ms)} before the one that counts)` : fmtInt(t.attempts)],
         ["Captcha wait", t.captcha_ms ? `${fmtDuration(t.captcha_ms)} (inside the phase it interrupted)` : none()],
@@ -210,6 +248,8 @@ export function createRequests(panel) {
       if (t.finish_reason) items.push(["Finish reason", el("span", { class: "mono", text: t.finish_reason })]);
     }
     items.push(["Tokens", req.tokens ? tokensDetail(req.tokens) : none("not reported")]);
+    const repeated = req.history ? historyDetail(req.history) : null;
+    if (repeated) items.push(["Repeated tool results", repeated]);
     if (Array.isArray(req.switches) && req.switches.length) {
       items.push(["Model switches", el("ul", { class: "dialog-list" },
         req.switches.map((s) => el("li", {}, el("span", { class: "mono", text: s.from }), " to ", el("span", { class: "mono", text: s.to }), ` (${s.reason})`)))]);
@@ -277,27 +317,45 @@ export function createRequests(panel) {
       .some((value) => value && String(value).toLowerCase().includes(text));
   }
 
-  function summarise(timings) {
+  /** The summary line over the shown requests that have a timing (`turns`, the requests themselves). */
+  function summarise(turns) {
+    const timings = turns.map((req) => req.timing);
     summary.hidden = !timings.length;
     if (!timings.length) return;
-    const share = median(timings.map((t) => (t.total_ms ? t.thinking_ms / t.total_ms : 0)));
+    for (const [field, item] of tlegend.optional) item.hidden = !timings.some((t) => Number(t[field]) > 0);
     const captchas = timings.filter((t) => t.captcha_ms > 0).length;
-    setText(summaryText, `${plural(timings.length, "chat request")} shown: median total ${fmtDuration(median(timings.map((t) => t.total_ms)))}, ` +
-      `first byte ${fmtDuration(median(timings.map((t) => t.first_byte_ms)))}, thinking ${Math.round(share * 100)}% of the total, ` +
-      `${fmtInt(captchas)} with a captcha wait`);
+    let text = `${plural(timings.length, "chat request")} shown: median total ${fmtDuration(median(timings.map((t) => t.total_ms)))}, ` +
+      `first byte ${fmtDuration(median(timings.map((t) => t.first_byte_ms)))}, ${fmtInt(captchas)} with a captcha wait`;
+    // "Model silent" is the thinking the web chat hides; a Qwen Code turn's silence is something else, so it stays out.
+    const web = turns.filter((req) => req.backend !== "code" && typeof req.timing.waiting_ms === "number").map((req) => req.timing);
+    if (web.length) {
+      const total = median(web.map((t) => Number(t.total_ms) || 0));
+      const part = (field) => {
+        const ms = median(web.map((t) => Number(t[field]) || 0));
+        return `${fmtDuration(ms)}${total > 0 ? ` (${Math.round((ms / total) * 100)}%)` : ""}`;
+      };
+      text += `; on the web chat (${plural(web.length, "turn")}, median ${fmtDuration(total)}): ` +
+        `model silent ${part("waiting_ms")}, thinking ${part("thinking_ms")}`;
+    }
+    setText(summaryText, text);
+    setTitle(summaryText, web.length
+      ? "Web chat figures are medians over the web chat turns that report \"model silent\"; Qwen Code turns are left out. " +
+        "\"Model silent\" is from Qwen's first byte to its first visible output (thinking it does not show, and reading " +
+        "the prompt), \"thinking\" the reasoning it shows. In brackets: each one's share of those turns' median total."
+      : null);
   }
 
   function applyFilter() {
     let shown = 0;
-    const timings = [];
+    const turns = [];
     for (const row of rows.values()) {
       const visible = matches(row.data);
       row.tr.hidden = !visible;
       if (row.detail) row.detail.hidden = !visible;
       shown += visible;
-      if (visible && row.data.timing) timings.push(row.data.timing);
+      if (visible && row.data.timing) turns.push(row.data);
     }
-    summarise(timings);
+    summarise(turns);
     filteredEmpty.hidden = !rows.size || shown > 0;
     const errors = [...rows.values()].filter((row) => statusKind(row.data) === "bad").length;
     setText(foot, `${plural(total, "request")} kept (the newest 200), ${plural(errors, "error")}${shown !== total ? `, ${fmtInt(shown)} shown` : ""}`);

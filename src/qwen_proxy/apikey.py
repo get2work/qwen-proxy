@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextvars
 import hashlib
 import json
 import logging
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "REFRESH_MARGIN",
+    "EARLY_REFRESH",
     "parse_api_key",
     "looks_like_api_key",
     "jwt_expiry",
@@ -47,8 +49,10 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 REFRESH_MARGIN = 120.0
+"""Seconds before the JWT ``exp`` at which a request waits for the access token to be refreshed."""
+EARLY_REFRESH = 2 * REFRESH_MARGIN
+"""Seconds before the JWT ``exp`` from which it is refreshed in the background, so a request finds a fresh one."""
 _REVOKED = re.compile(r"revok", re.IGNORECASE)
-"""Seconds before the JWT ``exp`` at which the access token is refreshed."""
 
 
 def refusal_details(answer: object) -> dict[str, str] | None:
@@ -149,6 +153,8 @@ class _Entry:
     revoked: str | None = None  # why Qwen refused the refresh token; it is not asked again
     lock: asyncio.Lock | None = None
     loop: asyncio.AbstractEventLoop | None = field(default=None, repr=False)
+    ahead: asyncio.Future[None] | None = field(default=None, repr=False)  # the background refresh
+    ahead_failed: str | None = field(default=None, repr=False)  # the access token it failed for: not tried again
 
     def get_lock(self) -> asyncio.Lock:
         # asyncio.Lock binds to the loop that first uses it; a new loop gets a new lock.
@@ -161,19 +167,29 @@ class _Entry:
 class KeyStore:
     """In-memory token pairs per API key: an LRU of ``max_keys``, refreshed on demand.
 
-    The access token is refreshed :data:`REFRESH_MARGIN` seconds before it expires,
-    or when ``force_refresh`` is set (after a 401). Refreshes of one key are
-    serialised, and a refresh is skipped when another caller already replaced the
-    stale token. Pairs are never written to disk.
+    The access token is refreshed in the background from :data:`EARLY_REFRESH` seconds
+    before it expires (once per access token), and by the request itself from
+    :data:`REFRESH_MARGIN` seconds, or when ``force_refresh`` is set (after a 401).
+    Refreshes of one key are serialised, and a refresh is skipped when another caller
+    already replaced the stale token. Pairs are never written to disk.
     """
 
     def __init__(self, max_keys: int = 32, *, clock: Callable[[], float] = time.time) -> None:
         self.max_keys = max_keys
         self._clock = clock
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
+        self._background: set[asyncio.Future[None]] = set()
 
     def __len__(self) -> int:
         return len(self._entries)
+
+    async def close(self) -> None:
+        """Stop the background refreshes of this event loop (shutdown)."""
+        loop = asyncio.get_running_loop()
+        tasks = [t for t in self._background if t.get_loop() is loop and not t.done()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def _entry(self, key: str) -> _Entry:
         entry = self._entries.get(key)
@@ -188,9 +204,9 @@ class KeyStore:
             self._entries.move_to_end(key)
         return entry
 
-    def _expiring(self, pair: TokenPair) -> bool:
+    def _expiring(self, pair: TokenPair, margin: float = REFRESH_MARGIN) -> bool:
         exp = jwt_expiry(pair.access)
-        return exp is not None and exp - self._clock() <= REFRESH_MARGIN
+        return exp is not None and exp - self._clock() <= margin
 
     async def access_token(self, key: str, transport: Transport, *, force_refresh: bool = False) -> TokenPair:
         """The current pair for ``key``, refreshed through ``transport`` when due.
@@ -203,7 +219,34 @@ class KeyStore:
         entry = self._entry(key)
         seen = entry.pair
         if not force_refresh and not self._expiring(seen):
+            if self._expiring(seen, EARLY_REFRESH):
+                self._refresh_later(key, entry, transport)
             return seen
+        return await self._refresh(key, entry, seen, transport, force_refresh)
+
+    def _refresh_later(self, key: str, entry: _Entry, transport: Transport) -> None:
+        seen = entry.pair
+        if seen.refresh is None or entry.revoked or entry.ahead_failed == seen.access:
+            return
+        running = entry.ahead
+        if running is not None and not running.done() and running.get_loop() is asyncio.get_running_loop():
+            return
+        # An empty context: the request that started it may be over, and its timing and record are not this task's.
+        task = entry.ahead = contextvars.Context().run(
+            asyncio.ensure_future, self._refresh_ahead(key, entry, seen, transport))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _refresh_ahead(self, key: str, entry: _Entry, seen: TokenPair, transport: Transport) -> None:
+        try:
+            await self._refresh(key, entry, seen, transport, False)
+        except Exception as exc:  # the request at REFRESH_MARGIN tries again and reports what fails
+            entry.ahead_failed = seen.access
+            log.warning("could not refresh the Qwen access token for key ...%s ahead of time (%s, status %s); "
+                        "retrying when it is due", key[-6:], type(exc).__name__, getattr(exc, "status", None))
+
+    async def _refresh(self, key: str, entry: _Entry, seen: TokenPair, transport: Transport,
+                       force_refresh: bool) -> TokenPair:
         async with entry.get_lock():
             current = entry.pair
             if current.access != seen.access:

@@ -73,6 +73,20 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/code/backend.py"
+symbol: "dedupe_tool_results"
+ordinal: 0
+kind: "how"
+text: "QWEN_CODE_DEDUPE (default off). One pass: `first` maps a tool result's text (str, or tuple of plain-text-part texts; None = untouched: non-text parts, extra part keys, message-level cache_control) -> (index, tool_call_id) of its FIRST copy, id or not. Later copies of >= DEDUPE_MIN (2000) chars count as duplicate; with apply, _pointer() replaces one only when, over the messages BEFORE it: the first copy's id is on exactly one message (results), exactly one tool call anywhere has that id, it is an assistant's and before the first copy (calls: count, index, name), and id and name fullmatch _NAMEABLE [A-Za-z0-9_.:-]{1,120}. Else left whole (still in duplicate). A message's own ids are added after its decision, so the output is prefix-stable even when an id is reused later. Scan tolerates any shape (_calls_of). router.CodeRoute._dedupe wraps it in try/except Exception (one WARNING per CodeRoute, payload untouched, counts None); _count adds counts after the gateway's first event and takes them back (served=False, note(history=None)) when the turn moves to the web route. Tests: tests/test_code_compact.py; mutants _scratch/code_compact/mutants.py (36/36)."
+evidence: "`pointer = _pointer(seen, size, results, calls) if apply else None`"
+hash: "span2:41ea7fde40676490"
+quote: "quote:f066623eeb7b6c69"
+written: "2026-12-18"
+commit: "8258931"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/code/login_flow.py"
 symbol: "LoginFlow"
 ordinal: 0
@@ -89,12 +103,12 @@ file: "src/qwen_proxy/code/router.py"
 symbol: "CodeRoute"
 ordinal: 0
 kind: "how"
-text: "Qwen Code route (code/: auth.py login + rotating refresh; backend.py gateway; router.py policy). Hook: app._code_turn -> CODE.serve(body, transport=, project=<lazy lookup>, request=, web=<WebStream for streamed turns>), BEFORE _login/_resolve_project. serve returns a response, or None when the web route goes on (router chose web, or run() raised UseWeb = failure before the gateway's first event, or a non-streamed empty reply; serve counts state.fallbacks). After the first event of a streamed turn the response has begun: errors end it with an SSE error frame; empty replies are retried/moved to the web route INSIDE it (see run's note). decide() order: code/ prefix; mode off/explicit; auth file; _off_route; QWEN_CODE_MODELS; 402 exhausted_until / 429 cooldown; fallback needs web_down(); weekly % = fresh_pct() (USAGE.part_age('agent') <= PCT_MAX_AGE) else unknown -> prefer: web, fallback: code with one WARNING per stale period. One background USAGE.read when older than USAGE_MAX_AGE."
+text: "Qwen Code route (code/: auth.py login + rotating refresh; backend.py gateway; router.py policy). Hook: app._code_turn -> CODE.serve(body, transport=, project=<lazy lookup>, request=, web=<WebStream for streamed turns>), BEFORE _login/_resolve_project. serve returns a response, or None when the web route goes on (router chose web, or run() raised UseWeb = failure before the gateway's first event, or a non-streamed empty reply; serve counts state.fallbacks). After the first event of a streamed turn the response has begun: errors end it with an SSE error frame; empty replies are retried/moved to the web route INSIDE it (see run's note). decide() order: code/ prefix; mode off/explicit; auth file; _off_route; QWEN_CODE_MODELS; 402 exhausted_until / 429 cooldown; fallback needs web_down() or stalled; weekly % = fresh_pct() (USAGE.part_age('agent') <= PCT_MAX_AGE) else unknown -> prefer: web, fallback: code with one WARNING per stale period. One background USAGE.read when older than USAGE_MAX_AGE. serve(stalled=True) (2026-12-18, from app.after_stall/code_frames after the web route stalled twice): the stall counts like a captcha in decide (reason \"web route stalled, ...\"), None means the stall's 504 stands (backend_reason \"web route stalled; WHY\"); continues=(head, role) makes _stream rewrite every attempt into the web route's stream (_Sent(head, role), later=True)."
 evidence: "`return await self.run(body, route, project_id=project_id, transport=transport, token=token,`"
-hash: "span2:3d77c95f2dbc3ef4"
+hash: "span2:cb0e45b23cbfc2cb"
 quote: "quote:d3f93a7fe89f316c"
 written: "2026-12-18"
-commit: "d970c62"
+commit: "8258931"
 by: "coder"
 ---
 
@@ -103,12 +117,12 @@ file: "src/qwen_proxy/code/router.py"
 symbol: "run"
 ordinal: 0
 kind: "how"
-text: "Streamed: run() opens attempt 1 (backend.stream = POST + first event; a failure here is UseWeb exactly as before, serve() returns None and the web route answers normally), then returns StreamingResponse(_stream(...)) with X-Qwen-Backend: code. _stream/_attempt: events of kind thinking (role, reasoning, comments) go out live; from the first 'end' event (finish_reason, usage, [DONE]) everything is held until an answer/error event (flush) or the end (empty -> outcome['empty']). Silence of app.HEARTBEAT_SECONDS yields app._KEEPALIVE (read at use via _heartbeat). Empty -> _empty(): retry once unless finish_reason length; then 'web' (calls the WebStream app.chat_completions passed, inside the same response: head id/model kept, start chunk skipped when a role went out) or 'keep' (code/ id, or no web callable: the held end goes out). Retry events are rewritten by _Sent.continued (first attempt's id/model, role dropped). The retry's opening shows keep-alives (_beats); its failure -> web (or error frame for code/). Client disconnect: Starlette (uvicorn ASGI spec 2.3) cancels the generator; finally cancels the pending read and closes the relay. Non-streamed: the old loop (_drain under _while_connected), same _empty() rule. Tests: tests/test_code_empty.py; mutants _scratch/fix_batch4/mutants.py (23/23)."
-evidence: "`turn = self._stream(relay, watch, route, payload, thinking, strip=not reasoning, web=web)`"
-hash: "span2:dc07584f0acda4d3"
-quote: "quote:b20ec8af595b3748"
+text: "Streamed: run() opens attempt 1 (backend.stream = POST + first event; a failure here is UseWeb exactly as before, serve() returns None and the web route answers normally), then returns StreamingResponse(_stream(...)) with X-Qwen-Backend: code. _stream/_attempt: events of kind thinking (role, reasoning, comments) go out live; from the first 'end' event (finish_reason, usage, [DONE]) everything is held until an answer/error event (flush) or the end (empty -> outcome['empty']). Silence of app.HEARTBEAT_SECONDS yields app._KEEPALIVE (read at use via _heartbeat). Empty -> _empty(): retry once unless finish_reason length; then 'web' (calls the WebStream app.chat_completions passed, inside the same response: head id/model kept, start chunk skipped when a role went out) or 'keep' (code/ id, or no web callable: the held end goes out). Retry events are rewritten by _Sent.continued (first attempt's id/model, role dropped); with continues=(head, role) (a turn the web route stalled on, inside the web route's stream) every attempt is. The retry's opening shows keep-alives (_beats); its failure -> web (or error frame for code/). Client disconnect: Starlette (uvicorn ASGI spec 2.3) cancels the generator; finally cancels the pending read and closes the relay. Non-streamed: the old loop (_drain under _while_connected), same _empty() rule. Tests: tests/test_code_empty.py, tests/test_stall_guard.py; mutants _scratch/fix_batch4/mutants.py (23/23), _scratch/stall_guard/mutants.py."
+evidence: "`turn = self._stream(relay, watch, route, payload, thinking, strip=not reasoning, web=web, counts=counts,`"
+hash: "span2:9e6a5645ec34dcfa"
+quote: "quote:00671d68765bd8c7"
 written: "2026-12-18"
-commit: "d970c62"
+commit: "8258931"
 by: "coder"
 ---
 

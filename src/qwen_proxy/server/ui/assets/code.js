@@ -33,7 +33,8 @@ function meter(value) {
     value: String(value ?? 0), "aria-label": "Weekly Agent limit left" });
 }
 
-export function createCode() {
+/** `openSettings(groupName)` (optional) switches to the Settings tab at that group, for the dedupe hint's link. */
+export function createCode({ openSettings = null } = {}) {
   let data = null;
   let gone = false;
   let failure = null;
@@ -130,6 +131,9 @@ export function createCode() {
     const prompt = Number(data.prompt_tokens) || 0;
     const cached = Number(data.cached_tokens) || 0;
     const empty = Number(data.empty_replies) || 0;
+    const history = Number(data.history_chars) || 0;
+    const repeated = Number(data.duplicate_chars) || 0;
+    const removed = Number(data.deduped_chars) || 0;
     fill(kv,
       el("dt", { text: "Login" }), el("dd", {}, loggedIn
         ? [`Logged in${data.plan ? `, ${data.plan} plan` : ""}`]
@@ -147,6 +151,10 @@ export function createCode() {
         `${fmtInt(data.fallbacks ?? 0)} moved to the web chat`),
       prompt > 0 ? [el("dt", { text: "Cached input" }), el("dd", {}, `${Math.round((cached / prompt) * 100)}% of ${plural(prompt, "token")}`,
         el("span", { class: "muted", text: ": served from Qwen's prompt cache, since qwen-proxy started" }))] : null,
+      history > 0 ? [el("dt", { text: "Repeated tool results" }), el("dd", {},
+        `${Math.round((repeated / history) * 100)}% of history (${fmtInt(repeated)} of ${plural(history, "character")})`,
+        removed > 0 ? `, removed: ${plural(removed, "character")}` : null,
+        repeated > 0 && removed === 0 ? dedupeHint() : null)] : null,
       empty > 0 ? [el("dt", { text: "Empty replies" }), el("dd", {}, fmtInt(empty),
         el("span", { class: "muted", text: ": replies with no text and no tool call, asked again or moved to the web chat" }))] : null,
       el("dt", { text: "Last error" }), el("dd", { class: data.last_error ? "code-error" : null }, data.last_error ? data.last_error : none()),
@@ -155,6 +163,14 @@ export function createCode() {
       note.className = "inline-error";
       setText(note, `Not updated: ${failure}`);
     }
+  }
+
+  function dedupeHint() {
+    // The Settings tab loads its rows only when opened: this is dashboard._label("QWEN_CODE_DEDUPE").
+    const name = "Code dedupe";
+    return el("span", { class: "muted" }, ": the setting ",
+      openSettings ? el("button", { class: "btn-link", type: "button", text: name, onclick: () => openSettings("Qwen Code") }) : name,
+      " (QWEN_CODE_DEDUPE) on the Settings tab turns the removal on");
   }
 
   function goneNow() {

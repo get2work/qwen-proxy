@@ -133,6 +133,22 @@ def test_a_conversation_over_the_cap_rolls_over_once_with_a_summary(caplog):
     assert record.chars < CAP * 3 // 4
 
 
+def test_health_reports_rollovers_from_the_start_and_in_its_fallback(monkeypatch):
+    """The live /health (8258931) had no ``rollovers`` until the first rollover; the docs promise it always."""
+    qwen = RollQwen()
+    with serve(qwen) as http:
+        before = http.get("/health").json()["chat_reuse"]
+        post(http, [SYSTEM, user("short")])
+        after = http.get("/health").json()["chat_reuse"]
+        monkeypatch.setattr(CACHE, "health", lambda: 1 / 0)
+        broken = http.get("/health").json()["chat_reuse"]
+    zero = {"summary": 0, "full": 0}
+    assert before == {"enabled": True, "cached_chats": 0, "reused": 0, "new": 0, "last_reason": None,
+                      "rollovers": zero}
+    assert after["new"] == 1 and after["rollovers"] == zero
+    assert set(broken) == set(before) and broken["rollovers"] == zero
+
+
 def test_the_next_turns_continue_the_new_chat_and_never_roll_over_again():
     qwen = RollQwen()
     with serve(qwen) as http:

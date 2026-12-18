@@ -15,7 +15,7 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 | QuotaExhausted        | 429  | rate_limit_error      | quota_exhausted          |
 | CaptchaRequired       | 503  | server_error          | captcha_required         |
 | QwenBlocked           | 503  | server_error          | qwen_blocked (Retry-After) |
-| UpstreamTimeout, TimeoutError | 504 | server_error     | upstream_timeout         |
+| UpstreamTimeout (+UpstreamStalled), TimeoutError | 504 | server_error | upstream_timeout |
 | other QwenError, ConnectionError, aiohttp errors | 502 | server_error | upstream_error |
 | anything else (a bug) | 500  | server_error          | internal_error           |
 """
@@ -39,6 +39,7 @@ __all__ = [
     "CaptchaRequired",
     "QwenBlocked",
     "UpstreamTimeout",
+    "UpstreamStalled",
     "UpstreamRejected",
     "WafBlocked",
     "EmptyReply",
@@ -158,6 +159,21 @@ class UpstreamTimeout(QwenError):
 
     http_status = 504
     code = "upstream_timeout"
+
+
+class UpstreamStalled(UpstreamTimeout):
+    """Qwen answered, then sent nothing usable for the reply past QWEN_PROXY_STALL_TIMEOUT (``stall.StallWatch``).
+
+    ``seconds``: how long it had been silent. ``response_id``: Qwen's id of the stalled reply, when it named one.
+    ``output``: part of the answer had already reached the caller, so the turn cannot be sent again.
+    """
+
+    def __init__(self, message: str = "", *, seconds: float = 0.0, response_id: str | None = None,
+                 status: int | None = None, details: Any = None):
+        super().__init__(message, status=status, details=details)
+        self.seconds = seconds
+        self.response_id = response_id
+        self.output = False
 
 
 class UpstreamRejected(QwenError):

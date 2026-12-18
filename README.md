@@ -49,7 +49,7 @@ That is all. For more ways to install, a first request with curl or Python, and 
 ## Contents
 
 - **Start here:** [How it works](#how-it-works) · [Common tasks](#common-tasks) · [Disclaimer](#disclaimer) · [Install](#install) · [First run](#first-run) · [Use with Enma Studio](#use-with-enma-studio) · [Coming from qwen-portal](#coming-from-qwen-portal) · [Updates](#updates)
-- **Features:** [Dashboard](#dashboard) · [Qwen Code route](#qwen-code-route) · [Usage and limits](#usage-and-limits) · [Login and tokens](#login-and-tokens) · [Captchas](#captchas) · [Running unattended](#running-unattended) · [Qwen Projects](#qwen-projects) · [Chat reuse](#chat-reuse) · [Chat titles and cleanup](#chat-titles-and-cleanup) · [Prompt style](#prompt-style) · [Tool calling](#tool-calling) · [Backup models and refusals](#backup-models-and-refusals) · [Running several agents at once](#running-several-agents-at-once) · [Images, video and speech](#images-video-and-speech) · [MCP](#mcp) · [Security](#security) · [Recommended Qwen account settings](#recommended-qwen-account-settings)
+- **Features:** [Dashboard](#dashboard) · [Qwen Code route](#qwen-code-route) · [Usage and limits](#usage-and-limits) · [Login and tokens](#login-and-tokens) · [Captchas](#captchas) · [Running unattended](#running-unattended) · [When Qwen stalls](#when-qwen-stalls) · [Qwen Projects](#qwen-projects) · [Chat reuse](#chat-reuse) · [Chat titles and cleanup](#chat-titles-and-cleanup) · [Prompt style](#prompt-style) · [Tool calling](#tool-calling) · [Backup models and refusals](#backup-models-and-refusals) · [Running several agents at once](#running-several-agents-at-once) · [Images, video and speech](#images-video-and-speech) · [MCP](#mcp) · [Security](#security) · [Recommended Qwen account settings](#recommended-qwen-account-settings)
 - **Reference:** [Configuration](#configuration) · [CLI](#cli) · [Endpoints](#endpoints) · [Models](#models) · [Errors](#errors) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Credits](#credits) · [License](#license)
 
 ## How it works
@@ -337,9 +337,11 @@ qwen-proxy config set QWEN_CODE_MODE prefer    # then restart qwen-proxy
 | `off` (default) | None. `code/<model>` ids are refused. |
 | `explicit` | Only requests for a `code/<model>` id, such as `code/qwen4-max-thinking`. |
 | `prefer` | Plain text turns of a model in `QWEN_CODE_MODELS`, while the weekly Agent limit is above `QWEN_CODE_RESERVE` % (default 20). |
-| `fallback` | Only while the web route has a captcha waiting or a hard block. |
+| `fallback` | Only while the web route has a captcha waiting or a hard block, and for a turn the web route [stalled on twice](#when-qwen-stalls). |
 
 `QWEN_CODE_CACHE` (on by default) sends Qwen Code's prompt-cache markers, so the history a turn shares with the one before it is billed as a cache hit. The dashboard's Status tab has a Qwen Code card with the login, the weekly % left and the cache hit rate.
+
+`QWEN_CODE_DEDUPE` (off by default) sends a tool result that repeats an earlier tool result of the same request character for character (2000 characters or more) as a one-line pointer to the first copy, such as `[Same output as the earlier result of tool call call_1 (read_file), 5321 characters, unchanged.]`, but only when that first copy can be named unambiguously: its tool call id appears on no other tool result before the repeat and on exactly one earlier tool call, and the id and tool name are plain (letters, digits, `_.:-`, at most 120 characters). Otherwise the repeat is sent whole. So nothing is lost and earlier messages never change, which keeps the prompt cache working. Even while it is off, `/health`'s `code.duplicate_chars` and `code.history_chars` count how much of the history such repeats are, so you can see the possible saving before you turn it on (`code.deduped_chars` is what was actually taken out).
 
 <details>
 <summary><b>Details:</b> which turns go where, fallback to the web route, empty replies, thinking, projects and prompt caching</summary>
@@ -538,6 +540,21 @@ What helps most on your side: keep the chat.qwen.ai tab in a window of its own a
 
 </details>
 
+### When Qwen stalls
+
+Sometimes Qwen accepts a turn and then sends nothing usable for minutes: one turn on the web route took 299 s, 287 of them silent before the answer. qwen-proxy now notices. Once Qwen's first byte has arrived, a turn whose reply sends no thinking, answer or tool call for `QWEN_PROXY_STALL_TIMEOUT` seconds (default 120) is stopped and sent once more in a new chat with the whole history. If that stalls too, the turn goes to [Qwen Code](#qwen-code-route) when `QWEN_CODE_MODE` would send it there during a captcha, or else it fails with a 504 that says how long Qwen was silent. `0` turns the guard off.
+
+<details>
+<summary><b>Details:</b> what counts, what it costs, what is logged</summary>
+
+- **What counts as silence.** The time since the last chunk that gave the reply something: thinking, answer text, a tool call, image or video generation; before the first of them, since Qwen's first byte. Bytes that decode to nothing (empty chunks, usage, search or memory phases) and the chunks of an A/B "alternative response" do not count, so they can no longer keep a dead turn alive. A captcha during the stream restarts the count. Nothing counts before Qwen's first byte (the queue, pacing, uploads, creating the chat, a captcha): there the browser's own limit applies as before, 60 s without a single byte, then a 504 that is not sent again. After the first byte that limit counts as a stall too. Only plain chat turns are watched, not `-search`, research, image or video turns.
+- **The resend.** Only when nothing of the answer has reached your client: a streamed turn may have sent its role chunk, keep-alives and thinking (then a `[retrying MODEL]` thinking line marks the resend), and an answer held back for the refusal check or because tools were offered has not gone out. The stalled request is aborted in the tab and Qwen is asked to stop writing it (the request the page's Stop button sends). The resend goes to a new chat, never into the stalled one, where Qwen may still be writing: the chat-reuse cache forgets the stalled chat, as after a rejected turn (`/health` then reads `chat_reuse.last_reason: follow-up stalled`), and later turns continue the new chat. The cost: the whole history goes up again in that chat (its large tool results uploaded again), so one stall costs the 120 s plus one full first turn.
+- **After part of the answer went out** (a streamed turn without tools), the stream ends with an error event, as for any upstream failure mid-stream. A non-streamed reply has sent nothing yet, so it can still go to Qwen Code.
+- **Qwen Code** takes a turn that stalled twice under the same rules as during a captcha: `QWEN_CODE_MODE` `fallback` or `prefer`, logged in, a model in `QWEN_CODE_MODELS`, above `QWEN_CODE_RESERVE`. A streamed turn goes on in the same response, with its id and model and no second role chunk; when thinking from the web route already went out, a `[switched to code/MODEL]` thinking line comes before Qwen Code's. The request's details read `backend: code`, `backend_reason: web route stalled, ...`.
+- **The log** has one WARNING after 30 s with nothing usable (`Qwen has sent nothing usable for 30 s: N bytes, M empty chunks, K alternative-response chunks (chat ID)`, only while the guard is on with a limit over 30 s, never for a turn it does not watch) and one when the guard fires, naming what happens next. The request's `timing` counts `bytes`, `empty_chunks`, `alternative_chunks` and `stalls`; a stalled attempt's time is in `retry_ms`, and the timing line adds `, stalls N`. No prompt or answer text is logged.
+
+</details>
+
 ### API keys
 
 Instead of the Chrome tab's login, requests can use a Qwen API key: your own access token plus its refresh token. A key works whatever the Chrome profile is logged in as, and it is what [browser-less mode](#browser-less-mode) needs.
@@ -561,7 +578,7 @@ Accepted forms:
 
 Any of them may start with `Bearer `.
 
-- qwen-proxy refreshes the access token 2 minutes before it expires, and once after a 401. Refreshed tokens are kept in memory only.
+- When a request finds the access token less than 4 minutes from expiring, qwen-proxy refreshes it in the background and the request goes on with the current token. From 2 minutes before it expires (no request came earlier, or the background refresh failed, which logs one WARNING) the request itself waits for the refresh. It is also refreshed once after a 401. Refreshed tokens are kept in memory only.
 - The refresh token lasts about 30 days and is not rotated. When it has expired, requests fail with 401 `invalid_api_key`: run the bookmarklet again and replace the key.
 - Qwen also revokes the refresh token early, apparently when the browser session the key was copied from renews its login or logs out. Requests then fail with 401 `key_revoked`, and the server log says so once at WARNING. Copy a new key, or use the Chrome login.
 - In Chrome mode the refresh runs inside the chat.qwen.ai tab.
@@ -635,7 +652,7 @@ Set `QWEN_PROJECT_FROM_PROMPT=1` and qwen-proxy looks for `project directory: <p
 - The project is resolved before any output, so a refusal is a plain HTTP 400 even on a streaming request.
 - Images, video and speech follow the same rules except the prompt directory, as they have no system prompt.
 - Qwen limits the number of projects per account (10 when the account's limit cannot be read). At the limit, qwen-proxy answers 400 `project_limit_reached` instead of creating one.
-- A cached project id is checked again after 60 s. If you delete the project on chat.qwen.ai, qwen-proxy notices and resolves or creates it again. Deleting a project on chat.qwen.ai deletes its chats.
+- A cached project id is checked again after 60 s, in the background: the request that finds the check due goes on with the cached id. If you delete the project on chat.qwen.ai, qwen-proxy notices with that check and resolves or creates it again on the next request. So after a deletion one more turn (and any sent while the check runs) still goes out with the old project id, which Qwen accepts without an error. Deleting a project on chat.qwen.ai deletes its chats.
 
 </details>
 
@@ -655,7 +672,7 @@ OpenAI clients resend the whole conversation every turn. When a request continue
 - The cache is in memory: up to 256 chats, each forgotten after 2 hours idle, all cleared on restart.
 - `QWEN_REUSE_CHATS=0` sends every request to a new chat.
 
-`/health` reports `chat_reuse: {enabled, cached_chats, reused, new, last_reason}` (plus `rollovers` once a conversation has outgrown its chat), and each request logs whether it reused a chat or why not.
+`/health` reports `chat_reuse: {enabled, cached_chats, reused, new, last_reason, rollovers: {summary, full}}` (`rollovers` is `{"summary": 0, "full": 0}` until a conversation outgrows its chat), and each request logs whether it reused a chat or why not.
 
 Every chat response also carries two extra fields, `conversation_id` and `parent_id` (in the non-streaming body, and in the last streaming chunk). Send them back in the request body to continue that Qwen chat explicitly; such a request bypasses the cache.
 
@@ -781,7 +798,8 @@ The response's `model` stays the one you asked for; the `X-Qwen-Model` header an
 - **Streaming.** Without tools, the first characters of the answer (up to 200) are held until they are clearly not a refusal; reasoning streams at once. If the model is switched after some reasoning was sent, a reasoning line `[switched to <model>]` marks it. Once any answer text was sent, nothing is switched.
 - **Which model answered.** The response's `model` is the one you asked for, so OpenAI clients stay happy. The `X-Qwen-Model` header and the extra body field `qwen_model` (in the last chunk of a stream) name the model that answered. For a stream, the header names the model answering when the stream started; `qwen_model` is the final word. Each switch is logged at WARNING.
 - Images, video and speech never go to another model or chat, and a video is sent once. An image or speech turn may be sent again after a 429, because a 429 means Qwen did not accept it.
-- **At most 8 sends per request**, counting 429 retries, backups, refusal retries, moves to a new chat and the retry after a 401. Then the last error is returned, or the last reply even if it is a refusal, and a warning is logged.
+- **Stalls.** A turn Qwen [stalls on](#when-qwen-stalls) before any output is sent once more to the same model in a new chat; it is listed as a switch with reason `stall`.
+- **At most 8 sends per request**, counting 429 retries, backups, refusal retries, moves to a new chat, a resend after a stall and the retry after a 401. Then the last error is returned, or the last reply even if it is a refusal, and a warning is logged.
 - Every request starts from the requested model again.
 
 `/health` shows `fallback: {by_reason, retries, last}` and `refusals: {seen, tool, text, retried, recovered, undo_in_chat, branch_rejected, undo_back_in}`: `branch_rejected` counts the bad-request rejections of branches in a row, and `undo_back_in` is the seconds until branching is tried again (`null` while it is on).
@@ -1071,6 +1089,7 @@ Grouped as on the dashboard's Settings tab. Click a group to open it.
 | `QWEN_CODE_RESERVE` | `20` | % of the weekly Agent limit the Qwen Code route leaves for you; at or below it turns stay on the web route |
 | `QWEN_CODE_MODELS` | `qwen4-max,qwen3.8-max,qwen3.8-flash` | Models the Qwen Code route takes: `id`, or `web-id=code-id` to send one model as another |
 | `QWEN_CODE_CACHE` | `on` | [Prompt caching](#qwen-code-route) on the Qwen Code route: `on` sends Qwen Code's `cache_control` markers, `off` sends the messages as they came |
+| `QWEN_CODE_DEDUPE` | `off` | [Duplicate tool results](#qwen-code-route) on the Qwen Code route: `on` sends a tool result of 2000+ characters that repeats an earlier one exactly as a short pointer to that one, when the earlier one can be named unambiguously (else whole); `off` sends it whole and only counts it |
 | `QWEN_CODE_USER_AGENT` | (qwen-proxy's own) | User-Agent sent to `auth.qwen.ai` and `api.qwen.ai`; the default is `qwen-proxy/<version> (QwenCode-compatible; <platform>; <arch>)` |
 
 </details>
@@ -1126,6 +1145,7 @@ Grouped as on the dashboard's Settings tab. Click a group to open it.
 | `QWEN_PROXY_FALLBACK_ON` | `unavailable,rate_limit,upstream,refusal` | When to move to a backup model; `off` = never |
 | `QWEN_PROXY_CONTEXT_LENGTH` | none | Context window overrides for `/v1/models`, `model=tokens` pairs: `qwen4-max=962000;*=200000` (`k` and `m` work; `*` = models with no known window) |
 | `QWEN_PROXY_VIDEO_TIMEOUT` | `600` | Seconds to wait for a [video](#video) to render |
+| `QWEN_PROXY_STALL_TIMEOUT` | `120` | Seconds a web chat turn may go without anything usable from Qwen after it started answering; then it is [sent once more](#when-qwen-stalls) in a new chat, and a second stall goes to Qwen Code or fails (`0` = off: wait as long as Qwen keeps the stream open; 0-3600) |
 
 </details>
 
@@ -1286,7 +1306,7 @@ qwen-proxy-mcp [--url URL] [--model MODEL] [--timeout S] [--start-server] [--log
 | `GET /v1/audio/voices` | Qwen's speech configuration and speakers |
 | `GET /v1/usage` | Qwen's [usage and limits](#usage-and-limits), cached 3 minutes; `?refresh=1` reads now |
 | `POST /v1/usage/reset` | Use a reset card: `{"grant_id", "confirm": true}`. 403 `reset_disabled` unless `QWEN_PROXY_ALLOW_API_RESET=1` |
-| `GET /health` | `status`, `service`, and the `captcha`, `login` ([Logging back in](#logging-back-in)), `chat_reuse`, `project`, `refusals`, `fallback`, `models` (`largest: {id, context}`), `concurrency`, `account` (`{memory, custom_instruction, tools_on}`, see [Recommended Qwen account settings](#recommended-qwen-account-settings)), `usage` ([Usage and limits](#usage-and-limits), without the credit history), `update` ([Updates](#updates)), `code` ([Qwen Code route](#qwen-code-route)) and `timing` (medians in ms of the latest 50 chat requests: `total`, `first_byte`, `thinking`, `answer`, `wait`; see [docs/DASHBOARD.md](docs/DASHBOARD.md)) objects |
+| `GET /health` | `status`, `service`, and the `captcha`, `login` ([Logging back in](#logging-back-in)), `chat_reuse`, `project`, `refusals`, `fallback`, `models` (`largest: {id, context}`), `concurrency`, `account` (`{memory, custom_instruction, tools_on}`, see [Recommended Qwen account settings](#recommended-qwen-account-settings)), `usage` ([Usage and limits](#usage-and-limits), without the credit history), `update` ([Updates](#updates)), `code` ([Qwen Code route](#qwen-code-route)) and `timing` (medians in ms of the latest 50 chat requests: `total`, `wait`, `upload`, `setup`, `first_byte`, `waiting`, `thinking`, `answer`; see [docs/DASHBOARD.md](docs/DASHBOARD.md)) objects |
 
 Streaming responses start with a role chunk. If Qwen fails within the first half second, you get a plain HTTP error. After that the response is a `200` event stream: a later failure arrives as `data: {"error": {...}}` followed by `data: [DONE]`, and while Qwen is silent the server sends `: keep-alive` every 10 s.
 
@@ -1322,7 +1342,7 @@ These suffixes also work but are not listed: `-learn`, `-travel`, `-image` / `-t
 <details>
 <summary><b>Details:</b> thinking modes, and context windows</summary>
 
-**Thinking modes.** `-thinking` forces thinking ("Thinking"), the default lets Qwen decide ("Auto"), `-fast` is Qwen's "Fast" mode, which on chat.qwen.ai turns thinking off, and `-nothink` turns thinking off with no mode set. In practice `-fast` and `-nothink` both give no thinking, and their requests are nearly the same: neither asks for a thinking summary, and `-fast` only adds the "Fast" mode and its fields. The suffixes combine with the others and with a project: `qwen4-max-fast@rt_sp`, `qwen4-max-search-nothink`. A `reasoning_effort` in the request body (`none`, `minimal`, `low`, `medium`, `high`) beats the suffix. `/v1/models` lists the `-fast` and `-nothink` variants next to `-thinking`, also with each `@project`. The dashboard's Requests tab and the `timing` log line show the mode each request sent.
+**Thinking modes.** `-thinking` forces thinking ("Thinking"), the default lets Qwen decide ("Auto"), `-fast` is Qwen's "Fast" mode, which on chat.qwen.ai turns thinking off, and `-nothink` turns thinking off with no mode set. In practice `-fast` and `-nothink` both give no thinking, and their requests are nearly the same: neither asks for a thinking summary, and `-fast` only adds the "Fast" mode and its fields. The suffixes combine with the others and with a project: `qwen4-max-fast@rt_sp`, `qwen4-max-search-nothink`. A `reasoning_effort` in the request body (`none`, `minimal`, `low`, `medium`, `high`) beats the suffix. `/v1/models` lists the `-fast` and `-nothink` variants next to `-thinking`, also with each `@project`. The dashboard's Requests tab and the `timing` log line show the mode each request sent. On the web route most of a thinking turn's wait is `waiting`: Qwen thinks silently before it sends a summary of its thinking. `-fast`, `-nothink` or the [Qwen Code route](#qwen-code-route) shorten it.
 
 **Context window.** Each model card carries the model's context window from Qwen's live list under the names clients read: `context_length`, `context_window`, `max_context_length`, `max_input_tokens` and `top_provider.context_length`, plus `max_output_tokens` when known (`qwen4-max`: 1000000 and 131072). Models without a known window get 131072. `QWEN_PROXY_CONTEXT_LENGTH` overrides them, and `context_source` says where a number came from (`live`, `builtin`, `override`, `default`). Enma Studio fills in the context window when a model is added, so re-add or edit models you added before this version.
 
@@ -1359,7 +1379,7 @@ Errors use the OpenAI shape:
 | 502 | `upstream_error` | Any other Qwen, browser or network failure |
 | 503 | `captcha_required` | A captcha was not solved in time, or cannot be (headless or browser-less) |
 | 503 | `qwen_blocked` | Qwen hard-blocked its captcha; comes with `Retry-After` (see [Captchas](#captchas)) |
-| 504 | `upstream_timeout` | Qwen or the browser went silent for too long |
+| 504 | `upstream_timeout` | Qwen or the browser went silent for too long; "Qwen stalled: ..." when a turn stalled twice ([When Qwen stalls](#when-qwen-stalls)) |
 
 ## Troubleshooting
 

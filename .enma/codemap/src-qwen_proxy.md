@@ -3,6 +3,19 @@
 Written through codemap_write. One entry per --- block; values are JSON. Freshness is computed when read, never stored here.
 
 ---
+file: "src/qwen_proxy/apikey.py"
+symbol: "access_token"
+ordinal: 0
+kind: "how"
+text: "Within EARLY_REFRESH (2 x REFRESH_MARGIN = 240 s) of the JWT exp, a request gets the current pair at once and _refresh_later starts one background task per key (_Entry.ahead; set KeyStore._background) running the same locked _refresh; a failure is logged (type + status, key's last 6 chars only) and recorded in _Entry.ahead_failed so that access token is not tried in the background again. Within REFRESH_MARGIN (or force_refresh) the request refreshes itself under the key's lock, as before, and so waits for a background refresh already holding it. KeyStore.close() cancels the tasks (called from QwenClient.close)."
+see_also: "tests/test_background_checks.py; tests/test_e_apikey.py"
+hash: "span2:ed6918b786ff212d"
+written: "2026-12-18"
+commit: "8258931"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/browser.py"
 symbol: "_captcha_up"
 ordinal: 0
@@ -162,6 +175,18 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/chat_cache.py"
+symbol: "left"
+ordinal: 0
+kind: "how"
+text: "ChatRequest.on_leave(chat_id, why): why is \"rejected\" or \"stalled\" (client.create_chat). left() forgets the chat and sets last_reason from the module's _LEFT map (\"follow-up rejected\" / \"follow-up stalled\"); _run's moved branch and chat()'s \"reused\" update never overwrite a _LEFT_REASONS value. Tests: test_e_chat_cache::test_a_chat_the_backend_leaves_is_forgotten_with_its_own_reason, test_stall_guard reused-chat stall test."
+hash: "span2:3176689fd24b700f"
+written: "2026-12-18"
+commit: "8258931"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/client.py"
 symbol: "_title_once"
 ordinal: 0
@@ -233,6 +258,19 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/projects.py"
+symbol: "_lookup"
+ordinal: 0
+kind: "how"
+text: "Only a lookup with no cached id is synchronous (under the per-loop lock). A cached id past `recheck` (60 s) is returned at once and _recheck_later starts ONE background task per key (self._rechecks, ignored if from another loop) running _still_exists; Not_Found deletes the entry so the NEXT request resolves again (this one goes to the deleted project's id, which Qwen accepts); errors are logged and keep the id without updating `checked`. ProjectRegistry.close() cancels them; QwenClient.close() calls PROJECTS.close() and apikey KEYS.close() before closing the transport."
+see_also: "tests/test_background_checks.py; tests/test_e_projects.py"
+hash: "span2:6e3721eec465d5de"
+written: "2026-12-18"
+commit: "8258931"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/relogin.py"
 symbol: "ReloginState"
 ordinal: 0
@@ -291,6 +329,34 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/stall.py"
+symbol: "StallWatch"
+ordinal: 0
+kind: "how"
+text: "QWEN_PROXY_STALL_TIMEOUT (client reads it per create_chat into _TurnInfo.stall; t2t only, STALL_CHAT_TYPES). client._turn builds StallWatch(limit, decoder, timing, chat_id) and iterates iter_sse_json(_teed(guarded(raw, watch))): received() on each raw chunk (bytes; arms `last` at the first byte), fed() after decoder.feed (ChunkDecoder.useful = an event, a function_call delta or a media phase resets `last`), check() at every loop turn of guarded (WARNING once at WARN_AFTER=30 s, also with limit 0; a captcha pending/solving resets `last`; at the limit raises stalled() = UpstreamStalled with seconds/response_id and timing.stalls += 1). close() in _turn's finally adds bytes/empty_chunks/alternative_chunks to the request's Timing (request-wide, not reset by attempt()). _turn's except: _stop_later (POST client.STOP_PATH in the background), sets exc.output; create_chat moves a first stall before output to a new chat (on_leave + _whole), raises the second. Server: app.chat_completions after_stall / code_frames -> CODE.serve(stalled=True, continues=(head, role)). Tests: tests/test_stall_guard.py; mutants _scratch/stall_guard/mutants.py (27/27)."
+evidence: "`raise self.stalled(quiet)`"
+hash: "span2:6d220f470cf3b0e2"
+quote: "quote:6fe0631efe849db7"
+written: "2026-12-18"
+commit: "8258931"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/stall.py"
+symbol: "guarded"
+ordinal: 0
+kind: "trap"
+text: "The transport's read runs in its own task (asyncio.ensure_future(_next(source))) so the guard can wake without bytes; cancelling that task is what closes the stream (BrowserTransport.stream's finally aborts the in-page fetch, possibly mid-CDP-call). Wall time is only polled every TICK (1 s, read at use); silence is measured on timing.clock. tests/test_stall_guard.py sets stall.TICK = 0 and moves a fake timing.clock from the fake stream (SILENT = +1 s then asyncio.sleep(0)), so with a fake clock nothing advances unless the fake stream does. With the guard on, an UpstreamTimeout the transport raises after the first byte (browser no-data limit) is re-raised as UpstreamStalled (so it is resent); before the first byte it stays a plain 504."
+evidence: "`raise watch.stalled(timings.clock() - watch.last, f\", {exc.message}\") from exc`"
+hash: "span2:b40aa46c3f072c11"
+quote: "quote:b90e23c0f44c7b05"
+written: "2026-12-18"
+commit: "8258931"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/tab_state.py"
 kind: "where"
 text: "Tab visibility/focus/input reads. TAB_JS is embedded in browser.BAXIA_READY_JS (key `tab`), so _await_baxia stores it in BrowserTransport._tab on every send and _start's _note_tab puts it (+ tick_s) on eventlog.RequestSummary.tab. read() = TAB_JS + Browser.getWindowForTarget windowState (used at a captcha and before each tick). Input listener state lives under window[Symbol.for('input-seen')]. Test fakes: test_b_browser.FakeTab answers TAB_JS/BAXIA_READY_JS from tab.hidden/has_focus/input_s and getWindowForTarget from tab.window."
@@ -305,11 +371,26 @@ file: "src/qwen_proxy/timing.py"
 symbol: "Timing"
 ordinal: 0
 kind: "how"
-text: "Per-request timing. RequestRecorder sets timing.CURRENT to summary.timing for every /v1/* request (a ContextVar, so _EventPump/_collect tasks see it). QwenClient.create_chat: timing.failed() before slot.acquire (a 401 re-run) and at each loop top (closes a failed attempt into retry), queued = base + slot.waited after each pace (limiter clock), attempt() resets the per-attempt stamps. _turn (via _TurnInfo.timing): send() before transport.stream, chunk(events, decoder.function_calls or decoder.generating) after every decoder.feed, end() in the stream finally and again after video polling. captcha.wait_for_human adds its wait via note_captcha (inside the phase it interrupted, not a separate segment). Stamps use the module attribute timing.clock (tests monkeypatch it); queued uses TURNS.clock. A summary's timing is shown/logged only when attempts > 0."
-see_also: "tests/test_request_timing.py; _scratch/timing/mutants.py (17/17 killed); docs/DASHBOARD.md requests timing table"
-hash: "span2:c460911411752672"
-written: "2026-12-17"
-commit: "7781ded"
+text: "Per-request timing. RequestRecorder sets timing.CURRENT to summary.timing for every /v1/* request (ContextVar); total_ms = summary.duration_ms. QwenClient.create_chat: failed() at entry (before _chat_mode/_prepare) and at each loop top, queued = base + slot.waited after each pace, attempt() resets per-attempt stamps (began). _prepare's uploads go through client._timed_upload -> Timing.uploaded (upload/uploads, request-wide). _turn: send() before transport.stream, chunk() after every decoder.feed, end() in the stream finally and after video polling; stall.StallWatch.close() adds bytes/empty_chunks/alternative_chunks there and stalled() counts stalls (request-wide). as_dict phases: queued, retry, rollover, upload, setup (began->sent), first_byte (sent->first_byte), waiting (first_byte->first reasoning/answer), thinking (thought->answered), answer (answered->ended); plus the counts; eventlog.timing_line's \"other\" = total minus all phases, \", stalls N\" in its brackets. code/router.py stamps the same object (attempt+send back to back: setup 0; _Watch sets first_byte/thought/answered). Shown/logged only when attempts > 0."
+see_also: "tests/test_request_timing.py; tests/test_timing_code_route.py; tests/test_stall_guard.py"
+hash: "span2:ca6b34dad98eb171"
+written: "2026-12-18"
+commit: "8258931"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/timing.py"
+symbol: "Timing"
+ordinal: 0
+kind: "trap"
+text: "Web route: first_byte is Qwen's `response.created` (~0.8 s after the send); the first DECODED reasoning is a `thinking_summary` after a silent stretch, often in the same drain as the first answer chunk. That silence is `waiting_ms` (first_byte -> min(thought, answered), derived in as_dict), so thinking_ms can be 0 while reasoning_chars > 0 by design. failed() books the open attempt as retry AND clears its time stamps (not the counts/finish_reason: router._empty_reason reads finish_reason after failed()); attempt() calls failed() first. Without the clearing a failed attempt followed by no new attempt (re-upload / 401 re-run / web leg failing before its attempt) was counted twice. `upload` is request-wide and must never overlap an open attempt (client.create_chat calls failed() BEFORE _chat_mode/_prepare, _whole before re-uploading). bytes/empty_chunks/alternative_chunks/stalls (2026-12-18, stall.StallWatch) are request-wide too and are NOT reset by attempt(). total_ms is wall time (RequestRecorder), the phases use timing.clock: compare phase sums with fake-clock elapsed in tests."
+evidence: "`self.sent = self.first_byte = self.thought = self.answered = self.ended = None`"
+see_also: "tests/test_request_timing.py test_random_call_orders_never_count_time_twice; tests/test_timing_code_route.py; tests/test_stall_guard.py test_the_phases_add_up_with_the_stalled_attempt_as_retry_time; _scratch/timing_waiting/mutants.py"
+hash: "span2:ca6b34dad98eb171"
+quote: "quote:8b9353d34664561c"
+written: "2026-12-18"
+commit: "8258931"
 by: "coder"
 ---
 

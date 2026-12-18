@@ -14,6 +14,7 @@ PROJECTS.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import re
 import time
@@ -256,7 +257,9 @@ class ProjectRegistry:
 
     Entries are keyed by ``(account, "name:<name>" | "id:<id>")``. A cached id older
     than ``recheck`` seconds is confirmed with ``GET /projects/{id}``, because Qwen
-    silently accepts chats in a deleted project; only ``Not_Found`` drops it. A
+    silently accepts chats in a deleted project; only ``Not_Found`` drops it. The
+    re-check runs in the background (one at a time per entry) while the request goes
+    on with the cached id, so a deleted project is resolved again on the NEXT request. A
     name that was not found and may not be created is cached negatively for the
     same time. One lock per event loop, shared by all names, keeps concurrent
     first requests from creating the project twice.
@@ -275,6 +278,7 @@ class ProjectRegistry:
         self._names: dict[str, str] = {}
         self._known: dict[str, dict[str, Any]] = {}
         self._details: dict[str, tuple[ProjectDetails, float]] = {}
+        self._rechecks: dict[tuple[str | None, str], asyncio.Future[None]] = {}
 
     def name_of(self, project_id: str | None) -> str | None:
         """The name of a project id this registry resolved, or None."""
@@ -295,7 +299,17 @@ class ProjectRegistry:
         self._names.clear()
         self._known.clear()
         self._details.clear()
+        self._rechecks.clear()  # a re-check still running finds its entry gone and changes nothing
         self._warning = self._last = self._default_id = None
+
+    async def close(self) -> None:
+        """Stop the background re-checks of this event loop (shutdown)."""
+        loop = asyncio.get_running_loop()
+        tasks = [t for t in self._rechecks.values() if t.get_loop() is loop and not t.done()]
+        self._rechecks.clear()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def ensure(self, ref: ProjectRef | None, transport: Transport, *, token: str | None, account: str | None) -> str | None:
         """The project id for ``ref`` (None for no project), creating the project when allowed.
@@ -350,23 +364,45 @@ class ProjectRegistry:
 
     async def _lookup(self, ref: ProjectRef, key: tuple[str | None, str], transport: Transport, token: str | None) -> str:
         cached = self._ids.get(key)
-        if cached and self._clock() - cached.checked < self.recheck:
-            return cached.id
-        self._raise_if_missing(ref, key)
-        async with self._lock():
-            cached = self._ids.get(key)
-            if cached and self._clock() - cached.checked < self.recheck:
-                return cached.id
+        if cached is None:
             self._raise_if_missing(ref, key)
-            if cached:
-                if await self._still_exists(cached.id, transport, token):
-                    cached.checked = self._clock()
-                    return cached.id
-                log.warning("Qwen project %s (%s) was deleted; resolving it again", ref.name or ref.id, cached.id)
-                del self._ids[key]
-            project_id = await self._find_or_create(ref, key, transport, token)
-            self._ids[key] = _Cached(project_id, self._clock())
-            return project_id
+            async with self._lock():
+                cached = self._ids.get(key)
+                if cached is None:
+                    self._raise_if_missing(ref, key)
+                    project_id = await self._find_or_create(ref, key, transport, token)
+                    self._ids[key] = _Cached(project_id, self._clock())
+                    return project_id
+        if self._clock() - cached.checked >= self.recheck:
+            self._recheck_later(ref, key, cached, transport, token)
+        return cached.id
+
+    def _recheck_later(self, ref: ProjectRef, key: tuple[str | None, str], cached: _Cached, transport: Transport,
+                       token: str | None) -> None:
+        running = self._rechecks.get(key)
+        if running is not None and not running.done() and running.get_loop() is asyncio.get_running_loop():
+            return
+        # An empty context: the request that started it may be over, and its timing and record are not this task's.
+        task = self._rechecks[key] = contextvars.Context().run(
+            asyncio.ensure_future, self._recheck(ref, key, cached, transport, token))
+        task.add_done_callback(lambda done: self._rechecks.pop(key, None) if self._rechecks.get(key) is done else None)
+
+    async def _recheck(self, ref: ProjectRef, key: tuple[str | None, str], cached: _Cached, transport: Transport,
+                       token: str | None) -> None:
+        what = ref.name or ref.id
+        try:
+            exists = await self._still_exists(cached.id, transport, token)
+        except Exception as exc:  # the id stays; the next request past the interval asks again
+            log.warning("could not re-check Qwen project %s (%s): %s", what, cached.id,
+                        getattr(exc, "message", None) or type(exc).__name__)
+            return
+        if self._ids.get(key) is not cached:
+            return  # cleared or resolved again meanwhile
+        if exists:
+            cached.checked = self._clock()
+            return
+        log.warning("Qwen project %s (%s) was deleted; the next request resolves it again", what, cached.id)
+        del self._ids[key]
 
     async def _still_exists(self, project_id: str, transport: Transport, token: str | None) -> bool:
         answer = await transport.fetch_json(f"/api/v2/projects/{project_id}", method="GET", token=token)

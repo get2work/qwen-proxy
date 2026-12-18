@@ -220,6 +220,7 @@ async def test_cached_for_60s_then_rechecked(registry, clock):
     assert len(qwen.transport.calls) == calls
     clock.now += 2
     assert await registry.ensure(ref, qwen.transport, token=None, account=None) == "a"
+    await asyncio.gather(*registry._rechecks.values())  # the re-check runs in the background
     assert qwen.count("GET", "/api/v2/projects/a") == 1
     assert qwen.count(*LIST) == 1
 
@@ -230,6 +231,9 @@ async def test_recheck_not_found_resolves_again(registry, clock):
     assert await registry.ensure(ref, qwen.transport, token=None, account=None) == "a"
     qwen.deleted.add("a")
     clock.now += 61
+    # This request goes on with the cached id; the background re-check drops it for the next one.
+    assert await registry.ensure(ref, qwen.transport, token=None, account=None) == "a"
+    await asyncio.gather(*registry._rechecks.values())
     assert await registry.ensure(ref, qwen.transport, token=None, account=None) == "p2"
     assert qwen.count(*CREATE) == 1
 

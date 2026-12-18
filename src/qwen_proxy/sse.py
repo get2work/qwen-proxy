@@ -211,7 +211,9 @@ class ChunkDecoder:
     when the locked one turns out to be an alternative and nothing was emitted
     yet (replaying the primary's held chunks), and drops every other response.
 
-    ``usage`` holds the latest usage of the reply; ``events`` counts what was emitted.
+    ``usage`` holds the latest usage of the reply; ``events`` counts what was emitted. ``useful`` says whether the
+    last chunk fed gave the reply something (an event, a tool call delta, media generation); ``empty_chunks`` counts
+    the chunks of the reply that gave it nothing, ``alternative_chunks`` those set aside for another response.
 
     Qwen's own function calling is recorded, not emitted: ``function_calls`` holds
     ``[name, arguments]`` as streamed, and ``function_results`` the names Qwen then
@@ -225,6 +227,9 @@ class ChunkDecoder:
         self.response_id: str | None = None
         self.usage: dict[str, int] = {}
         self.events = 0
+        self.useful = False
+        self.empty_chunks = 0
+        self.alternative_chunks = 0
         self._primary: str | None = None
         self._alternatives: set[str] = set()
         self._held: dict[str, list[dict]] = {}
@@ -248,6 +253,7 @@ class ChunkDecoder:
     def feed(self, chunk: dict) -> list[StreamEvent]:
         """Events for one chunk. Raises on an in-band error."""
         raise_for_chunk(chunk)
+        self.useful = False
         rid = _response_id(chunk)
         index = _response_index(chunk)
         if self.response_id is None and rid:
@@ -288,8 +294,11 @@ class ChunkDecoder:
                 if rid != self._primary and not self._warned_foreign:
                     self._warned_foreign = True
                     logger.warning("Dropped chunks of a foreign response %s (reply is %s).", rid, self.response_id)
+            self.alternative_chunks += 1
             return events
         events.extend(self._decode(chunk))
+        if not self.useful:
+            self.empty_chunks += 1
         return events
 
     def _decode(self, chunk: dict) -> list[StreamEvent]:
@@ -316,8 +325,10 @@ class ChunkDecoder:
                 self.function_results.append(str(delta["name"]))
             self._call_open = False
         elif phase in _MEDIA_PHASES:
+            self.useful = True
             events.extend(self._media_events(delta, extra))
         elif isinstance(delta.get("function_call"), dict) and delta["function_call"].get("name"):
+            self.useful = True
             self._function_call(delta["function_call"])
             if content:
                 events.append(ContentEvent(str(content)))
@@ -339,6 +350,7 @@ class ChunkDecoder:
         elif content and phase == "think":
             events.append(ReasoningEvent(str(content)))
         self.events += len(events)
+        self.useful = self.useful or bool(events)
         return events
 
     def _media_events(self, delta: dict, extra: dict) -> list[StreamEvent]:

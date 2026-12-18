@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import logging
 
 import pytest
 
@@ -120,7 +121,8 @@ async def test_second_turn_posts_only_new_messages(cache, qwen):
     assert follow.followup and follow.conversation_id == "chat-0001" and follow.parent_id == "resp-1"
     assert follow.messages == [u("more")]
     assert events[-1] == DoneEvent("chat-0001", "resp-2")
-    assert cache.health() == {"enabled": True, "cached_chats": 1, "reused": 1, "new": 1, "last_reason": "reused"}
+    assert cache.health() == {"enabled": True, "cached_chats": 1, "reused": 1, "new": 1, "last_reason": "reused",
+                              "rollovers": {"summary": 0, "full": 0}}
     # The record advanced: the third turn continues under resp-2.
     await turn(cache, qwen, [u("hi"), a("reply-1"), u("more"), a("reply-2"), u("again"), u("and")])
     third = qwen.requests[-1]
@@ -286,6 +288,25 @@ async def test_a_followup_carries_its_history_and_a_reply_from_a_new_chat_is_cac
     await turn(cache, qwen, history + [a("reply-2"), u("next")])
     assert (qwen.requests[-1].conversation_id, qwen.requests[-1].parent_id) == ("chat-0002", "resp-2")
     assert len(cache) == 1
+
+
+@pytest.mark.parametrize(("why", "reason", "said"), [
+    ("rejected", "follow-up rejected", "which Qwen rejected a turn in"),
+    ("stalled", "follow-up stalled", "where Qwen's reply stalled"),
+], ids=["rejected", "stalled"])
+async def test_a_chat_the_backend_leaves_is_forgotten_with_its_own_reason(cache, qwen, caplog, why, reason, said):
+    caplog.set_level(logging.INFO)
+    await turn(cache, qwen, [u("hi")])
+
+    def moved(request: ChatRequest):
+        request.on_leave(request.conversation_id, why)  # as client.py does before it moves the turn
+        return [ContentEvent("reply-2"), DoneEvent("chat-0002", "resp-2")]
+
+    qwen.backend.replies.append(moved)
+    await collect(cache.chat(req([u("hi"), a("reply-1"), u("more")]), qwen.backend))
+    assert cache.last_reason == reason and cache.health()["last_reason"] == reason
+    assert f"Chat reuse: forgot chat chat-0001, {said}" in caplog.text
+    assert ("rejected a turn" in caplog.text) == (why == "rejected") and len(cache) == 1
 
 
 async def test_a_rejected_followup_is_not_retried_by_the_cache(cache, qwen):

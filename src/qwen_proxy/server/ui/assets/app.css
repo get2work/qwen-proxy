@@ -735,14 +735,26 @@ td.cell-expand { width: 30px; padding-right: 0; }
 /* ---- request timing: a stacked bar per row. SVG rects: their widths are attributes, which the CSP allows.
    Qwen working is the theme's two accents; waiting on Qwen a neutral grey; the proxy's own wait is hollow, so it
    differs by shape whatever the accent is (a custom one included). Retry is --warn, or --bad where accent2 is
-   that same yellow. ---- */
-:root { --seg-retry: var(--warn); --seg-first: color-mix(in srgb, var(--dim) 80%, var(--bg2)); }
+   that same yellow. Model silent is a dark thinking (hidden thinking); setup is --ok, or --info where the accent is
+   that green. Upload is lime (--ok with --warn); rollover is --info, or --bad where the accent or accent2 is near
+   that blue. Each is at least CIE76 dE 34 from every other segment and the track, in every theme. ---- */
+:root {
+  --seg-retry: var(--warn); --seg-first: color-mix(in srgb, var(--dim) 80%, var(--bg2));
+  --seg-silent: color-mix(in srgb, var(--accent2) 40%, var(--bg2)); --seg-setup: var(--ok);
+  --seg-upload: color-mix(in srgb, var(--ok) 50%, var(--warn)); --seg-rollover: var(--info);
+}
 :root[data-theme="Basalt"], :root[data-theme="Cinder"] { --seg-retry: var(--bad); }
+:root[data-theme="Nebula"] { --seg-setup: var(--info); }
+:root[data-theme="Slate"], :root[data-theme="Tundra"], :root[data-theme="Nebula"] { --seg-rollover: var(--bad); }
 .seg-track { fill: var(--bg); background: var(--bg); }
 rect.seg-wait { fill: none; stroke: var(--dim); stroke-width: 1.5px; vector-effect: non-scaling-stroke; }
 .swatch.seg-wait { border: 1.5px solid var(--dim); }
 .seg-retry { fill: var(--seg-retry); background: var(--seg-retry); }
+.seg-rollover { fill: var(--seg-rollover); background: var(--seg-rollover); }
+.seg-upload { fill: var(--seg-upload); background: var(--seg-upload); }
+.seg-setup { fill: var(--seg-setup); background: var(--seg-setup); }
 .seg-first-byte { fill: var(--seg-first); background: var(--seg-first); }
+.seg-model-silent { fill: var(--seg-silent); background: var(--seg-silent); }
 .seg-thinking { fill: var(--accent2); background: var(--accent2); }
 .seg-answer { fill: var(--accent); background: var(--accent); }
 .tbar { display: block; width: 84px; height: 6px; margin: 3px 0 1px auto; border-radius: 2px; overflow: hidden; }
@@ -815,8 +827,9 @@ rect.seg-wait { fill: none; stroke: var(--dim); stroke-width: 1.5px; vector-effe
 
 /* ---- settings: each group a group box, rows inside separated by hairlines ---- */
 
-.group { overflow: hidden; }
+.group { overflow: hidden; scroll-margin-top: 48px; }
 .group-title { font-size: var(--fs); }
+.group-title:focus-visible { outline-offset: -2px; }
 
 .settings-tools { margin-bottom: 6px; }
 .settings-tools .input-search { flex: 1 1 18em; width: auto; max-width: 30em; }

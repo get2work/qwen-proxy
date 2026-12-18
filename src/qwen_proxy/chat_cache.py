@@ -42,6 +42,10 @@ log = logging.getLogger(__name__)
 
 REUSABLE_CHAT_TYPES = ("t2t", "search")
 _SYSTEM_ROLES = ("system", "developer")
+# Why the backend left a reused chat (ChatRequest.on_leave): last_reason, and how the log line says it.
+_LEFT = {"rejected": ("follow-up rejected", "which Qwen rejected a turn in"),
+         "stalled": ("follow-up stalled", "where Qwen's reply stalled")}
+_LEFT_REASONS = frozenset(reason for reason, _ in _LEFT.values())
 
 
 def _canonical(value: Any) -> str:
@@ -350,7 +354,8 @@ class ChatCache:
                         moved = record is not None and event.conversation_id != record.chat_id
                         if moved:
                             log.info("Chat reuse: chat %s was left for chat %s", record.chat_id, event.conversation_id)
-                            self.last_reason = "follow-up rejected"
+                            if self.last_reason not in _LEFT_REASONS:
+                                self.last_reason = "follow-up rejected"
                         self._store(plan, event, reply, previous=plan.key if reusing else None,
                                     record=None if moved else record)
                     elif reusing and plan.key:
@@ -401,12 +406,13 @@ class ChatCache:
         if record is not None and plan.suffix is not None:
             key = plan.key
 
-            def left(chat_id: str) -> None:
-                # Qwen rejected the turn in this chat: never send another one there, whether or not the move works.
+            def left(chat_id: str, why: str) -> None:
+                # Never send another turn to this chat, whether or not the move works.
+                reason, said = _LEFT.get(why, _LEFT["rejected"])
                 if chat_id == record.chat_id and self._records.get(key or "") is record:
                     del self._records[key]
-                    log.info("Chat reuse: forgot chat %s, which Qwen rejected a turn in", chat_id)
-                self.last_reason = "follow-up rejected"
+                    log.info("Chat reuse: forgot chat %s, %s", chat_id, said)
+                self.last_reason = reason
 
             # A chat opened with a summary moves as it is (summary + tail + since), never as the whole history.
             history = (rollover.rebuild(request.messages, record.handoff, record.tail) if record.handoff
@@ -427,7 +433,7 @@ class ChatCache:
                         yielded = True
                         self.reused += 1
                         _note_chat("reused", record.chat_id)
-                        if self.last_reason != "follow-up rejected":
+                        if self.last_reason not in _LEFT_REASONS:
                             self.last_reason = "reused"
                     yield event
             finally:
@@ -522,19 +528,16 @@ class ChatCache:
             await _aclose(events)
 
     def health(self) -> dict:
-        """``/health.chat_reuse``: ``{enabled, cached_chats, reused, new, last_reason}``, and ``rollovers``
-        (``{summary, full}``) once a conversation outgrew its chat."""
+        """``/health.chat_reuse``: ``{enabled, cached_chats, reused, new, last_reason, rollovers: {summary, full}}``."""
         self._expire()
-        found = {
+        return {
             "enabled": self._enabled(),
             "cached_chats": len(self._records),
             "reused": self.reused,
             "new": self.new,
             "last_reason": self.last_reason,
+            "rollovers": dict(self.rollovers),
         }
-        if any(self.rollovers.values()):
-            found["rollovers"] = dict(self.rollovers)
-        return found
 
 
 def _style_seed(style: str | None) -> str:

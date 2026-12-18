@@ -117,7 +117,7 @@ onConnection((value) => {
 const topbar = $("topbar");
 const usage = createUsage(topbar);
 const update = createUpdate(topbar);
-const code = createCode();
+const code = createCode({ openSettings: (name) => tabs.settings.reveal(name) });
 
 // ---- tabs ----
 
