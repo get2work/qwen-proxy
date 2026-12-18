@@ -114,9 +114,23 @@ caller, each failed or refused attempt goes on as `fallback.plan` allows:
   `_turn`'s backstop on a whole answer that is that sentence. Recorded per model in `usage.USAGE`
   (`note_model_limit`); while it holds, `create_chat` raises it for that model without sending
   (`USAGE.model_limit`, but for one probe turn every `MODEL_PROBE_SECONDS`), so the next backup model
-  takes the turn (`reason_for` gives `rate_limit`). After streamed answer text, `_turn` notes it and
-  yields it as an `ErrorEvent`.
-- **Other errors** (`fallback.reason_for`): the next backup model (`QWEN_PROXY_FALLBACK_ON`).
+  takes the turn (`reason_for` gives `rate_limit`) where the limited one would have gone (`undo`
+  `again`: the same target, never an edit of a message that was not sent), and a backup remembered as
+  limited is skipped the same way, without a send. Not noted again. The rollover's summary turn
+  (`ChatCache._roll_over` `ask`) keeps backups on for this reason (it stays in the old chat: no
+  history). After streamed answer text, `_turn` notes it and yields it as an `ErrorEvent`.
+- **Other errors** (`fallback.reason_for`): the next backup model (`QWEN_PROXY_FALLBACK_ON`) for every
+  error another model could answer: `ModelUnavailable`, `UpstreamRejected` (a content verdict too,
+  unless about the input), a 5xx, `EmptyReply`, `UpstreamStalled` before output. Never `AuthError`,
+  `CaptchaRequired`/`WafBlocked`, `InvalidRequest`, `ProjectError`, `QuotaExhausted`, a plain
+  `UpstreamTimeout`/`TransportError`, an input verdict, a client that left.
+- **The final error**: only when the plan (or the send budget) ran out. When the requested model was
+  limited (`requested_limit`), it is that model's `ModelQuotaExhausted` (`_limited_too`), naming the
+  backups that were limited or failed; a non-forwardable error (a 401 the server refreshes) stands.
+- **Backup note** (`QWEN_PROXY_FALLBACK_NOTE`, default off): one `ReasoningEvent` (`_backup_note`)
+  right before the answering attempt's first content, tool-call, media or done event. Never content,
+  so a tool-call reply and the text the tool parser reads are unchanged; never before that, so a
+  failure still raises before the response began.
 - **Refusals**: `_turn` holds the opening of the answer (or, with tools, the whole reply and
   its reasoning) and raises `_Refused`; the turn goes to the next backup, or to the same model
   `QWEN_PROXY_REFUSAL_RETRIES` times.
@@ -130,8 +144,10 @@ caller, each failed or refused attempt goes on as `fallback.plan` allows:
   request, and a rejected branch, each move the turn once to a new chat with the whole history.
   `ChatRequest.on_leave(chat_id, why)` tells the cache, which forgets the rejected chat at once
   (`last_reason` `follow-up rejected`; `follow-up stalled` when `why` is `stalled`).
-- **Stalls** (`UpstreamStalled`, t2t only): the first one before output moves the turn to a new chat
-  with the whole history the same way, whether the chat is old or new (Qwen may still be writing the
+- **Stalls** (`UpstreamStalled`, t2t only): one before output moves the turn to the next backup model
+  in a new chat (`on_leave(chat_id, "stalled")`), while the plan has one and the turn can move. With no
+  backup left, the first one moves the turn to a new chat with the same model and the whole history the
+  same way, whether the chat is old or new (Qwen may still be writing the
   stalled reply in it: `_turn` asks it to stop, `client.STOP_PATH`, in the background and outside the request's context; the page's
   own request is quoted in `_scratch/stall_guard/stop_request_evidence.md`). A second
   one, or a turn that cannot move, is raised; `server/app.py` (`after_stall`, and `code_frames` for a

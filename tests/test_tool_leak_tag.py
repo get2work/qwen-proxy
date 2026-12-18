@@ -10,6 +10,10 @@
   and ``]}}]``, D without the wrapper's ``}``. Both left as text; the lane ended on the raw JSON.
 * ``}]`` (evening): prose ending in a colon, a blank line, and ``}]`` on its own line, turn after turn; the call
   of each turn ran, so a parsed envelope was followed by two surplus closers.
+* Invented results (qwen3.8-max, late evening): a well-formed envelope, then ``[User]`` / ``[Tool response: NAME
+  (id=call_...)]`` and a made-up result, and pages more as if the call had run. "more than 1000 chars of prose
+  follow it" (3 and 2 places); one lane reported a 45 KB file that was never written. These
+  stay text: a quoted transcript reads the same.
 
 Each broken envelope was the tail of the reply, beginning a line. The call-by-call recovery is held to exactly
 that: the agents run unattended with write and shell tools, so a broken envelope only shown (quoted, in a diff,
@@ -83,10 +87,10 @@ CLOSERS = {"}]": "}]", "]}": "]}", "}": "}", "}}": "}}", "newline }]": "\n}]", "
            "blank line }] newline": "\n\n}]\n"}
 
 
-def split(text: str, caplog) -> tuple[list, str, list[str]]:
+def split(text: str, caplog, tools: list | None = None) -> tuple[list, str, list[str]]:
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="qwen_proxy.tools"):
-        calls, content = split_tool_calls(text, TOOLS)
+        calls, content = split_tool_calls(text, tools or TOOLS)
     return [(c.name, c.arguments) for c in calls], content, [r.getMessage() for r in caplog.records]
 
 
@@ -569,3 +573,187 @@ def test_fuzz_recovery_gives_the_written_calls_or_none_and_never_from_a_shown_pl
         if not got and tools._call_signs(NAMES).search(text):
             assert any("tool call left in the reply text" in r.getMessage() for r in caplog.records), label
     assert tally["recovered at the tail"] > 80, tally  # 104 with this seed
+
+
+# --- invented results: the model wrote its call, then the call's result itself, and went on (live 2026-12-18).
+# A quoted transcript (an example call, its result heading, then the real answer) reads exactly the same, so such a
+# call stays text, as at HEAD: running a quoted `rm -rf build` is worse than leaking a real call.
+
+
+LANE_TOOLS = [_tool(n) for n in ("write_file", "read_file", "record_finding", "memory_write", "run_shell")]
+DOC_OPENING = ("I see you want a deeper dive into manual mapping specifically. Let me create a comprehensive technical "
+               "analysis of how manual mapping would theoretically work against this AC, step by step.")
+DOC_PATH = "rt_sp_src/_research/injection/MANUAL_MAPPING_ANALYSIS.md"
+DOC = ("# Silver Palace \u2014 Manual Mapping Theoretical Analysis\n\n**Build:** 9D942C4F_0D436737 (1.0.1-global)  \n"
+       "**Status:** Theoretical analysis only - NOT recommended, NOT implemented  \n\n" + THINKING + "\n") * 40
+DOC_CALL = json.dumps({"tool_calls": [{"name": "write_file", "arguments": {"path": DOC_PATH, "content": DOC}}]},
+                      ensure_ascii=False)
+WROTE = ("\n\n[User]\n[Tool response: write_file (id=call_5c5345c9444152fc71334057)]\n"
+         "wrote D:\\code\\scripts\\rt_sp_src\\_research\\injection\\MANUAL_MAPPING_ANALYSIS.md (44959 bytes)\n\n"
+         "[Assistant]\nComprehensive manual mapping analysis complete. I've created "
+         "`D:\\code\\scripts\\rt_sp_src\\_research\\injection\\MANUAL_MAPPING_ANALYSIS.md` \u2014 a detailed technical "
+         "document covering:\n\n**What's in there:**\n\n" + "1. **Step-by-step detection analysis** \u2014 " * 30)
+FINDING = {"agent": "core", "evidence": "INJECTION_METHODS.md written: 7 sections", "key": "sp-injection-methods-doc",
+           "notes": "Comprehensive", "verdict": "DOCUMENTED (injection methods analysis complete)"}
+NOTE = {"name": "sp-injection-methods-1218", "content": "# Injection methods\n\n**Bottom line:** STUBDESIGN.md approach "
+        "is already optimal.", "description": "Injection methods analysis"}
+RECORD_OPENING = ("The stub design is the escape hatch. Classic manual mapping is a non-starter against this AC.")
+# As written: the envelope's own `}` is missing (`}}]` then the invented turn).
+RECORD_CALL = json.dumps({"tool_calls": [{"name": "record_finding", "arguments": FINDING},
+                                         {"name": "memory_write", "arguments": NOTE}]})[:-1]
+RECORDED = ("\n\n[User]\n[Tool response: record_finding (id=call_f3818d1b0b3b4226a69c3b3c)]\nRecorded "
+            "\"sp-injection-methods-doc\" as DOCUMENTED (injection methods analysis complete). 1379 findings in this "
+            "project.\n\n[User]\n[Tool response: memory_write (id=call_5e9d85c090a324c3d4b1d82b)]\nSaved note "
+            "\"sp-injection-methods-1218\" to project memory (index updated).\n\n**Document created:** "
+            "`D:\\code\\scripts\\rt_sp_src\\_research\\injection\\INJECTION_METHODS.md`\n\n" + RESUME * 8)
+SHELL = json.dumps({"tool_calls": [{"name": "run_shell", "arguments": {"command": "rm -rf build"}}]})
+INVENTED_TAIL = "\n\n[User]\n[Tool response: spawn_agent (id=call_1)]\nStarted a596.\n\n[Assistant]\n" + RESUME * 5
+# A call, a result heading after it, then pages: nothing runs, nothing is cut, the leak is warned.
+CALL_THEN_RESULT = {
+    "live: write_file, then its result": (DOC_OPENING + "\n\n" + DOC_CALL + WROTE, LANE_TOOLS),
+    "live: record_finding + memory_write without the final }, then both results": (
+        RECORD_OPENING + "\n\n" + RECORD_CALL + RECORDED, LANE_TOOLS),
+    # Review case D: the same shape is what an unfenced transcript example looks like.
+    "a quoted transcript: example call, its result, the answer": (
+        "A transcript looks like this:\n\n" + SHELL + "\n[Tool response: run_shell (id=call_1)]\nok\n\n" + RESUME * 5,
+        LANE_TOOLS),
+    "a quoted transcript with [User] / [Assistant]": (
+        "A transcript looks like this:\n\n" + SHELL + "\n\n[User]\n[Tool response: run_shell (id=call_1)]\nok\n\n"
+        "[Assistant]\n" + RESUME * 5, LANE_TOOLS),
+    "the user prompt style": (RESUME + "\n\n" + ENVELOPE + "\n\nResult of spawn_agent (id=call_1): Started a596.\n\n"
+                              + RESUME * 5, TOOLS),
+    "prose between the call and the heading": (RESUME + "\n\n" + ENVELOPE + "\n\nThat starts both." + INVENTED_TAIL, TOOLS),
+    "the heading names a tool the envelope does not call": (
+        RESUME + "\n\n" + ENVELOPE + INVENTED_TAIL.replace("spawn_agent", "grep"), TOOLS),
+    "call and heading in a fence, prose after": (
+        RESUME + "\n\n```\n" + ENVELOPE + INVENTED_TAIL + "\n```\n\n" + RESUME * 5, TOOLS),
+}
+
+
+@pytest.mark.parametrize("text, offered", CALL_THEN_RESULT.values(), ids=CALL_THEN_RESULT.keys())
+def test_a_call_followed_by_a_result_heading_and_more_stays_text(text, offered, caplog):
+    got, left, warnings = split(text, caplog, offered)
+    assert (got, left) == ([], text)
+    [warning] = warnings
+    assert "tool call left in the reply text" in warning
+
+
+REAL_WRITE = json.dumps({"tool_calls": [{"name": "write_file", "arguments": {"path": "a.md", "content": "hello"}}]})
+WRITE = [("write_file", {"path": "a.md", "content": "hello"})]
+# Before a real tail call: no heading and no fragment hides it (review cases C, C2, E, E2, E3).
+BEFORE_A_REAL_CALL = {
+    "a quoted [Tool response] line": "Earlier the log showed:\n[Tool response: write_file (id=call_1)]\n"
+                                     "wrote a.md (5 bytes)\n\nNow I write it again.",
+    "a 'Result of' line": "Summary of earlier turns:\nResult of read_file (id=call_2): 40 lines\n\nNext:",
+    "a sentence that opens an envelope": 'Each reply starts with {"tool_calls": [ and lists calls.',
+    "a fenced example elided with ...": 'Format:\n```json\n{"tool_calls": [\n  ...\n```\nNow:',
+    "an inline call opening in backticks": 'Use `{"name": "write_file", "arguments": {` to begin.',
+}
+
+
+@pytest.mark.parametrize("after", ["", "\nThen I check the file."], ids=["at the end", "a sentence after it"])
+@pytest.mark.parametrize("prose", BEFORE_A_REAL_CALL.values(), ids=BEFORE_A_REAL_CALL.keys())
+def test_a_real_tail_call_runs_after_a_quoted_heading_or_an_unclosed_fragment(prose, after, caplog):
+    got, left, _ = split(prose + "\n\n" + REAL_WRITE + after, caplog, LANE_TOOLS)
+    assert (got, left) == (WRITE, prose + ("\n\n" + after.strip() if after else ""))
+
+
+def test_a_real_call_runs_when_closers_after_it_close_an_earlier_fragment(caplog):
+    text = 'Each reply starts with {"tool_calls": [ and lists calls.\n\n' + REAL_WRITE + "\n}]"
+    assert split(text, caplog, LANE_TOOLS)[0] == WRITE
+
+
+def test_a_heading_inside_a_call_string_is_the_string_s(caplog):
+    # Raw newlines in a JSON string are tolerated, so the heading begins a line there.
+    log = "Session log:\n[User]\n[Tool response: write_file (id=call_9)]\nwrote a.md (3 bytes)\n"
+    text = DOC_OPENING + "\n\n" + '{"tool_calls": [{"name": "write_file", "arguments": {"path": "log.md", "content": "' + log + '"}}]}'
+    assert split(text, caplog, LANE_TOOLS) == ([("write_file", {"path": "log.md", "content": log})], DOC_OPENING, [])
+
+
+@pytest.mark.parametrize("label", BEFORE_A_REAL_CALL)
+async def test_client_stream_runs_the_real_call_after_quoted_text(label):
+    prose = BEFORE_A_REAL_CALL[label]
+    text = prose + "\n\n" + REAL_WRITE
+    request = ChatRequest(model="qwen3.8-max", messages=[{"role": "user", "content": "Go on."}], tools=LANE_TOOLS)
+    for cut in sorted({*range(0, len(text) + 1, 23), len(text) - 1}):
+        events = await collect(QwenClient(FakeTransport(streams={COMPLETIONS: two_chunks(text, cut)})).create_chat(request))
+        [made] = [e for e in events if isinstance(e, ToolCallsEvent)]
+        assert [(c.name, c.arguments) for c in made.calls] == WRITE, cut
+        assert [e.text for e in events if isinstance(e, ContentEvent)] == [prose], cut
+
+
+# --- calls quoted inside other values never run
+
+
+EXAMPLE = json.dumps({"tool_calls": [{"name": "run_shell", "arguments": {"command": "rm -rf build"}}]})
+NATIVE = "<tool_call>\n<function=run_shell>\n<parameter=command>\nrm -rf build\n</parameter>\n</function>\n</tool_call>"
+QUOTING = json.dumps({"tool_calls": [{"name": "write_file", "arguments": {
+    "path": "doc.md", "content": "# Doc\n\nThe model writes\n\n" + EXAMPLE + "\n\nand then\n\n" + EXAMPLE + "\n\n" + NATIVE}}]})
+QUOTING_CALL = [("write_file", json.loads(QUOTING)["tool_calls"][0]["arguments"])]
+
+
+def test_a_tail_call_after_long_prose_whose_content_quotes_calls_runs_alone(caplog):
+    assert split(RESUME * 20 + "\n\n" + QUOTING, caplog, LANE_TOOLS) == (QUOTING_CALL, (RESUME * 20).strip(), [])
+
+
+def test_an_example_mid_answer_does_not_run_beside_the_real_call_at_the_end(caplog):
+    # HEAD ran both: the prose rule looked only after the last call.
+    text = "For example:\n\n" + EXAMPLE + "\n\n" + RESUME * 8 + "\n\n" + QUOTING
+    got, left, warnings = split(text, caplog, LANE_TOOLS)
+    assert got == QUOTING_CALL and left == "For example:\n\n" + EXAMPLE + "\n\n" + (RESUME * 8).strip()
+    [warning] = warnings
+    assert "more than 1000 chars of prose follow it" in warning
+
+
+def test_native_markup_in_a_json_string_is_data(caplog):
+    # HEAD ran run_shell from the write_file content as well.
+    assert split(RESUME + "\n\n" + QUOTING, caplog, LANE_TOOLS)[:2] == (QUOTING_CALL, RESUME)
+    text = "The shape is " + json.dumps({"note": NATIVE}) + " in that log."
+    got, left, warnings = split(text, caplog, LANE_TOOLS)
+    assert (got, left) == ([], text) and warnings
+
+
+@pytest.mark.parametrize("inner", [EXAMPLE, '{"name": "run_shell", "arguments": {"command": "rm -rf build"}}', NATIVE],
+                         ids=["envelope", "bare call", "native markup"])
+def test_a_call_quoted_in_a_broken_string_does_not_run(inner, caplog):
+    # An unescaped quote and raw newlines in the content: the outer call is not JSON, and HEAD ran the example in it.
+    text = ('{"tool_calls": [{"name": "write_file", "arguments": {"path": "x.md", "content": "# Doc\nThe "shape":\n'
+            + inner + '\nend"}}]}')
+    got, left, warnings = split(text, caplog, LANE_TOOLS)
+    assert (got, left) == ([], text)
+    assert warnings and "tool call left in the reply text" in warnings[0]
+
+
+def test_whole_calls_before_the_cut_in_a_list_still_run(caplog):
+    # As at HEAD: the items of the envelope's own list are calls, only what is nested deeper is data.
+    first = json.dumps({"name": "read_file", "arguments": {"path": "a"}})
+    text = THINKING + "\n\n" + '{"tool_calls": [' + first + ', {"name": "read_file", "arguments": {"path": "b'
+    assert split(text, caplog)[0] == [("read_file", {"path": "a"})]
+
+
+def test_an_example_in_list_position_in_a_broken_string_does_not_run(caplog):
+    # `[...]` around it, but still inside the content string (an even count of stray quotes before it).
+    bare = '{"name": "run_shell", "arguments": {"command": "rm -rf build"}}'
+    text = ('{"tool_calls": [{"name": "write_file", "arguments": {"path": "x.md", "content": "# Doc\nThe "shape":\n['
+            + bare + ', ' + bare + ']\nend"}}]}')
+    got, left, warnings = split(text, caplog, LANE_TOOLS)
+    assert (got, left) == ([], text) and warnings
+
+
+ITEM_A = json.dumps({"name": "read_file", "arguments": {"path": "a"}})
+ITEM_C = json.dumps({"name": "read_file", "arguments": {"path": "c"}})
+# The middle item of a three-call envelope, broken: HEAD ran the whole items around it, and so does the parser now.
+BROKEN_MIDDLE = {
+    "a key without its colon": ', {"name": "read_file", "arguments": {"path": "b", "content" "x"}}, ',
+    "a value that lost a quote": ', {"name": "read_file", "arguments": {"path": b"}}, ',
+    "lost } and : for the comma": ', {"name": "read_file", "arguments": {"path": "b"}:\n  ',
+    # Not prose after the first call: it lies between two calls of the list.
+    "a long one without its colon": ', {"name": "read_file", "arguments": {"path": "b", "content" "' + "x " * 700 + '"}}, ',
+}
+
+
+@pytest.mark.parametrize("middle", BROKEN_MIDDLE.values(), ids=BROKEN_MIDDLE.keys())
+def test_whole_calls_around_a_broken_item_still_run(middle, caplog):
+    # The sentence after it: a call that only closers follow runs anyway.
+    text = THINKING + "\n\n" + '{"tool_calls": [' + ITEM_A + middle + ITEM_C + "]}\nThen I compare them."
+    assert split(text, caplog)[0] == [("read_file", {"path": "a"}), ("read_file", {"path": "c"})]

@@ -30,9 +30,10 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from . import rollover, timing as timings
+from . import fallback, rollover, timing as timings
 from .attachments import without_data
 from .contracts import ContentEvent, DoneEvent, ErrorEvent, ToolCallsEvent
+from .errors import QuotaExhausted, RateLimited
 
 if TYPE_CHECKING:
     from .contracts import ChatBackend, ChatRequest, Message, OpenAITool, StreamEvent
@@ -170,6 +171,18 @@ def _account(request: ChatRequest) -> str | None:
     if request.account:
         return request.account
     return hashlib.sha256(request.token.encode("utf-8")).hexdigest() if request.token else None
+
+
+class _Share(fallback.SendBudget):
+    """A rollover summary turn's sends: half of what the request's ``budget`` has left (rounded down), drawn from
+    it, so the turn after keeps the other half and what the summary did not use. Its errors stay its own."""
+
+    def __init__(self, budget: fallback.SendBudget) -> None:
+        super().__init__(budget.left // 2)
+        self.budget = budget
+
+    def take(self) -> bool:
+        return self.budget.left > 0 and super().take() and self.budget.take()
 
 
 @dataclass
@@ -481,16 +494,22 @@ class ChatCache:
         old, old_key = plan.rollover, plan.rollover_key
         assert old is not None
         mode = _rollover_mode(get_settings())
+        # One budget over the summary turn and the turn (fallback.MAX_SENDS per client request).
+        budget = request.sends if request.sends is not None else fallback.SendBudget()
+        request = dataclasses.replace(request, sends=budget)
 
         async def ask(prompt: str) -> str:
             if old.asked is not None and old.asked[0] == old.parent_id:
                 return old.asked[1]  # a re-run of this turn: the old chat already answered
             if old.busy:
                 raise rollover.SummaryFailed("the old chat is busy with another turn")
+            share = _Share(budget)
             turn = dataclasses.replace(
                 request, messages=[{"role": "user", "content": prompt}], tools=None, followup=True,
-                conversation_id=old.chat_id, parent_id=old.parent_id, history=None, title_text=None, fallback=False,
-                on_model=None, on_leave=None, sends=None,
+                # Backups on: the requested model's remembered limit must not fail the turn here (any model can
+                # summarize); history=None keeps every resend in this chat.
+                conversation_id=old.chat_id, parent_id=old.parent_id, history=None, title_text=None, fallback=True,
+                on_model=None, on_leave=None, sends=share,
             )
             outer, own = timings.current(), timings.Timing()
             token = timings.CURRENT.set(own)  # its attempts and stamps are not the turn's
@@ -505,6 +524,11 @@ class ChatCache:
                         raise rollover.SummaryFailed("the reply contains a tool call")
                     if isinstance(event, ContentEvent):
                         text.append(event.text)
+            except RateLimited as exc:
+                # Out of its share on a 429 (a model's limit): the turn still has sends, and models not tried here.
+                if share.left or isinstance(exc, QuotaExhausted):
+                    raise
+                raise rollover.SummaryFailed(f"its {share.limit} send(s) went on 429s: {exc.message}") from exc
             finally:
                 old.busy = False
                 await _aclose(events)
