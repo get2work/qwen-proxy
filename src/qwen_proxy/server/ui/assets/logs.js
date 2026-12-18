@@ -2,35 +2,64 @@
 
 import { get, query, streamUrl } from "./api.js";
 import { el, setText, stateBox, fmtTime, fmtFull, fmtInt, plural, fill } from "./dom.js";
+import { icon } from "./icons.js";
 
 const MAX_BUFFER = 4000;
 const MAX_DOM = 1000;
 const PAGE = 500;
 const POLL_MS = 2000;
 const STREAM_RETRY_MS = 30000;
-const RANK = { DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40, CRITICAL: 50 };
+const RANK = { __proto__: null, DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40, CRITICAL: 50 };
 
 export function createLogs(panel) {
-  const level = el("select", { class: "select", "aria-label": "Lowest level shown", onchange: rebuild },
-    el("option", { value: "DEBUG", text: "All levels" }),
-    el("option", { value: "INFO", text: "Info and above", selected: true }),
-    el("option", { value: "WARNING", text: "Warnings and errors" }),
-    el("option", { value: "ERROR", text: "Errors only" }));
-  const filter = el("input", { class: "input input-search", type: "search", placeholder: "Filter text", "aria-label": "Filter log lines", oninput: debounce(rebuild, 150) });
-  const pause = el("button", { class: "btn", type: "button", "aria-pressed": "false", text: "Pause", onclick: togglePause });
+  // The lowest level shown, as a radio group of buttons (was a select): the value keeps the select's meaning.
+  const level = { value: "INFO" };
+  const levelButtons = [["DEBUG", "All"], ["INFO", "Info and up"], ["WARNING", "Warnings and up"], ["ERROR", "Errors"]].map(([value, text]) =>
+    el("button", { class: "seg-btn", type: "button", role: "radio", "data-value": value, "aria-checked": String(value === level.value),
+      tabindex: value === level.value ? "0" : "-1", onclick: () => setLevel(value) }, el("span", { class: `lvl-dot lvl-${value}`, "aria-hidden": "true" }), text));
+  const levels = el("div", { class: "segmented", role: "radiogroup", "aria-label": "Lowest level shown" }, levelButtons);
+  levels.addEventListener("keydown", (event) => {
+    const index = levelButtons.indexOf(document.activeElement);
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+    if (index < 0 || !step) return;
+    event.preventDefault();
+    const next = levelButtons[(index + step + levelButtons.length) % levelButtons.length];
+    next.focus();
+    setLevel(next.dataset.value);
+  });
+  function setLevel(value) {
+    level.value = value;
+    for (const button of levelButtons) {
+      const on = button.dataset.value === value;
+      button.setAttribute("aria-checked", String(on));
+      button.tabIndex = on ? 0 : -1;
+    }
+    rebuild();
+  }
+  const filter = el("input", { class: "input input-search", type: "search", placeholder: "Filter text", "aria-label": "Filter log lines", "data-shortcut": "/", oninput: debounce(rebuild, 150) });
+  const pause = el("button", { class: "btn", type: "button", "aria-pressed": "false", onclick: togglePause }, icon("pause", { size: 15 }), el("span", { text: "Pause" }));
+  const wrapButton = el("button", { class: "btn", type: "button", "aria-pressed": "true", onclick: () => {
+    const on = wrapButton.getAttribute("aria-pressed") !== "true";
+    wrapButton.setAttribute("aria-pressed", String(on));
+    view.classList.toggle("is-nowrap", !on);
+  } }, icon("wrap", { size: 15 }), "Wrap");
+  const live = el("span", { class: "live-dot", "aria-hidden": "true" });
   const mode = el("span", { "aria-live": "polite" });
-  const counts = el("span");
+  const counts = el("span", { class: "num" });
   const dropped = el("span", { class: "inline-error", hidden: true });
   const state = stateBox();
   const view = el("div", { class: "log-view", role: "log", "aria-live": "off", "aria-label": "Proxy log, newest at the bottom", tabindex: "0", hidden: true });
-  const jump = el("button", { class: "btn btn-primary jump", type: "button", text: "Jump to newest", hidden: true, onclick: jumpToNewest });
+  const jump = el("button", { class: "btn btn-primary btn-sm jump", type: "button", hidden: true, onclick: jumpToNewest }, icon("down", { size: 15 }), "Jump to newest");
 
   panel.append(
-    el("div", { class: "panel-head" }, el("h2", { text: "Logs" }), el("span", { class: "spacer" }),
-      el("div", { class: "toolbar" }, level, filter, pause)),
+    el("div", { class: "panel-head" },
+      el("div", { class: "panel-title" }, el("h2", { text: "Logs" }), el("p", { class: "panel-sub", text: "The proxy's own log, live. Secrets are hidden before a line is kept." })),
+      el("span", { class: "spacer" }), el("span", { class: "log-mode" }, live, mode)),
+    el("div", { class: "toolbar toolbar-panel" }, el("div", { class: "search-box" }, icon("search", { size: 16 }), filter), levels,
+      el("span", { class: "spacer" }), wrapButton, pause),
     state.node,
     el("div", { class: "log-wrap" }, view, jump),
-    el("div", { class: "log-status" }, mode, counts, dropped),
+    el("div", { class: "log-status" }, counts, dropped),
   );
 
   let buffer = [];
@@ -59,13 +88,39 @@ export function createLogs(panel) {
     return !text || `${line.message} ${line.logger}`.toLowerCase().includes(text);
   }
 
+  // The message with the filter's matches marked: text nodes and <mark>, never markup from the line.
+  function marked(text, needle) {
+    if (!needle) return [text];
+    const out = [];
+    const lower = text.toLowerCase();
+    let at = 0;
+    for (let hit = lower.indexOf(needle); hit >= 0 && out.length < 40; hit = lower.indexOf(needle, at)) {
+      if (hit > at) out.push(text.slice(at, hit));
+      out.push(el("mark", { text: text.slice(hit, hit + needle.length) }));
+      at = hit + needle.length;
+    }
+    out.push(text.slice(at));
+    return out;
+  }
+
   function lineNode(line) {
+    try {
+      return buildLine(line);
+    } catch (error) {
+      // One line the page cannot show must not stop the ones after it.
+      console.error("logs: could not show a line", error);
+      return el("div", { class: "log-line log-INFO" }, el("span", { class: "log-msg", text: "(a line that could not be shown)" }));
+    }
+  }
+
+  function buildLine(line) {
     const name = String(line.level ?? "INFO").toUpperCase();
+    const needle = filter.value.trim().toLowerCase();
     return el("div", { class: `log-line log-${RANK[name] ? name : "INFO"}` },
       el("span", { class: "log-time", title: fmtFull(line.t), text: fmtTime(line.t) }),
       el("span", { class: "log-level", text: name }),
-      el("span", { class: "log-logger", title: line.logger ?? "", text: line.logger ?? "" }),
-      el("span", { class: "log-msg", text: line.message ?? "" }));
+      el("span", { class: "log-logger", title: line.logger ?? "", text: String(line.logger ?? "").replace(/^qwen_proxy\./, "") }),
+      el("span", { class: "log-msg" }, marked(String(line.message ?? ""), needle)));
   }
 
   function scrollToBottom() {
@@ -103,6 +158,7 @@ export function createLogs(panel) {
   function ingest(lines) {
     let added = 0;
     for (const line of lines) {
+      if (!line || typeof line !== "object") continue;
       const seq = line.seq === null || line.seq === undefined ? NaN : Number(line.seq);
       if (Number.isFinite(seq)) {
         if (seq <= lastSeq) continue;
@@ -142,7 +198,8 @@ export function createLogs(panel) {
   function togglePause() {
     paused = !paused;
     pause.setAttribute("aria-pressed", String(paused));
-    setText(pause, paused ? "Resume" : "Pause");
+    pause.replaceChildren(icon(paused ? "play" : "pause", { size: 15 }), el("span", { text: paused ? "Resume" : "Pause" }));
+    live.classList.toggle("is-paused", paused);
     if (paused) {
       jump.hidden = false;
       updateCounts();
@@ -166,6 +223,7 @@ export function createLogs(panel) {
   let currentMode = "idle";
   function setMode(value) {
     currentMode = value;
+    live.dataset.mode = value;
     setModeText();
   }
 

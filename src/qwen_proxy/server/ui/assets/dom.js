@@ -1,5 +1,7 @@
 // DOM helpers. Everything from the API goes in as text; nothing here ever sets innerHTML.
 
+import { icon } from "./icons.js";
+
 const PROPS = new Set(["checked", "disabled", "value", "hidden", "indeterminate", "open"]);
 
 export function el(tag, props = {}, ...children) {
@@ -52,7 +54,7 @@ export function none(text = "none") {
   return el("span", { class: "muted", text });
 }
 
-const BADGE = { ok: "badge-ok", warn: "badge-warn", bad: "badge-bad", unknown: "", accent: "badge-accent", outline: "badge-outline" };
+const BADGE = { __proto__: null, ok: "badge-ok", warn: "badge-warn", bad: "badge-bad", unknown: "", accent: "badge-accent", outline: "badge-outline" };
 
 export function badge(text, kind = "unknown", title) {
   return el("span", { class: `badge ${BADGE[kind] ?? ""}`.trim(), text, title });
@@ -74,6 +76,39 @@ export async function copyText(text, note) {
   }
 }
 
+/**
+ * An icon button that copies `text` (a string or a function returning one) and shows a tick for a moment. When the
+ * clipboard is refused it swaps itself for a selected read-only field, so the value can still be copied by hand.
+ */
+export function copyButton(text, label = "Copy", { small = true } = {}) {
+  const value = () => (typeof text === "function" ? text() : String(text ?? ""));
+  const tip = el("span", { class: "visually-hidden", "aria-live": "polite" });
+  const button = el("button", { class: `icon-btn copy-btn${small ? " icon-btn-sm" : ""}`, type: "button", "aria-label": label, title: label },
+    icon("copy", { size: small ? 15 : 17 }), tip);
+  let timer = null;
+  button.addEventListener("click", async (event) => {
+    event.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(value());
+    } catch {
+      const input = el("input", { class: "input mono copy-fallback", value: value(), readonly: true, "aria-label": `${label}: select and copy` });
+      button.replaceWith(input);
+      input.select();
+      return;
+    }
+    button.classList.add("is-done");
+    button.replaceChild(icon("check", { size: small ? 15 : 17 }), button.firstChild);
+    setText(tip, "Copied");
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      button.classList.remove("is-done");
+      button.replaceChild(icon("copy", { size: small ? 15 : 17 }), button.firstChild);
+      setText(tip, "");
+    }, 1400);
+  });
+  return button;
+}
+
 /** A checkbox drawn as a switch. */
 export function toggle(label, checked, onchange, extra = {}) {
   return el("input", { type: "checkbox", role: "switch", class: "switch", "aria-label": label, checked, onchange, ...extra });
@@ -86,22 +121,23 @@ export function stateBox() {
     node: box,
     loading(text = "Loading") {
       box.className = "state";
-      fill(box, el("span", { class: "spinner", "aria-hidden": "true" }), ` ${text}`);
+      fill(box, el("div", { class: "skeleton", "aria-hidden": "true" }, el("span"), el("span"), el("span")),
+        el("div", { class: "state-line" }, el("span", { class: "spinner", "aria-hidden": "true" }), ` ${text}`));
       box.setAttribute("role", "status");
       box.hidden = false;
     },
     empty(title, text) {
       box.className = "state";
       box.removeAttribute("role");
-      fill(box, el("div", { class: "state-title", text: title }), text ? el("div", { text }) : null);
+      fill(box, el("div", { class: "state-title", text: title }), text ? el("div", { class: "state-text", text }) : null);
       box.hidden = false;
     },
     error(message, retry) {
       box.className = "state state-error";
       box.setAttribute("role", "alert");
       fill(box, 
-        el("div", { class: "state-title", text: "Could not load this" }),
-        el("div", { text: message }),
+        el("div", { class: "state-title" }, icon("alert", { size: 16 }), " Could not load this"),
+        el("div", { class: "state-text", text: message }),
         retry ? el("button", { class: "btn", type: "button", text: "Try again", onclick: retry }) : null,
       );
       box.hidden = false;
@@ -129,6 +165,21 @@ export function fmtTokens(value) {
   if (n >= unit * unit) return `${+(n / (unit * unit)).toFixed(2)}M`;
   if (n >= unit) return `${+(n / unit).toFixed(1)}k`;
   return String(n);
+}
+
+/** Bytes in binary units, as file managers show them: 0 B, 812 B, 14.2 KB, 3.1 MB. */
+export function fmtBytes(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return "";
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ["KB", "MB", "GB"];
+  let size = n / 1024;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit++;
+  }
+  return `${size >= 100 ? Math.round(size) : +size.toFixed(1)} ${units[unit]}`;
 }
 
 export function fmtDuration(ms) {

@@ -2,8 +2,10 @@
 // GET /usage is what the server read last; POST /usage/refresh reads Qwen when that is over 3 min old.
 
 import { get, post } from "./api.js";
-import { el, fill, setText, setTitle, badge, none, fmtInt, fmtFull, plural } from "./dom.js";
+import { el, fill, setText, setTitle, badge, none, fmtInt, fmtFull, plural, copyButton } from "./dom.js";
 import { openDialog } from "./dialog.js";
+import { ring } from "./charts.js";
+import { icon } from "./icons.js";
 
 const POLL_MS = 60000;
 const STALE_MS = 180000;
@@ -50,6 +52,14 @@ function meter(value, label) {
   return el("meter", { class: "usage-meter", min: "0", max: "100", low: "10.01", high: "25", optimum: "100", value: String(value ?? 0), "aria-label": label });
 }
 
+/** ok above 25 %, warn from 25 %, bad under 10 % or when Qwen says low: the meters' own thresholds. */
+function tone(agent, left) {
+  if (left === null) return null;
+  if (left < 10) return "bad";
+  if (agent?.low === true || left < 25) return "warn";
+  return "ok";
+}
+
 function stale(data) {
   const at = toDate(data?.updated_at);
   return !at || Date.now() - at.getTime() > STALE_MS;
@@ -63,15 +73,21 @@ export function createUsage(slot) {
   // ---- the strip ----
 
   const bar = meter(0, "Weekly Agent limit left");
-  const pct = el("span", { class: "usage-pct" });
-  const resets = el("span", { class: "usage-resets" });
-  const creditsNode = el("span", { class: "usage-credits" });
-  const cardsBadge = el("span", { class: "badge badge-accent usage-cards", hidden: true });
-  const chatPill = el("span", { class: "usage-chat", hidden: true });
-  const chatText = el("span", { class: "usage-chat-when" });
-  chatPill.append(el("span", { class: "usage-chat-word", text: "Chat limit" }), chatText);
+  const pct = el("span", { class: "usage-pct num" });
+  const resets = el("span", { class: "usage-resets num" });
+  const planNode = el("span", { class: "usage-plan" });
+  const creditsNode = el("span", { class: "usage-credits num" });
+  const cardsBadge = el("span", { class: "badge badge-outline usage-cards usage-wide", hidden: true });
+  const chatPill = el("span", { class: "usage-chat" });
+  const chatText = el("span", { class: "usage-chat-when num" });
+  chatPill.append(el("span", { class: "usage-dot", "aria-hidden": "true" }), el("span", { class: "usage-chat-word", text: "Chat" }), chatText);
   const strip = el("button", { class: "usage-strip", type: "button", "aria-haspopup": "dialog", onclick: openPanel },
-    el("span", { class: "usage-label", text: "Agent" }), bar, pct, resets, creditsNode, cardsBadge, chatPill);
+    el("span", { class: "usage-agent-block" },
+      el("span", { class: "usage-label", text: "Agent limit" }), el("span", { class: "usage-agent-line" }, pct, bar), resets),
+    el("span", { class: "usage-sep", "aria-hidden": "true" }),
+    chatPill,
+    el("span", { class: "usage-sep usage-wide", "aria-hidden": "true" }),
+    el("span", { class: "usage-wide usage-planline" }, planNode, creditsNode), cardsBadge);
   slot.append(strip);
 
   function renderStrip() {
@@ -82,14 +98,17 @@ export function createUsage(slot) {
     const until = fmtUntil(agent?.resets_at);
     setText(resets, until ? `resets in ${until}` : "");
     const credits = data?.credits;
+    setText(planNode, data?.plan ? TIERS[data.plan.tier] ?? data.plan.tier : "");
     setText(creditsNode, credits?.total !== null && credits?.total !== undefined ? `${fmtInt(credits.total)} credits` : "");
     const cards = Array.isArray(data?.reset_cards) ? data.reset_cards.length : 0;
     cardsBadge.hidden = cards === 0;
     setText(cardsBadge, plural(cards, "reset card"));
     const chat = data?.chat ?? {};
-    chatPill.hidden = !chat.exhausted;
-    setText(chatText, chat.recovers_at ? `reached, back at ${fmtAt(chat.recovers_at)}` : "reached");
+    chatPill.classList.toggle("is-bad", Boolean(chat.exhausted));
+    setText(chatText, chat.exhausted ? (chat.recovers_at ? `limit reached, back at ${fmtAt(chat.recovers_at)}` : "limit reached") : data ? "available" : "...");
     strip.classList.toggle("is-low", agent?.low === true || (left !== null && left < 10));
+    strip.dataset.tone = tone(agent, left) ?? "none";
+    renderHero();
     const parts = [left === null ? "Agent limit unknown" : `Agent limit ${left}% left`];
     if (agent?.resets_at) parts.push(`resets ${fmtFull(agent.resets_at)}`);
     if (credits?.total !== null && credits?.total !== undefined) parts.push(`${fmtInt(credits.total)} credits`);
@@ -102,14 +121,18 @@ export function createUsage(slot) {
 
   // ---- details: the dialog and the Status tab show the same ----
 
-  function details() {
+  function details({ summary = true } = {}) {
     const root = el("div", { class: "usage-details" });
-    const kv = el("dl", { class: "kv" });
+    const kv = el("dl", { class: "kv", hidden: !summary });
     const cards = el("div", { class: "usage-card-list" });
     const history = el("div");
     const errors = el("ul", { class: "usage-errors", hidden: true });
     const note = el("p", { class: "inline-note", text: "Read from Qwen's usage service as chat.qwen.ai shows it (Settings, Usage)." });
-    root.append(kv, el("div", { class: "subhead", text: "Reset cards" }), cards, el("div", { class: "subhead", text: "Latest credit changes" }), history, errors, note);
+    root.append(kv,
+      el("div", { class: "usage-columns" },
+        el("div", {}, el("div", { class: "subhead", text: "Reset cards" }), cards),
+        el("div", {}, el("div", { class: "subhead", text: "Latest credit changes" }), history)),
+      errors, note);
 
     function render() {
       if (!data) {
@@ -146,8 +169,9 @@ export function createUsage(slot) {
       if (!Array.isArray(list)) fill(cards, none("unknown"));
       else if (!list.length) fill(cards, none("The account has no reset cards."));
       else fill(cards, el("ul", { class: "usage-cards-ul" }, list.map((card) => el("li", { class: "usage-card" },
-        el("span", { class: "mono", text: card.id }),
-        el("span", { class: "muted", text: ` ${card.period ?? "?"}${card.expires ? `, expires ${fmtFull(card.expires)}` : ""}` }),
+        el("span", { class: "usage-card-period num", text: card.period ?? "?" }),
+        el("span", { class: "usage-card-text" }, el("span", { class: "mono", text: card.id }), copyButton(card.id, `Copy ${card.id}`),
+          el("span", { class: "muted small", text: card.expires ? `expires ${fmtFull(card.expires)}` : "no expiry given" })),
         el("button", { class: "btn btn-small", type: "button", text: "Use reset card", onclick: () => openReset(card) }),
       ))));
 
@@ -284,23 +308,75 @@ export function createUsage(slot) {
     });
   }
 
-  // ---- the Status tab's section ----
+  // ---- the Status tab: the hero (the limits at a glance) and the section (cards, credits) ----
 
-  const section = el("div", { class: "section" });
-  const sectionView = details();
-  const sectionNote = el("span", { class: "inline-note", "aria-live": "polite" });
-  const sectionRefresh = el("button", { class: "btn btn-small", type: "button", text: "Read again" });
-  sectionRefresh.addEventListener("click", async () => {
-    sectionRefresh.disabled = true;
-    setText(sectionNote, "Reading");
+  const gauge = ring({ size: 132, stroke: 11 });
+  const heroPct = el("span", { class: "hero-pct num" });
+  const heroUnit = el("span", { class: "hero-unit", text: "left" });
+  const heroResets = el("div", { class: "hero-resets num" });
+  const heroLow = el("span", { class: "badge badge-warn", text: "low", hidden: true });
+  const stat = (label) => {
+    const value = el("div", { class: "hero-stat-value num" });
+    const sub = el("div", { class: "hero-stat-sub" });
+    return { value, sub, node: el("div", { class: "hero-stat" }, el("div", { class: "hero-stat-label", text: label }), value, sub) };
+  };
+  const heroChat = stat("Chat limit");
+  const heroPlan = stat("Plan");
+  const heroCredits = stat("Credits");
+  const heroCards = stat("Reset cards");
+  const heroRead = el("span", { class: "inline-note num", "aria-live": "polite" });
+  const heroRefresh = el("button", { class: "btn btn-sm", type: "button" }, icon("refresh", { size: 15 }), "Read again");
+  heroRefresh.addEventListener("click", async () => {
+    heroRefresh.disabled = true;
+    setText(heroRead, "Reading");
     await load({ force: true });
-    setText(sectionNote, failure ? `Not updated: ${failure}` : "");
-    sectionRefresh.disabled = false;
+    heroRefresh.disabled = false;
+    renderHero();
   });
-  section.append(el("div", { class: "panel-head" }, el("h3", { text: "Usage and limits" }), el("span", { class: "spacer" }), sectionNote, sectionRefresh), sectionView.node);
+  const hero = el("section", { class: "hero card", "aria-labelledby": "hero-title" },
+    el("div", { class: "hero-gauge" }, gauge.node,
+      el("div", { class: "hero-gauge-text" }, heroPct, heroUnit)),
+    el("div", { class: "hero-main" },
+      el("div", { class: "hero-head" }, el("h2", { id: "hero-title", class: "hero-title", text: "Weekly Agent limit" }), heroLow),
+      heroResets,
+      el("p", { class: "hero-note", text: "Shared by Qwen Code, Agent, Coder and Deep Research. Ordinary chat has its own limit." }),
+      el("div", { class: "hero-actions" }, heroRefresh,
+        el("button", { class: "btn btn-sm", type: "button", text: "Details", "aria-haspopup": "dialog", onclick: openPanel }),
+        heroRead)),
+    el("div", { class: "hero-stats" }, heroChat.node, heroPlan.node, heroCredits.node, heroCards.node));
+
+  function renderHero() {
+    const agent = data?.agent;
+    const left = percent(agent);
+    gauge.update(left ?? NaN, tone(agent, left));
+    gauge.node.parentElement.className = `hero-gauge${tone(agent, left) ? ` is-${tone(agent, left)}` : ""}`;
+    setText(heroPct, left === null ? (data ? "n/a" : "...") : `${left}%`);
+    heroUnit.hidden = left === null;
+    heroLow.hidden = !agent?.low;
+    const until = fmtUntil(agent?.resets_at);
+    setText(heroResets, agent?.resets_at ? `Resets in ${until} · ${fmtFull(agent.resets_at)}` : data ? "Reset time unknown" : "");
+    const chat = data?.chat ?? {};
+    setText(heroChat.value, !data ? "..." : chat.exhausted ? "Reached" : "Available");
+    heroChat.value.className = `hero-stat-value num${chat.exhausted ? " is-bad" : data ? " is-ok" : ""}`;
+    setText(heroChat.sub, chat.exhausted ? (chat.recovers_at ? `back at ${fmtAt(chat.recovers_at)}` : "back time unknown") : "not reached in the chats sent");
+    const plan = data?.plan;
+    setText(heroPlan.value, plan ? TIERS[plan.tier] ?? plan.tier : data ? "unknown" : "...");
+    setText(heroPlan.sub, plan?.expires ? `renews or ends ${fmtAt(plan.expires)}` : "");
+    const credits = data?.credits;
+    setText(heroCredits.value, credits?.total !== null && credits?.total !== undefined ? fmtInt(credits.total) : data ? "unknown" : "...");
+    setText(heroCredits.sub, credits ? `${fmtInt(credits.subscription ?? 0)} plan, ${fmtInt(credits.bonus ?? 0)} bonus` : "");
+    const list = Array.isArray(data?.reset_cards) ? data.reset_cards : null;
+    setText(heroCards.value, list ? fmtInt(list.length) : data ? "unknown" : "...");
+    setText(heroCards.sub, list?.length ? "restore the Agent limit only" : "");
+    if (!heroRefresh.disabled) setText(heroRead, failure ? `Not updated: ${failure}` : data?.updated_at ? `Read ${fmtAt(data.updated_at)}` : "");
+  }
+
+  const section = el("div", { class: "section card" });
+  const sectionView = details({ summary: false });
+  section.append(el("div", { class: "section-head" }, el("h3", { text: "Reset cards and credits" })), sectionView.node);
 
   renderStrip();
   if (!document.hidden) load().then(schedule);
 
-  return { section };
+  return { section, hero, open: openPanel, reload: () => load({ force: true }), refresh: () => load() };
 }

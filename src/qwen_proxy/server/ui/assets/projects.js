@@ -1,28 +1,12 @@
 // Projects tab: the projects requests may use (add, remove, their model ids to copy), routing, and the projects seen.
 
 import { get, post, del, seg } from "./api.js";
-import { el, setText, stateBox, trunc, none, badge, fmtTime, fmtFull, plural, fill } from "./dom.js";
+import { el, setText, stateBox, trunc, none, badge, fmtTime, fmtFull, plural, fill, copyButton as copyIcon } from "./dom.js";
 import { openDialog, field } from "./dialog.js";
 
 const BAD_NAME = /[=;,@/\\?#%]|\.\./;
 
-/** A button that copies text, with "Copied" feedback; falls back to selecting a field when the clipboard is refused. */
-function copyButton(text) {
-  const button = el("button", { class: "btn btn-small", type: "button", text: "Copy", "aria-label": `Copy ${text}` });
-  button.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setText(button, "Copied");
-    } catch {
-      const input = el("input", { class: "input mono", value: text, readonly: true, "aria-label": `${text}, select and copy` });
-      button.replaceWith(input);
-      input.select();
-      return;
-    }
-    setTimeout(() => setText(button, "Copy"), 1500);
-  });
-  return button;
-}
+const copyButton = (text) => copyIcon(text, `Copy ${text}`);
 
 export function createProjects(panel) {
   const updated = el("span", { class: "muted small" });

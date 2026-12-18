@@ -35,6 +35,7 @@ class Timing:
     rollover: float = 0.0         # asking the old chat for a summary before a new chat (chat_cache, QWEN_PROXY_ROLLOVER)
     upload: float = 0.0           # uploading large tool results and images of the turn (client._prepare)
     uploads: int = 0
+    not_attached: int = 0         # files and images Qwen's per-message caps left out of a turn (client._attach_parts)
     attempts: int = 0
     began: float | None = None    # the open attempt, after its pacing
     sent: float | None = None     # its completion request
@@ -102,7 +103,8 @@ class Timing:
     def as_dict(self, total_ms: int) -> dict[str, Any]:
         """The phases in ms; with ``other`` (the rest of ``total_ms``) they add up to the total:
 
-        * ``queued_ms``, ``retry_ms``, ``rollover_ms``, ``upload_ms``: summed over the request (``uploads``: how many).
+        * ``queued_ms``, ``retry_ms``, ``rollover_ms``, ``upload_ms``: summed over the request (``uploads``: how many;
+          ``not_attached``: attachments named in the prompt instead, over Qwen's per-message caps).
         * ``setup_ms``: the answering attempt's start (after pacing) -> its completion request: chat creation, the
           prompt and payload.
         * ``first_byte_ms``: send -> the first upstream chunk (on the web, Qwen's ``response.created``, sent at once).
@@ -131,6 +133,7 @@ class Timing:
             "rollover_ms": _ms(self.rollover),
             "upload_ms": _ms(self.upload),
             "uploads": self.uploads,
+            "not_attached": self.not_attached,
             "attempts": self.attempts,
             "reasoning_chars": self.reasoning_chars,
             "answer_chars": self.answer_chars,

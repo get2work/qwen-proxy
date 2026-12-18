@@ -1,7 +1,7 @@
 """Rolling a conversation that outgrew its Qwen chat over into a new chat with a summary (QWEN_PROXY_ROLLOVER).
 
 Public API: MODES, TAIL_SHARE, SUMMARY_SHARE, SUMMARY_MAX_CHARS, SUMMARY_MIN_CHARS, SUMMARY_GAP, SUMMARY_ASK,
-SUMMARY_LABEL, SummaryFailed, Reduced, Rollover, parse_mode, summary_limit, summary_prompt, summary_problem,
+SUMMARY_LABEL, SUMMARY_FILES, SummaryFailed, Reduced, Rollover, parse_mode, summary_limit, summary_prompt, summary_problem,
 summary_messages, group_starts, tail_budget, reduce, rebuild, decide, roll_over.
 
 When a reused chat would grow past its cap (``chat_cache._reuse_limit``), ``full`` starts a new chat with the client's
@@ -11,6 +11,10 @@ as a user ask + assistant reply pair, the latest messages verbatim (at most :dat
 splitting a tool call from its results), and the new messages. Sizes are counted like the chat cache counts them
 (``chat_cache._chars`` over non-system messages), so the cache record can store the reduced size. A summary is at
 most :func:`summary_limit` long, and none is asked within :data:`SUMMARY_GAP` turns of the last one.
+
+Attachments: the messages kept verbatim keep their file and image parts, so the new chat's turn attaches them again
+(``client._attach_parts``, within Qwen's per-message caps); the files of the summarized messages are named after the
+summary (:data:`SUMMARY_FILES`), so the model knows they existed.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from .attachments import part_names
 from .errors import AuthError, CaptchaRequired, RateLimited
 from .tools import _ENVELOPE, _NATIVE, _find
 
@@ -29,7 +34,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MODES", "TAIL_SHARE", "SUMMARY_SHARE", "SUMMARY_MAX_CHARS", "SUMMARY_MIN_CHARS", "SUMMARY_GAP", "SUMMARY_ASK",
-    "SUMMARY_LABEL", "SummaryFailed", "Reduced", "Rollover", "parse_mode", "summary_limit", "summary_prompt",
+    "SUMMARY_LABEL", "SUMMARY_FILES", "SummaryFailed", "Reduced", "Rollover", "parse_mode", "summary_limit", "summary_prompt",
     "summary_problem", "summary_messages", "group_starts", "tail_budget", "reduce", "rebuild", "decide", "roll_over",
 ]
 
@@ -53,6 +58,7 @@ _PASS_ON = (AuthError, CaptchaRequired, RateLimited)
 SUMMARY_ASK = "Summarize everything we have established so far, as a handoff for a new chat."
 SUMMARY_LABEL = ("Handoff summary of the earlier part of this conversation, carried over from a previous chat that "
                  "grew too long. The most recent messages follow word for word.")
+SUMMARY_FILES = "Files and images attached in the summarized part, not attached in this chat:"
 
 
 class SummaryFailed(Exception):
@@ -126,9 +132,15 @@ def summary_problem(text: str | None, tools: list[OpenAITool] | None = None, *, 
     return None
 
 
-def summary_messages(summary: str) -> list[Message]:
-    return [{"role": "user", "content": SUMMARY_ASK},
-            {"role": "assistant", "content": f"{SUMMARY_LABEL}\n\n{summary.strip()}"}]
+def summary_messages(summary: str, files: list[str] | None = None) -> list[Message]:
+    reply = f"{SUMMARY_LABEL}\n\n{summary.strip()}"
+    if files:
+        reply += f"\n\n{SUMMARY_FILES} {', '.join(files)}."
+    return [{"role": "user", "content": SUMMARY_ASK}, {"role": "assistant", "content": reply}]
+
+
+def _summarized_files(messages: list[Message], tail: int) -> list[str]:
+    return part_names([m for m in messages[:tail] if m.get("role") not in _SYSTEM_ROLES])
 
 
 def _size(messages: list[Message]) -> int:
@@ -163,8 +175,9 @@ def reduce(messages: list[Message], new: int, summary: str, *, limit: int, share
     first_new = turns[-new]
     bounds = [s for s in group_starts(messages) if s <= first_new]
     core = bounds[-1]
-    pair = summary_messages(summary)
-    budget = tail_budget(limit, _size(pair) + _size(messages[core:]), share)
+    # The pair is longest when everything before the core is summarized: its files are all named.
+    budget = tail_budget(limit, _size(summary_messages(summary, _summarized_files(messages, core)))
+                         + _size(messages[core:]), share)
     tail, used = core, 0
     for k in range(len(bounds) - 2, -1, -1):
         size = _size(messages[bounds[k]:bounds[k + 1]])
@@ -173,7 +186,7 @@ def reduce(messages: list[Message], new: int, summary: str, *, limit: int, share
         used, tail = used + size, bounds[k]
     while tail < core and messages[tail].get("role") in _RESULT_ROLES:
         tail = next(s for s in bounds if s > tail)  # an orphan result: its call is in the summary
-    out = _assemble(messages, tail, pair)
+    out = _assemble(messages, tail, summary_messages(summary, _summarized_files(messages, tail)))
     return Reduced(out, _size(out), _count(messages[tail:first_new]), _count(messages[:tail]))
 
 
@@ -185,7 +198,8 @@ def rebuild(messages: list[Message], summary: str, dropped: int) -> list[Message
     """What a chat opened by :func:`reduce` holds once the conversation is ``messages``: the same summary, word for
     word from its ``dropped``-th non-system message on (so it can be moved to another chat)."""
     turns = [i for i, m in enumerate(messages) if m.get("role") not in _SYSTEM_ROLES]
-    return _assemble(messages, turns[dropped] if dropped < len(turns) else len(messages), summary_messages(summary))
+    tail = turns[dropped] if dropped < len(turns) else len(messages)
+    return _assemble(messages, tail, summary_messages(summary, _summarized_files(messages, tail)))
 
 
 def _count(messages: list[Message]) -> int:

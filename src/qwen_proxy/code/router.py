@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .. import timing
+from ..attachments import FILE_PARTS, FilePart, file_part, inline_text_files
 from ..contracts import DEFAULT_MODEL
 from ..errors import InvalidRequest, ProjectError, QwenError, classify
 from ..models import parse_model_id
@@ -210,12 +211,31 @@ def _off_route(body: Mapping[str, Any], chat_type: str | None, *, explicit: bool
     if body.get("conversation_id"):
         return "a Qwen chat named by conversation_id"
     if explicit:
-        return None  # the gateway takes image_url parts itself
+        return None  # the gateway takes image_url parts itself; decide() refuses a file it cannot read
     for message in body.get("messages") or []:
         content = message.get("content") if isinstance(message, dict) else None
-        if isinstance(content, list) and any(
-                isinstance(part, dict) and part.get("type") not in _TEXT_PARTS for part in content):
-            return "images or files in the messages"
+        for part in content if isinstance(content, list) else []:
+            if not isinstance(part, dict) or part.get("type") in _TEXT_PARTS:
+                continue
+            if part.get("type") not in FILE_PARTS:
+                return "images or files in the messages"
+            try:
+                item = file_part(part)
+            except InvalidRequest:
+                return "images or files in the messages"  # the web route answers it with its 400
+            if item is not None and item.kind != "text":
+                return f"a file Qwen Code cannot read ({item.filename})"
+    return None
+
+
+def _unreadable_file(body: Mapping[str, Any]) -> FilePart | None:
+    """The first file part Qwen Code cannot take as text (it has no file upload)."""
+    for message in body.get("messages") or []:
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else []:
+            item = file_part(part)
+            if item is not None and item.kind != "text":
+                return item
     return None
 
 
@@ -300,6 +320,11 @@ class CodeRoute:
             problem = _off_route(body, ref.chat_type, explicit=True)
             if problem:
                 raise InvalidRequest(f"{model}: {problem} cannot go to Qwen Code")
+            unreadable = _unreadable_file(body)
+            if unreadable is not None:
+                raise InvalidRequest(
+                    f"{model}: {unreadable.filename} ({unreadable.type_name}) cannot go to Qwen Code, which reads "
+                    f"only text files; the web route takes it: use the model id without {PREFIX}")
             target = current_models().get(ref.base.casefold(), ref.base)
             return Route("code", "code/ model", target, explicit=True)
         if mode in ("off", "explicit"):
@@ -413,7 +438,7 @@ class CodeRoute:
         if not isinstance(effort, str) or not effort:
             model = str(body.get("model") or DEFAULT_MODEL)
             effort = parse_model_id(model[len(PREFIX):] if route.explicit else model).reasoning_effort
-        messages = list(body.get("messages") or [])
+        messages = inline_text_files(list(body.get("messages") or []))
         self.state.requests += 1
         note(model_used=str(route.model))
         try:

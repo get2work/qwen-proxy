@@ -1,8 +1,10 @@
-// Entry point: tabs and the URL hash, the status heartbeat, and the two banners.
+// Entry point: the navigation and the URL hash, the status heartbeat, the two banners, shortcuts and the palette.
 
 import { get, post, session, getVersion, onConnection, lastAnswerAt } from "./api.js";
 import { el, setText, poller, fmtTime, fmtSpan } from "./dom.js";
+import { icon } from "./icons.js";
 import { createStatus } from "./status.js";
+import { createChat } from "./chat.js";
 import { createRequests } from "./requests.js";
 import { createLogs } from "./logs.js";
 import { createProjects } from "./projects.js";
@@ -10,12 +12,13 @@ import { createChats } from "./chats.js";
 import { createMcp } from "./mcp.js";
 import { createSettings } from "./settings.js";
 import { createModels } from "./models.js";
-import { initTheme } from "./theme.js";
+import { initTheme, openAppearance, toggleMode } from "./theme.js";
+import { initPalette, register } from "./palette.js";
 import { createUsage } from "./usage.js";
 import { createUpdate } from "./update.js";
 import { createCode } from "./code.js";
 
-const TABS = ["status", "requests", "logs", "projects", "chats", "mcp", "settings", "models"];
+const TABS = ["status", "chat", "requests", "logs", "projects", "chats", "mcp", "models", "settings"];
 
 const $ = (id) => document.getElementById(id);
 
@@ -27,6 +30,8 @@ const panels = Object.fromEntries(TABS.map((id) => [id, $(`panel-${id}`)]));
 
 let current = null;
 let online = null;
+let captchaNow = null;
+const captchaListeners = new Set();
 
 // ---- banners ----
 
@@ -38,15 +43,17 @@ const SOLVER_HEADLINE = "Qwen wants a captcha solved; the proxy is dragging the 
 const BLOCK_HEADLINE = "Qwen is blocking requests for now (a hard block on its captcha).";
 
 const captchaHeadline = el("strong", { text: HUMAN_HEADLINE });
-const captchaWait = el("span", { class: "muted" });
-const captchaNote = el("span", { class: "small" });
-const focusButton = el("button", { class: "btn btn-primary", type: "button", text: "Show the browser", onclick: showBrowser });
+const captchaWait = el("span", { class: "banner-sub" });
+const captchaNote = el("span", { class: "banner-note" });
+const focusButton = el("button", { class: "btn btn-primary btn-sm", type: "button", text: "Show the browser", onclick: showBrowser });
 const captchaBanner = el("div", { class: "banner banner-warn" },
+  el("span", { class: "banner-icon" }, icon("alert", { size: 18 })),
   el("div", { class: "banner-text" }, captchaHeadline, " ", captchaWait),
   captchaNote, focusButton);
 
-const offlineSince = el("span", { class: "muted" });
+const offlineSince = el("span", { class: "banner-sub" });
 const offlineBanner = el("div", { class: "banner banner-bad" },
+  el("span", { class: "banner-icon" }, icon("bolt", { size: 18 })),
   el("div", { class: "banner-text" }, el("strong", { text: "qwen-proxy is not responding." }), " ", offlineSince));
 
 async function showBrowser() {
@@ -63,6 +70,8 @@ async function showBrowser() {
 }
 
 function updateCaptcha(captcha) {
+  captchaNow = captcha ?? null;
+  for (const listener of captchaListeners) listener(captchaNow);
   const pending = Boolean(captcha?.pending);
   const blocked = captcha?.blocked ?? null;
   const className = blocked ? "banner banner-bad" : "banner banner-warn";
@@ -123,7 +132,9 @@ const code = createCode({ openSettings: (name) => tabs.settings.reveal(name) });
 
 const status = createStatus(panels.status, {
   refresh: () => heartbeat.now(),
-  sections: [usage.section, code.section, update.section],
+  hero: usage.hero,
+  usageSection: usage.section,
+  sections: [code.section, update.section],
   onChecks(count) {
     const badgeNode = $("status-count");
     badgeNode.hidden = count === 0;
@@ -132,15 +143,29 @@ const status = createStatus(panels.status, {
   },
 });
 
+const chat = createChat(panels.chat, {
+  onCaptcha: (listener) => {
+    captchaListeners.add(listener);
+    listener(captchaNow);
+  },
+  onBusy(busy) {
+    $("chat-busy").hidden = !busy;
+    heartbeat.now();
+  },
+  onLimit: () => usage.refresh(),
+  showRequests: () => select("requests"),
+});
+
 const tabs = {
   status: { show() {}, hide() {} },
+  chat,
   requests: createRequests(panels.requests),
   logs: createLogs(panels.logs),
   projects: createProjects(panels.projects),
   chats: createChats(panels.chats),
   mcp: createMcp(panels.mcp),
-  settings: createSettings(panels.settings, { code }),
   models: createModels(panels.models),
+  settings: createSettings(panels.settings, { code }),
 };
 
 function select(id, { focus = false } = {}) {
@@ -154,6 +179,9 @@ function select(id, { focus = false } = {}) {
     tabButtons[index].tabIndex = active ? 0 : -1;
     panels[name].hidden = !active;
   });
+  document.body.dataset.tab = id;
+  // In the narrow top bar the tabs scroll sideways: keep the chosen one in view.
+  if (narrow.matches) $(`tab-${id}`).scrollIntoView({ block: "nearest", inline: "nearest" });
   if (focus) $(`tab-${id}`).focus();
   if (location.hash.slice(1) !== id) history.replaceState(null, "", `#${id}`);
   document.title = `${$(`tab-${id}`).dataset.label} · qwen-proxy`;
@@ -162,10 +190,11 @@ function select(id, { focus = false } = {}) {
 }
 
 tabButtons.forEach((button, index) => {
-  button.dataset.label = button.firstChild.textContent.trim();
+  button.dataset.label = button.querySelector(".tab-text").textContent.trim();
+  button.prepend(icon(button.dataset.icon, { size: 18, className: "tab-icon" }));
   button.addEventListener("click", () => select(TABS[index]));
   button.addEventListener("keydown", (event) => {
-    // Both arrow pairs: the list is vertical in the sidebar and horizontal in a narrow window.
+    // Both arrow pairs: the list is vertical in the rail and horizontal in a narrow window.
     const moves = { ArrowRight: index + 1, ArrowDown: index + 1, ArrowLeft: index - 1, ArrowUp: index - 1, Home: 0, End: TABS.length - 1 };
     if (!(event.key in moves)) return;
     event.preventDefault();
@@ -176,29 +205,81 @@ tabButtons.forEach((button, index) => {
 
 window.addEventListener("hashchange", () => select(location.hash.slice(1)));
 
-// Matches the 900px breakpoint in app.css where the sidebar turns into a top bar.
+// Matches the 900px breakpoint in app.css where the rail turns into a top bar.
 const narrow = window.matchMedia("(max-width: 900px)");
-const orient = () => $("tab-status").parentElement.setAttribute("aria-orientation", narrow.matches ? "horizontal" : "vertical");
+const orient = () => $("nav").setAttribute("aria-orientation", narrow.matches ? "horizontal" : "vertical");
 narrow.addEventListener("change", orient);
 orient();
+
+// ---- shortcuts and the palette ----
+
+const typing = (node) => node && (node.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(node.tagName));
+
+document.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || typing(event.target)) return;
+  if (document.querySelector("dialog[open]")) return;
+  if (event.key === "/") {
+    // The open tab's own filter (or the chat's composer), as on most sites.
+    const target = panels[current]?.querySelector("[data-shortcut='/']");
+    if (target) {
+      event.preventDefault();
+      target.focus();
+      target.select?.();
+    }
+  }
+});
+
+TABS.forEach((id, index) => register({
+  id: `go-${id}`, group: "Go to", label: tabButtons[index].dataset.label, iconName: tabButtons[index].dataset.icon,
+  keywords: id === "status" ? "status health checks" : id === "chats" ? "history prune delete" : id,
+  run: () => select(id, { focus: true }),
+}));
+register({ id: "mode", group: "Appearance", label: "Switch between light and dark", iconName: "moon", keywords: "theme dark light mode", run: toggleMode });
+register({ id: "system", group: "Appearance", label: "Follow the system's light or dark setting", iconName: "monitor", keywords: "theme mode auto", run: () => window.qpTheme.setMode("system") });
+register({ id: "appearance", group: "Appearance", label: "Appearance and accent colour", iconName: "palette", keywords: "theme accent colour color", run: openAppearance });
+register({ id: "usage", group: "Usage", label: "Usage and limits", iconName: "overview", keywords: "agent limit reset card credits plan quota", run: () => usage.open() });
+register({ id: "usage-read", group: "Usage", label: "Read the usage from Qwen again", iconName: "refresh", keywords: "refresh limit", run: () => usage.reload() });
+register({ id: "chat-new", group: "Chat", label: "New chat", iconName: "plus", keywords: "conversation clear", run: () => { select("chat"); chat.reset(); } });
+register({ id: "chat-attach", group: "Chat", label: "Attach files to a chat message", iconName: "attach", keywords: "upload image file picture document", run: () => { select("chat"); chat.attach(); } });
+initPalette();
 
 // ---- heartbeat ----
 
 async function beat() {
+  let data;
   try {
-    const data = await get("/status");
-    status.update(data);
-    updateCaptcha(data.health?.captcha);
-    const version = data.server?.version ?? getVersion();
-    if (version) setText(versionNode, `v${version}`);
+    data = await get("/status");
   } catch (error) {
     status.fail(error);
     if (online === false) updateOffline();
+    return;
+  }
+  // The captcha state first and on its own: a reply in the chat waits on it, whatever the overview makes of the rest.
+  try {
+    updateCaptcha(data.health?.captcha);
+  } catch (error) {
+    console.error("could not show the captcha state", error);
+  }
+  try {
+    status.update(data);
+    const version = data.server?.version ?? getVersion();
+    if (version) setText(versionNode, `v${version}`);
+  } catch (error) {
+    console.error("could not show the status", error);
+    status.fail(error);
+  }
+  // The overview's latency chart: the same ring buffer the Requests tab reads, only while the overview shows.
+  if (current === "status") {
+    try {
+      status.activity((await get("/requests?limit=60")).requests ?? []);
+    } catch {
+      // the heartbeat above already reports a server that stopped answering
+    }
   }
 }
 
-// Status every 5 s on its tab; elsewhere every 10 s, only for the banners. Nothing while the page is hidden.
-const heartbeat = poller(beat, () => (current === "status" || online === false ? 5000 : 10000));
+// Status every 5 s on its tab and while a chat reply streams (captcha news); elsewhere every 10 s. Nothing while hidden.
+const heartbeat = poller(beat, () => (current === "status" || online === false || chat.busy() ? 5000 : 10000));
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
