@@ -6,6 +6,7 @@ Public API: QwenClient, make_transport, get_backend, close_backend.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import dataclasses
 import functools
 import json
@@ -17,6 +18,7 @@ from typing import Any
 
 from . import fallback, timing as timings
 from .concurrency import TURNS
+from .stall import StallWatch, guarded
 
 from .contracts import (
     ChatMode,
@@ -38,6 +40,7 @@ from .contracts import (
     UploadedFile,
     UploadSource,
     UsageEvent,
+    check_chat_id,
     completion_path,
 )
 from .errors import (
@@ -49,6 +52,7 @@ from .errors import (
     QwenError,
     RateLimited,
     UpstreamRejected,
+    UpstreamStalled,
     UpstreamTimeout,
 )
 from .payload import build_prompt, completion_payload, thinking_mode_of
@@ -61,6 +65,10 @@ logger = logging.getLogger(__name__)
 MODELS_PATH = "/api/v2/models/"
 AUTHS_PATH = "/api/v1/auths/"
 TASK_STATUS_PATH = "/api/v1/tasks/status/"
+# What chat.qwen.ai's Stop button posts (FE 0.3.65 stopCompletion; the page's lines in
+# _scratch/stall_guard/stop_request_evidence.md): an aborted fetch alone leaves Qwen generating.
+STOP_PATH = "/api/v2/chat/completions/stop"
+STALL_CHAT_TYPES = ("t2t",)  # other chat types (search, research, media) can be silent for long by design
 RATE_LIMIT_SENDS = 3
 BRANCH_REJECTIONS = 3        # edit-style branches in a row rejected as bad requests switch branching off...
 BRANCH_OFF_SECONDS = 600.0   # ...for this long, unless a branch is accepted meanwhile
@@ -84,6 +92,7 @@ class _TurnInfo:
     output: bool = False            # content, tool calls or media reached the caller
     release: Callable[[], None] | None = None  # gives the concurrency slot back (before a video is polled)
     timing: timings.Timing = dataclasses.field(default_factory=timings.Timing)
+    stall: float = 0.0              # QWEN_PROXY_STALL_TIMEOUT for this turn; 0 = never cut
 
 
 @dataclasses.dataclass
@@ -205,8 +214,14 @@ class QwenClient:
         return self._settings or get_settings()
 
     async def close(self) -> None:
+        from .apikey import KEYS
+        from .projects import PROJECTS
+
         for task in list(self._background):
             task.cancel()
+        # Their background re-checks and refreshes run on this transport.
+        await PROJECTS.close()
+        await KEYS.close()
         await self._transport.close()
 
     # -- chat --------------------------------------------------------------
@@ -226,11 +241,17 @@ class QwenClient:
         exists is an edit-style branch under the same parent (``QWEN_PROXY_REFUSAL_UNDO``, while
         :class:`RefusalStats` allows it). A turn that Qwen rejects in a chat that existed before the
         request, and a rejected branch, each move the turn once to a new chat with the whole history;
-        ``request.on_leave`` names the chat left. At most ``fallback.MAX_SENDS`` sends go out per
+        ``request.on_leave`` names the chat left and why (``rejected``). A t2t turn that stalls before any
+        output (:class:`UpstreamStalled`, QWEN_PROXY_STALL_TIMEOUT) moves the same way (``stalled``), once; a
+        second stall is raised. At most ``fallback.MAX_SENDS`` sends go out per
         request (``request.sends``, shared with the server's 401 re-run); then the last error stands.
         Image, video and TTS turns never go to another model or chat. The turn holds a
         ``concurrency.TURNS`` slot.
         """
+        timing = timings.current()
+        # A re-run (after a 401): the first run's attempt did not answer. Closed before the uploads below, which
+        # count as upload time, not retry time.
+        timing.failed()
         chat_mode = await self._chat_mode(request.token)
         if request.chat_type == "t2v" and chat_mode == "guest":
             raise AuthError("t2v disabled for guests: video generation needs a logged-in Qwen account")
@@ -244,11 +265,10 @@ class QwenClient:
         can_leave = plan.text and (request.history is not None if request.followup else not request.conversation_id)
         whole = None if request.followup else target.request
         rate_sends = refusals = 0
-        moved_turn = moved_branch = shown = reasoned = False
+        moved_turn = moved_branch = shown = reasoned = stalled = False
+        stall = float(getattr(settings, "stall_timeout", 0) or 0) if request.chat_type in STALL_CHAT_TYPES else 0.0
         untitled: dict[str, tuple[ChatRequest, str]] = {}  # chats this request made, not yet titled
-        timing = timings.current()
-        timing.failed()  # a re-run (after a 401): the first run's attempt did not answer
-        queued = timing.queued  # ...and its wait counts too
+        queued = timing.queued  # a re-run's first wait counts too
         slot = TURNS.slot()
         await slot.acquire()
         try:
@@ -265,7 +285,7 @@ class QwenClient:
                 _note_queued(timing.queued)
                 timing.attempt()
                 model = plan.current
-                info = _TurnInfo(detect=detect, patterns=patterns, release=slot.release, timing=timing)
+                info = _TurnInfo(detect=detect, patterns=patterns, release=slot.release, timing=timing, stall=stall)
                 streamed = False
                 undo: str | None = None
                 error: QwenError | None = None
@@ -319,6 +339,24 @@ class QwenClient:
                         _note_chat_limit(exc)  # the account's limit: never sent again, no backup model (reason_for)
                     elif not budget.left:
                         pass
+                    elif isinstance(exc, UpstreamStalled) and not exc.output:
+                        if stalled or not can_leave:
+                            logger.warning("%s; not sent to the web chat again (%s): Qwen Code takes the turn if "
+                                           "QWEN_CODE_MODE allows it, else it fails", exc.message,
+                                           "it stalled twice" if stalled else "it cannot move to a new chat")
+                        else:
+                            # A new chat: the stalled message stays in the old one, where Qwen may still be writing.
+                            stalled = True
+                            logger.warning("%s; sending the turn once more to %s in a new chat with the whole history",
+                                           exc.message, model)
+                            _note_switch(model, model, "stall")
+                            if request.on_leave is not None:
+                                request.on_leave(target.chat_id, "stalled")
+                            if reasoned:
+                                yield ReasoningEvent(f"\n\n[retrying {model}]\n\n")
+                            whole = whole or await self._whole(request)
+                            target = _Target(whole, None, None)
+                            continue
                     elif isinstance(exc, RateLimited):
                         rate_sends += 1
                         # A sent video request may already be charged, so it is never sent again.
@@ -339,7 +377,7 @@ class QwenClient:
                             logger.warning("Qwen rejected the turn in chat %s (%s); sending the whole history to %s "
                                            "in a new chat", target.chat_id, exc.message, model)
                         if request.on_leave is not None:
-                            request.on_leave(target.chat_id)
+                            request.on_leave(target.chat_id, "rejected")
                         whole = whole or await self._whole(request)
                         target = _Target(whole, None, None)
                         continue
@@ -388,6 +426,7 @@ class QwenClient:
 
     async def _whole(self, request: ChatRequest) -> ChatRequest:
         """The turn as a new chat with the whole history (a follow-up's ``history``), prepared."""
+        timings.current().failed()  # the attempt that did not answer ends here: the re-uploads are upload time
         return await self._prepare(dataclasses.replace(
             request, messages=list(request.history or request.messages), followup=False, conversation_id=None,
             parent_id=None, history=None,
@@ -484,10 +523,12 @@ class QwenClient:
         dump = SseDump(folder) if folder else None
         timing = info.timing
         timing.send(thinking_mode_of(payload["messages"][0]["feature_config"]))
+        watch = StallWatch(info.stall, decoder, timing, chat_id)
         raw = self._transport.stream(completion_path(chat_id), payload, token=request.token)
         try:
-            async for chunk in iter_sse_json(_teed(raw, dump)):
+            async for chunk in iter_sse_json(_teed(guarded(raw, watch), dump)):
                 events = decoder.feed(chunk)
+                watch.fed()
                 timing.chunk(events, decoder.function_calls or decoder.generating)
                 for event in events:
                     if isinstance(event, ReasoningEvent):
@@ -521,6 +562,12 @@ class QwenClient:
                     break
         except (QwenError, asyncio.TimeoutError, TimeoutError) as exc:
             error = exc if isinstance(exc, QwenError) else UpstreamTimeout(str(exc) or "Qwen went silent")
+            if isinstance(error, UpstreamStalled):
+                self._stop_later(chat_id, error.response_id, request.token)
+                error.output = info.output
+                if info.output:
+                    logger.warning("%s; ending the reply with an error: part of it already reached the client",
+                                   error.message)
             if decoder.video_task:
                 # The task exists and is paid for: a raise would make a caller resend it; poll it instead.
                 logger.warning("The stream of video task %s (chat %s) failed after the task started (%s); polling it.",
@@ -536,6 +583,7 @@ class QwenClient:
                 return
         finally:
             timing.end()
+            watch.close()
             await _aclose(raw)
             if dump is not None:
                 dump.close()
@@ -587,6 +635,29 @@ class QwenClient:
         # A chat with Qwen's own failed tool run, or one where the model rejected the tools, is a poor base for a follow-up.
         yield DoneEvent(chat_id, decoder.response_id, decoder.reusable and not native and not info.refused,
                         model=request.model)
+
+    def _stop_later(self, chat_id: str, response_id: str | None, token: str | None) -> None:
+        """Tell Qwen to stop writing a stalled reply, in the background: it goes on after the fetch is aborted."""
+        if not response_id:
+            return
+        # An empty context: the request's timing and record are not this task's (as projects._recheck_later).
+        task = contextvars.Context().run(asyncio.ensure_future, self._stop(chat_id, response_id, token))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _stop(self, chat_id: str, response_id: str, token: str | None) -> None:
+        path = f"{STOP_PATH}?chat_id={check_chat_id(chat_id)}"
+        try:
+            answer = await self._transport.fetch_json(path, {"chat_id": chat_id, "response_id": response_id},
+                                                      token=token)
+            raise_for_answer(answer, "stopping the stalled reply")
+        except Exception as exc:  # best effort: the turn has moved on
+            logger.info("Could not stop the stalled reply %s in chat %s: %s", response_id, chat_id,
+                        getattr(exc, "message", None) or type(exc).__name__)
+            return
+        data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+        logger.info("Stopped the stalled reply %s in chat %s%s", response_id, chat_id,
+                    f" ({str(data['details'])[:100]})" if data.get("status") is False and data.get("details") else "")
 
     @staticmethod
     def _refused(info: _TurnInfo, kind: str) -> None:
@@ -657,7 +728,7 @@ class QwenClient:
         for url in urls:
             if not url.startswith(("data:", "https://", "http://")):
                 raise InvalidRequest("image_url must be a data: URL or an http(s) URL")
-            files.append(await self.upload(UploadSource(url=url), token=request.token))
+            files.append(await self._timed_upload(UploadSource(url=url), request.token))
         return dataclasses.replace(request, files=files)
 
     async def _model_message(self, model: str, token: str | None, exc: ModelUnavailable) -> str:
@@ -684,9 +755,8 @@ class QwenClient:
                 continue
             content: str = message["content"]
             name = f"tool-result-{message.get('tool_call_id') or n}.txt"
-            uploaded = await self.upload(
-                UploadSource(data=content.encode("utf-8"), filename=name, content_type="text/plain"),
-                token=request.token,
+            uploaded = await self._timed_upload(
+                UploadSource(data=content.encode("utf-8"), filename=name, content_type="text/plain"), request.token,
             )
             files.append(uploaded)
             preview = content[:LARGE_RESULT_PREVIEW]
@@ -724,6 +794,14 @@ class QwenClient:
         from .upload import upload
 
         return await upload(self._transport, source, token=token)
+
+    async def _timed_upload(self, source: UploadSource, token: str | None) -> UploadedFile:
+        """An upload for the turn's own messages, counted in the request's ``upload_ms`` and ``uploads``."""
+        started = timings.clock()
+        try:
+            return await self.upload(source, token=token)
+        finally:
+            timings.current().uploaded(started)
 
     async def speech(self, request: SpeechRequest) -> SpeechResult:
         from .tts import speech

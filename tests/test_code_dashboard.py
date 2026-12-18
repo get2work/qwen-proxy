@@ -18,7 +18,7 @@ from test_integration_chat import FakeQwen
 BASE = "http://127.0.0.1:8090"
 CODE_KEYS = {"mode", "logged_in", "plan", "reserve", "remaining_pct", "remaining_read_at", "remaining_pct_age_s",
              "exhausted_until", "cooldown_until", "requests", "fallbacks", "empty_replies", "last_error",
-             "prompt_tokens", "cached_tokens"}
+             "prompt_tokens", "cached_tokens", "history_chars", "duplicate_chars", "deduped_chars"}
 
 
 class FakeLogin:

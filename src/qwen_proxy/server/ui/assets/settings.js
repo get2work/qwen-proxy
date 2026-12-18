@@ -111,6 +111,7 @@ export function createSettings(panel, { code = null } = {}) {
   const groupLinks = [];
   let layout = "";
   let hasData = false;
+  let wanted = "";
 
   // ---- building a row ----
 
@@ -428,7 +429,7 @@ export function createSettings(panel, { code = null } = {}) {
       rows.clear();
       groupLinks.length = 0;
       fill(groupsNode, ...groups.map((group, index) => {
-        const title = el("h3", { class: "group-title", id: `set-group-${index}`, text: group.name });
+        const title = el("h3", { class: "group-title", id: `set-group-${index}`, tabindex: "-1", text: group.name });
         if (group.name === "Qwen Code" && code) {
           const link = el("button", { class: "btn-link group-link", type: "button", text: "Log in and see its status",
             onclick: () => code.reveal() });
@@ -464,7 +465,24 @@ export function createSettings(panel, { code = null } = {}) {
       if (hasData) setText(updated, `Not updated: ${error.message}`);
       else state.error(error.message, () => load());
     }
+    goToWanted();
   }
 
-  return { show: () => load(), hide() {} };
+  function goToWanted() {
+    const group = [...groupsNode.children].find((node) => node.dataset.name === wanted);
+    wanted = "";
+    if (!group) return;
+    if (group.hidden) clearFilter();
+    group.scrollIntoView({ block: "start" });
+    group.querySelector(".group-title").focus({ preventScroll: true });
+  }
+
+  /** Shows the group named `name`: switches to the Settings tab (its show() loads the page), then scrolls to it. */
+  function reveal(name) {
+    wanted = name;
+    if (location.hash === "#settings") load(true);
+    else location.hash = "settings";
+  }
+
+  return { show: () => load(), hide() {}, reveal };
 }

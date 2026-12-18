@@ -62,6 +62,7 @@ from ..errors import (
     ProjectError,
     QwenError,
     UnsupportedMediaType,
+    UpstreamStalled,
     classify,
 )
 from ..models import DEFAULT_MODEL, FALLBACK_MODELS, ModelRef, expand_variants, parse_model_id, project_variants
@@ -292,11 +293,13 @@ async def _resolve_project(
 
 async def _code_turn(
     request: Request, body: dict[str, Any], ref: ModelRef, messages: list[Message], backend: ChatBackend,
-    web: Callable[[dict[str, str] | None, bool], AsyncIterator[str]] | None = None,
+    web: Callable[[dict[str, str] | None, bool], AsyncIterator[str]] | None = None, *, stalled: bool = False,
+    continues: tuple[dict[str, str], bool] | None = None,
 ) -> Response | None:
     """The Qwen Code route (QWEN_CODE_MODE) first, BEFORE the web route's login and project lookup: those wait on
     the Chrome tab (a captcha, a block, a relogin), which is what this route is meant to get around. None: the web
-    route goes on. ``web``: the web route's turn inside a Qwen Code stream that already began."""
+    route goes on. ``web``: the web route's turn inside a Qwen Code stream that already began. ``stalled``: asked
+    again after the web route stalled twice (None: the stall stands), ``continues`` in the web route's stream."""
     from ..code.router import CODE
     from ..projects import project_from_request
 
@@ -307,7 +310,8 @@ async def _code_turn(
         login = await _login(request, body.get("token"), backend)
         return await _resolve_project(request, ref, messages, login, backend), login.token
 
-    return await CODE.serve(body, transport=backend.transport, project=project, request=request, web=web)
+    return await CODE.serve(body, transport=backend.transport, project=project, request=request, web=web,
+                            stalled=stalled, continues=continues)
 
 
 # ---------------------------------------------------------------------------
@@ -493,6 +497,7 @@ class _ChatChunks:
                      "created": int(time.time()), "model": model}
         self.tool_calls = 0
         self.reasoning = reasoning  # QWEN_PROXY_REASONING
+        self.reasoned = False  # a reasoning chunk went out
 
     def _chunk(self, delta: dict[str, Any], finish: str | None = None, **extra: Any) -> str:
         return _frame({**self.base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **extra})
@@ -505,6 +510,7 @@ class _ChatChunks:
         if isinstance(event, ContentEvent):
             return [self._chunk({"content": event.text})], False
         if isinstance(event, ReasoningEvent):
+            self.reasoned = self.reasoned or self.reasoning
             return ([self._chunk({"reasoning_content": event.text})] if self.reasoning else []), False
         if isinstance(event, MediaEvent):
             return [self._chunk({"content": _media_markdown(event)})], False
@@ -549,8 +555,43 @@ class _TextChunks:
         return [], False
 
 
+@dataclass
+class _Raised:
+    """The event stream raised after the response began."""
+
+    error: BaseException
+
+
+# Qwen Code's turn after the web route stalled, in the stream already begun: (the stall, the stream's id and model,
+# whether a role went out, whether reasoning went out) -> its frames.
+Rescue = Callable[[UpstreamStalled, dict[str, str], bool, bool], AsyncIterator[Any]]
+
+
+async def _before_reasoning(frames: AsyncIterator[Any], marker: str) -> AsyncIterator[Any]:
+    """Qwen Code's SSE ``frames`` with ``marker`` before the first event that carries reasoning."""
+    from ..code.router import _events, _payload
+
+    async with contextlib.aclosing(frames):
+        async for frame in frames:
+            if marker and isinstance(frame, bytes):
+                events = _events(frame)
+                at = next((i for i, event in enumerate(events) if _reasons(_payload(event))), None)
+                if at is not None:
+                    frame = b"".join(events[:at]) + marker.encode() + b"".join(events[at:])
+                    marker = ""
+            yield frame
+
+
+def _reasons(value: Any) -> bool:
+    choices = value.get("choices") if isinstance(value, dict) else None
+    if not isinstance(choices, list):
+        return False
+    deltas = [c["delta"] for c in choices if isinstance(c, dict) and isinstance(c.get("delta"), dict)]
+    return any(isinstance(d.get("reasoning_content"), str) and d["reasoning_content"] for d in deltas)
+
+
 async def _sse_body(pump: _EventPump, first: Any, renderer: _ChatChunks | _TextChunks, *,
-                    start: bool = True) -> AsyncIterator[str]:
+                    start: bool = True, rescue: Rescue | None = None) -> AsyncIterator[Any]:
     try:
         for frame in renderer.start() if start else ():
             yield frame
@@ -560,13 +601,20 @@ async def _sse_body(pump: _EventPump, first: Any, renderer: _ChatChunks | _TextC
                 try:
                     item = await pump.next(HEARTBEAT_SECONDS)
                 except Exception as exc:
-                    yield sse_error_frame(exc)
-                    yield _DONE
-                    return
+                    item = _Raised(exc)
                 if item is _WAITING:
                     yield _KEEPALIVE
-            if item is _END or isinstance(item, ErrorEvent):
-                yield sse_error_frame(_incomplete() if item is _END else item.error)
+            if item is _END or isinstance(item, (ErrorEvent, _Raised)):
+                error = _incomplete() if item is _END else item.error
+                if rescue is not None and isinstance(error, UpstreamStalled) and not error.output:
+                    # Nothing of the answer went out: Qwen Code may take the turn on in this stream.
+                    head = {key: renderer.base[key] for key in ("id", "model")}
+                    reasoned = bool(getattr(renderer, "reasoned", False))
+                    async with contextlib.aclosing(rescue(error, head, start, reasoned)) as frames:
+                        async for frame in frames:
+                            yield frame
+                    return
+                yield sse_error_frame(error)
                 yield _DONE
                 return
             frames, finished = renderer.render(item)
@@ -582,9 +630,11 @@ async def _sse_body(pump: _EventPump, first: Any, renderer: _ChatChunks | _TextC
 
 async def _sse(
     events: AsyncIterator[StreamEvent], renderer: _ChatChunks | _TextChunks, answering: _Answering | None = None,
+    rescue: Rescue | None = None,
 ) -> StreamingResponse:
     """Preflight, then commit to SSE (spec §3.3). ``X-Qwen-Model`` names the model answering at that moment;
-    the final chunk's ``qwen_model`` names the one that finished (a refusal can switch it later)."""
+    the final chunk's ``qwen_model`` names the one that finished (a refusal can switch it later). ``rescue``: see
+    :func:`_sse_body`."""
     pump = _EventPump(events)
     try:
         first = await pump.next(PREFLIGHT_SECONDS)
@@ -596,7 +646,8 @@ async def _sse(
         await pump.close()
         raise
     headers = {**SSE_HEADERS, **(answering.header() if answering is not None else {})}
-    return StreamingResponse(_sse_body(pump, first, renderer), media_type="text/event-stream", headers=headers)
+    return StreamingResponse(_sse_body(pump, first, renderer, rescue=rescue), media_type="text/event-stream",
+                             headers=headers)
 
 
 async def _collect_while_connected(request: Request, events: AsyncIterator[StreamEvent]) -> _Reply:
@@ -730,6 +781,7 @@ def health_body() -> dict[str, Any]:
         }),
         "chat_reuse": _health_part("chat_reuse", _cache_health, {
             "enabled": settings.reuse_chats, "cached_chats": 0, "reused": 0, "new": 0, "last_reason": None,
+            "rollovers": {"summary": 0, "full": 0},
         }),
         "project": _health_part("project", _project_health, {
             "name": settings.project, "id": settings.project_id, "warning": None, "last": None,
@@ -760,10 +812,11 @@ def health_body() -> dict[str, Any]:
             "mode": "off", "logged_in": False, "plan": None, "reserve": None, "remaining_pct": None,
             "remaining_read_at": None, "remaining_pct_age_s": None, "exhausted_until": None, "cooldown_until": None,
             "requests": 0, "fallbacks": 0, "empty_replies": 0, "last_error": None, "prompt_tokens": 0,
-            "cached_tokens": 0,
+            "cached_tokens": 0, "history_chars": 0, "duplicate_chars": 0, "deduped_chars": 0,
         }),
         "timing": _health_part("timing", eventlog.timing_health, {
-            "requests": 0, "total": None, "first_byte": None, "thinking": None, "answer": None, "wait": None,
+            "requests": 0, "total": None, "first_byte": None, "waiting": None, "thinking": None, "answer": None,
+            "wait": None, "setup": None, "upload": None,
         }),
     }
 
@@ -1101,13 +1154,60 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
                 async for frame in frames:
                     yield frame
 
+        async def code_frames(stall: UpstreamStalled, head: dict[str, str], role: bool,
+                              reasoned: bool) -> AsyncIterator[Any]:
+            """Qwen Code's turn after the web route stalled twice, in the web route's stream (its id and model, no
+            second role; after the web route's reasoning, a ``[switched to code/MODEL]`` line before Qwen Code's,
+            as the web route marks its own resends); the stall's error frame when Qwen Code does not take it."""
+            from ..code.router import _beats
+
+            turn = asyncio.ensure_future(_code_turn(request, body, ref, messages, backend, stalled=True,
+                                                    continues=(head, role)))
+            served = None
+            try:
+                async for beat in _beats(turn):
+                    yield beat
+                served = turn.result()
+            except Exception as exc:
+                log.warning("Qwen Code could not take the turn the web route stalled on: %s", classify(exc).message)
+            finally:
+                turn.cancel()  # the client left while it waited
+            if served is None:
+                yield sse_error_frame(stall)
+                yield _DONE
+                return
+            frames_of = served.body_iterator
+            if reasoned:
+                from ..code.router import PREFIX
+
+                marker = _ChatChunks(model)
+                marker.base.update(head)
+                frames_of = _before_reasoning(frames_of, marker._chunk({"reasoning_content": (
+                    f"\n\n[switched to {PREFIX}{served.headers.get('X-Qwen-Model', '')}]\n\n")}))
+            async with contextlib.aclosing(frames_of) as frames:
+                async for frame in frames:
+                    yield frame
+
+        async def after_stall(stall: UpstreamStalled) -> Response:
+            """Qwen Code's turn after the web route stalled twice before anything went out; else the stall stands."""
+            served = await _code_turn(request, body, ref, messages, backend, stalled=True)
+            if served is None:
+                raise stall
+            return served
+
         served = await _code_turn(request, body, ref, messages, backend, web_frames if stream else None)
         if served is not None:
             return served
         events, answering = await web_turn()
         if stream:
-            return await _sse(events, _ChatChunks(model, reasoning=reasoning), answering)
-        reply = await _collect_while_connected(request, events)
+            try:
+                return await _sse(events, _ChatChunks(model, reasoning=reasoning), answering, code_frames)
+            except UpstreamStalled as exc:
+                return await after_stall(exc)
+        try:
+            reply = await _collect_while_connected(request, events)
+        except UpstreamStalled as exc:
+            return await after_stall(exc)  # nothing went out yet, whatever the backend had passed on
         message: dict[str, Any] = {
             "role": "assistant", "content": reply.text or None,
             "reasoning_content": ("".join(reply.reasoning) or None) if reasoning else None,

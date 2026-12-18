@@ -31,7 +31,7 @@ SELECTS = [s for s in SETTINGS if s.input_type == "select"]
 FIXED = ("QWEN_CODE_MODE", "QWEN_PROXY_AUTO_LOGIN", "QWEN_PROXY_PROMPT_STYLE", "QWEN_PROXY_MCP_LOG_LEVEL",
          "QWEN_PROXY_REFUSAL_DETECT", "QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS", "QWEN_PROXY_ROLLOVER")
 # On/off settings: a toggle, since a bool select's "1"/"0" choices would refuse nothing a toggle accepts.
-ON_OFF = ("QWEN_PROXY_REASONING", "QWEN_PROXY_UPDATE_CHECK", "QWEN_BROWSER", "QWEN_CODE_CACHE")
+ON_OFF = ("QWEN_PROXY_REASONING", "QWEN_PROXY_UPDATE_CHECK", "QWEN_BROWSER", "QWEN_CODE_CACHE", "QWEN_CODE_DEDUPE")
 
 
 def rows_of(body: dict) -> dict[str, dict]:
@@ -250,7 +250,7 @@ def test_every_setting_sits_in_one_described_group():
     assert sorted(keys) == sorted(s.key for s in SETTINGS)  # each once
     code = next(g for g in groups if g["name"] == "Qwen Code")
     assert [row["key"] for row in code["settings"]] == ["QWEN_CODE_MODE", "QWEN_CODE_RESERVE", "QWEN_CODE_MODELS",
-                                                       "QWEN_CODE_CACHE", "QWEN_CODE_USER_AGENT"]
+                                                       "QWEN_CODE_CACHE", "QWEN_CODE_DEDUPE", "QWEN_CODE_USER_AGENT"]
     chats = next(g for g in groups if g["name"] == "Chats")
     assert [row["key"] for row in chats["settings"]][:3] == ["QWEN_REUSE_CHATS", "QWEN_REUSE_MAX_CHARS",
                                                             "QWEN_PROXY_ROLLOVER"]

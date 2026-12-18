@@ -33,8 +33,8 @@ from ..contracts import DEFAULT_MODEL
 from ..errors import InvalidRequest, ProjectError, QwenError, classify
 from ..models import parse_model_id
 from .auth import CodeAuth
-from .backend import (CodeAnswer, CodeBackend, CodeQuotaExhausted, CodeRateLimited, CodeUnavailable, drop_reasoning,
-                      gateway_body)
+from .backend import (CodeAnswer, CodeBackend, CodeQuotaExhausted, CodeRateLimited, CodeUnavailable,
+                      dedupe_tool_results, deduping, drop_reasoning, gateway_body)
 
 __all__ = [
     "MODES", "PREFIX", "DEFAULT_MODELS", "DEFAULT_RESERVE", "USAGE_MAX_AGE", "PCT_MAX_AGE", "parse_mode",
@@ -232,6 +232,9 @@ class CodeState:
         self.empty_replies = 0  # gateway attempts that ended with no content and no tool call
         self.prompt_tokens = 0  # every attempt's usage.prompt_tokens, and the part the prompt cache served
         self.cached_tokens = 0
+        self.history_chars = 0  # the text of every turn's messages as the client sent them (QWEN_CODE_DEDUPE)
+        self.duplicate_chars = 0  # the part of it in tool results that repeat an earlier one, removed or not
+        self.deduped_chars = 0  # what the pointers took out
         self.last_error: str | None = None
         self.exhausted_until: float | None = None
         self.cooldown_until: float | None = None
@@ -271,6 +274,7 @@ class CodeRoute:
         self._wall = wall
         self._usage_task: asyncio.Future[None] | None = None
         self._unknown_warned = False  # one WARNING per stretch without a fresh weekly %
+        self._dedupe_warned = False  # one WARNING per process when the duplicate scan fails
 
     def clear(self) -> None:
         self.state.clear()
@@ -283,9 +287,10 @@ class CodeRoute:
 
     # -- deciding -------------------------------------------------------------------
 
-    def decide(self, body: Mapping[str, Any], *, transport: Any = None) -> Route:
+    def decide(self, body: Mapping[str, Any], *, transport: Any = None, stalled: bool = False) -> Route:
         """Where this ``/v1/chat/completions`` body goes. Raises InvalidRequest only for a ``code/`` id that
-        cannot go there. ``transport`` lets a stale weekly % be read again in the background."""
+        cannot go there. ``transport`` lets a stale weekly % be read again in the background. ``stalled``: the web
+        route stalled on this turn (QWEN_PROXY_STALL_TIMEOUT), which counts as down, like a captcha."""
         model = body.get("model") if isinstance(body.get("model"), str) and body.get("model") else DEFAULT_MODEL
         mode = current_mode()
         if model[: len(PREFIX)].lower() == PREFIX:
@@ -312,21 +317,22 @@ class CodeRoute:
             return Route("web", f"Qwen Code's weekly limit is used up until {_iso(self.state.exhausted_until)}")
         if self.state.cooling():
             return Route("web", f"Qwen Code is rate-limited until {_iso(self.state.cooldown_until)}")
-        if mode == "fallback" and not web_down():
+        if mode == "fallback" and not (stalled or web_down()):
             return Route("web", "the web route is up (QWEN_CODE_MODE=fallback)")
         self._read_usage_if_stale(transport)
         left, reserve = fresh_pct(), current_reserve()
+        down = "web route stalled" if stalled else "web route down"
         if left is None:
             if mode == "prefer":
                 return Route("web", f"usage unknown: no weekly Agent limit read in the last {PCT_MAX_AGE / 60:g} min")
             if not self._unknown_warned:
                 self._unknown_warned = True
                 log.warning("Qwen Code used without a fresh weekly %%; the reserve is not enforced")
-            return Route("code", "web route down, weekly Agent limit unknown: the reserve is not enforced", target)
+            return Route("code", f"{down}, weekly Agent limit unknown: the reserve is not enforced", target)
         self._unknown_warned = False
         if left <= reserve:
             return Route("web", f"weekly Agent limit {left:g}% left, at or below the {reserve}% reserve")
-        why = "web route down, " if mode == "fallback" else ""
+        why = f"{down}, " if mode == "fallback" else ""
         return Route("code", f"{why}weekly Agent limit {left:g}% left > {reserve}% reserve", target)
 
     def _read_usage_if_stale(self, transport: Any) -> None:
@@ -353,38 +359,53 @@ class CodeRoute:
 
     async def serve(self, body: Mapping[str, Any], *, project_id: str | None = None, transport: Any = None,
                     token: str | None = None, project: ProjectLookup | None = None, request: Any = None,
-                    web: WebStream | None = None) -> Any:
+                    web: WebStream | None = None, stalled: bool = False,
+                    continues: tuple[dict[str, str], bool] | None = None) -> Any:
         """The response when Qwen Code serves this turn, else None: the web route goes on (also after an
         automatic turn failed before any byte). A ``code/`` id's errors are raised.
 
         ``project`` (the server's) is called only for a Qwen Code turn, so deciding never waits on the web route.
         ``request`` (Starlette's) stops a non-streamed turn when its client disconnects. ``web`` runs a streamed
-        turn on the web route inside the response already begun, after empty replies."""
+        turn on the web route inside the response already begun, after empty replies. ``stalled``: the web route
+        stalled on this turn twice; None then means the turn fails with that stall. ``continues``: the web
+        route's stream this turn goes on in (its id and model, whether a role went out)."""
         from ..server.eventlog import note
 
-        route = self.decide(body, transport=transport)
-        note(backend=route.backend, backend_reason=route.reason)
+        route = self.decide(body, transport=transport, stalled=stalled)
+        if stalled:
+            note(backend=route.backend,
+                 backend_reason=route.reason if route.backend == "code" else f"web route stalled; {route.reason}")
+            log.info("The web route stalled on this turn; %s (%s)", "Qwen Code takes it" if route.backend == "code"
+                     else "it cannot go to Qwen Code and ends with the stall", route.reason)
+        else:
+            note(backend=route.backend, backend_reason=route.reason)
         if route.backend != "code":
             return None
         try:
             return await self.run(body, route, project_id=project_id, transport=transport, token=token,
-                                  project=project, request=request, web=web)
+                                  project=project, request=request, web=web, continues=continues)
         except UseWeb as exc:
             self.state.fallbacks += 1
+            if stalled:
+                note(backend="web", backend_reason=f"web route stalled; Qwen Code failed before output: {exc.reason}")
+                log.info("Qwen Code failed before any output (%s); the turn ends with the web route's stall",
+                         exc.reason)
+                return None
             note(backend="web", backend_reason=f"Qwen Code failed before output: {exc.reason}")
             log.info("Qwen Code failed before any output (%s); the turn goes to the web route", exc.reason)
             return None
 
     async def run(self, body: Mapping[str, Any], route: Route, *, project_id: str | None = None,
                   transport: Any = None, token: str | None = None, project: ProjectLookup | None = None,
-                  request: Any = None, web: WebStream | None = None) -> Any:
+                  request: Any = None, web: WebStream | None = None,
+                  continues: tuple[dict[str, str], bool] | None = None) -> Any:
         """Serve ``route``; an automatic route raises :class:`UseWeb` for a failure before the gateway's first
         event. After it the turn is metered: its errors reach the client.
 
         An empty reply (no content and no tool call, reasoning only included) is asked again once, unless it ended
         on ``finish_reason: length`` (it would again); then an automatic turn goes to the web route and a ``code/``
         id's client gets it as it came. A streamed turn begins at the gateway's first event and goes on in that
-        response (:meth:`_stream`)."""
+        response (:meth:`_stream`), or in the web route's (``continues``, see :meth:`serve`)."""
         from ..server.eventlog import note
         from ..settings import get_settings
 
@@ -401,6 +422,7 @@ class CodeRoute:
             elif project_id:
                 messages = await self._with_project(messages, project_id, transport, token)
             payload, thinking = gateway_body({**body, "messages": messages}, model=str(route.model), effort=effort)
+            counts = self._dedupe(payload)
         except InvalidRequest:
             raise
         except QwenError as exc:
@@ -418,7 +440,9 @@ class CodeRoute:
             except QwenError as exc:
                 clock.failed()
                 raise self._failed(exc, route, classify(exc).code) from None
-            turn = self._stream(relay, watch, route, payload, thinking, strip=not reasoning, web=web)
+            self._count(counts)
+            turn = self._stream(relay, watch, route, payload, thinking, strip=not reasoning, web=web, counts=counts,
+                                continues=continues)
             return _streaming(turn, {**SSE_HEADERS, **headers})
         payload["stream_options"] = {"include_usage": True}  # the gateway's own answer comes only when finished
         for tries in (1, 2):
@@ -430,7 +454,12 @@ class CodeRoute:
                 relay = await self.backend.stream(payload, observe=watch, history=False)
             except QwenError as exc:
                 clock.failed()
-                raise self._failed(exc, route, classify(exc).code) from None
+                failed = self._failed(exc, route, classify(exc).code)
+                if tries > 1 and isinstance(failed, UseWeb):
+                    self._count(counts, served=False)
+                raise failed from None
+            if tries == 1:
+                self._count(counts)
             try:
                 await _while_connected(request, _drain(relay))
                 if relay.error is not None:
@@ -448,11 +477,41 @@ class CodeRoute:
             if then == "keep":
                 break
             if then == "web":
+                self._count(counts, served=False)
                 raise UseWeb(CodeUnavailable("Qwen Code sent an empty reply"), _empty_reason(clock))
         value = answer.result()
         if not reasoning:
             drop_reasoning(value)
         return _json_response(value, headers)
+
+    def _dedupe(self, payload: dict[str, Any]) -> dict[str, int] | None:
+        """With QWEN_CODE_DEDUPE, replace the duplicate tool results of ``payload``; their counts either way. Once
+        per turn: the retry after an empty reply sends the same payload. A failing scan leaves ``payload`` as it came
+        and returns None (the turn is not counted): an optional counter must never fail a turn."""
+        try:
+            shorter, counts = dedupe_tool_results(payload["messages"], apply=deduping())
+        except Exception as exc:
+            if not self._dedupe_warned:
+                self._dedupe_warned = True
+                log.warning("the duplicate tool result scan failed (%s); turns go up as they came, uncounted",
+                            type(exc).__name__)
+            return None
+        if shorter is not None:
+            payload["messages"] = shorter
+        return counts
+
+    def _count(self, counts: dict[str, int] | None, *, served: bool = True) -> None:
+        """Add a turn's history counts once the gateway has answered it, or take them back (``served`` False) when
+        the turn then goes to the web route: a web-route record has no ``history``."""
+        from ..server.eventlog import note
+
+        if counts is None:
+            return
+        sign = 1 if served else -1
+        self.state.history_chars += sign * counts["chars"]
+        self.state.duplicate_chars += sign * counts["duplicate"]
+        self.state.deduped_chars += sign * counts["deduped"]
+        note(history=counts if served else None)
 
     def _failed(self, exc: QwenError, route: Route, reason: str) -> QwenError:
         self.state.note_failure(exc)
@@ -481,21 +540,23 @@ class CodeRoute:
         return then
 
     async def _stream(self, relay: Any, watch: _Watch, route: Route, payload: dict[str, Any], thinking: str, *,
-                      strip: bool, web: WebStream | None) -> AsyncIterator[Any]:
+                      strip: bool, web: WebStream | None, counts: dict[str, int] | None = None,
+                      continues: tuple[dict[str, str], bool] | None = None) -> AsyncIterator[Any]:
         """A streamed turn, from the gateway's first event: thinking goes out live and ``: keep-alive`` comments
         fill every silence of the web route's interval. An empty reply is asked again, then run on the web route
-        (``web``), in this same response: one stream with the first attempt's id and model, one role, one [DONE]."""
+        (``web``), in this same response: one stream with the first attempt's id and model, one role, one [DONE].
+        With ``continues`` every attempt is rewritten to go on in the web route's stream instead."""
         from ..server.errors import sse_error_frame
         from ..server.eventlog import note
 
         clock = watch.clock
-        sent = _Sent()
+        sent = _Sent(*continues) if continues is not None else _Sent()
         opening: asyncio.Future[Any] | None = None
         why = "empty reply"
         try:
             for tries in (1, 2):
                 outcome: dict[str, list[bytes]] = {}
-                async for chunk in self._attempt(relay, sent, outcome, later=tries > 1):
+                async for chunk in self._attempt(relay, sent, outcome, later=tries > 1 or continues is not None):
                     yield chunk
                 relay.close()
                 if "empty" not in outcome:
@@ -528,6 +589,7 @@ class CodeRoute:
                     break
             assert web is not None
             self.state.fallbacks += 1
+            self._count(counts, served=False)
             note(backend="web", backend_reason=f"Qwen Code failed before output: {why}")
             log.info("Qwen Code sent no answer (%s); the turn goes on on the web route in the same response", why)
             async with contextlib.aclosing(web(sent.head, sent.role)) as frames:
@@ -668,6 +730,8 @@ class CodeRoute:
             "requests": self.state.requests, "fallbacks": self.state.fallbacks,
             "empty_replies": self.state.empty_replies, "last_error": self.state.last_error,
             "prompt_tokens": self.state.prompt_tokens, "cached_tokens": self.state.cached_tokens,
+            "history_chars": self.state.history_chars, "duplicate_chars": self.state.duplicate_chars,
+            "deduped_chars": self.state.deduped_chars,
         }
 
 
@@ -784,9 +848,9 @@ class _Sent:
     """What a streamed turn's client has had: the stream's ``id`` and ``model`` (of its first event that names
     them) and whether a role came. A later attempt's events are made to continue that stream."""
 
-    def __init__(self) -> None:
-        self.head: dict[str, str] | None = None
-        self.role = False
+    def __init__(self, head: dict[str, str] | None = None, role: bool = False) -> None:
+        self.head = head
+        self.role = role
 
     def see(self, event: bytes, value: Any) -> bytes:
         if isinstance(value, dict):

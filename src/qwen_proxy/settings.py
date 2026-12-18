@@ -323,6 +323,11 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 )),
     SettingSpec("QWEN_PROXY_VIDEO_TIMEOUT", "int", "video_timeout", 600,
                 "How long to wait for Qwen to finish rendering a video (0 = 600 s).", off=600, minimum=0, unit="s"),
+    SettingSpec("QWEN_PROXY_STALL_TIMEOUT", "int", "stall_timeout", 120,
+                "End a web chat turn when Qwen, after it started answering, sends nothing usable for this long, and "
+                "send it once more in a new chat; a second stall goes to Qwen Code when its mode allows, else it fails "
+                "(0 = off: wait as long as Qwen keeps the stream open).", off=120, soft=True, minimum=0, maximum=3600,
+                unit="s"),
     SettingSpec("QWEN_PROXY_BACKOFF", "int", "backoff", 5,
                 "After a captcha or two lost requests, wait this long between browser requests for the next 5 minutes "
                 "(0 = off).", off=0, minimum=0, unit="s"),
@@ -404,6 +409,9 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_CODE_CACHE", "bool", "code_cache", True,
                 "Send Qwen Code's prompt-cache markers, as Qwen Code does, so the history a turn shares with the one "
                 "before it is billed as a cache hit. Off sends the messages as they came.", soft=True),
+    SettingSpec("QWEN_CODE_DEDUPE", "bool", "code_dedupe", False,
+                "Send a tool result that repeats an earlier one word for word as a short pointer to that one. Off "
+                "sends it whole and only counts what it would save.", soft=True),
     SettingSpec("QWEN_CODE_USER_AGENT", "str", "code_user_agent", "",
                 "The User-Agent sent to auth.qwen.ai and api.qwen.ai. Empty sends qwen-proxy/<version> "
                 "(QwenCode-compatible; <platform>; <arch>)."),
@@ -491,6 +499,7 @@ class Settings:
     title_skip: str = ""
     prompt_style: str = "labeled"
     video_timeout: int = 600
+    stall_timeout: int = 120
     backoff: int = 5
     block_backoff: int = 300
     activity: int = 4
@@ -513,6 +522,7 @@ class Settings:
     code_reserve: int = 20
     code_models: str = "qwen4-max,qwen3.8-max,qwen3.8-flash"
     code_cache: bool = True
+    code_dedupe: bool = False
     code_user_agent: str = ""
     captcha_sound: bool = True
     captcha_focus: bool = True

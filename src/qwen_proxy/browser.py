@@ -39,7 +39,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-from . import cdp, tab_state
+from . import cdp, tab_state, timing as timings
 from .apikey import REFRESH_MARGIN, jwt_expiry, refusal_details, refusal_text
 from .captcha import CAPTCHA, _NoCaptchaAppeared, block_error, clear_block, is_challenge, visible_captcha, wait_for_human
 from .cdp import DEFAULT_PORT, CDPPage
@@ -91,7 +91,8 @@ _RELOGIN = "open the browser window of qwen-proxy and log in to chat.qwen.ai aga
 # Chat and project management (new, rename, batch_delete, add_chat, create project...): such a
 # request lost to a reload may already have been carried out, so it is never sent again.
 _NO_RESEND = re.compile(r"/api/v\d+/(chats|projects)(/|$)")
-_COMPLETIONS = re.compile(r"/api/v\d+/chat/completions")
+# The page sends ``X-Accel-Buffering: no`` on these: the completion and its stop (FE 0.3.65 Kz callers).
+_COMPLETIONS = re.compile(r"/api/v\d+/chat/completions(/stop)?")
 _LOCALE = re.compile(r"[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*")
 _DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
@@ -275,8 +276,8 @@ class BrowserTransport:
     _JSON_TIMEOUT = 60.0
     _RAW_TIMEOUT = 300.0
     _STREAM_TICK = 0.1
-    _IDLE_TICKS = 600
-    _IDLE_TICKS_AFTER_SOLVE = 150
+    _IDLE_SECONDS = 60.0          # a stream with no bytes at all for this long (timing.clock) is given up
+    _IDLE_AFTER_SOLVE = 15.0
     _CAPTCHA_EVERY = 5
     _MAX_SOLVES = 3
     _REFRESH_TIMEOUT = 30.0
@@ -938,7 +939,8 @@ class BrowserTransport:
                 held = ""
                 checked = False
                 idle = solves = 0
-                limit = self._IDLE_TICKS
+                limit = self._IDLE_SECONDS
+                quiet = timings.clock()
                 while True:
                     await asyncio.sleep(self._STREAM_TICK)
                     st = await self._state(page, "drain", rid)
@@ -976,6 +978,7 @@ class BrowserTransport:
                         return
                     if got:
                         idle = 0
+                        quiet = timings.clock()
                         continue
                     idle += 1
                     if idle % self._CAPTCHA_EVERY == 0 and await visible_captcha(page):
@@ -984,11 +987,12 @@ class BrowserTransport:
                             raise WafBlocked("the WAF keeps re-challenging after captcha solves")
                         # Parked behind the captcha: Qwen may already hold the message, so never re-send.
                         await self._human(page, seen=True)
-                        limit = self._IDLE_TICKS_AFTER_SOLVE
+                        limit = self._IDLE_AFTER_SOLVE
                         idle = 0
+                        quiet = timings.clock()
                         continue
-                    if idle >= limit:
-                        raise UpstreamTimeout(f"no data from Qwen for {limit * self._STREAM_TICK:g} s")
+                    if timings.clock() - quiet >= limit:
+                        raise UpstreamTimeout(f"no data from Qwen for {limit:g} s")
             except _PageLost as exc:
                 lost = exc
             finally:

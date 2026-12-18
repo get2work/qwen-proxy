@@ -7,13 +7,41 @@ file: "src/qwen_proxy/server/ui/assets/code.js"
 symbol: "createCode"
 ordinal: 0
 kind: "how"
-text: "Status tab's Qwen Code card (GET /ui/api/code, POST /code/login, /code/login/cancel, /code/logout). Hidden until the first GET answers; a 404 (older server) hides it for good and also hides the Settings 'Qwen Code' group link (settings.js gets {code} from app.js: available(), reveal(), refresh()). Polls every 2 s while login.state is pending, else 60 s, nothing while the page is hidden. The login callout is rebuilt only when the login object changes (flowKey) so polling does not steal focus. The approval link is offered only for URLs starting https://chat.qwen.ai/. The server opens the approval page in a new Chrome WINDOW (opened \"chrome\") or the default browser (\"browser\"). Rows \"Cached input\" (cached_tokens/prompt_tokens, hidden while prompt_tokens is 0) and \"Empty replies\" (only when > 0) read router.CodeState running totals."
+text: "Status tab's Qwen Code card (GET /ui/api/code, POST /code/login, /code/login/cancel, /code/logout). Hidden until the first GET answers; a 404 (older server) hides it for good and also hides the Settings 'Qwen Code' group link (settings.js gets {code} from app.js: available(), reveal(), refresh()). Polls every 2 s while login.state is pending, else 60 s, nothing while the page is hidden. The login callout is rebuilt only when the login object changes (flowKey) so polling does not steal focus. The approval link is offered only for URLs starting https://chat.qwen.ai/. Rows \"Cached input\" (cached_tokens/prompt_tokens, hidden while prompt_tokens is 0), \"Repeated tool results\" (duplicate_chars/history_chars, hidden while history_chars is 0/missing; \", removed: N\" when deduped_chars > 0; else a hint whose btn-link calls openSettings(\"Qwen Code\") = settings.js reveal(name), wired in app.js) and \"Empty replies\" (only when > 0) read router.CodeState running totals. settings.reveal sets location.hash=settings and scrolls/focuses the group after its load (clearing a filter that hid it)."
 evidence: "`}, pending() ? PENDING_MS : POLL_MS);`"
-see_also: "_scratch/dashboard/frontend/mock_server.py: /mock/code-approve, code-expire, code-fail, code-opened?v=none, code-url?v=bad, code-404; real check launcher _scratch/settings_ui/serve.cmd (port 8236, throwaway home)"
-hash: "span:6c9aaf47ef7996a3"
+see_also: "_scratch/dashboard/frontend/mock_server.py: /mock/code-history?v=none|zero|share|removed plus the code-* toggles; requests carry random `history`"
+hash: "span:92dfd27a1dc65ed0"
 quote: "quote:a354b8d627f02974"
 written: "2026-12-18"
-commit: "d970c62"
+commit: "8258931"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/requests.js"
+symbol: "SEGMENTS"
+ordinal: 0
+kind: "how"
+text: "Requests tab timing bar/legend/details are driven by SEGMENTS [field, name, title, optional], in the order of eventlog.timing_line: queued, retry, rollover*, upload*, setup*, first_byte, waiting* (\"model silent\"), thinking, answer (* optional). These 9 plus \"other\" sum to total_ms (timing.Timing.as_dict: upload is made in client._prepare BEFORE timing.attempt(), so it is disjoint from setup_ms (began->sent) and retry_ms; rollover's summary runs under its own Timing). \"other\" = total_ms minus all 9, floored at 0. Optional items: details show them only when > 0 (upload also when uploads > 0, with \"(N uploads)\"; rollover with the request's `rollover` mode), legend only when some shown row has the field > 0. Colours in app.css: --seg-upload = ok 50% + warn (lime, all themes), --seg-rollover = --info (--bad in Slate/Tundra/Nebula); both measured CIE76 dE >= 38 from every other segment, the wait outline and the track in all 6 themes."
+see_also: "_scratch/dashboard/frontend/mock_server.py make_timing: rows sum exactly; ~40% older rows without setup/waiting/upload"
+hash: "span:de7d0dc4d5197669"
+written: "2026-12-18"
+commit: "8258931"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/requests.js"
+symbol: "summarise"
+ordinal: 0
+kind: "how"
+text: "Requests tab summary line, over the shown requests with a timing (applyFilter passes the requests, not the timings): count, median total and first byte, captcha count over ALL of them; then \"; on the web chat (N turns, median T): model silent X (a%), thinking Y (b%)\" over rows with backend !== \"code\" AND a numeric timing.waiting_ms only (a row without backend counts as web: only the router sets it, and only \"code\" means Qwen Code). Each % is that field's median over T (the web rows' median total). No such rows: no web part and no tooltip."
+evidence: "`const web = turns.filter((req) => req.backend !== \"code\" && typeof req.timing.waiting_ms === \"number\").map((req) => req.timing);`"
+see_also: "_scratch/dashboard/frontend/mock_server.py POST /mock/requests?v=mixed|code|old|random: fixed rows with the expected numbers in a comment above FIXED_REQUESTS"
+hash: "span:d37e73f755fb0b20"
+quote: "quote:9516e49415bff55a"
+written: "2026-12-18"
+commit: "8258931"
 by: "frontend"
 ---
 

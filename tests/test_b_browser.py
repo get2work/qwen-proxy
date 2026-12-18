@@ -357,8 +357,8 @@ class FakeChrome:
 
 def fast(transport: BrowserTransport) -> BrowserTransport:
     for name, value in {
-        "_JSON_TICK": 0.001, "_STREAM_TICK": 0.001, "_WARMUP_PAUSE": 0, "_IDLE_TICKS": 40,
-        "_IDLE_TICKS_AFTER_SOLVE": 20, "_CAPTCHA_EVERY": 2, "_JSON_TIMEOUT": 2.0, "_REFRESH_TIMEOUT": 2.0,
+        "_JSON_TICK": 0.001, "_STREAM_TICK": 0.001, "_WARMUP_PAUSE": 0, "_IDLE_SECONDS": 0.2,
+        "_IDLE_AFTER_SOLVE": 0.1, "_CAPTCHA_EVERY": 2, "_JSON_TIMEOUT": 2.0, "_REFRESH_TIMEOUT": 2.0,
         "_SLOW_FOR": 0.0,
     }.items():
         setattr(transport, name, value)

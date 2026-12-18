@@ -278,6 +278,7 @@ class RequestSummary:
     backend: str | None = None            # "code" or "web" (code.router), and why
     backend_reason: str | None = None
     rollover: str | None = None           # "summary" or "full": the conversation outgrew its chat (chat_cache)
+    history: dict[str, int] | None = None  # Qwen Code turns: {chars, duplicate, deduped} (QWEN_CODE_DEDUPE)
     tab: dict[str, Any] | None = None    # the Qwen tab at the last send (browser.py, tab_state)
     started: float = field(default_factory=time.monotonic, repr=False)
     timing: timings.Timing = field(default_factory=timings.Timing, repr=False)
@@ -341,34 +342,41 @@ def note_error(exc: BaseException) -> None:
 
 
 def timing_line(summary: RequestSummary) -> str | None:
-    """``timing MODEL@PROJECT: total 35.2s = wait 0.0 + first byte 4.1 + thinking 18.7 + answer 12.4 + other 0.0
-    (attempts 1, captcha 0.0, mode Auto)``; ``mode`` is the thinking mode sent (left out when no turn was sent),
-    ``retry`` joins the sum when an earlier attempt failed, ``rollover`` when the old chat was asked for a summary
-    (``rollover summary`` or ``rollover full`` goes in the brackets when the conversation moved). ``other`` is what no phase
-    covers (chat creation, the readiness gate, a captcha on ``chats/new``), as on the page. None for a request that
-    sent no chat turn."""
+    """``timing MODEL@PROJECT: total 35.2s = wait 0.0 + first byte 0.8 + waiting 3.3 + thinking 18.7 + answer 12.4
+    + other 0.0 (attempts 1, captcha 0.0, mode Auto)``; ``mode`` is the thinking mode sent (left out when no turn was
+    sent), ``retry`` joins the sum when an earlier attempt failed, ``rollover`` when the old chat was asked for a
+    summary (``rollover summary`` or ``rollover full`` goes in the brackets when the conversation moved), ``upload``
+    when the turn uploaded files (their count goes in the brackets), ``setup`` from 0.05 s on (chat creation, a
+    captcha on ``chats/new``); ``stalls N`` goes in the brackets when the stall guard ended an attempt. ``other`` is what no phase covers (the login and project lookup, the end of the
+    response), as on the page. None for a request that sent no chat turn."""
     times = summary.chat_timing
     if times is None:
         return None
     s = {key: times[key] / 1000 for key in times if key.endswith("_ms")}
-    phases = ("queued_ms", "retry_ms", "rollover_ms", "first_byte_ms", "thinking_ms", "answer_ms")
+    phases = ("queued_ms", "retry_ms", "rollover_ms", "upload_ms", "setup_ms", "first_byte_ms", "waiting_ms",
+              "thinking_ms", "answer_ms")
     other = max(0, times["total_ms"] - sum(times[key] for key in phases)) / 1000
     model = summary.model_used or summary.model or "?"
     where = f"{model}@{summary.project}" if summary.project else model
     retry = f" + retry {s['retry_ms']:.1f}" if times["retry_ms"] else ""
     retry += f" + rollover {s['rollover_ms']:.1f}" if times["rollover_ms"] else ""
+    retry += f" + upload {s['upload_ms']:.1f}" if times["uploads"] else ""
+    retry += f" + setup {s['setup_ms']:.1f}" if times["setup_ms"] >= 50 else ""
+    uploads = f", uploads {times['uploads']}" if times["uploads"] else ""
+    uploads += f", stalls {times['stalls']}" if times["stalls"] else ""
     mode = f", mode {times['thinking_mode']}" if times["thinking_mode"] else ""
     mode += f", rollover {summary.rollover}" if summary.rollover else ""
     return (f"timing {where}: total {s['total_ms']:.1f}s = wait {s['queued_ms']:.1f}{retry} + first byte "
-            f"{s['first_byte_ms']:.1f} + thinking {s['thinking_ms']:.1f} + answer {s['answer_ms']:.1f} "
-            f"+ other {other:.1f} (attempts {times['attempts']}, captcha {s['captcha_ms']:.1f}{mode})")
+            f"{s['first_byte_ms']:.1f} + waiting {s['waiting_ms']:.1f} + thinking {s['thinking_ms']:.1f} + answer "
+            f"{s['answer_ms']:.1f} + other {other:.1f} (attempts {times['attempts']}{uploads}, captcha "
+            f"{s['captcha_ms']:.1f}{mode})")
 
 
 def timing_health(limit: int = HEALTH_TIMINGS) -> dict[str, Any]:
     """``/health.timing``: medians in ms over the latest ``limit`` chat requests (None when there is none yet)."""
     rows = [t for t in (s.chat_timing for s in REQUESTS.recent()) if t is not None][:limit]
-    keys = {"total": "total_ms", "first_byte": "first_byte_ms", "thinking": "thinking_ms", "answer": "answer_ms",
-            "wait": "queued_ms"}
+    keys = {"total": "total_ms", "first_byte": "first_byte_ms", "waiting": "waiting_ms", "thinking": "thinking_ms",
+            "answer": "answer_ms", "wait": "queued_ms", "setup": "setup_ms", "upload": "upload_ms"}
     medians = {name: round(statistics.median(r[key] for r in rows)) if rows else None for name, key in keys.items()}
     return {"requests": len(rows), **medians}
 

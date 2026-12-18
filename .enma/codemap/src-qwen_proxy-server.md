@@ -7,12 +7,12 @@ file: "src/qwen_proxy/server/app.py"
 symbol: "_code_turn"
 ordinal: 0
 kind: "trap"
-text: "The Qwen Code decision must stay BEFORE _login/_resolve_project in chat_completions: with a project configured, _resolve_project goes through the Chrome transport (QwenBlocked during a hard block; a captcha or relogin waits minutes), so a hook after it answers 503 and QWEN_CODE_MODE=fallback never triggers. The web login/project lookup runs only inside the lazy project() callable (bounded by router._carry_project) and inside web_frames (chat_completions' WebStream for a streamed turn that went empty), never before the decision. Proven by _scratch/code_wiring/mutants.py hook_after_web_login."
-evidence: "`return await CODE.serve(body, transport=backend.transport, project=project, request=request, web=web)`"
-hash: "span2:90b68964572c65ef"
-quote: "quote:bb31bc2697f217b6"
+text: "The Qwen Code decision must stay BEFORE _login/_resolve_project in chat_completions: with a project configured, _resolve_project goes through the Chrome transport (QwenBlocked during a hard block; a captcha or relogin waits minutes), so a hook after it answers 503 and QWEN_CODE_MODE=fallback never triggers. The web login/project lookup runs only inside the lazy project() callable (bounded by router._carry_project) and inside web_frames (chat_completions' WebStream for a streamed turn that went empty), never before the decision. Proven by _scratch/code_wiring/mutants.py hook_after_web_login. Since 2026-12-18 it is also called a second time after the web route stalled twice (stalled=True, from after_stall / code_frames; continues=(head, role) makes Qwen Code's stream go on in the web route's response)."
+evidence: "`return await CODE.serve(body, transport=backend.transport, project=project, request=request, web=web,`"
+hash: "span2:bbd661fa4585d49f"
+quote: "quote:f93323a5de181606"
 written: "2026-12-18"
-commit: "d970c62"
+commit: "8258931"
 by: "coder"
 ---
 

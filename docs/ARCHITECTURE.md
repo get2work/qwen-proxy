@@ -49,15 +49,15 @@ only after output has started. Settings are read at use time with `settings.get_
 | `server/eventlog.py` | In-memory log ring (2000 lines, `mask`ed) and request summaries (200, `RequestRecorder` middleware on `/v1/*`); lanes add to the current summary with `note()` (a context variable). |
 | `server/guard.py` | `RequestGuard` middleware: 403 for a non-loopback `Host` or a foreign `Origin` (QWEN_PROXY_ALLOWED_HOSTS / _ORIGINS, QWEN_PUBLIC_URL). |
 | `models.py` | Model-id grammar `base[-suffix…][@project]` (`parse_model_id`), fallback catalog, `/v1/models` variants. |
-| `apikey.py` | API-key forms, `account_id` (sha256 of the key), `KEYS` token store with refresh, `pick_key`. |
-| `projects.py` | `project_from_request` (header > `@suffix` > prompt directory > default) and `PROJECTS` registry (find/create, 60 s re-check, prompt-name fallback to the default) (§6). |
+| `apikey.py` | API-key forms, `account_id` (sha256 of the key), `KEYS` token store with refresh (in the background ahead of expiry), `pick_key`. |
+| `projects.py` | `project_from_request` (header > `@suffix` > prompt directory > default) and `PROJECTS` registry (find/create, 60 s re-check in the background, prompt-name fallback to the default) (§6). |
 | `chat_cache.py` | `CACHE`: hash chain over messages; a request that extends a known conversation is posted as a follow-up into the same Qwen chat (§4). |
 | `client.py` | `QwenClient`: create chat, stream, decode, the attempt loop (below), tool-call split, large tool results uploaded as files; `make_transport(settings)`, process-wide `get_backend`/`close_backend`. Records each chat it creates in `chat_log.CHATS` and renames it in a background task after the first reply. `REFUSALS` holds the refusal counters and the branch switch. |
 | `fallback.py` | Pure: backup-model rules (`QWEN_PROXY_FALLBACK_MODELS`), `plan()` (the attempts of one request), `reason_for()` (which errors fall back), `is_rejection()` / `is_client_rejection()`, `SendBudget` (`MAX_SENDS` = 8), `FALLBACKS` counters. |
 | `refusals.py` | Pure: refusal detection on the opening of an answer (`decide_early`) and on a whole reply, `QWEN_PROXY_REFUSAL_PATTERNS`. |
 | `model_info.py` | Context windows and output limits: the live `/api/v2/models/` entry (`LIVE`), a built-in table, overrides; model cards for `/v1/models`; `reuse_limit` for chat reuse. |
 | `concurrency.py` | `TURNS`: the one gate before Qwen. FIFO limit of chat turns at once (`QWEN_PROXY_MAX_CONCURRENT`), and `pace()` before every send, re-sends included (`QWEN_PROXY_MIN_INTERVAL` between starts, `QWEN_PROXY_MAX_PER_MINUTE` in a sliding 60 s window). |
-| `timing.py` | `Timing`: where one chat request's time went (queue, failed attempts, first byte, thinking, answer, captcha), filled in by `QwenClient` at the decoder and by `captcha.wait_for_human`; `server/eventlog.py` keeps it on the request summary, logs it and gives `/health.timing`. |
+| `timing.py` | `Timing`: where one chat request's time went (queue, failed attempts, uploads, setup, first byte, silent waiting, thinking, answer, captcha), filled in by `QwenClient` at the decoder and by `captcha.wait_for_human`; `server/eventlog.py` keeps it on the request summary, logs it and gives `/health.timing`. |
 | `account.py` | `ACCOUNT`: the account's memory and custom-instruction switches, read (GET only) at start and hourly for `/health.account` and a warning. |
 | `usage.py` | `USAGE`: Qwen's plan, weekly Agent limit, credits and reset cards from `sg-entitlement.qwen.com` / `sg-member.qwen.com` (envelope `{success, httpCode, data, errMsg}`), each part read on its own, cached 3 min; `use_reset_card` (409 read as the FE does); the chat limit (`QuotaExhausted`) as the client last met it. Every request goes through the transport's `fetch_entitlement`, which sends only `contracts.ENTITLEMENT_CALLS` (`contracts.entitlement_url`). |
 | `updates.py` | `UPDATES`: the installed commit (pip's `direct_url.json` `vcs_info.commit_id`, else the checkout's `HEAD`, read from `.git` files) against GitHub's `main` (`/commits/main`, `/compare/{installed}...main`), at start and every 12 h; reports only. |
@@ -66,7 +66,8 @@ only after output has started. Settings are read at use time with `settings.get_
 | `user_style.py` | `QWEN_PROXY_PROMPT_STYLE=user`: `render_user` writes a turn as framing + background + transcript + request; `payload.build_prompt` picks it per request (`payload.prompt_style`). |
 | `chats.py` | Qwen chat endpoints: rename (`rename_chats` for `chats retitle`, paced), delete one, `batch_delete` in chunks of 200; on Not_Found it skips the leading gone chats (GET) and sends the batch once more, then falls back to single deletes `PAUSE` (1 s) apart (`chats prune`). `DELETE /api/v2/chats/` deletes every chat; `contracts.refuse_delete_all` stops it in both transports. |
 | `payload.py` | Qwen request bodies; `build_prompt` (tools injected, history merged into one user text). |
-| `sse.py` | SSE framing, Qwen v2 chunk decoding (A/B answers, cumulative thinking summary), in-band errors, redacted dumps. |
+| `sse.py` | SSE framing, Qwen v2 chunk decoding (A/B answers, cumulative thinking summary; per chunk whether it gave the reply anything, and counts of the empty and the alternative-response chunks), in-band errors, redacted dumps. |
+| `stall.py` | The stall guard (`QWEN_PROXY_STALL_TIMEOUT`): `guarded` wraps a completion stream in `QwenClient._turn` and raises `UpstreamStalled` when, after Qwen's first byte, the reply has sent nothing usable for the limit (`StallWatch`, seconds on `timing.clock`); its WARNING at 30 s (only with a limit over 30 s) and the per-request counts in `Timing`. |
 | `tools.py` | OpenAI tools ↔ Qwen text: tool prompt, history rendering, parsing calls from the reply (§5). |
 | `upload.py`, `tts.py` | STS + OSS PUT upload; text to speech. Both go through the active Transport. |
 | `browser.py`, `cdp.py`, `captcha.py`, `notify.py` | Browser transport: in-page `fetch()` over the DevTools protocol, token refresh, captcha wait for a human, beep/focus (§2.2, §2.7, §2.8). `fetch_entitlement` and `locale` (outside the `Transport` protocol) serve `usage.py`; they read the page's locale and device id with their own evaluates, so the page helper's version stays the same and another qwen-proxy sharing the tab keeps its helper. |
@@ -119,7 +120,15 @@ caller, each failed or refused attempt goes on as `fallback.plan` allows:
   switches it back on.
 - **Rejections** (`fallback.is_rejection`): a turn rejected in a chat that existed before the
   request, and a rejected branch, each move the turn once to a new chat with the whole history.
-  `ChatRequest.on_leave` tells the cache, which forgets the rejected chat at once.
+  `ChatRequest.on_leave(chat_id, why)` tells the cache, which forgets the rejected chat at once
+  (`last_reason` `follow-up rejected`; `follow-up stalled` when `why` is `stalled`).
+- **Stalls** (`UpstreamStalled`, t2t only): the first one before output moves the turn to a new chat
+  with the whole history the same way, whether the chat is old or new (Qwen may still be writing the
+  stalled reply in it: `_turn` asks it to stop, `client.STOP_PATH`, in the background and outside the request's context; the page's
+  own request is quoted in `_scratch/stall_guard/stop_request_evidence.md`). A second
+  one, or a turn that cannot move, is raised; `server/app.py` (`after_stall`, and `code_frames` for a
+  stream that began) then offers the turn to `CODE.serve(..., stalled=True)`, which treats it like a
+  captcha (`decide(stalled=True)`), else the 504 stands. A stall after output is an `ErrorEvent`.
 - **Bounds**: at most `fallback.MAX_SENDS` (8) sends per request, counted in
   `ChatRequest.sends` (a `SendBudget` the server creates, so the 401 re-run shares it). The last
   allowed send returns even a refusal. Image, video and TTS turns never change model or chat, and
