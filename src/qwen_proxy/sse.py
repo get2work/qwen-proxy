@@ -1,12 +1,15 @@
 """SSE framing and Qwen chunk -> StreamEvent decoding (spec §2.5).
 
-Public API: iter_sse_data, iter_sse_json, raise_for_chunk, raise_for_answer, quota_error, quota_in, ChunkDecoder, redact, SseDump.
+Public API: iter_sse_data, iter_sse_json, raise_for_chunk, raise_for_answer, recovery_epoch, RECOVERY_MAX_SECONDS,
+quota_error, quota_in, MODEL_LIMIT,
+model_limit_name, may_be_model_limit, ChunkDecoder, redact, SseDump.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import secrets
 import time
@@ -21,7 +24,8 @@ from .contracts import (
     ReasoningEvent,
     StreamEvent,
 )
-from .errors import AuthError, ModelUnavailable, QuotaExhausted, QwenError, RateLimited, UpstreamRejected
+from .errors import (AuthError, ModelQuotaExhausted, ModelUnavailable, QuotaExhausted, QwenError, RateLimited,
+                     UpstreamRejected)
 
 logger = logging.getLogger(__name__)
 
@@ -104,28 +108,73 @@ def raise_for_chunk(chunk: dict) -> None:
         _raise_rejection(data.get("code"), data.get("details") or data.get("message") or str(chunk)[:300])
 
 
+# Qwen's longest limit window is a week (the weekly Agent limit, 7D reset cards); a reset further away than this is
+# bad data, not a limit, and would lock a model out until a restart.
+RECOVERY_MAX_SECONDS = 10 * 86400.0
+
+
 def recovery_epoch(value: Any, now: float | None = None) -> float | None:
     """Epoch seconds of Qwen's ``recovery_time``: epoch ms (its usual form), epoch seconds (10^9..10^11) or, when
-    smaller, seconds from now. None when missing; a time in the past becomes an hour from now."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+    smaller, seconds from now. None (unknown) when missing, not a finite positive number, or more than
+    :data:`RECOVERY_MAX_SECONDS` away; a time in the past becomes an hour from now."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number) or number <= 0:
         return None
     now = time.time() if now is None else now
-    if value >= 1e11:
-        at = value / 1000
-    elif value >= 1e9:
-        at = float(value)
+    if number >= 1e11:
+        at = number / 1000
+    elif number >= 1e9:
+        at = number
     else:
-        at = now + value
+        at = now + number
+    if at - now > RECOVERY_MAX_SECONDS:
+        return None
     return at if at > now else now + 3600
 
 
-def quota_error(said: Any, recovery_ms: Any) -> QuotaExhausted:
+# Qwen's own text when ONE model's limit is used up (server text: FE 0.3.65 has no such string, it only fills
+# {time}). Captured live 2026-12-18 in an answer delta with extra.update_member false; see docs/SPEC.md.
+MODEL_LIMIT = re.compile(r"You['\u2019]ve reached the limit for (?P<name>[^\n]{1,80}?)\. Quota resets: [^\n]{1,80}?\. "
+                         r"Switch to another model to continue\.?")
+_MODEL_LIMIT_OPENING = "You've reached the limit for "
+_MODEL_LIMIT_CHARS = 400  # longer than any form of the sentence
+
+
+def model_limit_name(text: Any) -> str | None:
+    """The model name when ``text`` is, as a whole, Qwen's per-model limit sentence; else None."""
+    match = MODEL_LIMIT.fullmatch(text.strip()) if isinstance(text, str) else None
+    return match["name"] if match else None
+
+
+def may_be_model_limit(text: str) -> bool:
+    """Whether ``text`` could still grow into the whole limit sentence (an answer held while it is True)."""
+    start = text.lstrip().replace("\u2019", "'")
+    if len(start) > _MODEL_LIMIT_CHARS:
+        return False
+    if len(start) < len(_MODEL_LIMIT_OPENING):
+        return _MODEL_LIMIT_OPENING.startswith(start)
+    return start.startswith(_MODEL_LIMIT_OPENING)
+
+
+def quota_error(said: Any, recovery_ms: Any) -> QuotaExhausted | ModelQuotaExhausted:
     """The error for Qwen's chat limit: ``said`` is Qwen's text (``{time}`` stands for the recovery time, as
-    chat.qwen.ai FE 0.3.65 fills it in) and ``recovery_ms`` its ``recovery_time`` (see :func:`recovery_epoch`)."""
+    chat.qwen.ai FE 0.3.65 fills it in) and ``recovery_ms`` its ``recovery_time`` (see :func:`recovery_epoch`).
+    When the text is the limit of one model (:data:`MODEL_LIMIT`) it is that model's limit, not the account's."""
     recovers_at = recovery_epoch(recovery_ms)
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(recovers_at)) if recovers_at else None
     text = said.strip() if isinstance(said, str) else ""
+    name = model_limit_name(text)
     text = text.replace("{time}", when or "later") if text else ""
+    if name is not None:
+        message = f"Qwen's limit for {name} is reached"
+        message += f"; it is back at {when}" if when else "; Qwen did not say when it is back"
+        return ModelQuotaExhausted(f"{message}; other models still answer (Qwen: {text[:300]})",
+                                   recovers_at=recovers_at, said=text[:300], details={"recovery_time": recovery_ms})
     message = "Qwen's chat limit for this account is reached"
     message += f"; it is back at {when}" if when else "; Qwen did not say when it is back"
     if text and text != message:
@@ -133,7 +182,7 @@ def quota_error(said: Any, recovery_ms: Any) -> QuotaExhausted:
     return QuotaExhausted(message, recovers_at=recovers_at, details={"recovery_time": recovery_ms})
 
 
-def quota_in(text: str) -> QuotaExhausted | None:
+def quota_in(text: str) -> QuotaExhausted | ModelQuotaExhausted | None:
     """The chat-limit error in an HTTP error body (``{"error"|"data": {"code": "quota_exhausted", ...}}``), else None."""
     try:
         value = json.loads(text)
@@ -315,8 +364,10 @@ class ChunkDecoder:
         phase = delta.get("phase")
         content = delta.get("content")
         extra = delta.get("extra") or {}
-        if extra.get("update_member") is True and phase in (None, "answer") and not self.events:
-            # chat.qwen.ai shows such an answer as "Conversation limit reached" (its quota_exhausted).
+        if isinstance(extra.get("update_member"), bool) and phase in (None, "answer"):
+            # FE 0.3.65 makes ANY boolean update_member its quota_exhausted error (the value seems to say whether to
+            # offer an upgrade); a Pro account's per-model limit came with false (live capture 2026-12-18). Also after
+            # reasoning or answer text: the FE turns the whole message into the error, so its text is never emitted.
             raise quota_error(content, extra.get("recovery_time"))
         events: list[StreamEvent] = []
         if delta.get("role") == "function":

@@ -109,6 +109,13 @@ caller, each failed or refused attempt goes on as `fallback.plan` allows:
 - **Chat limit** (`QuotaExhausted`, Qwen's `quota_exhausted`): never sent again and no backup model
   (`fallback.reason_for` returns None): the limit is the account's. Recorded in `usage.USAGE`; the
   server answers 429 with `Retry-After` (`server/errors.retry_after`).
+- **Model limit** (`ModelQuotaExhausted`, `model_quota_exhausted`): one model's limit, from
+  `sse.quota_error` when Qwen's text is the per-model sentence (`sse.MODEL_LIMIT`), or from
+  `_turn`'s backstop on a whole answer that is that sentence. Recorded per model in `usage.USAGE`
+  (`note_model_limit`); while it holds, `create_chat` raises it for that model without sending
+  (`USAGE.model_limit`, but for one probe turn every `MODEL_PROBE_SECONDS`), so the next backup model
+  takes the turn (`reason_for` gives `rate_limit`). After streamed answer text, `_turn` notes it and
+  yields it as an `ErrorEvent`.
 - **Other errors** (`fallback.reason_for`): the next backup model (`QWEN_PROXY_FALLBACK_ON`).
 - **Refusals**: `_turn` holds the opening of the answer (or, with tools, the whole reply and
   its reasoning) and raises `_Refused`; the turn goes to the next backup, or to the same model

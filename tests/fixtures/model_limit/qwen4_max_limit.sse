@@ -1,0 +1,4 @@
+data: {"response.created": {"chat_id": "00000000-0000-4000-8000-000000000001", "parent_id": "00000000-0000-4000-8000-000000000002", "response_id": "00000000-0000-4000-8000-000000000003", "response_index": "0"}} 
+
+data: {"choices": [{"delta": {"role": "assistant", "content": "You've reached the limit for Qwen4-Max. Quota resets: {time}. Switch to another model to continue.", "phase": "answer", "status": "finished", "extra": {"update_member": false, "recovery_time": 1797639152000, "lang": "en-US"}}}], "response_id": "00000000-0000-4000-8000-000000000003", "usage": {}, "timestamp": 1797627712} 
+

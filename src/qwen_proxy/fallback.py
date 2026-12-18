@@ -192,7 +192,8 @@ _NOT_THE_MODEL = ("downloading ", "upload refused", "OSS upload", "TTS ")
 def reason_for(exc: BaseException, *, output_started: bool = False) -> str | None:
     """The fallback reason for an error before output: ``unavailable``, ``rate_limit``, ``upstream``, or None.
 
-    Only these fall back: ModelUnavailable; RateLimited (after client.py's own 429 retries);
+    Only these fall back: ModelUnavailable; RateLimited (after client.py's own 429 retries; ModelQuotaExhausted, one
+    model's limit, at once);
     UpstreamRejected (a 4xx or ``success:false`` before output) and a plain QwenError with
     an HTTP 5xx status. Never: anything once ``output_started``, AuthError/KeyExpired/KeyRevoked,
     QuotaExhausted (the chat limit is the account's, so every model shares it; chat.qwen.ai FE 0.3.65

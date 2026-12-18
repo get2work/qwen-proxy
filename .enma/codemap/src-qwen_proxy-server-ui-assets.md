@@ -5,12 +5,12 @@ Written through codemap_write. One entry per --- block; values are JSON. Freshne
 ---
 file: "src/qwen_proxy/server/ui/assets/app.css"
 kind: "trap"
-text: "A .visually-hidden span (position:absolute) inside a scroll box whose ancestors are all static is placed from its static position relative to the page, so it lengthens the document (measured scrollHeight 2866 on a 900 px chat page). Buttons and scroll boxes are therefore position:relative here; keep that when adding a new scroll container or icon button with a hidden label (.att-tray was added for that reason)."
+text: "A .visually-hidden span (position:absolute) inside a scroll box whose ancestors are all static is placed from its static position relative to the page, so it lengthens the document (measured scrollHeight 2866 on a 900 px chat page). Buttons and scroll boxes are therefore position:relative here; keep that when adding a new scroll container or icon button with a hidden label (.att-tray was added for that reason). Re-checked 2026-12-18 with the per-model limit styles added: the rule is unchanged."
 evidence: "`.btn, .icon-btn, .seg-btn, .chat-scroll, .log-view, .table-wrap, .dialog-body, .palette-list, .msg, .att-tray { position: relative; }`"
-hash: "content:f95ee3b7603d188e"
+hash: "content:27a959f33c767213"
 quote: "quote:541b64df3c163685"
 written: "2026-12-18"
-commit: "b84227a"
+commit: "2280c41"
 by: "frontend"
 ---
 
@@ -33,13 +33,13 @@ file: "src/qwen_proxy/server/ui/assets/chat.js"
 symbol: "createChat"
 ordinal: 0
 kind: "how"
-text: "Chat tab. Plain fetch POST /v1/chat/completions (stream: true, no X-QP-Token: /v1 is not /ui/api; Authorization: Bearer only when the in-memory API key field is filled), SSE parsed by hand in readStream (data: events; ':' comments are keep-alives -> 'Qwen is quiet'; a data {\"error\":...} frame ends as an error card). Conversation, attachments and the key live only in module memory; localStorage keeps only the model id (qwen-proxy.chat.model). history() sends user turns' `content` as the very value first sent (string, or the parts array with data: URLs) so the proxy's chat reuse sees identical earlier messages; replies with an error are left out. Attachments: add() -> attachments.js attachment/read/chip; syncAttachments() owns the tray, the note (dropped/refused/code-route/reading) and the is-blocked Send; a code/ model + non-image non-text file needs a second Send (acknowledged = conflictKey()). editFrom() puts a failed turn's text and attachments back. Captcha state from app.js's heartbeat via onCaptcha; a 429 calls onLimit -> usage.refresh()."
+text: "Chat tab. Plain fetch POST /v1/chat/completions (stream: true, no X-QP-Token: /v1 is not /ui/api; Authorization: Bearer only when the in-memory API key field is filled), SSE parsed by hand in readStream (data: events; ':' comments are keep-alives -> 'Qwen is quiet'; a data {\"error\":...} frame ends as an error card). Conversation, attachments and the key live only in module memory; localStorage keeps only the model id (qwen-proxy.chat.model). history() sends user turns' `content` as the very value first sent. Attachments: add() -> attachments.js; syncAttachments() owns the tray/note/is-blocked Send. A 429 calls onLimit -> usage.refresh(). Per-model limits: createChat({usage}) (app.js passes the usage object); syncLimits() marks picker options and the #chat-limit note on usage.onChange; renderError hands code model_quota_exhausted to limitCard (no Retry-After countdown; 'Send to X' = switchTo -> retryFrom)."
 evidence: "`if (!data) continue; // a keep-alive comment: the line is open, Qwen is quiet`"
-see_also: "_scratch/ui_redesign/mock_server.py (/mock/need-key, /400file, attachment echo), probe_states.py mock|real"
-hash: "span:0ac496c551543220"
+see_also: "tests/ui/chat.test.mjs, tests/ui/limits.test.mjs"
+hash: "span:9b60f67effb76cab"
 quote: "quote:05b4160712f9d0ef"
 written: "2026-12-18"
-commit: "b84227a"
+commit: "2280c41"
 by: "frontend"
 ---
 
@@ -54,6 +54,35 @@ hash: "span:619724db7ddae64a"
 quote: "quote:a354b8d627f02974"
 written: "2026-12-18"
 commit: "b84227a"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/limits.js"
+symbol: "limitFor"
+ordinal: 0
+kind: "how"
+text: "Per-model limits (usage `models`, absent on older servers -> modelLimits() = []). limitFor(id) maps an id to its entry via baseOf: lower-case, strip @project and -thinking/-fast/-nothink; code/ ids never match (Qwen Code's own limit). Users: usage.js (strip pill + fit() compaction classes is-tight/is-tighter, dialog row, hero .hero-models; re-reads once when anyDue), models.js (limit-badge per row), chat.js (syncLimits on picker options + #chat-limit note; limitCard for 429 model_quota_exhausted with error.model/error.recovers_at, 'Send to X' alternatives), requests.js (rowLimit: row.error starts 'model_quota_exhausted:'). Countdowns are liveText spans driven by ONE module interval (everySecond), pruned when disconnected."
+evidence: "`const base = baseOf(id);`"
+see_also: "tests/ui/limits.test.mjs; _scratch/ui_redesign/mock_server.py /mock/model-limits, '/429model', --ui src"
+hash: "span:124be0449449c492"
+quote: "quote:06d6eec0684e864f"
+written: "2026-12-18"
+commit: "2280c41"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/limits.js"
+symbol: "liveText"
+ordinal: 0
+kind: "trap"
+text: "All countdown spans share one setInterval started lazily by the first liveText (stopLive ??= everySecond(...)) and stopped only when every span has left the page. A Node test that fakes timers (mock.timers setInterval) must be the FIRST to create a liveText in its file, or the real interval from an earlier test is still running and the faked ticks never fire; after mock.timers.reset() the module keeps a dead timer id, so later tests in that file get no ticks. tests/ui/limits.test.mjs orders its countdown test first for this reason."
+evidence: "`stopLive ??= everySecond(tickLive);`"
+hash: "span:02254561555a055b"
+quote: "quote:e704fe6bcb2c1dc6"
+written: "2026-12-18"
+commit: "2280c41"
 by: "frontend"
 ---
 

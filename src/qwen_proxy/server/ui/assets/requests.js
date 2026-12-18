@@ -4,6 +4,7 @@ import { get } from "./api.js";
 import { el, setText, setTitle, setBadge, stateBox, trunc, none, poller, fmtTime, fmtFull, fmtDuration, fmtInt, fmtBytes, plural, fill, copyButton } from "./dom.js";
 import { icon } from "./icons.js";
 import { sparkline } from "./charts.js";
+import { rowLimit, limitName } from "./limits.js";
 
 // [label, class, sort key]: a sort key makes the header a button that sorts by it.
 const COLUMNS = [
@@ -33,6 +34,8 @@ const VIEWS = [
   ["running", "Running", (req) => !req.status],
   ["web", "Web chat", (req) => req.backend === "web"],
   ["code", "Qwen Code", (req) => req.backend === "code"],
+  // Shown only while some kept request has it (or it is the chosen view).
+  ["limit", "Model limit", (req) => rowLimit(req) !== null],
 ];
 
 // Both keyed by values from the server: nothing inherited.
@@ -182,7 +185,7 @@ function historyDetail(history) {
 export function createRequests(panel) {
   const search = el("input", { class: "input input-search", type: "search", placeholder: "Filter: model, project, endpoint, error", "aria-label": "Filter requests", "data-shortcut": "/", oninput: applyFilter });
   let view = "all";
-  const viewButtons = VIEWS.map(([value, label]) => el("button", { class: "seg-btn", type: "button", "aria-pressed": String(value === view), "data-value": value,
+  const viewButtons = VIEWS.map(([value, label]) => el("button", { class: "seg-btn", type: "button", "aria-pressed": String(value === view), "data-value": value, hidden: value === "limit",
     onclick: () => {
       view = value;
       for (const button of viewButtons) button.setAttribute("aria-pressed", String(button.dataset.value === view));
@@ -270,7 +273,8 @@ export function createRequests(panel) {
 
     setText(c.model, req.model ?? "");
     setTitle(c.model, req.model);
-    const answered = req.model_used && req.model_used !== req.model ? `answered by ${req.model_used}` : "";
+    // A refused request was answered by no model; its model_used is only the Qwen model that was refused.
+    const answered = req.model_used && req.model_used !== req.model && !rowLimit(req) ? `answered by ${req.model_used}` : "";
     setText(c.modelUsed, answered);
     setTitle(c.modelUsed, answered);
     c.modelUsed.hidden = !answered;
@@ -280,7 +284,11 @@ export function createRequests(panel) {
     setBadge(c.chat, chatText, chatKind);
 
     const kind = statusKind(req);
-    setBadge(c.status, req.status ? String(req.status) : "running", kind);
+    const limit = rowLimit(req);
+    // A 429 for one model is not the account's rate limit: say which, so it does not read as a generic 429.
+    if (limit) setBadge(c.status, "model limit", "warn");
+    else setBadge(c.status, req.status ? String(req.status) : "running", kind);
+    setTitle(c.status, limit ? `${req.status ?? 429}: Qwen refused ${limitName(limit)} for now; the other models still work` : null);
     const stalls = stallsOf(req.timing);
     setBadge(c.stall, stalls > 1 ? `${stalls} stalls` : "stalled", "warn");
     setTitle(c.stall, stalls ? `The stall guard ended ${plural(stalls, "attempt")}: Qwen sent nothing usable for too long after its first byte` : null);
@@ -289,7 +297,8 @@ export function createRequests(panel) {
     c.route.classList.add("route-badge");
     setTitle(c.route, req.backend ? `Answered by ${ROUTE[req.backend]?.[1] ?? req.backend}${req.backend_reason ? `: ${req.backend_reason}` : ""}` : null);
     c.route.hidden = !req.backend;
-    setText(c.error, req.error ?? "");
+    const errorText = limit ? (limitName(limit) === limit.model ? `${limit.model}: ${limit.message}` : limit.message) : req.error ?? "";
+    setText(c.error, errorText);
     setTitle(c.error, req.error);
     c.error.hidden = !req.error;
 
@@ -349,6 +358,11 @@ export function createRequests(panel) {
     if (Array.isArray(req.switches) && req.switches.length) {
       items.push(["Model switches", el("ul", { class: "dialog-list" },
         req.switches.map((s) => el("li", {}, el("span", { class: "mono", text: s.from }), " to ", el("span", { class: "mono", text: s.to }), ` (${s.reason})`)))]);
+    }
+    const limit = rowLimit(req);
+    if (limit) {
+      items.push(["Model limit", [el("strong", { text: limitName(limit) }), " ", el("span", { class: "mono", text: limit.model }),
+        ": Qwen refuses this model until its reset; the other models and the chat limit are not affected"]]);
     }
     if (req.error) items.push(["Error", el("div", { class: "err-text", text: req.error })]);
     return el("dl", { class: "details" }, items.map(([label, value]) => [el("dt", { text: label }), el("dd", {}, value)]));
@@ -416,7 +430,7 @@ export function createRequests(panel) {
     const text = search.value.trim().toLowerCase();
     if (!text) return true;
     return [req.endpoint, req.model, req.model_used, req.project, req.error, req.chat, req.backend, String(req.status),
-      stallsOf(req.timing) ? "stalled" : null]
+      stallsOf(req.timing) ? "stalled" : null, rowLimit(req) ? "model limit" : null]
       .some((value) => value && String(value).toLowerCase().includes(text));
   }
 
@@ -471,7 +485,9 @@ export function createRequests(panel) {
     filteredEmpty.hidden = !rows.size || shown > 0;
     for (const button of viewButtons) {
       const test = VIEWS.find(([value]) => value === button.dataset.value)[2];
-      setText(button.querySelector(".seg-count"), button.dataset.value === "all" ? "" : fmtInt([...rows.values()].filter((row) => test(row.data)).length));
+      const count = [...rows.values()].filter((row) => test(row.data)).length;
+      setText(button.querySelector(".seg-count"), button.dataset.value === "all" ? "" : fmtInt(count));
+      if (button.dataset.value === "limit") button.hidden = !count && view !== "limit";
     }
     const errors = [...rows.values()].filter((row) => statusKind(row.data) === "bad").length;
     setText(foot, `${plural(total, "request")} kept (the newest 200), ${plural(errors, "error")}${shown !== total ? `, ${fmtInt(shown)} shown` : ""}`);

@@ -738,6 +738,27 @@ th[aria-sort] { color: var(--text); }
 .hero-stat-value.is-bad { color: var(--bad); }
 .hero-stat-sub { color: var(--text-muted); font-size: var(--text-xs); }
 .hero-stat-sub:empty::before { content: "\00a0"; }
+.hero-models {
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding: var(--s-3) var(--s-4);
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+  border-radius: var(--r-md);
+  background: var(--warn-soft);
+}
+.hero-models-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px var(--s-2); margin-bottom: var(--s-2); }
+.hero-models-head > .icon { color: var(--warn); }
+.hero-models-title { font-size: var(--text-md); }
+.hero-models-note { color: var(--text-muted); font-size: var(--text-xs); }
+
+/* per-model limits (limits.js): the overview row and the Usage dialog */
+.limit-list { display: flex; flex-direction: column; gap: var(--s-2); margin: 0; padding: 0; list-style: none; }
+.limit-head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--s-2); min-width: 0; }
+.limit-head .mono { overflow-wrap: anywhere; }
+/* on a warn tint a tinted badge falls under 4.5:1 in light mode */
+.hero-models .limit-head .badge-warn, .msg-error.is-limit .badge-warn { background: var(--surface); }
+.limit-message { margin-top: 2px; color: var(--text-muted); font-size: var(--text-xs); overflow-wrap: anywhere; }
+.limit-badge { margin-top: 3px; }
 
 .ring-track { stroke: var(--track); }
 .ring-bar { stroke: var(--accent); transition: stroke-dashoffset var(--t-slow) var(--ease), stroke var(--t-med) var(--ease); }
@@ -830,6 +851,11 @@ th[aria-sort] { color: var(--text); }
 .usage-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
 .usage-chat.is-bad .usage-dot { background: var(--bad); }
 .usage-chat.is-bad .usage-chat-when, .usage-chat.is-bad .usage-chat-word { color: var(--bad); font-weight: var(--weight-strong); }
+.usage-model { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 6px; min-width: 0; color: var(--warn); font-weight: var(--weight-strong); white-space: nowrap; }
+.usage-model-what { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* set by usage.js fit() when the top bar has no room: the times stay in the dialog and the strip's label */
+.usage-strip.is-tight .usage-model-when, .usage-strip.is-tighter .usage-resets { display: none; }
+.usage-model .usage-dot { flex: none; background: var(--warn); }
 .usage-planline { display: inline-flex; gap: var(--s-2); white-space: nowrap; }
 .usage-plan { font-weight: var(--weight-strong); }
 .usage-credits { color: var(--text-muted); }
@@ -1182,6 +1208,24 @@ body[data-tab="chat"] main { display: flex; flex-direction: column; min-height: 
 .chat-notice > span { flex: 1 1 300px; }
 .chat-notice.is-code { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); background: var(--accent-soft); color: var(--text); }
 .chat-notice.is-code > .icon { color: var(--accent-ink); }
+.chat-limit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px var(--s-2);
+  margin-bottom: var(--s-3);
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+  border-radius: var(--r-md);
+  background: var(--warn-soft);
+  color: var(--text);
+  font-size: var(--text-xs);
+}
+.chat-limit > .icon { color: var(--warn); }
+.chat-limit-text { flex: 1 1 300px; }
+.model-select.is-limited { border-color: color-mix(in srgb, var(--warn) 60%, var(--border)); }
+/* Still choosable: the limit may be over by the time it is sent. */
+.model-select option.is-limited { color: var(--text-faint); }
 
 .chat-body { position: relative; display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
 .chat-scroll {
@@ -1312,6 +1356,9 @@ body[data-tab="chat"] main { display: flex; flex-direction: column; min-height: 
 .msg-error-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); color: var(--bad); }
 .msg-error-text { color: var(--text); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .msg-error-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-3); color: var(--text-muted); font-size: var(--text-xs); }
+.msg-error.is-limit { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); background: var(--warn-soft); }
+.msg-error.is-limit .msg-error-head { color: var(--warn); }
+.msg-error-when { color: var(--text); font-size: var(--text-sm); font-weight: var(--weight-medium); }
 
 .composer { flex: none; padding-top: var(--s-2); }
 .composer-box {
@@ -1533,6 +1580,7 @@ body[data-tab="chat"] main { display: flex; flex-direction: column; min-height: 
   .usage-sep { display: none; }
   .usage-strip { gap: var(--s-2); padding: 4px var(--s-3); }
   .usage-chat-when { display: none; }
+  .usage-strip.has-model-limit { gap: 6px; }
   .update-word, .update-behind { display: none; }
   .topbar-usage { flex-wrap: nowrap; }
   .topbar { padding: var(--s-2) var(--s-3); gap: var(--s-2); }

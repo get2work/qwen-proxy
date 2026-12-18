@@ -803,7 +803,7 @@ def health_body() -> dict[str, Any]:
         }),
         "usage": _health_part("usage", _usage_health, {
             "available": None, "plan": None, "agent": None, "credits": None, "reset_cards": None,
-            "chat": {"exhausted": False, "recovers_at": None}, "updated_at": None, "errors": {},
+            "chat": {"exhausted": False, "recovers_at": None}, "models": [], "updated_at": None, "errors": {},
         }),
         "update": _health_part("update", _update_health, {
             "enabled": settings.update_check, "installed": None, "latest": None, "behind": None, "checked_at": None,

@@ -16,15 +16,27 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   bookmark comes back to it. Below 900 px the rail becomes a bar across the top whose tabs scroll sideways (below 820 px
   only the open tab keeps its name beside its icon). The top bar shows the usage strip (Agent limit, chat limit, reset cards) and the
   update notice on every tab; the captcha and "not responding" banners sit under it.
-- **Overview.** The limits hero, the recent chat requests (median total and first byte, errors, a sparkline of the
-  last turns from `/ui/api/requests`), the doctor checks with *Re-read the account*, twelve health tiles (the last,
+- **Per-model limits.** Qwen can stop one model (say Qwen4-Max) while the account's chat limit and the other models
+  are fine; the usage object lists those in `models` (see `GET /ui/api/usage`). While one is listed the strip says so in
+  the warning colour beside "Chat available" ("Qwen4-Max limit reached · back in 11h 10m", "reset time unknown", or
+  "2 model limits reached · next back in ..." for several), and its label and the Usage dialog (*Model limits* row) give
+  each model, Qwen's message and the exact time. When the top bar has no room the strip drops that time, then the
+  Agent limit's reset time (`usage.js` `fit()`). Every countdown ticks each second (`limits.js` `liveText`, one timer
+  for the page, none while it is hidden) and stops at "now"; the page then reads the usage once more, and the mark goes
+  when the read no longer lists the model. A limit covers every id of that model: `-thinking`, `-fast`, `-nothink` and
+  `@project` ids, not `code/` ones (Qwen Code has its own limit).
+- **Overview.** The limits hero (with a *Model limits* row across it only while some model is limited), the recent
+  chat requests (median total and first byte, errors, a sparkline of the last turns from `/ui/api/requests`), the doctor checks with *Re-read the account*, twelve health tiles (the last,
   *Typical chat turn*, reads `/health.timing`), the Qwen Code card, the update card, reset cards and credits, and the
   server's version, base URL and start time. The status is polled every 5 s on this tab and while a chat reply
   streams, else every 10 s, and never while the page is hidden.
-- **Requests.** The ring buffer as a sortable table with *All / Errors / Running / Web chat / Qwen Code* filters and a
-  text filter. Each row's timing bar is split into the `timing` segments above; the details add the request's
+- **Requests.** The ring buffer as a sortable table with *All / Errors / Running / Web chat / Qwen Code* filters (and
+  *Model limit* while some kept request was refused for one) and a text filter ("model limit" finds those too). A
+  request refused with `model_quota_exhausted` shows "model limit" in its status cell and Qwen's message, not a bare 429.
+  Each row's timing bar is split into the `timing` segments above; the details add the request's
   *Web stream* (`bytes`, `empty_chunks`, `alternative_chunks`), *Stall guard* (`stalls`, whose time is in retry) and
   a *stalled* badge on the row. The summary line counts stalled requests too.
+- **Models.** Each id of a limited model has a "limit reached · back in ..." badge with the message and reset time.
 - **Modes and appearance.** Light, dark, or the system's setting, and an accent colour: six named accents (the old
   rt_ui theme names, Tundra by default) or a custom colour that is moved in lightness until its text and fills reach
   4.5:1 (3:1 for fills) in the current mode. `theme-boot.js` applies the saved choice before the first paint;
@@ -87,6 +99,11 @@ go back into the box; later turns are removed).
   `/v1` requests. A 401 reply offers *Set an API key*. The key is held in the page's memory only: it is never
   written to the browser's storage, the field shows it masked, and it stays set across *New chat* until *Clear* or a
   reload.
+- **Model limits.** The picker marks the ids of a limited model ("qwen4-max · limit reached, back 03:00", greyed but
+  still choosable: the limit may be over when it is sent) and, while one is chosen, a note under the picker says until
+  when, with a live countdown. A 429 `model_quota_exhausted` (its body's `error.model` and `error.recovers_at`, else
+  `Retry-After`) shows a card naming the model and its reset time, with *Send to X* for up to two other models of the
+  same route (plain ids first) besides *Retry* and *Edit*; it has no Retry-After countdown.
 - **Retry-After.** When the proxy answers 429 with `Retry-After`, the error card counts down to that time each
   second, then marks *Retry* as the button to press. The countdown stops when the card is gone (Retry, Edit) or a
   new chat starts.
@@ -263,7 +280,9 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   "opened": "chrome"|"browser"|"none"|null, "plan", "error"}` **(addition)**. Read from memory and the login file; nothing
   is sent to auth.qwen.ai, api.qwen.ai or Qwen. No token is ever in it.
 - `GET /ui/api/usage` → the `/v1/usage` object as last read **(addition)**. It never reads Qwen (no GET does); the
-  page reads with `POST /ui/api/usage/refresh`. `available` is null until the first read.
+  page reads with `POST /ui/api/usage/refresh`. `available` is null until the first read. `models`: the models Qwen
+  refuses now, `[{"model", "exhausted", "recovers_at" (ISO or null), "seen_at", "message"}]`; empty, or absent on an
+  older server, when none is (the page treats both the same).
 - `GET /ui/api/update` → `{"enabled","repo","installed": {"version","commit","short","kind","where"},"latest": {"sha","short","date","message"}|null,"behind","ahead","checked_at","error","command"}`
   from the last check **(addition)**; nothing is sent to GitHub.
 - `GET /ui/api/models` → as in the contract, each model with `"project": name|null` **(addition)**;

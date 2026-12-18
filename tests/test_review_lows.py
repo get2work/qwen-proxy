@@ -1,5 +1,6 @@
 """Reviewer lows on the usage commit (4947217): the entitlement fetch never follows a redirect, recovery_time in
-its three forms, update_member false is not the chat limit, and a bad QWEN_PROXY_UPDATE_REPO says so."""
+its three forms, update_member true or false is the chat limit (FE 0.3.65 checks typeof === "boolean"; the live per-model
+limit came with false, see test_model_limit.py), and a bad QWEN_PROXY_UPDATE_REPO says so."""
 
 from __future__ import annotations
 
@@ -69,15 +70,16 @@ def _member(flag) -> dict:
         "phase": "answer", "content": "Hello there", "extra": {"update_member": flag}}}]}
 
 
-def test_update_member_false_is_an_answer_not_the_chat_limit():
-    decoder = ChunkDecoder()
-    events = decoder.feed(_member(False))
-    assert [e.text for e in events] == ["Hello there"]
-
-
-def test_update_member_true_is_the_chat_limit():
+@pytest.mark.parametrize("flag", [False, True])
+def test_a_boolean_update_member_is_the_chat_limit(flag):
     with pytest.raises(QuotaExhausted):
-        ChunkDecoder().feed(_member(True))
+        ChunkDecoder().feed(_member(flag))
+
+
+@pytest.mark.parametrize("flag", [None, "false", 0])
+def test_update_member_that_is_not_a_boolean_is_an_answer(flag):
+    events = ChunkDecoder().feed(_member(flag))
+    assert [e.text for e in events] == ["Hello there"]
 
 
 # ---------------------------------------------------------------------------
