@@ -78,6 +78,7 @@ log = logging.getLogger("qwen_proxy.server")
 
 # Read at use time, so tests can shorten them.
 PREFLIGHT_SECONDS = 0.5
+CODE_LOGIN_BROWSER_WAIT = 60.0  # the startup's Qwen Code login waits this long at most for the browser step
 HEARTBEAT_SECONDS = 10.0
 
 SSE_HEADERS = {"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
@@ -291,10 +292,11 @@ async def _resolve_project(
 
 async def _code_turn(
     request: Request, body: dict[str, Any], ref: ModelRef, messages: list[Message], backend: ChatBackend,
+    web: Callable[[dict[str, str] | None, bool], AsyncIterator[str]] | None = None,
 ) -> Response | None:
     """The Qwen Code route (QWEN_CODE_MODE) first, BEFORE the web route's login and project lookup: those wait on
     the Chrome tab (a captcha, a block, a relogin), which is what this route is meant to get around. None: the web
-    route goes on."""
+    route goes on. ``web``: the web route's turn inside a Qwen Code stream that already began."""
     from ..code.router import CODE
     from ..projects import project_from_request
 
@@ -305,7 +307,7 @@ async def _code_turn(
         login = await _login(request, body.get("token"), backend)
         return await _resolve_project(request, ref, messages, login, backend), login.token
 
-    return await CODE.serve(body, transport=backend.transport, project=project, request=request)
+    return await CODE.serve(body, transport=backend.transport, project=project, request=request, web=web)
 
 
 # ---------------------------------------------------------------------------
@@ -547,9 +549,10 @@ class _TextChunks:
         return [], False
 
 
-async def _sse_body(pump: _EventPump, first: Any, renderer: _ChatChunks | _TextChunks) -> AsyncIterator[str]:
+async def _sse_body(pump: _EventPump, first: Any, renderer: _ChatChunks | _TextChunks, *,
+                    start: bool = True) -> AsyncIterator[str]:
     try:
-        for frame in renderer.start():
+        for frame in renderer.start() if start else ():
             yield frame
         item = first
         while True:
@@ -755,7 +758,9 @@ def health_body() -> dict[str, Any]:
         }),
         "code": _health_part("code", _code_health, {
             "mode": "off", "logged_in": False, "plan": None, "reserve": None, "remaining_pct": None,
-            "remaining_pct_age_s": None, "exhausted_until": None, "requests": 0, "fallbacks": 0, "last_error": None,
+            "remaining_read_at": None, "remaining_pct_age_s": None, "exhausted_until": None, "cooldown_until": None,
+            "requests": 0, "fallbacks": 0, "empty_replies": 0, "last_error": None, "prompt_tokens": 0,
+            "cached_tokens": 0,
         }),
         "timing": _health_part("timing", eventlog.timing_health, {
             "requests": 0, "total": None, "first_byte": None, "thinking": None, "answer": None, "wait": None,
@@ -846,9 +851,43 @@ async def _watch_account() -> None:
             log.debug("account check skipped: %s", exc)
 
 
-async def _background() -> None:
-    await _start_browser()
+async def _background(browser_done: asyncio.Event) -> None:
+    try:
+        await _start_browser()
+    finally:
+        browser_done.set()
     await _watch_account()
+
+
+async def _offer_code_login(browser_done: asyncio.Event) -> None:
+    """At startup, once: with the Qwen Code route on and no login in its credentials file, start a device login and
+    open its approval page (in the proxy's Chrome, so after the browser step). The code goes to the terminal only."""
+    from ..code import router
+    from ..code.login_flow import LOGIN
+
+    mode = router.current_mode()
+    if mode == "off" or router.CODE.auth.load() is not None:
+        return
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(browser_done.wait(), CODE_LOGIN_BROWSER_WAIT)
+    try:
+        flow = await LOGIN.start()
+    except Exception as exc:
+        log.warning("Qwen Code is not logged in, and starting a login failed: %s", classify(exc).message)
+        return
+    if flow["state"] != "pending":
+        return  # already over: its own line says how
+    opened = {"chrome": "the approval page is open in a new window of the proxy's Chrome",
+              "browser": "the approval page is open in your browser"}.get(str(flow["opened"]),
+                                                                         "open the link printed below")
+    log.warning("Qwen Code is not logged in (QWEN_CODE_MODE=%s): %s", mode, opened)
+    lines = [f"Qwen Code login: approve the code {flow['user_code']} "
+             f"(valid {max(0, round((flow['expires_at'] - time.time()) / 60))} min)"]
+    if flow["opened"] not in ("chrome", "browser"):
+        lines.append(f"  at {flow['authorization_url']}")
+    lines.append("  in a browser signed in to chat.qwen.ai with the Plus or Pro account")
+    with contextlib.suppress(OSError, AttributeError, ValueError):  # no console (pythonw)
+        print("\n".join(lines), flush=True)
 
 
 async def _watch_updates() -> None:
@@ -875,17 +914,22 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         if settings.ui:
             log.info("dashboard: %s/ui", display_url(settings))
         # In the background, so the server answers at once; a request meanwhile waits for the same browser.
-        starting = asyncio.ensure_future(_background()) if backend_factory is None else None
+        browser_done = asyncio.Event()
+        starting = asyncio.ensure_future(_background(browser_done)) if backend_factory is None else None
+        if starting is None:
+            browser_done.set()
         checking = asyncio.ensure_future(_watch_updates()) if backend_factory is None else None
+        code_login = asyncio.ensure_future(_offer_code_login(browser_done))
         try:
             yield
         finally:
             if settings.ui:
                 eventlog.uninstall()
-            if checking is not None:
-                checking.cancel()
-                with contextlib.suppress(BaseException):
-                    await checking
+            for task in (checking, code_login):
+                if task is not None:
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
             await shutdown(app, starting)
 
     async def shutdown(app: FastAPI, starting: asyncio.Future[None] | None) -> None:
@@ -904,7 +948,9 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             log.warning("closing the Qwen backend failed: %s", exc)
         try:
             from .. import code
+            from ..code.login_flow import LOGIN
 
+            await LOGIN.close()
             await code.close()
         except Exception as exc:
             log.warning("closing the Qwen Code route failed: %s", exc)
@@ -1017,22 +1063,48 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         effort = _opt_str(body, "reasoning_effort") or ref.reasoning_effort or "medium"
 
         backend = await get_backend()
-        served = await _code_turn(request, body, ref, messages, backend)
+        reasoning = get_settings().reasoning
+
+        async def web_turn() -> tuple[AsyncIterator[StreamEvent], _Answering]:
+            login = await _login(request, body.get("token"), backend)
+            project_id = await _resolve_project(request, ref, messages, login, backend)
+            answering = _Answering(ref.base)
+            chat = ChatRequest(
+                model=ref.base, messages=messages, chat_type=chat_type, reasoning_effort=effort,
+                thinking_mode=_opt_str(body, "thinking_mode"), tools=tools, token=login.token, account=login.account,
+                project_id=project_id, conversation_id=_opt_str(body, "conversation_id"),
+                parent_id=_opt_str(body, "parent_id"), files=files, aspect_ratio=_opt_str(body, "aspect_ratio"),
+                on_model=answering,
+            )
+            use_cache = chat.chat_type in _REUSABLE_CHAT_TYPES and not chat.files and not chat.conversation_id
+            return _turn_events(backend, login, chat, use_cache=use_cache), answering
+
+        async def web_frames(head: dict[str, str] | None, started: bool) -> AsyncIterator[str]:
+            """The web route's turn after Qwen Code's empty replies, in the stream they began: its id and model,
+            no second role chunk. Errors, the login's and the project's too, end it as an error frame."""
+            from ..code.router import _beats
+
+            renderer = _ChatChunks(model, reasoning=reasoning)
+            renderer.base.update(head or {})
+            turn = asyncio.ensure_future(web_turn())
+            try:
+                async for beat in _beats(turn):  # the login and the project lookup can wait on the tab
+                    yield beat
+                events, _ = turn.result()
+            except Exception as exc:
+                yield sse_error_frame(exc)
+                yield _DONE
+                return
+            finally:
+                turn.cancel()  # the client left while it waited
+            async with contextlib.aclosing(_sse_body(_EventPump(events), _WAITING, renderer, start=not started)) as frames:
+                async for frame in frames:
+                    yield frame
+
+        served = await _code_turn(request, body, ref, messages, backend, web_frames if stream else None)
         if served is not None:
             return served
-        login = await _login(request, body.get("token"), backend)
-        project_id = await _resolve_project(request, ref, messages, login, backend)
-        answering = _Answering(ref.base)
-        chat = ChatRequest(
-            model=ref.base, messages=messages, chat_type=chat_type, reasoning_effort=effort,
-            thinking_mode=_opt_str(body, "thinking_mode"), tools=tools, token=login.token, account=login.account,
-            project_id=project_id, conversation_id=_opt_str(body, "conversation_id"),
-            parent_id=_opt_str(body, "parent_id"), files=files, aspect_ratio=_opt_str(body, "aspect_ratio"),
-            on_model=answering,
-        )
-        use_cache = chat.chat_type in _REUSABLE_CHAT_TYPES and not chat.files and not chat.conversation_id
-        events = _turn_events(backend, login, chat, use_cache=use_cache)
-        reasoning = get_settings().reasoning
+        events, answering = await web_turn()
         if stream:
             return await _sse(events, _ChatChunks(model, reasoning=reasoning), answering)
         reply = await _collect_while_connected(request, events)

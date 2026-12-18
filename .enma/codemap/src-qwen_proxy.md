@@ -107,13 +107,57 @@ file: "src/qwen_proxy/chat_cache.py"
 symbol: "_mismatch"
 ordinal: 0
 kind: "trap"
-text: "The \"too large\" rollover never recovers. Once a conversation's chars exceed min(QWEN_REUSE_MAX_CHARS, model_info.reuse_limit), the turn moves to a NEW chat carrying the whole history. _store records that chat with chars = whole history + reply, which is still over the limit, so the next turn is \"too large\" again: every later turn becomes a new chat until the client compacts. On the user's 8090 log (2026-12-17) there were 21 consecutive rollovers, at 1.02 M to 1.42 M chars, against the then 800 k default. The default is 1 500 000 since 2026-12-17 (the logic was NOT changed); qwen4-max's own cap is 1 573 856 chars, so the setting is still the smaller for it."
+text: "\"too large\" is checked BEFORE \"busy\", and with QWEN_PROXY_ROLLOVER=full the rollover still never recovers: the new chat gets the whole history, its record counts it, so every later turn is \"too large\" again (21 in a row on the user's 8090 log, 2026-12-17). Since 2026-12-18 _plan stores the outgrown record in plan.rollover and chat() hands the turn to _roll_over; in the default summary mode the new chat holds summary + tail and the loop is gone (tests/test_rollover_wiring.py, both modes asserted). A busy outgrown chat reaches _roll_over as \"too large\", whose ask() refuses it (SummaryFailed -> full)."
 evidence: "`if size > limit:`"
-see_also: "_scratch/research_latency/REPORT.md item 2; tests/test_backup_models.py test_reuse_is_capped_by_the_models_context_window"
+see_also: "tests/test_backup_models.py test_reuse_is_capped_by_the_models_context_window"
 hash: "span2:429f974c522197fa"
 quote: "quote:180b9eed7dd1d3e1"
-written: "2026-12-17"
-commit: "58deec6"
+written: "2026-12-18"
+commit: "d970c62"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/chat_cache.py"
+symbol: "_roll_over"
+ordinal: 0
+kind: "how"
+text: "Entered from chat()'s new-chat path when _plan saw \"too large\" (plan.rollover/rollover_key/new). Mode = getattr(settings, \"rollover\", \"summary\"), unknown -> full. ask(): one follow-up in the OLD chat (tools=None, fallback=False, no history/title/on_leave), under its own timing.Timing set on timing.CURRENT (only its captcha time is added to the turn's), old.busy while it runs; a busy old chat raises SummaryFailed; the reply is cached in old.asked keyed by old.parent_id so a re-run of the turn never asks twice. rollover.decide re-raises AuthError/CaptchaRequired/RateLimited (incl. QuotaExhausted, QwenBlocked) and skips asking when the new messages alone fill the cap. start(): summary -> request with the reduced messages + title_text=_title_text (client history's title source; ' ' when empty) and plan with chars=reduced, handoff, tail; full -> unchanged. The old record is deleted at the new chat's reusable DoneEvent, before the yield."
+evidence: "`if _rollover_mode(get_settings()) == \"full\":`"
+see_also: "tests/test_rollover_wiring.py"
+hash: "span2:4eb7a96cb9cad128"
+quote: "quote:fde6f366fa570253"
+written: "2026-12-18"
+commit: "d970c62"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/chat_cache.py"
+symbol: "_roll_over"
+ordinal: 0
+kind: "trap"
+text: "Whether the outgrown chat's record is dropped depends on the SETTING (QWEN_PROXY_ROLLOVER), not on decision.mode: setting summary drops it even when the summary failed and fell back to full; setting full keeps it (byte-identical to HEAD d970c62 per _scratch/review_batch5/scenario_full.py). The summary-gap counter (summarized) is carried across full rollovers via turn_plan."
+evidence: "`if (mode == \"summary\" and isinstance(event, DoneEvent) and event.reusable`"
+hash: "span2:ea7ce66da3e17aec"
+quote: "quote:e904d43394d4b893"
+written: "2026-12-18"
+commit: "d970c62"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/chat_cache.py"
+symbol: "_store"
+ordinal: 0
+kind: "how"
+text: "Record key = _link(plan.end, message_key(reply)), plan.end = chain over the REQUEST's non-system messages (style-seeded); record.chars = plan.chars + _chars(reply). Since the rollover wiring (2026-12-18) plan.chars of a REUSED turn is record.chars + suffix chars (what the chat holds), not the client's whole history: identical for ordinary chats, and what keeps a summary-opened chat small on later turns. A new record copies plan.handoff/plan.tail (the summary it was opened with and the client's first non-system message it holds verbatim) so a rejected follow-up can be moved with rollover.rebuild instead of the whole history."
+evidence: "`key = _link(plan.end, message_key(reply))`"
+see_also: "tests/test_rollover_wiring.py; _scratch/rollover/mutants.py reuse_counts_whole_history"
+hash: "span2:a89dd694eca74d5f"
+quote: "quote:695fa341326861db"
+written: "2026-12-18"
+commit: "d970c62"
 by: "coder"
 ---
 
@@ -218,6 +262,35 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/rollover.py"
+symbol: "decide"
+ordinal: 0
+kind: "how"
+text: "Summary length is capped by summary_limit(cap) = min(10% of cap, 40_000): used for the reserve in the planned reduce, the prompt's length target, and summary_problem. `recent` (chat_cache _Record.summarized: turns since the conversation last ASKED, success or failure) < SUMMARY_GAP (3) -> full with a WARNING, no ask. Rollover.asked tells chat_cache to reset the counter to 0."
+evidence: "`if recent is not None and recent < SUMMARY_GAP:`"
+hash: "span2:b21500109f0e5728"
+quote: "quote:1c5cf498e85daf0d"
+written: "2026-12-18"
+commit: "d970c62"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/rollover.py"
+symbol: "reduce"
+ordinal: 0
+kind: "how"
+text: "Wired into chat_cache._roll_over (2026-12-18). reduce() builds the new chat's messages = system messages before the tail + summary_messages() (a user ask + ASSISTANT reply; assistant text renders verbatim in both prompt styles, user/system text goes through context_blocks.split_text in the user style) + messages[tail:]. Groups (group_starts): every non-system message but a tool result starts one; the group holding the first new message is always kept; tail = whole groups from the end within tail_budget = min(limit*TAIL_SHARE, limit - summary pair - new); an orphan first result is skipped. Reduced.dropped = the tail's index among non-system messages, which rebuild() uses to recreate the chat for a move. chars counts like chat_cache._chars (imported lazily: chat_cache imports this module)."
+evidence: "`out = _assemble(messages, tail, pair)`"
+see_also: "tests/test_rollover.py; _scratch/rollover/mutants.py (38/38 killed 2026-12-18)"
+hash: "span2:e33b2c41c3ede277"
+quote: "quote:3a4aded4011e50ee"
+written: "2026-12-18"
+commit: "d970c62"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/tab_state.py"
 kind: "where"
 text: "Tab visibility/focus/input reads. TAB_JS is embedded in browser.BAXIA_READY_JS (key `tab`), so _await_baxia stores it in BrowserTransport._tab on every send and _start's _note_tab puts it (+ tick_s) on eventlog.RequestSummary.tab. read() = TAB_JS + Browser.getWindowForTarget windowState (used at a captcha and before each tick). Input listener state lives under window[Symbol.for('input-seen')]. Test fakes: test_b_browser.FakeTab answers TAB_JS/BAXIA_READY_JS from tab.hidden/has_focus/input_s and getWindowForTarget from tab.window."
@@ -242,6 +315,20 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/tools.py"
+symbol: "_Scanner"
+ordinal: 0
+kind: "how"
+text: "One per split (_find makes it, _legacy_calls/_json_calls pass it to _read_object). object_end(start) == the old _scan_object (end, missing } count, None if text ends in a string) from a table built once by a backward pass over quote/backslash/brace positions x string state (OUT/IN/ESC): per node next node, {-minus-} sum to the end, ends-in-string, first node where the sum reaches -1. envelope(start) wraps _balanced and skips starts in self.failed: a failed _balanced that reached the end adds every still-open frame whose own scan fails the same way (in a string, or too many missing). Makes an unclosed 200 KB reply ~0.1 s instead of 10-40 s. Tests: tests/test_tool_envelopes.py test_the_scan_table_answers_like_a_scan_from_each_start (random fuzz vs reference_scan), test_a_long_unclosed_reply_is_parsed_quickly."
+evidence: "`return _balanced(self.text, start, self.failed)`"
+hash: "span2:8c947261245ab8ac"
+quote: "quote:31299722b3095604"
+written: "2026-12-18"
+commit: "d970c62"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
 symbol: "_as_call"
 ordinal: 0
 kind: "how"
@@ -251,6 +338,20 @@ hash: "span2:06feb7404f571619"
 quote: "quote:48cbbb470d8eee65"
 written: "2026-12-17"
 commit: "de30113"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_balanced"
+ordinal: 0
+kind: "how"
+text: "Repairs up to _REPAIRS missing brackets in a {\"tool_calls\": ...} envelope. End-of-text repair depends on where the text was cut: if only the outer envelope frame is still open (len(stack) == 1: the list's ] is in the text), it is completed whatever the calls hold, so `{\"tool_calls\": [{\"name\": X}]` becomes a call with {} (same as d970c62). If the cut is inside the list, the last call object (a _Frame with call=True: a { directly in the tool_calls list) must have an \"arguments\"/\"parameters\" key, itself or in its closed \"function\" object (propagated in pop()); otherwise None and the text stays (with the leftover WARNING). Tests: tests/test_tool_envelopes.py test_a_closed_list_missing_only_the_final_brace_is_completed, test_a_cut_inside_the_list_with_no_arguments_stays_text."
+evidence: "`if len(stack) > 1 and not (any(frame.args for frame in stack[open_call:]) if open_call is not None`"
+hash: "span2:a30dee834f6611bc"
+quote: "quote:2f5b97e136b1d7e5"
+written: "2026-12-18"
+commit: "d970c62"
 by: "coder"
 ---
 

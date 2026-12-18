@@ -49,6 +49,22 @@ CAPTURE_4_CALLS = [(RUN, {"lang": "python", "code": "print(1)", "timeout_ms": 60
                    (EXEC, {"code": "print(2)"}), (EXEC, {"code": "print(3)"})]
 RUN_ARGS = '{"lang": "python", "code": "print(1)"}'
 RAN = [(RUN, {"lang": "python", "code": "print(1)"})]
+# Captures 1 and 2 as Qwen really wrote them: the wrapper opens three objects and closes two.
+CAPTURE_1_SHORT = CAPTURE_1.replace("}}}]}", "}}]}")
+CAPTURE_2_SHORT = CAPTURE_2.replace("}}}]}", "}}]}")
+# Live 2026-12-17 (user's proxy log), verbatim: one } short, then empty slots before the ].
+LIVE_1 = (r'''{"tool_calls": [{"name": "UseTool", "arguments": {"name": "mcp__ida_mcp__execute_python", "arguments": '''
+          r'''{"instance_id": "4d2eb8da14a8", "code": "import ida_hexrays\nfor ea in (0x14590AE20,0x14592DD80):\n '''
+          r'''print('==== %X ===='%ea)\n try: print(ida_hexrays.decompile(ea))\n except Exception as e: '''
+          r'''print('ERR',e)"}}, , ]}''')
+LIVE_1_ARGS = {"instance_id": "4d2eb8da14a8", "code": "import ida_hexrays\nfor ea in (0x14590AE20,0x14592DD80):\n "
+               "print('==== %X ===='%ea)\n try: print(ida_hexrays.decompile(ea))\n except Exception as e: "
+               "print('ERR',e)"}
+LIVE_2 = (r'''{"tool_calls": [{"name": "UseTool", "arguments": {"name": "mcp__ida_mcp__execute_python", "arguments": '''
+          r'''{"instance_id": "4d2eb8da14a8", "code": "import ida_hexrays\nprint(1)"}}, ]}''')
+LIVE_2_ARGS = {"instance_id": "4d2eb8da14a8", "code": "import ida_hexrays\nprint(1)"}
+USE_TOOL = {"type": "function", "function": {"name": "UseTool", "description": "Use a tool.", "parameters": {
+    "type": "object", "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}}}}}
 
 
 def wrap(inner: str, name: str = "UseTool") -> str:
@@ -100,6 +116,19 @@ SHAPES = [
      PRINT, PROSE + "\nThen more."),
     ("short name in native markup", "<tool_call>\n<function=run_script>\n<parameter=lang>\npython\n</parameter>\n"
      "<parameter=code>\nprint(1)\n</parameter>\n</function>\n</tool_call>", RAN, ""),
+    ("capture 1 as written: one } short", CAPTURE_1_SHORT, PRINT, ""),
+    ("capture 2 as written: one } short", CAPTURE_2_SHORT, PRINT, ""),
+    ("live 1: one } short, two empty slots", LIVE_1, [(EXEC, LIVE_1_ARGS)], ""),
+    ("live 2: one } short, one empty slot", LIVE_2, [(EXEC, LIVE_2_ARGS)], ""),
+    ("live 1 after prose", PROSE + "\n" + LIVE_1, [(EXEC, LIVE_1_ARGS)], PROSE),
+    ("live 2 with prose after it", LIVE_2 + "\n" + PROSE, [(EXEC, LIVE_2_ARGS)], PROSE),
+    ("missing ]", '{"tool_calls": [' + CALL + "}", PRINT, ""),
+    ("missing ] and }", PROSE + "\n" + '{"tool_calls": [' + CALL, PRINT, PROSE),
+    ("missing } before the comma between two calls", envelope(CALL[:-1], CALL2), BOTH, ""),
+    ("three missing brackets", '{"tool_calls": [' + CALL[:-2] + "]", PRINT, ""),
+    ("brackets inside a string are not counted",
+     envelope('{"name": "' + EXEC + '", "arguments": {"code": ' + json.dumps('d = {"a": [1, {2\\"}]') + "}"),
+     [(EXEC, {"code": 'd = {"a": [1, {2\\"}]'})], ""),
 ]
 
 
@@ -114,6 +143,16 @@ def test_envelope_shapes_parse_and_leave_no_text(text, calls, content, caplog):
     assert not caplog.records
 
 
+# The live log's warning (1 place, excerpt from the start) shows the client offered UseTool and not the IDA tool.
+@pytest.mark.parametrize("tools", [TOOLS + [USE_TOOL], [RUN_TOOL, USE_TOOL]], ids=["both declared", "as live"])
+@pytest.mark.parametrize("text, args", [(LIVE_1, LIVE_1_ARGS), (LIVE_2, LIVE_2_ARGS)], ids=["live 1", "live 2"])
+def test_live_captures_with_use_tool_declared_keep_the_wrapper(text, args, tools, caplog):
+    with caplog.at_level(logging.WARNING, logger="qwen_proxy.tools"):
+        got, visible = split_tool_calls(text, tools)
+    assert [(c.name, c.arguments) for c in got] == [("UseTool", {"name": EXEC, "arguments": args})]
+    assert visible == "" and not caplog.records
+
+
 def test_arguments_as_a_json_string_still_parse():
     # Worked before the fix too; a guard for the unwrapping that now runs first.
     text = envelope('{"name": "' + EXEC + '", "arguments": ' + json.dumps('{"code": "print(1)"}') + "}")
@@ -121,10 +160,10 @@ def test_arguments_as_a_json_string_still_parse():
     assert [(c.name, c.arguments) for c in got] == PRINT and visible == ""
 
 
-def warnings(text: str, caplog) -> tuple[list, str, list[str]]:
+def warnings(text: str, caplog, tools: list = TOOLS) -> tuple[list, str, list[str]]:
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="qwen_proxy.tools"):
-        got, visible = split_tool_calls(text, TOOLS)
+        got, visible = split_tool_calls(text, tools)
     return got, visible, [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
 
 
@@ -273,10 +312,156 @@ def test_capture_mid_sentence_is_an_example(caplog):
     assert got == [] and visible == text and "mid-sentence" in message
 
 
+def test_more_than_three_missing_brackets_stay_text(caplog):
+    text = PROSE + "\n" + '{"tool_calls": [' + CALL[:-2]  # }}]} missing
+    got, visible, [message] = warnings(text, caplog)
+    assert got == [] and visible == text and "not valid JSON" in message
+
+
+@pytest.mark.parametrize("text", [
+    PROSE + "\n" + '{"name": "' + EXEC + '", "arguments": {"rows": [{"a": 1]}}',
+    PROSE + "\n" + '{"items": [{"id": 1], "total": 2}\nwhich the client rejected.',
+], ids=["bare call with a missing }", "plain data with a missing }"])
+def test_unbalanced_json_outside_an_envelope_is_not_repaired(text, caplog):
+    got, visible, logged = warnings(text, caplog)
+    assert got == [] and visible == text
+    assert all("not valid JSON" in m for m in logged)
+
+
 def test_broken_declared_call_still_warns(caplog):
     text = envelope('{"name": "' + EXEC + '", "arguments": {"code": "a" "b"}}')
     got, visible, [message] = warnings(text, caplog)
     assert got == [] and visible == text and "not valid JSON" in message
+
+
+CUT = '{"tool_calls": [{"name": "' + EXEC + '"'
+
+
+@pytest.mark.parametrize("text", [
+    CUT, CUT + ",", CUT + ", ", CUT + ', "arguments"', CUT + ', "arguments": ', CUT + ', "arguments": {',
+    CUT + ', "arguments": {"code": "print(1)"', CUT + ', "arguments": {"code": "print(1)",',
+    CUT + ', "arguments": {"code": "pri', CUT + ', "arguments": {"rows": [1, 2',
+    '{"tool_calls": [{"function": {"name": "' + EXEC + '",',
+    CUT + "}", CUT + "},", '{"tool_calls": [{"function": {"name": "' + EXEC + '"}}',
+], ids=["after the name", "after the name's comma", "after the comma and a space", "after the arguments key",
+        "after the arguments colon", "after the arguments {", "after an argument", "after an argument's comma",
+        "inside an argument string", "inside an argument list", "function shape after the name",
+        "a closed call with no arguments", "and a comma", "function shape with no arguments"])
+def test_a_call_cut_before_its_arguments_are_complete_stays_text(text, caplog):
+    text = PROSE + "\n" + text
+    got, visible, logged = warnings(text, caplog)
+    assert got == [] and visible == text and logged
+
+
+def test_a_cut_second_call_with_no_arguments_stays_text(caplog):
+    got, visible, logged = warnings(PROSE + "\n" + '{"tool_calls": [' + CALL + ', {"name": "' + EXEC + '"}', caplog)
+    assert [(c.name, c.arguments) for c in got] == PRINT and visible.endswith('{"name": "' + EXEC + '"}') and logged
+
+
+@pytest.mark.parametrize("text", [
+    '{"tool_calls": [{"name": "' + EXEC + '"}]}', '{"tool_calls": [{"function": {"name": "' + EXEC + '"}}]}',
+], ids=["name only", "function shape, name only"])
+def test_a_whole_envelope_with_no_arguments_is_a_call_as_before(text, caplog):
+    got, visible, logged = warnings(PROSE + "\n" + text, caplog)
+    assert [(c.name, c.arguments) for c in got] == [(EXEC, {})] and visible == PROSE and not logged
+
+
+NO_ARGS = [*TOOLS, *({"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}
+                    for name in ("list_databases", "run_shell"))]
+
+
+@pytest.mark.parametrize("text, calls", [
+    ('{"tool_calls": [{"name": "list_databases"}]', [("list_databases", {})]),
+    ('{"tool_calls": [{"name": "list_databases"}]  ', [("list_databases", {})]),
+    ('{"tool_calls": [{"function": {"name": "list_databases"}}]', [("list_databases", {})]),
+    ('{"tool_calls": [' + CALL + ', {"name": "list_databases"}]', PRINT + [("list_databases", {})]),
+    ('{"tool_calls": [{"name": "list_databases"}, {"name": "run_shell"}]',
+     [("list_databases", {}), ("run_shell", {})]),
+], ids=["one call", "trailing spaces", "function shape", "second call with no arguments", "no call has arguments"])
+def test_a_closed_list_missing_only_the_final_brace_is_completed(text, calls, caplog):
+    # The model dropped the last "}" after a finished list: d970c62 made these calls, tools with no arguments are real.
+    got, visible, logged = warnings(PROSE + "\n" + text, caplog, NO_ARGS)
+    assert [(c.name, c.arguments) for c in got] == calls and visible == PROSE and not logged
+
+
+@pytest.mark.parametrize("text", [
+    '{"tool_calls": [{"name": "run_shell"}', '{"tool_calls": [{"name": "run_shell"',
+    '{"tool_calls": [{"name": "run_shell",', '{"tool_calls": [{"name": "list_databases"}, {"name": "run_shell"}',
+    '{"tool_calls": [{"name": "list_databases"}], "extra": {',
+], ids=["closed call", "after the name", "after the comma", "second closed call", "an outer value left open"])
+def test_a_cut_inside_the_list_with_no_arguments_stays_text(text, caplog):
+    text = PROSE + "\n" + text
+    got, visible, logged = warnings(text, caplog, NO_ARGS)
+    assert got == [] and visible == text and logged
+
+
+@pytest.mark.parametrize("text", [
+    CUT + ', "arguments": {"code": "print(1)"}', CUT + ', "arguments": ' + json.dumps('{"code": "print(1)"}'),
+    '{"tool_calls": [{"arguments": {"code": "print(1)"}, "name": "' + EXEC + '"',
+    '{"tool_calls": [{"function": {"name": "' + EXEC + '", "arguments": {"code": "print(1)"}}',
+], ids=["arguments object", "arguments string", "name after the arguments", "function shape"])
+def test_a_call_cut_after_its_arguments_is_closed(text, caplog):
+    got, visible, logged = warnings(PROSE + "\n" + text, caplog)
+    assert [(c.name, c.arguments) for c in got] == PRINT and visible == PROSE and not logged
+
+
+def reference_scan(text: str, start: int) -> tuple[int, int] | None:
+    """_scan_object as it was before the scan table: one walk from ``start``."""
+    depth, in_string, escaped = 0, False, False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1, 0
+    return None if in_string else (len(text), depth)
+
+
+def test_the_scan_table_answers_like_a_scan_from_each_start():
+    import random
+
+    from qwen_proxy.tools import _Scanner
+
+    rng = random.Random(4)
+    for _ in range(3000):
+        text = "".join(rng.choice('{{}}""\\\\a[ ') for _ in range(rng.randint(1, 40)))
+        scanner = _Scanner(text)
+        for start, ch in enumerate(text):
+            if ch == "{":
+                assert scanner.object_end(start) == reference_scan(text, start), (text, start)
+
+
+SLOW = {  # each took 10-40 s before the scans were made linear (2026-12-18)
+    "unclosed envelope, braces in a string":
+        '{"tool_calls": [{"name": "' + EXEC + '", "arguments": {"code": "' + "x{[" * 70_000,
+    "unclosed envelope, escaped quotes and braces": '{"tool_calls": [{"name": "' + EXEC
+                                                    + '", "arguments": {"code": "' + 'a\\"{b' * 42_000,
+    "unclosed envelopes": '{"tool_calls": [ "a", \n' * 9_000,
+    "one-brace-short envelopes": ('{"tool_calls": [{"name": "' + EXEC + '", "arguments": {"code": "' + "y" * 40
+                                  + '"}\n') * 2_000,
+    "unclosed plain objects": '{"a": ' * 35_000,
+}
+
+
+@pytest.mark.parametrize("text", list(SLOW.values()), ids=list(SLOW))
+def test_a_long_unclosed_reply_is_parsed_quickly(text):
+    import time
+
+    assert len(text) >= 200_000
+    started = time.perf_counter()
+    split_tool_calls(text, TOOLS)
+    assert time.perf_counter() - started < 3.0
 
 
 # --- the whole client path
@@ -284,8 +469,8 @@ def test_broken_declared_call_still_warns(caplog):
 
 @pytest.mark.parametrize("text, prose, expected", [
     (CAPTURE_1, "", PRINT), (CAPTURE_2, "", PRINT), (PROSE + "\n" + CAPTURE_1, PROSE, PRINT),
-    (CAPTURE_4, "", CAPTURE_4_CALLS),
-], ids=["capture 1", "capture 2", "capture 1 after prose", "capture 4"])
+    (CAPTURE_4, "", CAPTURE_4_CALLS), (LIVE_1, "", [(EXEC, LIVE_1_ARGS)]), (LIVE_2, "", [(EXEC, LIVE_2_ARGS)]),
+], ids=["capture 1", "capture 2", "capture 1 after prose", "capture 4", "live 1", "live 2"])
 async def test_client_streaming_returns_the_unwrapped_call(text, prose, expected, caplog):
     transport = FakeTransport(streams={COMPLETIONS: qwen_stream(text)})
     request = ChatRequest(model="qwen4-max", messages=[{"role": "user", "content": "Print 1 in IDA."}], tools=TOOLS)

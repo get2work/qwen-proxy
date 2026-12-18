@@ -13,6 +13,7 @@ import { createModels } from "./models.js";
 import { initTheme } from "./theme.js";
 import { createUsage } from "./usage.js";
 import { createUpdate } from "./update.js";
+import { createCode } from "./code.js";
 
 const TABS = ["status", "requests", "logs", "projects", "chats", "mcp", "settings", "models"];
 
@@ -116,12 +117,13 @@ onConnection((value) => {
 const topbar = $("topbar");
 const usage = createUsage(topbar);
 const update = createUpdate(topbar);
+const code = createCode();
 
 // ---- tabs ----
 
 const status = createStatus(panels.status, {
   refresh: () => heartbeat.now(),
-  sections: [usage.section, update.section],
+  sections: [usage.section, code.section, update.section],
   onChecks(count) {
     const badgeNode = $("status-count");
     badgeNode.hidden = count === 0;
@@ -137,7 +139,7 @@ const tabs = {
   projects: createProjects(panels.projects),
   chats: createChats(panels.chats),
   mcp: createMcp(panels.mcp),
-  settings: createSettings(panels.settings),
+  settings: createSettings(panels.settings, { code }),
   models: createModels(panels.models),
 };
 

@@ -64,6 +64,16 @@ export function setBadge(node, text, kind = "unknown") {
   if (node.className !== className) node.className = className;
 }
 
+/** Copies text and says so in `note` (the clipboard needs a secure context; 127.0.0.1 is one). */
+export async function copyText(text, note) {
+  try {
+    await navigator.clipboard.writeText(text);
+    setText(note, "Copied");
+  } catch {
+    setText(note, "Could not copy: select the command and copy it");
+  }
+}
+
 /** A checkbox drawn as a switch. */
 export function toggle(label, checked, onchange, extra = {}) {
   return el("input", { type: "checkbox", role: "switch", class: "switch", "aria-label": label, checked, onchange, ...extra });

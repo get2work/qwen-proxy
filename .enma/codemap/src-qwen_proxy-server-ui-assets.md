@@ -3,6 +3,49 @@
 Written through codemap_write. One entry per --- block; values are JSON. Freshness is computed when read, never stored here.
 
 ---
+file: "src/qwen_proxy/server/ui/assets/code.js"
+symbol: "createCode"
+ordinal: 0
+kind: "how"
+text: "Status tab's Qwen Code card (GET /ui/api/code, POST /code/login, /code/login/cancel, /code/logout). Hidden until the first GET answers; a 404 (older server) hides it for good and also hides the Settings 'Qwen Code' group link (settings.js gets {code} from app.js: available(), reveal(), refresh()). Polls every 2 s while login.state is pending, else 60 s, nothing while the page is hidden. The login callout is rebuilt only when the login object changes (flowKey) so polling does not steal focus. The approval link is offered only for URLs starting https://chat.qwen.ai/. The server opens the approval page in a new Chrome WINDOW (opened \"chrome\") or the default browser (\"browser\"). Rows \"Cached input\" (cached_tokens/prompt_tokens, hidden while prompt_tokens is 0) and \"Empty replies\" (only when > 0) read router.CodeState running totals."
+evidence: "`}, pending() ? PENDING_MS : POLL_MS);`"
+see_also: "_scratch/dashboard/frontend/mock_server.py: /mock/code-approve, code-expire, code-fail, code-opened?v=none, code-url?v=bad, code-404; real check launcher _scratch/settings_ui/serve.cmd (port 8236, throwaway home)"
+hash: "span:6c9aaf47ef7996a3"
+quote: "quote:a354b8d627f02974"
+written: "2026-12-18"
+commit: "d970c62"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/settings.js"
+symbol: "inputOf"
+ordinal: 0
+kind: "how"
+text: "Settings rows render by the server's per-row `input` (toggle/select/number/text/secret/list); a row without it (older server) falls back to a switch for kind bool, a password field for secret, else a text box. A select without choices is a text box. Toggles save on change; every other control saves with its row's Save (Enter), Escape reverts; a select never saves on change because arrow keys on a closed select fire change. Number fields only refuse non-numbers client-side (numberProblem); ranges and integers are the server's check (settings.check_value, which accepts values off `step`, e.g. 1.05 s), shown via serverMessage with the \"KEY: \" prefix stripped. Secrets: the field starts empty, only typed text is sent, Clear sends null. Checked against a real serve on 2026-12-17 (62 rows, 12 groups)."
+evidence: "`if (INPUTS.has(s.input)) return s.input;`"
+hash: "span:7e987168705da542"
+quote: "quote:17a76ed892b3894f"
+written: "2026-12-18"
+commit: "d970c62"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/settings.js"
+symbol: "separator"
+ordinal: 0
+kind: "trap"
+text: "The API names no list separator. QWEN_PROXY_TITLE_SKIP and QWEN_PROXY_REFUSAL_PATTERNS are input \"list\" but kind \"str\" split on ';;' (regexes may hold commas); the page infers ';;' from the placeholder, ';' from kind map, else ','. A `separator` field from settings.py would replace the guess (s.separator is read first if the server ever sends \";;\" or \"map\")."
+evidence: "`if (s.kind !== \"map\" && String(s.placeholder ?? \"\").includes(\";;\")) return SEPARATOR[\";;\"];`"
+hash: "span:390cce00885c9a27"
+quote: "quote:0dcf20b97c4e68b6"
+written: "2026-12-18"
+commit: "d970c62"
+by: "frontend"
+---
+
+---
 file: "src/qwen_proxy/server/ui/assets/themes.css"
 kind: "trap"
 text: "Generated: one block per rt_ui theme preset (Vermilion default, Basalt, Slate, Cinder, Tundra, Nebula). Edit _scratch/dashboard/frontend/gen_themes.py (ports rt_ui ui_theme_derive / ui_button_look / ui_sync_accent) and re-run it; hand edits are lost. theme-boot.js (classic script in <head>) applies data-theme + custom accent from localStorage 'qwen-proxy.theme' before first paint; theme.js is the picker."

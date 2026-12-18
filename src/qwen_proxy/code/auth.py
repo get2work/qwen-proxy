@@ -1,6 +1,6 @@
 """Qwen Code login: the OAuth device flow at auth.qwen.ai, the rotating refresh, and our own credentials file.
 
-Public API: AUTH_BASE, CLIENT_ID, SCOPE, REFRESH_EARLY, PLANS, CodeAuthError, NotLoggedIn, SessionExpired,
+Public API: AUTH_BASE, WEB_ORIGIN, CLIENT_ID, SCOPE, REFRESH_EARLY, PLANS, CodeAuthError, NotLoggedIn, SessionExpired,
 DeviceExpired, PlanRequired, AuthBlocked, AuthUnavailable, Device, Credentials, CodeAuth, credentials_path,
 user_agent.
 
@@ -40,7 +40,7 @@ from .. import __version__
 from ..errors import AuthError, QwenError
 
 __all__ = [
-    "AUTH_BASE", "CLIENT_ID", "SCOPE", "REFRESH_EARLY", "PLANS", "CodeAuthError", "NotLoggedIn", "SessionExpired",
+    "AUTH_BASE", "WEB_ORIGIN", "CLIENT_ID", "SCOPE", "REFRESH_EARLY", "PLANS", "CodeAuthError", "NotLoggedIn", "SessionExpired",
     "DeviceExpired", "PlanRequired", "AuthBlocked", "AuthUnavailable", "Device", "Credentials", "CodeAuth",
     "credentials_path", "user_agent",
 ]
@@ -48,6 +48,7 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 AUTH_BASE = "https://auth.qwen.ai"
+WEB_ORIGIN = "https://chat.qwen.ai"  # where the person approves a login (Qwen Code's oauth-config.ts webOrigin)
 CLIENT_ID = "qwen-code-cli"
 SCOPE = "model:invoke profile:read"
 REFRESH_EARLY = 30.0
@@ -147,7 +148,7 @@ class AuthUnavailable(QwenError):
 
 @dataclass(frozen=True)
 class Device:
-    """A device authorization: the person approves ``user_code`` at ``verification_uri_complete``."""
+    """A device authorization: the person approves ``user_code`` at ``authorization_url``."""
 
     device_code: str = field(repr=False)
     user_code: str
@@ -155,6 +156,13 @@ class Device:
     verification_uri_complete: str
     expires_at: float  # wall clock
     interval: float
+
+    @property
+    def authorization_url(self) -> str:
+        """The link Qwen Code opens (getQwenSubscriptionAuthorizationUrl, scene ``cli``). The server's
+        ``verification_uri_complete`` (``/device?user_code=``) only redirects to the chat, with nothing to approve."""
+        query = urlencode({"user_code": self.user_code, "client": "cli", "entry": "qwen_code", "paywallScene": "cli"})
+        return f"{WEB_ORIGIN}/authorize?{query}"
 
 
 @dataclass

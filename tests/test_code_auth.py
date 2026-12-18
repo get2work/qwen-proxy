@@ -29,6 +29,7 @@ from qwen_proxy.code.auth import (
 from qwen_proxy.settings import get_settings
 
 PENDING = (400, {"error": "authorization_pending"})
+APPROVE_URL = "https://chat.qwen.ai/authorize?user_code=ABCD-1234&client=cli&entry=qwen_code&paywallScene=cli"
 SLOW_DOWN = (400, {"error": "slow_down"})
 
 
@@ -57,7 +58,9 @@ async def test_device_flow_polls_at_the_interval_and_slows_down(fake, auth):
     fake.device_answers = [PENDING, SLOW_DOWN, PENDING]
     shown = []
     assert await auth.login(shown.append) == "pro"
-    assert shown[0].user_code == "ABCD-1234" and "ABCD-1234" in shown[0].verification_uri_complete
+    assert shown[0].user_code == "ABCD-1234"
+    assert shown[0].verification_uri_complete == "https://chat.qwen.ai/device?user_code=ABCD-1234"  # the server's, kept
+    assert shown[0].authorization_url == APPROVE_URL  # Qwen Code's own link, as the CLI opens it
     # interval 5; slow_down adds 5 s for the rest of the flow
     assert auth.time.sleeps == [5, 5, 10, 10]
     assert len(token_posts(fake, "urn:ietf:params:oauth:grant-type:device_code")) == 4
@@ -68,6 +71,12 @@ async def test_device_flow_polls_at_the_interval_and_slows_down(fake, auth):
     assert device["headers"]["Accept"] == "application/json"
     assert device["headers"]["User-Agent"].startswith("qwen-proxy/") and "QwenCode-compatible" in device["headers"]["User-Agent"]
     assert "code_challenge" not in device["form"]  # no PKCE, as Qwen Code
+
+
+def test_the_approval_link_encodes_the_code():
+    device = auth_module.Device("d", "AB CD&x=1", "u", "u", 0.0, 5.0)
+    assert device.authorization_url == ("https://chat.qwen.ai/authorize?user_code=AB+CD%26x%3D1&client=cli"
+                                        "&entry=qwen_code&paywallScene=cli")
 
 
 async def test_server_errors_double_the_wait(fake, auth):
@@ -196,7 +205,9 @@ async def test_the_cli_never_prints_a_token(fake, auth, capsys, caplog):
     assert "not logged in" in capsys.readouterr().out
     assert await cli._code_run(argparse.Namespace(action="login"), auth) == 0
     out = capsys.readouterr().out
-    assert "ABCD-1234" in out and "https://chat.qwen.ai/authorize?user_code=ABCD-1234" in out and "plan pro" in out
+    assert "ABCD-1234" in out and f"Open {APPROVE_URL}\n" in out and "plan pro" in out
+    assert "/device?" not in out and "(expires in " in out
+    assert "signed in to chat.qwen.ai" in out and "Plus or Pro" in out
     assert await cli._code_run(argparse.Namespace(action="status"), auth) == 0
     status = capsys.readouterr().out
     assert "plan pro" in status and "expires" in status

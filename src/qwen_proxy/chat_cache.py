@@ -10,6 +10,11 @@ record is stored under the chain that includes that reply, so the next request,
 which repeats it, finds the record at the position of its last matching
 assistant message.
 
+A conversation that outgrows its chat rolls over to a new one (``rollover``, QWEN_PROXY_ROLLOVER): with ``summary``
+the new chat gets a handoff summary and the latest messages, and its record is keyed on the client's whole history
+but counts only what the chat holds, so later turns continue it; the outgrown chat's record goes. With ``full`` the
+new chat gets the whole history and the outgrown chat's record stays, as before the setting existed.
+
 Public API: message_key, ChatCache, CACHE.
 """
 
@@ -25,7 +30,8 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from .contracts import ContentEvent, DoneEvent, ToolCallsEvent
+from . import rollover, timing as timings
+from .contracts import ContentEvent, DoneEvent, ErrorEvent, ToolCallsEvent
 
 if TYPE_CHECKING:
     from .contracts import ChatBackend, ChatRequest, Message, OpenAITool, StreamEvent
@@ -156,6 +162,10 @@ class _Record:
     used: float
     busy: bool = False
     answered: str | None = None    # the model that wrote the last reply (a backup model after a fallback)
+    handoff: str | None = None     # the summary a rollover opened this chat with...
+    tail: int = 0                  # ...and the client's first non-system message it holds word for word
+    asked: tuple[str | None, str] | None = None  # (parent_id, reply) of the summary asked here: asked once
+    summarized: int | None = None  # turns answered since the conversation last asked for a summary (None: never)
 
 
 @dataclass
@@ -173,6 +183,12 @@ class _Plan:
     key: str | None = None         # the matched record's key, when reusing
     record: _Record | None = None
     suffix: list[Message] | None = None
+    handoff: str | None = None     # what the chat was opened with, for the record (_Record.handoff/tail)
+    tail: int = 0
+    rollover: _Record | None = None  # the chat this conversation outgrew ("too large")...
+    rollover_key: str | None = None
+    new: int = 0                   # ...and how many of the request's messages follow its last reply
+    summarized: int | None = None  # _Record.summarized, carried to the chat the turn is stored in
 
 
 class ChatCache:
@@ -185,6 +201,7 @@ class ChatCache:
         self._records: OrderedDict[str, _Record] = OrderedDict()
         self.reused = 0
         self.new = 0
+        self.rollovers = dict.fromkeys(rollover.MODES, 0)
         self.last_reason: str | None = None
 
     def __len__(self) -> int:
@@ -194,6 +211,7 @@ class ChatCache:
         """Forget every chat and reset the counters."""
         self._records.clear()
         self.reused = self.new = 0
+        self.rollovers = dict.fromkeys(rollover.MODES, 0)
         self.last_reason = None
 
     @staticmethod
@@ -257,8 +275,13 @@ class ChatCache:
         reason = self._mismatch(plan, record, suffix)
         if reason:
             self.last_reason = reason
+            if reason == "too large":
+                plan.rollover, plan.rollover_key, plan.new = record, key, len(suffix)
             return plan
         plan.key, plan.record, plan.suffix = key, record, _named_results(turns[match], suffix)
+        # What the chat holds, not the client's history: they differ after a summary rollover.
+        plan.chars = record.chars + sum(_chars(m) for m in suffix)
+        plan.handoff, plan.tail, plan.summarized = record.handoff, record.tail, record.summarized
         return plan
 
     @staticmethod
@@ -294,10 +317,13 @@ class ChatCache:
         chars = plan.chars + _chars(reply)
         if record is None:
             record = _Record(done.conversation_id, done.parent_id, plan.model, plan.account, plan.project_id,
-                             plan.tools, plan.system, chars, self._clock())
+                             plan.tools, plan.system, chars, self._clock(), handoff=plan.handoff, tail=plan.tail,
+                             summarized=plan.summarized)
         else:
             record.parent_id, record.chars, record.used = done.parent_id, chars, self._clock()
         record.answered = done.model
+        if record.summarized is not None:
+            record.summarized += 1
         self._records[key] = record
         self._records.move_to_end(key)
         while len(self._records) > self.max_chats:
@@ -382,10 +408,13 @@ class ChatCache:
                     log.info("Chat reuse: forgot chat %s, which Qwen rejected a turn in", chat_id)
                 self.last_reason = "follow-up rejected"
 
+            # A chat opened with a summary moves as it is (summary + tail + since), never as the whole history.
+            history = (rollover.rebuild(request.messages, record.handoff, record.tail) if record.handoff
+                       else list(request.messages))
             followup = dataclasses.replace(
                 request, messages=list(plan.suffix), followup=True,
-                conversation_id=record.chat_id, parent_id=record.parent_id, history=list(request.messages),
-                on_leave=left,
+                conversation_id=record.chat_id, parent_id=record.parent_id, history=history,
+                on_leave=left, title_text=_title_text(request) if record.handoff else request.title_text,
             )
             log.info("Chat reuse: reused chat %s (%d new message(s))", record.chat_id, len(plan.suffix))
             record.busy = True
@@ -408,23 +437,104 @@ class ChatCache:
         self.new += 1
         _note_chat("new", None)
         log.info("Chat reuse: new chat (%s)", self.last_reason)
-        events = self._run(request, backend, plan, reusing=False)
+        if plan.rollover is not None:
+            events = self._roll_over(request, backend, plan)
+        else:
+            events = self._run(request, backend, plan, reusing=False)
         try:
             async for event in events:
                 yield event
         finally:
             await events.aclose()
 
+    async def _roll_over(self, request: ChatRequest, backend: ChatBackend, plan: _Plan) -> AsyncIterator[StreamEvent]:
+        """The turn of a conversation that outgrew chat ``plan.rollover``, in a new chat: with a summary asked in the
+        old chat (``rollover.roll_over``), or the whole history (mode ``full``, or the summary failed). In mode
+        ``summary`` the old chat's record goes once the new one is stored; ``full`` keeps it, as before the mode."""
+        from .settings import get_settings
+
+        old, old_key = plan.rollover, plan.rollover_key
+        assert old is not None
+        mode = _rollover_mode(get_settings())
+
+        async def ask(prompt: str) -> str:
+            if old.asked is not None and old.asked[0] == old.parent_id:
+                return old.asked[1]  # a re-run of this turn: the old chat already answered
+            if old.busy:
+                raise rollover.SummaryFailed("the old chat is busy with another turn")
+            turn = dataclasses.replace(
+                request, messages=[{"role": "user", "content": prompt}], tools=None, followup=True,
+                conversation_id=old.chat_id, parent_id=old.parent_id, history=None, title_text=None, fallback=False,
+                on_model=None, on_leave=None, sends=None,
+            )
+            outer, own = timings.current(), timings.Timing()
+            token = timings.CURRENT.set(own)  # its attempts and stamps are not the turn's
+            old.busy = True
+            text: list[str] = []
+            events = backend.create_chat(turn)
+            try:
+                async for event in events:
+                    if isinstance(event, ErrorEvent):
+                        raise event.error
+                    if isinstance(event, ToolCallsEvent):
+                        raise rollover.SummaryFailed("the reply contains a tool call")
+                    if isinstance(event, ContentEvent):
+                        text.append(event.text)
+            finally:
+                old.busy = False
+                await _aclose(events)
+                timings.CURRENT.reset(token)
+                outer.captcha += own.captcha
+            old.asked = (old.parent_id, "".join(text))
+            return old.asked[1]
+
+        async def start(decision: rollover.Rollover) -> AsyncIterator[StreamEvent]:
+            self.rollovers[decision.mode] += 1
+            _note_rollover(decision.mode, decision.seconds)
+            turn = request
+            turn_plan = dataclasses.replace(plan, summarized=0 if decision.asked else old.summarized)
+            if decision.mode == "summary":
+                turn = dataclasses.replace(request, messages=decision.messages, title_text=_title_text(request))
+                turn_plan = dataclasses.replace(turn_plan, chars=decision.chars, handoff=decision.summary,
+                                                tail=decision.dropped)
+            events = self._run(turn, backend, turn_plan, reusing=False)
+            try:
+                async for event in events:
+                    if (mode == "summary" and isinstance(event, DoneEvent) and event.reusable
+                            and event.conversation_id and self._records.get(old_key or "") is old):
+                        del self._records[old_key]  # before the yield: a consumer may stop reading at done
+                    yield event
+            finally:
+                await events.aclose()
+
+        if mode == "full":
+            log.info("Chat rollover: sending the whole history to a new chat (QWEN_PROXY_ROLLOVER=full)")
+            events = start(rollover.Rollover("full", list(request.messages), None))
+        else:
+            events = rollover.roll_over(
+                request.messages, plan.new, limit=_reuse_limit(plan.model_id, get_settings())[0], ask=ask, start=start,
+                chat_id=old.chat_id, tools=request.tools, recent=old.summarized,
+            )
+        try:
+            async for event in events:
+                yield event
+        finally:
+            await _aclose(events)
+
     def health(self) -> dict:
-        """``/health.chat_reuse``: ``{enabled, cached_chats, reused, new, last_reason}``."""
+        """``/health.chat_reuse``: ``{enabled, cached_chats, reused, new, last_reason}``, and ``rollovers``
+        (``{summary, full}``) once a conversation outgrew its chat."""
         self._expire()
-        return {
+        found = {
             "enabled": self._enabled(),
             "cached_chats": len(self._records),
             "reused": self.reused,
             "new": self.new,
             "last_reason": self.last_reason,
         }
+        if any(self.rollovers.values()):
+            found["rollovers"] = dict(self.rollovers)
+        return found
 
 
 def _style_seed(style: str | None) -> str:
@@ -435,6 +545,32 @@ def _note_chat(chat: str, chat_id: str | None) -> None:
     from .server.eventlog import note  # the dashboard's request summary
 
     note(chat=chat, **({"chat_id": chat_id} if chat_id else {}))
+
+
+def _note_rollover(mode: str, seconds: float) -> None:
+    from .server.eventlog import note
+
+    note(rollover=mode)
+    timings.current().rollover += seconds
+
+
+def _rollover_mode(settings: Any) -> str:
+    """QWEN_PROXY_ROLLOVER; anything unrecognised (only a value set in code: loading and the dashboard refuse it)
+    is ``full``, the setting's ``off``."""
+    try:
+        return rollover.parse_mode(settings.rollover)
+    except ValueError:
+        return "full"
+
+
+def _title_text(request: ChatRequest) -> str:
+    """The title source of the client's own history, for a chat opened with a summary (whose first user message
+    is :data:`rollover.SUMMARY_ASK`). A blank keeps it from being searched for one when the history has none."""
+    from .chat_log import title_source
+    from .context_blocks import skip_patterns
+    from .settings import get_settings
+
+    return title_source(request.messages, skip_patterns(getattr(get_settings(), "title_skip", ""))) or " "
 
 
 def _reuse_limit(model_id: str, settings: Any) -> tuple[int, str]:

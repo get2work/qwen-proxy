@@ -28,7 +28,6 @@ from .settings import (
     check_value,
     config_file_path,
     display_url,
-    legacy_env_vars,
     load_settings,
     set_settings,
 )
@@ -181,7 +180,9 @@ def _build_parser() -> argparse.ArgumentParser:
     update.add_argument("--check", action="store_true", help="ask GitHub now")
     code = sub.add_parser("code", help="the Qwen Code login of the code route (api.qwen.ai, weekly Agent limit)")
     cosub = code.add_subparsers(dest="action", metavar="{login,status,logout}", required=True)
-    cosub.add_parser("login", help="log in with Qwen Code's device flow (approve the code in a browser)")
+    clogin = cosub.add_parser("login", help="log in with Qwen Code's device flow (approve the code in a browser)")
+    clogin.add_argument("--no-browser", action="store_true",
+                        help="only print the link; do not open it in the proxy's Chrome or your browser")
     cosub.add_parser("status", help="logged in or not, the plan and the token's expiry (no request)")
     cosub.add_parser("logout", help="revoke the login at auth.qwen.ai and delete it here")
     return parser
@@ -286,6 +287,8 @@ def _serve(args: argparse.Namespace) -> int:
     hint = portal_hint()
     if hint:
         _err(hint)
+    # The server's own check comes after the socket is bound: a bad port is refused here instead.
+    check_value(SPECS_BY_KEY["QWEN_PORT"], settings.port)
     explicit = settings.source_of("QWEN_PORT") != "default"
     port = pick_port(settings.host, settings.port, explicit=explicit)
     if port != settings.port:
@@ -1022,9 +1025,19 @@ async def _code_run(args: argparse.Namespace, auth=None) -> int:
             print("logged out of Qwen Code" if had else "not logged in to Qwen Code")
             return 0
 
-        def show(device) -> None:
-            print(f"Open {device.verification_uri_complete}")
+        async def show(device) -> None:
+            from .code.tab import open_in_chrome
+
+            opened = None if getattr(args, "no_browser", False) else await open_in_chrome(device.authorization_url)
+            if opened == "chrome":
+                print("Opened the approval page in a new Chrome window.")
+            elif opened == "browser":
+                print("Opened the approval page in your browser.")
+            elif opened == "none":
+                print("Could not open a browser; open this link yourself:")
+            print(f"Open {device.authorization_url}")
             print(f"and approve the code {device.user_code} (expires in {round(device.expires_at - time.time())} s).")
+            print("The browser must be signed in to chat.qwen.ai with the Plus or Pro account.")
             print("Waiting...", flush=True)
 
         plan = await auth.login(show)
@@ -1062,8 +1075,6 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code or 0)
 
-    for old, new in legacy_env_vars():
-        _err(f"warning: {old} is no longer read; rename it to {new}")
     try:
         if args.command == "serve":
             return _serve(args)

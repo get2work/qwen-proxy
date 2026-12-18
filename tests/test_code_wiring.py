@@ -275,7 +275,8 @@ async def test_with_the_web_route_up_the_projects_instruction_is_carried(fake, c
     web = web_backend()
     reply = await post(web, {"model": "qwen4-max", "messages": USER})
     assert reply.headers["X-Qwen-Backend"] == "code" and web.requests == []
-    assert fake.chat_bodies[0]["messages"] == [{"role": "system", "content": INSTRUCTION}, *USER]
+    marked = [{"type": "text", "text": INSTRUCTION, "cache_control": {"type": "ephemeral"}}]  # test_code_cache.py
+    assert fake.chat_bodies[0]["messages"] == [{"role": "system", "content": marked}, *USER]
     row = last_row()
     assert row["project"] == "rt_sp" and "without" not in row["backend_reason"]
 
@@ -295,6 +296,19 @@ async def test_health_has_the_code_part_and_never_a_token(fake, code):
         == ("prefer", True, "pro", 20, 80.0, 1)
     text = json.dumps(health)
     assert "SECRET" not in text and not any(token in text for token in fake.issued)
+
+
+async def test_the_health_fallback_has_the_same_keys_as_the_snapshot(fake, code, monkeypatch):
+    keys = set(code.snapshot())
+
+    def broken():
+        raise RuntimeError("no snapshot")
+
+    monkeypatch.setattr(code, "snapshot", broken)
+    app = create_app(backend_factory=web_backend)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8090") as client:
+        part = (await client.get("/health")).json()["code"]
+    assert set(part) == keys and part["mode"] == "off"
 
 
 def test_shutdown_closes_the_qwen_code_route(monkeypatch):

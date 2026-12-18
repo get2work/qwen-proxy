@@ -42,6 +42,8 @@ from .errors import ConfigError
 __all__ = [
     "Kind",
     "Source",
+    "Input",
+    "Choice",
     "SettingSpec",
     "SETTINGS",
     "SPECS_BY_KEY",
@@ -59,13 +61,13 @@ __all__ = [
     "get_settings",
     "set_settings",
     "reset_settings",
-    "legacy_env_vars",
     "check_value",
     "check_settings",
     "display_url",
 ]
 
 Kind = Literal["str", "secret", "int", "float", "bool", "list", "map", "path"]
+Input = Literal["toggle", "select", "number", "text", "secret", "list"]
 Source = Literal["flag", "env", ".env", "config", "default"]
 SOURCES: tuple[Source, ...] = ("flag", "env", ".env", "config", "default")
 
@@ -84,8 +86,21 @@ def config_dir() -> Path:
 
 
 @dataclass(frozen=True)
+class Choice:
+    """One allowed value of a setting with a fixed set of them, as a settings page offers it."""
+
+    value: str
+    label: str
+    hint: str
+
+
+@dataclass(frozen=True)
 class SettingSpec:
-    """One known setting: env/config key, value kind, default, and the Settings attribute."""
+    """One known setting: env/config key, value kind, default, and the Settings attribute.
+
+    ``choices``, ``minimum`` and ``maximum`` are checked by :func:`check_value` (``config set``, the dashboard,
+    server start); the rest only describe the setting to a settings page.
+    """
 
     key: str
     kind: Kind
@@ -100,6 +115,17 @@ class SettingSpec:
     soft: bool = False
     """A value that does not parse, or that ``check`` refuses, is logged and replaced by the default when
     settings load, instead of stopping the program (``config set`` still refuses it)."""
+    choices: tuple[Choice, ...] = ()
+    """The only values allowed (compared case-insensitively, in their stored form: a bool as 1/0)."""
+    minimum: float | None = None
+    maximum: float | None = None
+    step: float | None = None
+    unit: str | None = None
+    placeholder: str | None = None
+    input: Input | None = None
+    """Only where :attr:`input_type` would guess wrong (a str holding a list)."""
+    separator: str | None = None
+    """Only where a list's parser splits on something other than :attr:`list_separator`'s guess."""
 
     def default_value(self) -> Any:
         return self.default_factory() if self.default_factory else self.default
@@ -107,6 +133,28 @@ class SettingSpec:
     @property
     def is_secret(self) -> bool:
         return self.kind == "secret"
+
+    @property
+    def input_type(self) -> Input:
+        if self.input:
+            return self.input
+        if self.choices:
+            return "select"
+        return {"secret": "secret", "bool": "toggle", "int": "number", "float": "number",
+                "list": "list"}.get(self.kind, "text")  # type: ignore[return-value]
+
+    @property
+    def list_separator(self) -> str | None:
+        """What a ``list`` input's items are separated by, as the setting is parsed; None for other inputs."""
+        if self.input_type != "list":
+            return None
+        return self.separator or (";" if self.kind == "map" else ",")
+
+    @property
+    def step_size(self) -> float | None:
+        if self.step is not None or self.input_type != "number":
+            return self.step
+        return 1 if self.kind == "int" else None
 
 
 def _check_fallback_models(value: str) -> None:
@@ -151,41 +199,6 @@ def _check_context_length(value: str) -> None:
     parse_overrides(value)
 
 
-def _check_not_negative(value: int) -> None:
-    if value < 0:
-        raise ValueError("must be 0 (unlimited) or more")
-
-
-def _check_interval(value: float) -> None:
-    if not 0 <= value <= 3600:
-        raise ValueError("must be from 0 (off) to 3600 seconds")
-
-
-def _check_activity(value: int) -> None:
-    if not 0 <= value <= 60:
-        raise ValueError("must be from 0 (off) to 60 a minute")
-
-
-def _check_jitter(value: float) -> None:
-    if not 0 <= value <= 60:
-        raise ValueError("must be from 0 (off) to 60 seconds")
-
-
-def _check_block_backoff(value: int) -> None:
-    if not 0 <= value <= 86400:
-        raise ValueError("must be from 0 (off) to 86400 seconds")
-
-
-def _check_solve_attempts(value: int) -> None:
-    if not 1 <= value <= 2:
-        raise ValueError("must be 1 or 2")
-
-
-def _check_retries(value: int) -> None:
-    if value < 0:
-        raise ValueError("must be 0 (off) or more; at most 3 are used")
-
-
 def _check_auto_login(value: str) -> None:
     from .relogin import check_method
 
@@ -202,12 +215,6 @@ def _check_code_mode(value: str) -> None:
     from .code.router import parse_mode
 
     parse_mode(value)
-
-
-def _check_code_reserve(value: int) -> None:
-    from .code.router import check_reserve
-
-    check_reserve(value)
 
 
 def _check_code_models(value: str) -> None:
@@ -228,133 +235,222 @@ def _check_project_names(value: str | tuple[str, ...] | Mapping[str, str] | None
 
 
 SETTINGS: tuple[SettingSpec, ...] = (
-    SettingSpec("QWEN_API_KEY", "secret", "api_key", help="Qwen API key: base64(access|refresh), access|refresh or a JWT"),
-    SettingSpec("QWEN_TOKEN", "secret", "token", help="alias of QWEN_API_KEY (QWEN_API_KEY wins)"),
+    SettingSpec("QWEN_API_KEY", "secret", "api_key",
+                help="A Qwen login to use instead of the browser tab's own: base64(access|refresh), access|refresh or "
+                     "a JWT. Needed when the browser is off; leave it empty to use the tab's login."),
+    SettingSpec("QWEN_TOKEN", "secret", "token", help="Older name of QWEN_API_KEY; QWEN_API_KEY wins when both are set."),
     SettingSpec("QWEN_PROXY_AUTO_LOGIN", "str", "auto_login", "off",
-                "log the Chrome tab back in after a logout: off, google (Chrome's Google session, nothing typed) or "
-                "password (Qwen's own form)", check=_check_auto_login, off="off", soft=True),
-    SettingSpec("QWEN_PROXY_LOGIN_EMAIL", "secret", "login_email", help="Qwen account email for QWEN_PROXY_AUTO_LOGIN=password"),
+                "What to do when the Qwen tab finds itself logged out: wait for you, or log it back in by itself.",
+                check=_check_auto_login, off="off", soft=True, choices=(
+                    Choice("off", "Off", "Wait for you to log the Qwen tab back in."),
+                    Choice("google", "Google", "Use the browser's own Google session to log back in; nothing is typed."),
+                    Choice("password", "Password", "Fill in Qwen's own login form with the email and password below."),
+                )),
+    SettingSpec("QWEN_PROXY_LOGIN_EMAIL", "secret", "login_email",
+                help="Your Qwen account's email, used only when automatic login is set to Password."),
     SettingSpec("QWEN_PROXY_LOGIN_PASSWORD", "secret", "login_password",
-                help="its password (never logged; once refused, never sent again)"),
-    SettingSpec("QWEN_HOST", "str", "host", "127.0.0.1", "address the server binds"),
-    SettingSpec("QWEN_PORT", "int", "port", 8090, "port; when it is the default and busy, the next free one up to +100"),
-    SettingSpec("QWEN_DEBUG", "bool", "debug", False, "debug logging"),
-    SettingSpec("QWEN_PUBLIC_URL", "str", "public_url", help="base URL shown in the banner, if behind a proxy (its host is allowed)"),
+                help="The password for that email. It is never logged, and once Qwen refuses it, it is not sent again."),
+    SettingSpec("QWEN_HOST", "str", "host", "127.0.0.1",
+                "The network address the server listens on. 127.0.0.1 keeps it on this computer.",
+                placeholder="127.0.0.1"),
+    SettingSpec("QWEN_PORT", "int", "port", 8090,
+                "The port the server listens on. When the default port is busy, the next free one (up to +100) is used; "
+                "0 lets the system pick a free port.", off=8090, minimum=0, maximum=65535),
+    SettingSpec("QWEN_DEBUG", "bool", "debug", False, "Write much more detail to the log, for tracking down a problem."),
+    SettingSpec("QWEN_PUBLIC_URL", "str", "public_url",
+                help="The address people use to reach this server when it sits behind another proxy; it is shown in "
+                     "the banner and its host is allowed.", placeholder="https://qwen.example.com"),
     SettingSpec("QWEN_PROXY_ALLOWED_HOSTS", "list", "allowed_hosts", (),
-                help="extra Host header values the server answers ('name' or 'name:port'; '*' = any)"),
+                help="Extra host names this server answers to, besides the local ones ('name' or 'name:port'; "
+                     "'*' = any).", placeholder="myhost, myhost:8090"),
     SettingSpec("QWEN_PROXY_ALLOWED_ORIGINS", "list", "allowed_origins", (),
-                help="web page origins allowed to call the server besides loopback ('*' = any)"),
-    SettingSpec("QWEN_PROXY_UI", "bool", "ui", True, "web dashboard at /ui (0 = off)"),
-    SettingSpec("QWEN_BROWSER", "bool", "browser", True, "1 = browser transport, 0 = plain HTTP (needs QWEN_API_KEY)"),
-    SettingSpec("QWEN_BROWSER_HEADLESS", "bool", "browser_headless", False, "headless browser (captchas cannot be solved)"),
-    SettingSpec("QWEN_PROXY_DUMP_SSE", "path", "dump_sse", help="folder to dump raw SSE streams to (secrets redacted)"),
-    SettingSpec("QWEN_PROJECT", "str", "project", help="default Qwen project name, created if missing",
-                check=_check_project_names),
-    SettingSpec("QWEN_PROJECT_ID", "str", "project_id", help="pinned existing project id; beats QWEN_PROJECT"),
-    SettingSpec("QWEN_PROJECT_HEADER", "bool", "project_header", False, "allow X-Qwen-Project and model@project"),
-    SettingSpec("QWEN_PROJECT_FROM_PROMPT", "bool", "project_from_prompt", False, "read 'project directory:' from the system prompt"),
-    SettingSpec("QWEN_PROJECT_MAP", "map", "project_map", help="'DIR=NAME;DIR=NAME' directory to project name",
-                default_factory=dict, check=_check_project_names, off=MappingProxyType({})),
-    SettingSpec("QWEN_PROJECTS_ALLOWED", "list", "projects_allowed", (), help="project names that header/suffix/prompt may create",
-                check=_check_project_names, off=()),
+                help="Web page origins that may call the server from a browser, besides local pages ('*' = any).",
+                placeholder="http://localhost:3000"),
+    SettingSpec("QWEN_PROXY_UI", "bool", "ui", True, "Serve this dashboard at /ui. Off turns the whole page off."),
+    SettingSpec("QWEN_BROWSER", "bool", "browser", True,
+                "Send requests through a Chrome tab logged in to chat.qwen.ai (the normal way). Off sends them over "
+                "plain HTTP without a browser, which needs QWEN_API_KEY or a key per request."),
+    SettingSpec("QWEN_BROWSER_HEADLESS", "bool", "browser_headless", False,
+                "Run the browser without a window. Captchas then cannot be solved by you."),
+    SettingSpec("QWEN_PROXY_DUMP_SSE", "path", "dump_sse",
+                help="A folder to save Qwen's raw answer streams in, for debugging (secrets are removed).",
+                placeholder="~/qwen-sse"),
+    SettingSpec("QWEN_PROJECT", "str", "project",
+                help="The Qwen project new chats go into by default; it is created if it does not exist.",
+                check=_check_project_names, placeholder="my-project"),
+    SettingSpec("QWEN_PROJECT_ID", "str", "project_id",
+                help="The id of an existing Qwen project to use as the default; it wins over the name above."),
+    SettingSpec("QWEN_PROJECT_HEADER", "bool", "project_header", False,
+                "Let clients pick a project per request, with an X-Qwen-Project header or a model id like "
+                "qwen4-max@project."),
+    SettingSpec("QWEN_PROJECT_FROM_PROMPT", "bool", "project_from_prompt", False,
+                "Pick the project from the 'project directory:' line some coding tools put in the system prompt."),
+    SettingSpec("QWEN_PROJECT_MAP", "map", "project_map",
+                help="Which project each folder uses, as 'DIR=NAME' pairs separated by ';'.",
+                default_factory=dict, check=_check_project_names, off=MappingProxyType({}),
+                placeholder="D:/code/app=app;D:/code/site=site", input="list"),
+    SettingSpec("QWEN_PROJECTS_ALLOWED", "list", "projects_allowed", (),
+                help="Project names a header, a model@project id or the prompt may create at Qwen.",
+                check=_check_project_names, off=(), placeholder="app, site"),
     SettingSpec("QWEN_PROXY_LIST_PROJECT_MODELS", "bool", "list_project_models", True,
-                "with QWEN_PROJECT_HEADER, /v1/models also lists model@project for the known project names"),
-    SettingSpec("QWEN_REUSE_CHATS", "bool", "reuse_chats", True, "continue Qwen chats instead of resending history"),
+                "While projects per request are on, also list model@project ids in /v1/models for the known "
+                "project names."),
+    SettingSpec("QWEN_REUSE_CHATS", "bool", "reuse_chats", True,
+                "Continue the same Qwen chat for a conversation instead of sending the whole history again each turn."),
     SettingSpec("QWEN_REUSE_MAX_CHARS", "int", "reuse_max_chars", 1_500_000,
-                "largest chat that is reused (each model is also capped by its context window)"),
+                "The largest conversation that is continued in its chat; a longer one starts a new chat. Each model's "
+                "context window also caps it.", off=0, minimum=0, step=10_000, unit="chars"),
+    SettingSpec("QWEN_PROXY_ROLLOVER", "str", "rollover", "summary",
+                "What happens when a conversation outgrows its chat: start the new chat with a summary of the earlier "
+                "part, or with the whole history.", off="full", soft=True, choices=(
+                    Choice("summary", "Summary",
+                           "The old chat writes a handoff summary; the new chat gets it and the latest messages."),
+                    Choice("full", "Whole history",
+                           "The new chat gets the whole history again (every later turn starts a new chat)."),
+                )),
     SettingSpec("QWEN_PROXY_CHAT_TITLE", "str", "chat_title", "{project}{first}",
-                "title of new chats: {project} {first} {model} {date} {time}; 0 = keep Qwen's own title"),
+                "The title new chats get at Qwen, from {project} {first} {model} {date} {time}; 0 keeps Qwen's own "
+                "title.", placeholder="{model} {date}"),
     SettingSpec("QWEN_PROXY_TITLE_SKIP", "str", "title_skip", "",
-                "extra regexes, separated by ';;', for lines or [headers] a harness wrote: skipped in titles",
-                check=_check_title_skip, off=""),
+                "Extra patterns (regexes, separated by ';;') for lines or [headers] your coding tool adds, so they "
+                "never become a chat title.", check=_check_title_skip, off="", placeholder="^Context:;;^\\[Env\\]",
+                input="list", separator=";;"),
     SettingSpec("QWEN_PROXY_PROMPT_STYLE", "str", "prompt_style", "labeled",
-                "how the history is written to Qwen: labeled ([System]/[User] blocks) or user (like a person typing)",
-                check=_check_prompt_style, off="labeled"),
-    SettingSpec("QWEN_PROXY_VIDEO_TIMEOUT", "int", "video_timeout", 600, "how long to wait for a video to render (s)"),
+                "How the conversation history is written into the message Qwen gets.",
+                check=_check_prompt_style, off="labeled", choices=(
+                    Choice("labeled", "Labeled blocks", "History is sent as [System] and [User] blocks."),
+                    Choice("user", "Like a person", "History is written the way a person typing would write it."),
+                )),
+    SettingSpec("QWEN_PROXY_VIDEO_TIMEOUT", "int", "video_timeout", 600,
+                "How long to wait for Qwen to finish rendering a video (0 = 600 s).", off=600, minimum=0, unit="s"),
     SettingSpec("QWEN_PROXY_BACKOFF", "int", "backoff", 5,
-                "after a captcha or two lost requests: seconds between browser requests for 5 min (0 = off)"),
+                "After a captcha or two lost requests, wait this long between browser requests for the next 5 minutes "
+                "(0 = off).", off=0, minimum=0, unit="s"),
     SettingSpec("QWEN_PROXY_BLOCK_BACKOFF", "int", "block_backoff", 300,
-                "after Qwen hard-blocks its captcha: seconds every request is answered 503 at once, without "
-                "sending it (a reload of the Qwen tab ends it sooner; 0 = off, wait for you as for other captchas)",
-                check=_check_block_backoff, off=300, soft=True),
+                "When Qwen blocks its captcha outright, answer every request with 503 for this long without sending "
+                "it; reloading the Qwen tab ends it sooner (0 = off: wait for you as for other captchas).",
+                off=300, soft=True, minimum=0, maximum=86400, unit="s"),
     SettingSpec("QWEN_PROXY_ACTIVITY", "int", "activity", 4,
-                "mouse movements a minute over the Qwen tab (and a focus event a minute) that keep its anti-bot "
-                "behaviour log fed; never a click or a key (0 = off)", check=_check_activity, off=4, soft=True),
+                "Mouse movements a minute over the Qwen tab (plus one focus event) that keep its anti-bot check "
+                "seeing activity; never a click or a key (0 = off).", off=4, soft=True, minimum=0, maximum=60,
+                unit="per min"),
     SettingSpec("QWEN_PROXY_REFUSAL_RETRIES", "int", "refusal_retries", 1,
-                "same-model retries after a refusal no backup model takes (0 = off, at most 3)",
-                check=_check_retries, off=1, soft=True),
-    SettingSpec("QWEN_PROXY_REFUSAL_DETECT", "str", "refusal_detect", "all", "refusal detection: all, tools or off",
-                check=_check_refusal_detect, off="off"),
-    SettingSpec("QWEN_PROXY_REFUSAL_PATTERNS", "str", "refusal_patterns", "", "extra refusal regexes, separated by ';;'",
-                check=_check_refusal_patterns, off=""),
+                "How often the same model is asked again after a refusal that no backup model takes (0 = off; at "
+                "most 3 are used).", off=1, soft=True, minimum=0),
+    SettingSpec("QWEN_PROXY_REFUSAL_DETECT", "str", "refusal_detect", "all",
+                "Which answers are checked for a refusal (\"I can't help with that\"), which can then be retried.",
+                check=_check_refusal_detect, off="off", choices=(
+                    Choice("all", "All answers", "Any answer that starts like a refusal counts as one."),
+                    Choice("tools", "Tool refusals only", "Only an answer that refuses to use the offered tools counts."),
+                    Choice("off", "Off", "Answers are never treated as refusals."),
+                )),
+    SettingSpec("QWEN_PROXY_REFUSAL_PATTERNS", "str", "refusal_patterns", "",
+                "Extra patterns (regexes, separated by ';;') that mark an answer as a refusal.",
+                check=_check_refusal_patterns, off="", placeholder="I can't help;;无法提供", input="list",
+                separator=";;"),
     SettingSpec("QWEN_PROXY_REFUSAL_UNDO", "bool", "refusal_undo", True,
-                "re-send a refused or failed turn as an edit in the same Qwen chat; 0 = always a new chat", soft=True),
+                "Send a refused or failed turn again as an edit in the same Qwen chat; off always starts a new chat.",
+                soft=True),
     SettingSpec("QWEN_PROXY_FALLBACK_MODELS", "str", "fallback_models", "",
-                "backup models: 'a,b' for every model, or 'model=a,b;other=c;*=d'", check=_check_fallback_models, off=""),
+                "Backup models to try when a model fails: 'a,b' for every model, or 'model=a,b;other=c;*=d' per model.",
+                check=_check_fallback_models, off="", placeholder="qwen3.8-max,qwen3.7-plus"),
     SettingSpec("QWEN_PROXY_FALLBACK_ON", "str", "fallback_on", "unavailable,rate_limit,upstream,refusal",
-                "when to move to a backup model; 'off' disables", check=_check_fallback_on, off="off"),
+                "When to move to a backup model: unavailable, rate_limit, upstream, refusal (comma-separated), or off.",
+                check=_check_fallback_on, off="off", placeholder="unavailable,rate_limit", input="list"),
     SettingSpec("QWEN_PROXY_REASONING", "bool", "reasoning", True,
-                "pass Qwen's thinking on as reasoning_content; off = the answer only"),
+                "Pass Qwen's thinking on to your client as reasoning_content next to the answer. Off sends only the "
+                "answer."),
     SettingSpec("QWEN_PROXY_CONTEXT_LENGTH", "str", "context_length", "",
-                "context window overrides, e.g. 'qwen4-max=962000;*=200000'", check=_check_context_length, off=""),
+                "Context window sizes to use instead of what Qwen reports, per model ('*' = any other).",
+                check=_check_context_length, off="", placeholder="qwen4-max=962000;*=200000"),
     SettingSpec("QWEN_PROXY_MAX_CONCURRENT", "int", "max_concurrent", 4,
-                "chat turns sent to Qwen at once; more wait in order (0 = unlimited)", check=_check_not_negative, off=4,
-                soft=True),
+                "How many chat turns are sent to Qwen at once; more wait their turn (0 = no limit).",
+                off=4, soft=True, minimum=0),
     SettingSpec("QWEN_PROXY_MIN_INTERVAL", "float", "min_interval", 1.0,
-                "least seconds between the starts of two sends to Qwen; later ones wait in order (0 = off)",
-                check=_check_interval, off=1.0, soft=True),
+                "The least time between the starts of two sends to Qwen; later ones wait in order (0 = off).",
+                off=1.0, soft=True, minimum=0, maximum=3600, step=0.1, unit="s"),
     SettingSpec("QWEN_PROXY_NEWCHAT_JITTER", "float", "newchat_jitter", 1.0,
-                "a send that creates a new chat waits a random 0.2-1.5 x this many seconds more after the last "
-                "send (0 = off)", check=_check_jitter, off=1.0, soft=True),
+                "A send that opens a new chat waits a random 0.2-1.5 times this much longer after the last send, so "
+                "the timing looks less mechanical (0 = off).", off=1.0, soft=True, minimum=0, maximum=60, step=0.1,
+                unit="s"),
     SettingSpec("QWEN_PROXY_MAX_PER_MINUTE", "int", "max_per_minute", 0,
-                "most sends to Qwen started in any 60 s; more wait (0 = no cap)", check=_check_not_negative, off=0,
-                soft=True),
+                "The most sends to Qwen started in any 60 seconds; more wait (0 = no cap).",
+                off=0, soft=True, minimum=0, unit="per min"),
     SettingSpec("QWEN_PROXY_ALLOW_API_RESET", "bool", "allow_api_reset", False,
-                "allow POST /v1/usage/reset to use a reset card (restores the weekly Agent limit only)"),
+                "Let POST /v1/usage/reset spend a reset card (it restores the weekly Agent limit only)."),
     SettingSpec("QWEN_PROXY_UPDATE_CHECK", "bool", "update_check", True,
-                "look for a newer qwen-proxy commit on GitHub at start and every 12 h (off = no request at all)"),
+                "Ask GitHub for a newer qwen-proxy at start and every 12 hours. Off never sends a request to GitHub."),
     SettingSpec("QWEN_PROXY_UPDATE_REPO", "str", "update_repo", "https://github.com/get2work/qwen-proxy",
-                "GitHub repository the update check compares with (its main branch)", check=_check_update_repo,
-                off="https://github.com/get2work/qwen-proxy"),
+                "The GitHub repository whose main branch the update check compares with.", check=_check_update_repo,
+                off="https://github.com/get2work/qwen-proxy", placeholder="https://github.com/get2work/qwen-proxy"),
     SettingSpec("QWEN_CODE_MODE", "str", "code_mode", "off",
-                "Qwen Code route (api.qwen.ai, draws on the weekly Agent limit): off, explicit (code/<model> "
-                "ids only), prefer (first, down to QWEN_CODE_RESERVE) or fallback (only while the web route "
-                "has a captcha or a block)", check=_check_code_mode, off="off", soft=True),
+                "When turns go to Qwen Code (api.qwen.ai) instead of the web chat. Qwen Code uses your weekly Agent "
+                "limit and has no captchas.", check=_check_code_mode, off="off", soft=True, choices=(
+                    Choice("off", "Off", "Never use Qwen Code; code/<model> ids are refused."),
+                    Choice("explicit", "Only code/… models", "Only requests for a code/<model> id go to Qwen Code."),
+                    Choice("prefer", "Qwen Code first",
+                           "Turns go to Qwen Code first, until what is left of the weekly Agent limit falls to the "
+                           "reserve."),
+                    Choice("fallback", "Only when the web chat is blocked",
+                           "Turns go to Qwen Code only while the web chat shows a captcha or is blocked."),
+                )),
     SettingSpec("QWEN_CODE_RESERVE", "int", "code_reserve", 20,
-                "% of the weekly Agent limit kept for you: at or below it turns stay on the web route",
-                check=_check_code_reserve, off=20, soft=True),
+                "The part of the weekly Agent limit kept for you: at or below it, turns stay on the web chat.",
+                off=20, soft=True, minimum=0, maximum=100, unit="%"),
     SettingSpec("QWEN_CODE_MODELS", "str", "code_models", "qwen4-max,qwen3.8-max,qwen3.8-flash",
-                "models the Qwen Code route takes: 'id' or 'web-id=code-id', comma-separated",
-                check=_check_code_models, off="qwen4-max,qwen3.8-max,qwen3.8-flash", soft=True),
+                "The models Qwen Code takes, comma-separated: 'id', or 'web-id=code-id' when the names differ.",
+                check=_check_code_models, off="qwen4-max,qwen3.8-max,qwen3.8-flash", soft=True,
+                placeholder="qwen4-max,qwen3.8-flash", input="list"),
+    SettingSpec("QWEN_CODE_CACHE", "bool", "code_cache", True,
+                "Send Qwen Code's prompt-cache markers, as Qwen Code does, so the history a turn shares with the one "
+                "before it is billed as a cache hit. Off sends the messages as they came.", soft=True),
     SettingSpec("QWEN_CODE_USER_AGENT", "str", "code_user_agent", "",
-                "User-Agent for auth.qwen.ai and api.qwen.ai (empty = qwen-proxy/<version> "
-                "(QwenCode-compatible; <platform>; <arch>))"),
-    SettingSpec("QWEN_PROXY_CAPTCHA_SOUND", "bool", "captcha_sound", True, "beep while a captcha waits"),
-    SettingSpec("QWEN_PROXY_CAPTCHA_FOCUS", "bool", "captcha_focus", True, "bring the browser to the front for a captcha"),
+                "The User-Agent sent to auth.qwen.ai and api.qwen.ai. Empty sends qwen-proxy/<version> "
+                "(QwenCode-compatible; <platform>; <arch>)."),
+    SettingSpec("QWEN_PROXY_CAPTCHA_SOUND", "bool", "captcha_sound", True, "Beep while a captcha waits for you."),
+    SettingSpec("QWEN_PROXY_CAPTCHA_FOCUS", "bool", "captcha_focus", True,
+                "Bring the browser window to the front when a captcha needs you."),
     SettingSpec("QWEN_PROXY_CAPTCHA_SOLVE", "bool", "captcha_solve", False,
-                "drag the baxia slider captcha once by itself before calling you (off = always wait for you)"),
+                "Try dragging Qwen's slider captcha by itself before calling you; off always waits for you."),
     SettingSpec("QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS", "int", "captcha_solve_attempts", 1,
-                "drags per slider captcha (1 or 2)", check=_check_solve_attempts, off=1, soft=True),
-    SettingSpec("QWEN_PROXY_MCP_CONFIG", "path", "mcp_config", help="MCP servers file",
-                default_factory=lambda: config_dir() / "mcp.json"),
-    SettingSpec("QWEN_PROXY_URL", "str", "proxy_url", "http://127.0.0.1:8090", "server URL used by qwen-proxy-mcp"),
-    SettingSpec("QWEN_PROXY_MCP_MODEL", "str", "mcp_model", DEFAULT_MODEL, "default model for qwen-proxy-mcp"),
-    SettingSpec("QWEN_PROXY_MCP_TIMEOUT", "int", "mcp_timeout", 300, "qwen-proxy-mcp request timeout (s)"),
-    SettingSpec("QWEN_PROXY_MCP_LOG_LEVEL", "str", "mcp_log_level", "INFO", "qwen-proxy-mcp log level"),
+                "How many drags each slider captcha gets before you are called.", off=1, soft=True, choices=(
+                    Choice("1", "One drag", "Drag once; if that fails, call you."),
+                    Choice("2", "Two drags", "Drag a second time before calling you."),
+                )),
+    SettingSpec("QWEN_PROXY_MCP_CONFIG", "path", "mcp_config", help="The file that lists your MCP servers.",
+                default_factory=lambda: config_dir() / "mcp.json", placeholder="~/.qwen-proxy/mcp.json"),
+    SettingSpec("QWEN_PROXY_URL", "str", "proxy_url", "http://127.0.0.1:8090",
+                "The address of this server that qwen-proxy-mcp sends its requests to.",
+                placeholder="http://127.0.0.1:8090"),
+    SettingSpec("QWEN_PROXY_MCP_MODEL", "str", "mcp_model", DEFAULT_MODEL,
+                "The model qwen-proxy-mcp asks when a tool call names none.", placeholder=DEFAULT_MODEL),
+    SettingSpec("QWEN_PROXY_MCP_TIMEOUT", "int", "mcp_timeout", 300,
+                "How long qwen-proxy-mcp waits for an answer from this server (0 = no limit).", off=300, minimum=0,
+                unit="s"),
+    # Every name Python's logging takes, in any case: qwen-proxy-mcp passes the value to logging.basicConfig.
+    SettingSpec("QWEN_PROXY_MCP_LOG_LEVEL", "str", "mcp_log_level", "INFO",
+                "How much qwen-proxy-mcp writes to its log (stderr).", off="INFO", soft=True, choices=(
+                    Choice("DEBUG", "Debug", "Everything, for tracking down a problem."),
+                    Choice("INFO", "Info", "Normal progress messages."),
+                    Choice("WARNING", "Warnings", "Only warnings and errors."),
+                    Choice("ERROR", "Errors", "Only errors."),
+                    Choice("CRITICAL", "Critical", "Only errors that stop it."),
+                    Choice("WARN", "Warnings (WARN)", "The same as Warnings."),
+                    Choice("FATAL", "Critical (FATAL)", "The same as Critical."),
+                    Choice("NOTSET", "Not set", "Everything, like Debug."),
+                )),
     SettingSpec("QWEN_PROXY_BROWSER_PATH", "str", "browser_path",
-                help="browser to launch: chrome, edge, brave, chromium or a Chromium-based executable (unset = auto)"),
-    SettingSpec("QWEN_CHROME", "path", "chrome", help="older name of QWEN_PROXY_BROWSER_PATH (that one wins)"),
-    SettingSpec("QWEN_BROWSER_PROFILE", "path", "browser_profile", help="browser profile folder (user-data-dir)",
-                default_factory=lambda: Path.home() / ".qwen" / "browser-profile"),
+                help="Which browser to start: chrome, edge, brave, chromium or the path of a Chromium-based program "
+                     "(empty = find one).", placeholder="chrome"),
+    SettingSpec("QWEN_CHROME", "path", "chrome", help="Older name of the browser path setting, which wins over it."),
+    SettingSpec("QWEN_BROWSER_PROFILE", "path", "browser_profile",
+                help="The browser profile folder; its logins and cookies are the ones the Qwen tab uses.",
+                default_factory=lambda: Path.home() / ".qwen" / "browser-profile", placeholder="~/.qwen/browser-profile"),
 )
 SPECS_BY_KEY: dict[str, SettingSpec] = {s.key: s for s in SETTINGS}
 _SPECS_BY_ATTR: dict[str, SettingSpec] = {s.attr: s for s in SETTINGS}
 
-# QWEN_PORTAL_* names are NOT read (spec §16); the CLI warns once if any is set.
-_LEGACY_SUFFIXES = (
-    "CONFIG", "DUMP_SSE", "CAPTCHA_SOUND", "CAPTCHA_FOCUS", "MCP_CONFIG",
-    "URL", "MCP_MODEL", "MCP_TIMEOUT", "MCP_LOG_LEVEL",
-)
+# QWEN_PORTAL_* names are NOT read (spec §16).
 
 
 @dataclass
@@ -390,6 +486,7 @@ class Settings:
     list_project_models: bool = True
     reuse_chats: bool = True
     reuse_max_chars: int = 1_500_000
+    rollover: str = "summary"
     chat_title: str = "{project}{first}"
     title_skip: str = ""
     prompt_style: str = "labeled"
@@ -415,6 +512,7 @@ class Settings:
     code_mode: str = "off"
     code_reserve: int = 20
     code_models: str = "qwen4-max,qwen3.8-max,qwen3.8-flash"
+    code_cache: bool = True
     code_user_agent: str = ""
     captcha_sound: bool = True
     captcha_focus: bool = True
@@ -663,12 +761,29 @@ def reset_settings() -> None:
     set_settings(None)
 
 
-def check_value(spec: SettingSpec, value: Any) -> None:
-    """Raise ConfigError when ``spec.check`` refuses a parsed value."""
-    if spec.check is None:
+def _check_limits(spec: SettingSpec, value: Any) -> None:
+    if spec.choices and value not in (None, ""):
+        if format_value(spec, value).strip().lower() not in {c.value.lower() for c in spec.choices}:
+            raise ValueError(f"must be one of {', '.join(c.value for c in spec.choices)}")
+    if spec.kind not in ("int", "float") or not isinstance(value, (int, float)):
         return
+    low, high = spec.minimum, spec.maximum
+    if (low is None or value >= low) and (high is None or value <= high):
+        return
+    unit = "" if not spec.unit else spec.unit if spec.unit == "%" else f" {spec.unit}"
+    if high is None:
+        raise ValueError(f"must be {low:g}{unit} or more")
+    if low is None:
+        raise ValueError(f"must be {high:g}{unit} or less")
+    raise ValueError(f"must be from {low:g} to {high:g}{unit}")
+
+
+def check_value(spec: SettingSpec, value: Any) -> None:
+    """Raise ConfigError when ``spec.check``, ``spec.choices`` or the spec's range refuses a parsed value."""
     try:
-        spec.check(value)
+        if spec.check is not None:
+            spec.check(value)
+        _check_limits(spec, value)
     except ValueError as exc:
         raise ConfigError(f"{spec.key}: {exc}") from None
 
@@ -700,12 +815,3 @@ def display_url(settings: Settings) -> str:
         host = f"[{host}]"
     return f"http://{host}:{settings.port}"
 
-
-def legacy_env_vars(environ: Mapping[str, str] | None = None) -> list[tuple[str, str]]:
-    """``(old, new)`` for each ``QWEN_PORTAL_*`` variable set; they are not read."""
-    env = os.environ if environ is None else environ
-    return [
-        (f"QWEN_PORTAL_{suffix}", f"QWEN_PROXY_{suffix}")
-        for suffix in _LEGACY_SUFFIXES
-        if f"QWEN_PORTAL_{suffix}" in env
-    ]

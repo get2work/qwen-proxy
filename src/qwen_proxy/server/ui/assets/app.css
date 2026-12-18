@@ -583,7 +583,7 @@ input[type="checkbox"]:disabled { cursor: not-allowed; opacity: 0.45; }
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation-duration: 2.4s; }
   .track::after { animation: none; width: 100%; }
-  .btn { transition: none; }
+  .btn, .setting input.switch::after { transition: none; }
 }
 
 /* ---- status tiles ---- */
@@ -696,6 +696,7 @@ td.cell-expand { width: 30px; padding-right: 0; }
 .cell-name { max-width: 14ch; }
 .cell-title { max-width: 36ch; }
 .cell-sub { display: block; font-size: var(--fs-small); color: var(--dim); }
+.route-badge { margin-left: 4px; }
 .cell-err {
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -817,6 +818,18 @@ rect.seg-wait { fill: none; stroke: var(--dim); stroke-width: 1.5px; vector-effe
 .group { overflow: hidden; }
 .group-title { font-size: var(--fs); }
 
+.settings-tools { margin-bottom: 6px; }
+.settings-tools .input-search { flex: 1 1 18em; width: auto; max-width: 30em; }
+.settings-path { margin: 0 0 12px; }
+.group-link { margin-left: auto; font-size: var(--fs-small); font-weight: 400; }
+.group-desc {
+  margin: 0;
+  padding: 6px 10px 6px 14px;
+  border-bottom: 1px solid var(--border);
+  color: var(--dim);
+  font-size: var(--fs-small);
+}
+
 .setting {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(240px, 380px);
@@ -825,16 +838,64 @@ rect.seg-wait { fill: none; stroke: var(--dim); stroke-width: 1.5px; vector-effe
   border-top: 1px solid var(--border);
 }
 
-.group-title + .setting { border-top: 0; }
+.group-title + .setting, .group-desc + .setting { border-top: 0; }
 .setting:hover { background: var(--row-hover); }
+.setting-info { min-width: 0; }
+.setting-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
 .setting-label { font-weight: 700; }
-.setting-key { color: var(--muted); }
+.setting-key { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .setting-help { margin: 2px 0 4px; color: var(--dim); font-size: var(--fs-small); }
 .setting-meta { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; font-size: var(--fs-small); }
-.setting-control { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.setting-meta:empty, .setting-hint:empty, .setting-msg:empty { display: none; }
+.setting-note { margin: 4px 0 0; }
+.setting-control { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .setting-row { display: flex; gap: 6px; align-items: center; min-width: 0; }
-.setting-row .input { flex: 1; }
-.setting-row .btn + .btn { min-width: 86px; }
+.setting-row .input, .setting-row .select { flex: 1; }
+.setting-row .input-number { flex: 0 1 9em; }
+.setting-unit { margin-right: auto; color: var(--dim); font-size: var(--fs-small); white-space: nowrap; }
+.setting-switch-state { color: var(--dim); cursor: pointer; }
+
+/* The Settings rows are a page of on/off choices, so their switches get rt_ui's slider look (a track and the --knob
+   colour) instead of the check box every other toggle uses: an unticked 14 px box all but vanishes in a long list. */
+.setting input.switch {
+  width: 30px;
+  height: 16px;
+  margin: 4px 0;
+  border-color: var(--border-hi);
+  border-radius: 8px;
+}
+
+.setting input.switch::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  width: 10px;
+  height: 10px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--dim);
+  transform: none;
+  transition: transform 80ms;
+}
+
+.setting input.switch:checked { background: color-mix(in srgb, var(--accent) 35%, var(--bg2)); }
+.setting input.switch:checked::after { background: var(--knob); transform: translateX(14px); }
+.setting input.switch:checked:hover::after { background: var(--text); }
+.setting input.switch:checked + .setting-switch-state { color: var(--text); }
+.setting-hint { color: var(--dim); font-size: var(--fs-small); }
+.setting-default-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; color: var(--muted); font-size: var(--fs-small); }
+.setting-default { overflow-wrap: anywhere; }
+.setting-reset { font-size: var(--fs-small); }
+.setting-locked-value {
+  padding: 2px 8px;
+  border: 1px dashed var(--border-hi);
+  border-radius: var(--r);
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+.setting-lock-note { margin: 0; }
+.command-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 .is-absent { visibility: hidden; }
 
 /* ---- projects: model ids to copy ---- */
@@ -1012,7 +1073,7 @@ meter.usage-meter:-moz-meter-sub-sub-optimum::-moz-meter-bar { background: var(-
 .update-details .toolbar { margin-top: 8px; }
 .update-command-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; }
 
-.update-command {
+.update-command, .command {
   flex: 1 1 320px;
   min-width: 0;
   padding: 6px 8px;
@@ -1022,6 +1083,41 @@ meter.usage-meter:-moz-meter-sub-sub-optimum::-moz-meter-bar { background: var(-
   overflow-wrap: anywhere;
   user-select: all;
 }
+
+.command { flex-basis: 200px; padding: 3px 8px; }
+a.btn { text-decoration: none; }
+
+/* ---- the Status tab's Qwen Code card: the login flow is a tooltip-like band (info while pending, deny when it failed) ---- */
+
+.code-card { scroll-margin-top: 48px; }
+.code-card > .panel-head h3:focus-visible { outline-offset: 2px; }
+
+.code-login {
+  --tone: var(--info);
+  display: grid;
+  gap: 6px;
+  padding: 8px 12px 8px 14px;
+  border: 1px solid color-mix(in srgb, var(--tone) 35%, var(--border));
+  border-left: var(--bar-w) solid var(--tone);
+  border-radius: var(--r);
+  background: color-mix(in srgb, var(--tone) var(--band), var(--bg2));
+}
+
+.code-login.is-bad { --tone: var(--bad); }
+.code-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.code-user {
+  padding: 1px 8px;
+  border: 1px solid var(--border-hi);
+  border-radius: var(--r);
+  background: var(--bg);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  user-select: all;
+}
+.code-left { color: var(--dim); font-size: var(--fs-small); font-variant-numeric: tabular-nums; }
+.code-error { overflow-wrap: anywhere; }
+.code-login .code-error { color: var(--bad); }
 
 /* ---- narrower windows: the sidebar becomes a top bar, the tabs rt_ui's page-tab pills (ui_tab_pill) ---- */
 

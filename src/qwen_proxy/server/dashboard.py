@@ -38,7 +38,16 @@ from .. import __version__
 from ..contracts import ChatBackend, is_chat_id, is_chat_uuid
 from ..errors import ConfigError, InvalidRequest, QwenError, classify
 from ..mcp.config import DEFAULT_TIMEOUT, ServerEntry
-from ..settings import SETTINGS, SPECS_BY_KEY, Settings, config_file_path, format_value, get_settings
+from ..settings import (
+    SETTINGS,
+    SPECS_BY_KEY,
+    Settings,
+    SettingSpec,
+    config_file_path,
+    format_value,
+    get_settings,
+    parse_value,
+)
 from . import eventlog
 
 __all__ = ["UI_DIR", "ASSET_TYPES", "CSP", "LOCKED", "install_dashboard", "UiHeaders"]
@@ -80,27 +89,41 @@ _RESTART = {
     "QWEN_CHROME", "QWEN_BROWSER_PROFILE", "QWEN_PROXY_UI", "QWEN_PROXY_URL", "QWEN_PROXY_MCP_MODEL",
     "QWEN_PROXY_MCP_TIMEOUT", "QWEN_PROXY_MCP_LOG_LEVEL",
 }
-_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("Login", ("QWEN_API_KEY", "QWEN_TOKEN", "QWEN_PROXY_AUTO_LOGIN", "QWEN_PROXY_LOGIN_EMAIL", "QWEN_PROXY_LOGIN_PASSWORD")),
-    ("Server", ("QWEN_HOST", "QWEN_PORT", "QWEN_DEBUG", "QWEN_PUBLIC_URL", "QWEN_PROXY_ALLOWED_HOSTS",
-                "QWEN_PROXY_ALLOWED_ORIGINS", "QWEN_PROXY_UI", "QWEN_PROXY_MAX_CONCURRENT", "QWEN_PROXY_MIN_INTERVAL",
-                "QWEN_PROXY_NEWCHAT_JITTER", "QWEN_PROXY_MAX_PER_MINUTE", "QWEN_PROXY_DUMP_SSE")),
-    ("Browser", ("QWEN_BROWSER", "QWEN_BROWSER_HEADLESS", "QWEN_PROXY_BROWSER_PATH", "QWEN_CHROME",
-                 "QWEN_BROWSER_PROFILE", "QWEN_PROXY_BACKOFF", "QWEN_PROXY_BLOCK_BACKOFF", "QWEN_PROXY_ACTIVITY",
-                 "QWEN_PROXY_CAPTCHA_SOUND", "QWEN_PROXY_CAPTCHA_FOCUS", "QWEN_PROXY_CAPTCHA_SOLVE",
-                 "QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS")),
-    ("Projects", ("QWEN_PROJECT", "QWEN_PROJECT_ID", "QWEN_PROJECT_HEADER", "QWEN_PROJECT_FROM_PROMPT",
-                  "QWEN_PROJECT_MAP", "QWEN_PROJECTS_ALLOWED", "QWEN_PROXY_LIST_PROJECT_MODELS")),
-    ("Chats", ("QWEN_REUSE_CHATS", "QWEN_REUSE_MAX_CHARS", "QWEN_PROXY_CHAT_TITLE", "QWEN_PROXY_TITLE_SKIP",
-               "QWEN_PROXY_PROMPT_STYLE")),
-    ("Models", ("QWEN_PROXY_FALLBACK_MODELS", "QWEN_PROXY_FALLBACK_ON", "QWEN_PROXY_CONTEXT_LENGTH",
-                "QWEN_PROXY_REASONING", "QWEN_PROXY_VIDEO_TIMEOUT")),
-    ("Refusals", ("QWEN_PROXY_REFUSAL_DETECT", "QWEN_PROXY_REFUSAL_RETRIES", "QWEN_PROXY_REFUSAL_UNDO",
-                  "QWEN_PROXY_REFUSAL_PATTERNS")),
-    ("MCP", ("QWEN_PROXY_MCP_CONFIG", "QWEN_PROXY_URL", "QWEN_PROXY_MCP_MODEL", "QWEN_PROXY_MCP_TIMEOUT",
-             "QWEN_PROXY_MCP_LOG_LEVEL")),
-    ("Qwen Code", ("QWEN_CODE_MODE", "QWEN_CODE_RESERVE", "QWEN_CODE_MODELS", "QWEN_CODE_USER_AGENT")),
-    ("Usage and updates", ("QWEN_PROXY_ALLOW_API_RESET", "QWEN_PROXY_UPDATE_CHECK", "QWEN_PROXY_UPDATE_REPO")),
+# (name, what the group is for, its settings in display order)
+_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("Login", "How qwen-proxy logs in to chat.qwen.ai, and how it logs back in after a logout.",
+     ("QWEN_API_KEY", "QWEN_TOKEN", "QWEN_PROXY_AUTO_LOGIN", "QWEN_PROXY_LOGIN_EMAIL", "QWEN_PROXY_LOGIN_PASSWORD")),
+    ("Qwen Code", "A second route to Qwen through your Qwen Code subscription, which draws on the weekly Agent limit.",
+     ("QWEN_CODE_MODE", "QWEN_CODE_RESERVE", "QWEN_CODE_MODELS", "QWEN_CODE_CACHE", "QWEN_CODE_USER_AGENT")),
+    ("Captchas", "What happens when Qwen shows a captcha or blocks, and how the Qwen tab is kept looking active.",
+     ("QWEN_PROXY_CAPTCHA_SOLVE", "QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS", "QWEN_PROXY_CAPTCHA_SOUND",
+      "QWEN_PROXY_CAPTCHA_FOCUS", "QWEN_PROXY_BACKOFF", "QWEN_PROXY_BLOCK_BACKOFF", "QWEN_PROXY_ACTIVITY")),
+    ("Pacing", "How many requests go to Qwen at once and how quickly, to stay clear of its limits.",
+     ("QWEN_PROXY_MAX_CONCURRENT", "QWEN_PROXY_MIN_INTERVAL", "QWEN_PROXY_NEWCHAT_JITTER",
+      "QWEN_PROXY_MAX_PER_MINUTE")),
+    ("Chats", "How conversations map to Qwen chats: reuse, titles and how the history is written.",
+     ("QWEN_REUSE_CHATS", "QWEN_REUSE_MAX_CHARS", "QWEN_PROXY_ROLLOVER", "QWEN_PROXY_CHAT_TITLE",
+      "QWEN_PROXY_TITLE_SKIP", "QWEN_PROXY_PROMPT_STYLE")),
+    ("Models", "What the models send back, backup models when one fails, and context window sizes.",
+     ("QWEN_PROXY_REASONING", "QWEN_PROXY_FALLBACK_MODELS", "QWEN_PROXY_FALLBACK_ON", "QWEN_PROXY_CONTEXT_LENGTH",
+      "QWEN_PROXY_VIDEO_TIMEOUT")),
+    ("Refusals", "How answers that refuse the request are spotted and retried.",
+     ("QWEN_PROXY_REFUSAL_DETECT", "QWEN_PROXY_REFUSAL_RETRIES", "QWEN_PROXY_REFUSAL_UNDO",
+      "QWEN_PROXY_REFUSAL_PATTERNS")),
+    ("Projects", "Which Qwen project chats go into, and whether clients may choose one per request.",
+     ("QWEN_PROJECT", "QWEN_PROJECT_ID", "QWEN_PROJECT_HEADER", "QWEN_PROJECT_FROM_PROMPT", "QWEN_PROJECT_MAP",
+      "QWEN_PROJECTS_ALLOWED", "QWEN_PROXY_LIST_PROJECT_MODELS")),
+    ("Browser", "The browser qwen-proxy drives to reach chat.qwen.ai.",
+     ("QWEN_BROWSER", "QWEN_BROWSER_HEADLESS", "QWEN_PROXY_BROWSER_PATH", "QWEN_CHROME", "QWEN_BROWSER_PROFILE")),
+    ("Server", "Where the server listens, who may reach it, and its logging.",
+     ("QWEN_PORT", "QWEN_HOST", "QWEN_PUBLIC_URL", "QWEN_PROXY_ALLOWED_HOSTS", "QWEN_PROXY_ALLOWED_ORIGINS",
+      "QWEN_PROXY_UI", "QWEN_DEBUG", "QWEN_PROXY_DUMP_SSE")),
+    ("MCP", "The qwen-proxy-mcp helper and the MCP servers file.",
+     ("QWEN_PROXY_MCP_CONFIG", "QWEN_PROXY_URL", "QWEN_PROXY_MCP_MODEL", "QWEN_PROXY_MCP_TIMEOUT",
+      "QWEN_PROXY_MCP_LOG_LEVEL")),
+    ("Updates and usage", "Whether qwen-proxy looks for a newer version on GitHub, and whether the API may spend a "
+                          "reset card.",
+     ("QWEN_PROXY_UPDATE_CHECK", "QWEN_PROXY_UPDATE_REPO", "QWEN_PROXY_ALLOW_API_RESET")),
 )
 _UPPER = {"API", "URL", "SSE", "MCP", "UI", "ID"}
 
@@ -258,7 +281,27 @@ def _label(key: str) -> str:
     return text[:1].upper() + text[1:]
 
 
-def _setting_row(spec: Any, settings: Settings) -> dict[str, Any]:
+def _pending(spec: SettingSpec, settings: Settings, stored: dict[str, str]) -> str | None:
+    """What config.env holds for SPEC when the running server uses something else (saved, not applied yet), in
+    the form ``value`` takes; a secret shows ``"set"`` or ``""``. A key the file no longer holds while the running
+    value came from it is pending its default."""
+    raw = stored.get(spec.key, "")
+    if raw.strip():  # an empty value counts as unset, as when settings load
+        try:
+            wanted = format_value(spec, parse_value(spec, raw))
+        except ConfigError:
+            wanted = raw  # a hand-edited value the next start refuses: shown as it is
+    elif settings.source_of(spec.key) == "config":
+        wanted = format_value(spec, spec.default_value())
+    else:
+        return None
+    running = settings.get(spec.key)
+    if spec.is_secret:
+        return None if wanted == (running or "") else "set" if wanted else ""
+    return None if wanted == format_value(spec, running) else wanted
+
+
+def _setting_row(spec: SettingSpec, settings: Settings, stored: dict[str, str]) -> dict[str, Any]:
     source = settings.source_of(spec.key)
     value = settings.get(spec.key)
     if spec.is_secret:
@@ -272,8 +315,20 @@ def _setting_row(spec: Any, settings: Settings) -> dict[str, Any]:
         "key": spec.key, "label": _label(spec.key), "help": spec.help,
         "kind": "str" if spec.kind in ("path", "float") else spec.kind, "value": shown, "source": source,
         "default": default, "restart": spec.key in _RESTART, "overridden": source in ("flag", "env", ".env"),
-        "locked": spec.key in LOCKED,
+        "locked": spec.key in LOCKED, "input": spec.input_type,
+        "choices": [{"value": c.value, "label": c.label, "hint": c.hint} for c in spec.choices] or None,
+        "min": spec.minimum, "max": spec.maximum, "step": spec.step_size, "unit": spec.unit,
+        "placeholder": spec.placeholder, "separator": spec.list_separator,
+        "pending": _pending(spec, settings, stored),
     }
+
+
+def _code_body() -> dict[str, Any]:
+    """The Qwen Code route as /health shows it, plus the dashboard's login flow; from memory and the login file only."""
+    from .. import code
+    from ..code.login_flow import LOGIN
+
+    return {**code.snapshot(), "login": LOGIN.snapshot()}
 
 
 def _doctor(settings: Settings) -> list[dict[str, Any]]:
@@ -726,16 +781,21 @@ def install_dashboard(app: FastAPI, get_backend: GetBackend) -> None:
 
     @router.get("/ui/api/settings")
     async def settings_list() -> dict[str, Any]:
+        from ..settings_store import stored_values
+
         settings = get_settings()
-        grouped = {key for _, keys in _GROUPS for key in keys}
-        groups = [(name, keys) for name, keys in _GROUPS]
+        path = settings.config_path or config_file_path()
+        stored = stored_values(path)
+        grouped = {key for _, _, keys in _GROUPS for key in keys}
+        groups = list(_GROUPS)
         rest = tuple(s.key for s in SETTINGS if s.key not in grouped)
         if rest:
-            groups.append(("Other", rest))
+            groups.append(("Other", "Settings not sorted into a group yet.", rest))
         return {
-            "path": str(settings.config_path or config_file_path()),
-            "groups": [{"name": name, "settings": [_setting_row(SPECS_BY_KEY[k], settings) for k in keys]}
-                       for name, keys in groups],
+            "path": str(path),
+            "groups": [{"name": name, "description": about,
+                        "settings": [_setting_row(SPECS_BY_KEY[k], settings, stored) for k in keys]}
+                       for name, about, keys in groups],
         }
 
     @router.get("/ui/api/models")
@@ -782,6 +842,10 @@ def install_dashboard(app: FastAPI, get_backend: GetBackend) -> None:
 
         return UPDATES.status()
 
+    @router.get("/ui/api/code")
+    async def code_status() -> dict[str, Any]:
+        return _code_body()
+
     # -- writes --------------------------------------------------------------
 
     @router.post("/ui/api/usage/refresh", dependencies=writes)
@@ -812,6 +876,36 @@ def install_dashboard(app: FastAPI, get_backend: GetBackend) -> None:
         from ..updates import UPDATES
 
         return await UPDATES.check(force=UPDATES.stale_for(RECHECK_EVERY))  # GitHub allows 60 an hour
+
+    @router.post("/ui/api/code/login", dependencies=writes)
+    async def code_login() -> dict[str, Any]:
+        from ..code.login_flow import LOGIN
+
+        log.info("dashboard: Qwen Code login started")
+        return await LOGIN.start()
+
+    @router.post("/ui/api/code/login/cancel", dependencies=writes)
+    async def code_login_cancel() -> dict[str, Any]:
+        from ..code.login_flow import LOGIN
+
+        return await LOGIN.cancel()
+
+    @router.post("/ui/api/code/logout", dependencies=writes)
+    async def code_logout() -> dict[str, Any]:
+        from ..code.login_flow import LOGIN
+        from ..code.router import CODE
+
+        await LOGIN.cancel()
+        LOGIN.clear()  # an earlier "ok" would still show after the logout
+        error = None
+        try:
+            had = await CODE.auth.logout()
+        except QwenError as exc:  # the login is forgotten here either way
+            had, error = True, f"logged out here; revoking at auth.qwen.ai failed: {exc.message}"
+            log.warning("dashboard: Qwen Code %s", error)
+        else:
+            log.info("dashboard: %s", "logged out of Qwen Code" if had else "Qwen Code logout: not logged in")
+        return {**_code_body(), "logged_out": had, "error": error}
 
     @router.post("/ui/api/settings", dependencies=writes)
     async def settings_write(request: Request) -> dict[str, Any]:

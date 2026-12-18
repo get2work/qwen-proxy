@@ -280,8 +280,9 @@ OpenAI clients resend the whole history each turn. When a request continues a co
   - Release the lock at done.
 - **Rejection**: a follow-up refused upstream ("Qwen rejected the request…" or an HTTP 4xx) before any output falls back ONCE to a full new chat. That counts as `last_reason = "follow-up rejected"`. As built: any upstream rejection (UpstreamRejected, or an HTTP error such as a 500; not auth, captcha, 429 or an unknown model), and the backend moves the turn (`ChatRequest.history`); the cache forgets the rejected chat at once through `ChatRequest.on_leave`, even when the move fails too.
 - **Size, as built**: the cap is the smaller of `QWEN_REUSE_MAX_CHARS` (1 500 000) and the model's own: 2 × (context − max output or 32 000 − 82 000) characters, at least 100 000, for a known window; 400 000 for an unknown one (`model_info.reuse_limit`).
+- **Rollover, as built** (`QWEN_PROXY_ROLLOVER`, default `summary`; `rollover.py`, `ChatCache._roll_over`): on "too large" the old chat gets one follow-up asking for a handoff summary (`rollover.summary_prompt`; no tools, no backup models, its own timing). The new chat gets the system messages of the summarized part, the summary as a fixed user ask (`SUMMARY_ASK`) plus an assistant reply, the newest whole message groups (a tool call stays with its results) within 25% of the cap or what the cap leaves beside the summary and new messages, whichever is less, and the new messages with the group that holds the first of them. Its record is keyed on the client's history but counts only what the chat holds, so later turns continue it; a move after a rejected follow-up rebuilds the same summary chat (`rollover.rebuild`); the outgrown chat's record is dropped. With `full` (the mode, not a fallback) the outgrown chat's record stays, as before the setting. Nothing is asked when the new messages alone would fill the cap, the whole history fits in the kept tail, or the conversation asked for a summary fewer than 3 turns ago (`rollover.SUMMARY_GAP`, counted by `_Record.summarized` across chats; one WARNING that the summary did not shrink the chat enough). Empty, tool-call, too-short (< 500 characters) or too-long (over `rollover.summary_limit`: 10% of the cap, at most 40 000 characters, which is also the length the prompt asks for) summaries, any other error in the summary turn, and a busy old chat fall back to the whole history with one WARNING; captcha, block, login and rate-limit errors (`AuthError`, `CaptchaRequired`, `RateLimited` and subclasses) reach the client. A re-run of the same turn reuses the old chat's answer instead of asking again. An unknown mode set in code counts as `full`. `/health.chat_reuse.rollovers` = `{summary, full}`, present once either is non-zero.
 - **Limits**: LRU of 256 chats, 2 h idle expiry. `QWEN_REUSE_CHATS=0` disables reuse.
-- `/health.chat_reuse` = `{enabled, cached_chats, reused, new, last_reason}`.
+- `/health.chat_reuse` = `{enabled, cached_chats, reused, new, last_reason}`, plus `rollovers` (as built, above).
 
 ## 5. Tool calls (OpenAI `tools` → Qwen text protocol) [T] test_tool_parsing, test_tools, test_tool_handling
 
@@ -348,7 +349,7 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 | QWEN_PROXY_AUTO_LOGIN (as built) | str, soft | off; `off`, `google` or `password`: log a logged-out tab back in (`relogin.py`) |
 | QWEN_PROXY_LOGIN_EMAIL, QWEN_PROXY_LOGIN_PASSWORD (as built) | secret | –; for `QWEN_PROXY_AUTO_LOGIN=password`; masked in logs (`eventlog.set_secrets`) |
 | QWEN_HOST | | 127.0.0.1 |
-| QWEN_PORT | int | 8090; the next free port up to +100 when the default is busy, with a notice; an explicit `--port` is used as is |
+| QWEN_PORT | int | 8090; 0-65535 (0: the system picks a free port); the next free port up to +100 when the default is busy, with a notice; an explicit `--port` is used as is; `serve` refuses a value out of range before it binds |
 | QWEN_DEBUG | bool | |
 | QWEN_PUBLIC_URL | | |
 | QWEN_BROWSER | bool | 1 |
@@ -362,10 +363,12 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 | QWEN_PROXY_UI | bool | 1 |
 | QWEN_REUSE_CHATS | bool | 1 |
 | QWEN_PROXY_REASONING (as built) | bool | 1; `off` drops reasoning from /v1/chat/completions responses |
-| QWEN_REUSE_MAX_CHARS | int | 1500000 |
-| QWEN_CODE_MODE (as built) | str, soft | off; `off`, `explicit`, `prefer` or `fallback`: the Qwen Code route (`code/router.py`), decided in `app._code_turn` before the web login and project lookup |
+| QWEN_REUSE_MAX_CHARS | int | 1500000; 0 or more |
+| QWEN_PROXY_ROLLOVER (as built) | str, soft | summary; summary or full |
+| QWEN_CODE_MODE (as built) | str, soft | off; `off`, `explicit`, `prefer` or `fallback`: the Qwen Code route (`code/router.py`), decided in `app._code_turn` before the web login and project lookup. A streamed Qwen Code turn commits to SSE at the gateway's first event (a failure before it still goes to the web route as a plain turn), then relays reasoning live with `: keep-alive` every `HEARTBEAT_SECONDS` of silence, as on the web route. An empty reply (no content, no tool call) is asked again once, except after `finish_reason: length`; after that an automatic turn runs on the web route inside the same response (one `[DONE]`, one role chunk, the gateway's `id`/`model`) |
 | QWEN_CODE_RESERVE (as built) | int, soft | 20; % of the weekly Agent limit kept for the user (0-100) |
 | QWEN_CODE_MODELS (as built) | str, soft | qwen4-max,qwen3.8-max,qwen3.8-flash; `id` or `web-id=code-id`, comma-separated |
+| QWEN_CODE_CACHE (as built) | bool, soft | 1; Qwen Code's `cache_control` markers on the system message and, on a streamed turn, the latest message (`code/backend.py cache_markers`); `off` sends the messages as they came |
 | QWEN_CODE_USER_AGENT (as built) | str | empty = `qwen-proxy/<version> (QwenCode-compatible; <platform>; <arch>)` |
 | QWEN_PROXY_CAPTCHA_SOUND / _FOCUS | bool | 1 |
 | QWEN_PROXY_CAPTCHA_SOLVE (as built) | bool | 0; drag the slider captcha once before calling a person |
@@ -373,8 +376,8 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 | QWEN_PROXY_MCP_CONFIG | | ~/.qwen-proxy/mcp.json |
 | QWEN_PROXY_URL | | http://127.0.0.1:8090 |
 | QWEN_PROXY_MCP_MODEL | | qwen4-max |
-| QWEN_PROXY_MCP_TIMEOUT | int | 300 |
-| QWEN_PROXY_MCP_LOG_LEVEL | | INFO |
+| QWEN_PROXY_MCP_TIMEOUT | int | 300; 0 or more (s; 0 = no limit) |
+| QWEN_PROXY_MCP_LOG_LEVEL | str, soft | INFO; a name Python's logging takes, any case: DEBUG, INFO, WARNING, ERROR, CRITICAL, WARN, FATAL or NOTSET |
 | QWEN_CHROME | | |
 | QWEN_BROWSER_PROFILE | | ~/.qwen/browser-profile |
 
@@ -382,6 +385,15 @@ OpenAI clients resend the whole history each turn. When a request continues a co
   - Keys are uppercased and must match `[A-Z_][A-Z0-9_]*`. Values are one line.
   - Unknown keys are refused without `--force`.
   - bool accepts 1/0/true/false/yes/no/on/off and is stored as 1/0. int must parse. A map item needs `=`.
+  - As built: a setting's `SettingSpec.choices` (compared case-insensitively; a bool as 1/0) and `minimum`/`maximum` are
+    checked by `check_value` after its own `check`, so `config set`, `POST /ui/api/settings` and server start refuse the
+    same values (`docs/DASHBOARD.md` lists them per setting). Ranges: `QWEN_PORT` 0-65535, `QWEN_PROXY_VIDEO_TIMEOUT`
+    (0 = 600 s), `QWEN_PROXY_MCP_TIMEOUT` (0 = no limit), `QWEN_REUSE_MAX_CHARS`, `QWEN_PROXY_BACKOFF`,
+    `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MAX_PER_MINUTE` and `QWEN_PROXY_REFUSAL_RETRIES` 0 or more,
+    `QWEN_CODE_RESERVE` 0-100. Every value these settings took before the ranges came in still works: at server start
+    a refused stored `QWEN_PROXY_BACKOFF` or `QWEN_REUSE_MAX_CHARS` (a negative number, which turned them off) is
+    logged and replaced by 0, which does the same. Messages read `KEY: must be from 0 to 3600 s`,
+    `KEY: must be 0 or more`, `KEY: must be one of a, b`.
   - As built: `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL` (decimal seconds, 0-3600, default 1.0), `QWEN_PROXY_NEWCHAT_JITTER` (decimal seconds, 0-60, default 1.0), `QWEN_PROXY_MAX_PER_MINUTE` (default 0 = no cap), `QWEN_PROXY_ACTIVITY` (0-60 a minute, default 4), `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS` (1-2, default 1), `QWEN_PROXY_REFUSAL_RETRIES` and `QWEN_PROXY_REFUSAL_UNDO` are soft: a value that does not parse, or a negative number, is logged at WARNING when settings load and the default is used; `config set` still refuses it.
 - **Storage**: `KEY='value'`, single-quoted, dotenv-compatible: `\` is doubled only before `\`, `'` or the end of the value, and `'` is escaped. Rewrite in place, keep other lines, header comment on create.
 - **Masking**: secrets (setting kind secret, or a key matching KEY|TOKEN|SECRET|PASSWORD) show as `***` plus the last 4 chars when longer than 12, else `***`; a key with PASSWORD in it always as `***`.
@@ -614,4 +626,4 @@ The integration pass (one agent, after all lanes): wire C↔A/B/D, F↔C/E, run 
 
 At startup, if `~/.qwen-proxy/` is missing and `~/.qwen-portal/` exists, log ONE hint: "run `qwen-proxy config import-portal`".
 
-Why not a silent fallback: two live config sources make the precedence (§7) ambiguous, and `config list --all` could not say where a value came from. Old `QWEN_PORTAL_*` environment variables are NOT read. Startup warns once if any is set, naming the new name.
+Why not a silent fallback: two live config sources make the precedence (§7) ambiguous, and `config list --all` could not say where a value came from. Old `QWEN_PORTAL_*` environment variables are NOT read.

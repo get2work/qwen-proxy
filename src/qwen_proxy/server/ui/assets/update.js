@@ -2,7 +2,7 @@
 // pip command. GET /update is the last check; POST /update/check asks GitHub (at most every 30 s).
 
 import { get, post } from "./api.js";
-import { el, fill, setText, none, fmtFull, plural } from "./dom.js";
+import { el, fill, setText, none, fmtFull, plural, copyText } from "./dom.js";
 import { openDialog } from "./dialog.js";
 
 const POLL_MS = 300000;
@@ -23,15 +23,6 @@ function statusText(data) {
   return "not checked yet";
 }
 
-async function copy(text, note) {
-  try {
-    await navigator.clipboard.writeText(text);
-    setText(note, "Copied");
-  } catch {
-    setText(note, "Could not copy: select the command and copy it");
-  }
-}
-
 export function createUpdate(slot) {
   let data = null;
   const listeners = new Set();
@@ -45,7 +36,7 @@ export function createUpdate(slot) {
     const kv = el("dl", { class: "kv" });
     const command = el("code", { class: "mono update-command" });
     const copyNote = el("span", { class: "inline-note", "aria-live": "polite" });
-    const copyButton = el("button", { class: "btn btn-small", type: "button", text: "Copy", onclick: () => copy(command.textContent, copyNote) });
+    const copyButton = el("button", { class: "btn btn-small", type: "button", text: "Copy", onclick: () => copyText(command.textContent, copyNote) });
     const checkNote = el("span", { class: "inline-note", "aria-live": "polite" });
     const checkButton = el("button", { class: "btn btn-small", type: "button", text: "Check now" });
     checkButton.addEventListener("click", async () => {

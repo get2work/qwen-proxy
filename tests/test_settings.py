@@ -158,9 +158,8 @@ def test_layers_winner(tmp_path):
     assert layers.winner("QWEN_HOST") == (None, "default")
 
 
-def test_legacy_env_vars_reported_not_read():
+def test_qwen_portal_env_vars_are_not_read():
     env = {"QWEN_PORTAL_URL": "http://x", "QWEN_PORTAL_MCP_MODEL": "m"}
-    assert s.legacy_env_vars(env) == [("QWEN_PORTAL_URL", "QWEN_PROXY_URL"), ("QWEN_PORTAL_MCP_MODEL", "QWEN_PROXY_MCP_MODEL")]
     assert s.load_settings(environ=env).proxy_url == "http://127.0.0.1:8090"
 
 

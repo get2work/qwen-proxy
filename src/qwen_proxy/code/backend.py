@@ -1,7 +1,8 @@
 """The Qwen Code gateway (``https://api.qwen.ai/compatible-mode/v1``): OpenAI chat completions, passed through.
 
-Public API: API_BASE, EFFORTS, CodeQuotaExhausted, CodeRateLimited, CodeBadRequest, CodeModelUnknown,
-CodeUnavailable, thinking_budget, gateway_body, drop_reasoning, CodeStream, CodeAnswer, CodeBackend.
+Public API: API_BASE, EFFORTS, CACHE, CodeQuotaExhausted, CodeRateLimited, CodeBadRequest, CodeModelUnknown,
+CodeUnavailable, thinking_budget, gateway_body, caching, cache_markers, drop_reasoning, CodeStream, CodeAnswer,
+CodeBackend.
 
 The body goes up almost as the client sent it (``tools``, ``tool_choice``, images, sampling), minus the proxy's own
 fields, with the bare model id and Qwen Code's thinking switch (``enable_thinking`` + ``thinking_budget``, never
@@ -10,12 +11,16 @@ fields, with the bare model id and Qwen Code's thinking switch (``enable_thinkin
 events; nothing reaches the client before the first one, so every failure up to then can still go elsewhere.
 A client that asked for no stream gets the stream put back together (:class:`CodeAnswer`): the gateway sends a
 non-streamed answer only when it is finished, which a long thinking turn would not survive.
+
+Prompt caching (QWEN_CODE_CACHE): every send gets Qwen Code's ``cache_control`` markers (:func:`cache_markers`), so a
+turn that resends the history of the last one is billed for it as a cache hit.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -27,10 +32,12 @@ from ..errors import InvalidRequest, ModelUnavailable, QuotaExhausted, QwenError
 from .auth import LOGIN_HINT, CodeAuth, CodeAuthError, user_agent
 
 __all__ = [
-    "API_BASE", "EFFORTS", "CodeQuotaExhausted", "CodeRateLimited", "CodeBadRequest", "CodeModelUnknown",
-    "CodeUnavailable", "thinking_budget", "gateway_body", "drop_reasoning", "CodeStream", "CodeAnswer",
-    "CodeBackend",
+    "API_BASE", "EFFORTS", "CACHE", "CodeQuotaExhausted", "CodeRateLimited", "CodeBadRequest", "CodeModelUnknown",
+    "CodeUnavailable", "thinking_budget", "gateway_body", "caching", "cache_markers", "drop_reasoning", "CodeStream",
+    "CodeAnswer", "CodeBackend",
 ]
+
+log = logging.getLogger(__name__)
 
 API_BASE = "https://api.qwen.ai/compatible-mode/v1"
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -44,6 +51,13 @@ _BUDGETS = {"medium": 16384, "high": 32768, "xhigh": 32768, "max": 32768}
 ANSWER_ROOM = 8192  # Qwen Code keeps min(8192, max/2) of max_tokens for the answer
 QWEN4_NO_THINKING_CAP = 131072
 _EVENT_END = re.compile(rb"\r?\n\r?\n")
+CACHE = True  # False for the rest of the process once the gateway refused the markers
+# A 400 that could be about the markers: it names them, or the content's shape (a string became a list of parts).
+# Only a resend without them that succeeds proves it.
+_MARKERS_NAMED = re.compile(r"cache_control|ephemeral", re.IGNORECASE)
+_CONTENT_SHAPE = re.compile(r"\bcontent\b.{0,60}\b(string|str|array|list)\b|\b(string|array|list)\b.{0,60}\bcontent\b",
+                            re.IGNORECASE | re.DOTALL)
+_NOT_MARKERS = re.compile(r"image|video|audio|multimodal|download|url|file|inappropriate|policy|safety", re.IGNORECASE)
 
 
 class CodeQuotaExhausted(QuotaExhausted):
@@ -119,6 +133,63 @@ def gateway_body(body: Mapping[str, Any], *, model: str, effort: str | None) -> 
     return out, f"budget {budget}"
 
 
+def caching() -> bool:
+    """Markers go up: QWEN_CODE_CACHE is not ``off`` and the gateway has not refused them in this process."""
+    from ..settings import get_settings
+
+    return CACHE and str(getattr(get_settings(), "code_cache", "on")).strip().lower() not in ("off", "0", "false")
+
+
+def _about_markers(message: str) -> bool:
+    if _MARKERS_NAMED.search(message):
+        return True
+    return bool(_CONTENT_SHAPE.search(message)) and not _NOT_MARKERS.search(message)
+
+
+def _has_content(content: Any) -> bool:
+    return bool(content) and isinstance(content, (str, list))
+
+
+def _client_marked(message: Mapping[str, Any]) -> bool:
+    content = message.get("content")
+    return "cache_control" in message or (isinstance(content, list) and any(
+        isinstance(part, dict) and "cache_control" in part for part in content))
+
+
+def cache_markers(body: Mapping[str, Any], *, history: bool) -> dict[str, Any] | None:
+    """A copy of ``body`` with Qwen Code's prompt-cache markers, or None when no message takes one.
+
+    As dashscope.ts addDashScopeCacheControl: ``{"type": "ephemeral"}`` on the last block of the system message and,
+    with ``history`` (Qwen Code: a streamed request), of the last message with content (an empty tool result or a
+    reasoning-only turn has none, so the one before it). String content becomes one text block. ``tools`` and
+    messages the client marked itself are left alone; glm models without tools get none (Qwen Code flattens those).
+    """
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return None
+    model = str(body.get("model") or "").lower()
+    if model.startswith("glm-") and not body.get("tools") and not any(
+            isinstance(m, dict) and (m.get("role") == "tool" or m.get("tool_calls")) for m in messages):
+        return None
+    targets = {next((i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "system"), None)}
+    if history:
+        targets.add(next((i for i in range(len(messages) - 1, -1, -1)
+                          if isinstance(messages[i], dict) and _has_content(messages[i].get("content"))), None))
+    out, changed = list(messages), False
+    for index in sorted(i for i in targets if i is not None):
+        message = out[index]
+        content = message.get("content")
+        if not _has_content(content) or _client_marked(message):
+            continue
+        parts = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
+        if not isinstance(parts[-1], dict):
+            continue
+        parts[-1] = {**parts[-1], "cache_control": {"type": "ephemeral"}}
+        out[index] = {**message, "content": parts}
+        changed = True
+    return {**body, "messages": out} if changed else None
+
+
 def _error_of(status: int, value: Any, retry: str | None = None) -> QwenError:
     detail = value.get("error") if isinstance(value, dict) else None
     detail = detail if isinstance(detail, dict) else {}
@@ -177,6 +248,7 @@ class CodeStream:
         self._strip = strip_reasoning
         self.done = False  # saw data: [DONE]
         self.error: QwenError | None = None  # the first {"error": ...} event; it is relayed like any other
+        self.ended = False  # the gateway's stream is read to its end
 
     async def _read(self) -> bytes | None:
         try:
@@ -227,6 +299,7 @@ class CodeStream:
             piece = await self._read()
             if piece is None:
                 self.first = self._take(final=True)
+                self.ended = True
                 if not self.first.strip():
                     raise CodeUnavailable("Qwen Code ended the stream before any output")
                 break
@@ -235,20 +308,24 @@ class CodeStream:
         if self.error is not None:
             raise self.error
 
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        if self.first:
-            yield self.first
-        while True:
+    async def read(self) -> bytes | None:
+        """The next whole events after :attr:`first`, processed; None once the stream has ended. A break raises."""
+        while not self.ended:
             piece = await self._read()
             if piece is None:
-                tail = self._take(final=True)
-                if tail:
-                    yield tail
-                break
+                self.ended = True
+                return self._take(final=True) or None
             self._buffer += piece
             ready = self._take()
             if ready:
-                yield ready
+                return ready
+        return None
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self.first:
+            yield self.first
+        while (ready := await self.read()) is not None:
+            yield ready
         if not self.done and self.error is None:
             raise CodeUnavailable("the Qwen Code stream ended before [DONE]")
 
@@ -372,6 +449,27 @@ class CodeBackend:
             await self._session.close()
         self._session = None
 
+    async def _send(self, body: dict[str, Any], *, stream: bool, history: bool) -> aiohttp.ClientResponse:
+        """POST ``body`` with the cache markers. A 400 that could be about them sends it once more without; only
+        when that goes through are the markers turned off. When it fails too, its error is raised."""
+        global CACHE
+
+        marked = cache_markers(body, history=history) if caching() else None
+        if marked is None:
+            return await self._post(body, stream=stream)
+        try:
+            return await self._post(marked, stream=stream)
+        except CodeBadRequest as exc:
+            if not _about_markers(exc.message):
+                raise
+            refused = exc.message
+        response = await self._post(body, stream=stream)
+        if CACHE:
+            CACHE = False
+            log.warning("Qwen Code refused the prompt-cache markers (%s); sending without them until the "
+                        "server restarts", refused)
+        return response
+
     async def _post(self, body: dict[str, Any], *, stream: bool) -> aiohttp.ClientResponse:
         session = await self._http()
         data = json.dumps({**body, "stream": stream}, ensure_ascii=False).encode()
@@ -404,9 +502,11 @@ class CodeBackend:
         raise AssertionError("unreachable")
 
     async def stream(self, body: dict[str, Any], *, observe: Callable[[dict], None] | None = None,
-                     strip_reasoning: bool = False) -> CodeStream:
-        """An open stream whose first event is already read: any error raised here reached no client."""
-        response = await self._post(body, stream=True)
+                     strip_reasoning: bool = False, history: bool = True) -> CodeStream:
+        """An open stream whose first event is already read: any error raised here reached no client. ``history``:
+        mark the conversation for the prompt cache too, not only the system message (a turn whose history comes
+        again)."""
+        response = await self._send(body, stream=True, history=history)
         relay = CodeStream(response, observe=observe, strip_reasoning=strip_reasoning)
         try:
             await relay.prime()
@@ -417,7 +517,7 @@ class CodeBackend:
 
     async def complete(self, body: dict[str, Any]) -> tuple[dict[str, Any], Mapping[str, str]]:
         """A non-streamed completion: the gateway's JSON object and its headers."""
-        response = await self._post(body, stream=False)
+        response = await self._send(body, stream=False, history=False)
         try:
             raw = await response.read()
         except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as exc:

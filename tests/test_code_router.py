@@ -275,7 +275,8 @@ async def test_a_projects_instruction_is_put_in_front_of_the_system_message(fake
         response = await post(app, {"model": "qwen4-max@rt_sp", "messages": messages})
         assert response.headers["X-Qwen-Backend"] == "code"
     for sent in fake.chat_bodies:
-        assert sent["messages"][0] == {"role": "system", "content": "Always answer in French.\n\nYou are an agent."}
+        assert sent["messages"][0] == {"role": "system", "content": [  # with the cache marker: test_code_cache.py
+            {"type": "text", "text": "Always answer in French.\n\nYou are an agent.", "cache_control": {"type": "ephemeral"}}]}
         assert sent["messages"][1:] == USER
     assert len(transport.called("fetch_json")) == 2  # project + files, read once (cached)
     noted = [r for r in caplog.records if "files are not carried" in r.getMessage()]
