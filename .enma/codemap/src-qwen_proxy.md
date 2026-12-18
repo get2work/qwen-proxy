@@ -163,13 +163,13 @@ file: "src/qwen_proxy/chat_cache.py"
 symbol: "_roll_over"
 ordinal: 0
 kind: "how"
-text: "Entered from chat()'s new-chat path when _plan saw \"too large\" (plan.rollover/rollover_key/new). Mode = getattr(settings, \"rollover\", \"summary\"), unknown -> full. ask(): one follow-up in the OLD chat (tools=None, fallback=False, no history/title/on_leave), under its own timing.Timing set on timing.CURRENT (only its captcha time is added to the turn's), old.busy while it runs; a busy old chat raises SummaryFailed; the reply is cached in old.asked keyed by old.parent_id so a re-run of the turn never asks twice. rollover.decide re-raises AuthError/CaptchaRequired/RateLimited (incl. QuotaExhausted, QwenBlocked) and skips asking when the new messages alone fill the cap. start(): summary -> request with the reduced messages + title_text=_title_text (client history's title source; ' ' when empty) and plan with chars=reduced, handoff, tail; full -> unchanged. The old record is deleted at the new chat's reusable DoneEvent, before the yield."
-evidence: "`if _rollover_mode(get_settings()) == \"full\":`"
-see_also: "tests/test_rollover_wiring.py"
-hash: "span2:4eb7a96cb9cad128"
-quote: "quote:fde6f366fa570253"
+text: "Entered from chat()'s new-chat path when _plan saw \"too large\". Mode = QWEN_PROXY_ROLLOVER (unknown -> full). The request's fallback.SendBudget (request.sends, or a new one) is shared: ask() runs the summary turn in the OLD chat (tools=None, fallback=True, history=None, sends=_Share(budget) = half of budget.left rounded down, drawn from the same budget), so summary + turn + their backups never exceed MAX_SENDS (8) per client request; the turn gets the rest. A RateLimited (not QuotaExhausted) raised once the share is used up becomes SummaryFailed -> full history, not a 429. Own timing.Timing (only captcha time added to the turn); old.busy while it runs; reply cached in old.asked keyed by old.parent_id (a re-run never asks twice). rollover.decide re-raises AuthError/CaptchaRequired/RateLimited; start(): summary -> reduced messages + _title_text; the old record is deleted at the new chat's reusable DoneEvent, before the yield."
+evidence: "`share = _Share(budget)`"
+see_also: "tests/test_forwarding.py test_a_rollover_request_sends_at_most_the_budget..., test_a_summary_turn_out_of_its_share...; tests/test_rollover_wiring.py"
+hash: "span2:a93b79c0594f4ce7"
+quote: "quote:4981fb0b31f90a3b"
 written: "2026-12-18"
-commit: "d970c62"
+commit: "adeca54"
 by: "coder"
 ---
 
@@ -243,6 +243,20 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/client.py"
+symbol: "create_chat"
+ordinal: 0
+kind: "trap"
+text: "A remembered model limit (known = _model_limit(model), raised without a send) must NOT go through _undo: _undo would make the backup an edit-style branch of a message never sent (reused chat) or return None (client-chosen chat with QWEN_PROXY_REFUSAL_UNDO=0), i.e. no forward and a 429. It uses undo \"again\" (same target). A stall uses \"new_chat\" (Qwen may still write in the stalled chat) or nothing. The live 17:09:56 'remembered limit -> 429 in 50 ms, no switch' was NOT this loop but the rollover summary turn (chat_cache._roll_over ask had fallback=False; rollover._PASS_ON re-raises RateLimited); repro _scratch/forwarding/test_repro.py. Tests: tests/test_forwarding.py; mutants _scratch/forwarding/mutants.py (22/22)."
+evidence: "`undo = \"again\"  # nothing was sent: the next model goes where this one would have`"
+hash: "span2:fd6737b0f2d7fa5d"
+quote: "quote:401dfe37ade3de1c"
+written: "2026-12-18"
+commit: "adeca54"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/concurrency.py"
 symbol: "pace"
 ordinal: 1
@@ -281,6 +295,20 @@ hash: "span2:947bd9f8da3381e2"
 quote: "quote:e7a1313c88b984e2"
 written: "2026-12-17"
 commit: "4bd6e9b"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/fallback.py"
+symbol: "reason_for"
+ordinal: 0
+kind: "how"
+text: "Which errors forward to the next backup (2026-12-18 forwarding round): 'upstream' for UpstreamStalled with output False, EmptyReply, UpstreamRejected (a content verdict too unless _INPUT matches: input/输入), a plain QwenError 5xx; 'rate_limit' for RateLimited/ModelQuotaExhausted; 'unavailable' for ModelUnavailable. None for AuthError/401/403, CaptchaRequired/WafBlocked (QwenBlocked too), InvalidRequest, ProjectError, QuotaExhausted (account), plain UpstreamTimeout/TransportError, uploads (_NOT_THE_MODEL), non-QwenErrors, anything after output. Removing a type from the exclusion tuple alone is usually an equivalent mutant (no later branch returns a reason for it): _scratch/forwarding/mutants.py forwards them outright instead. Tests: tests/test_fallback.py test_reason_for, tests/test_forwarding.py."
+evidence: "`if _SECURITY.search(said) and (_INPUT.search(said) or not isinstance(exc, UpstreamRejected)):`"
+hash: "span2:4bb29314c6eedbf9"
+quote: "quote:2c272b9d990fb999"
+written: "2026-12-18"
+commit: "adeca54"
 by: "coder"
 ---
 
@@ -494,6 +522,20 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/tools.py"
+symbol: "_find"
+ordinal: 0
+kind: "how"
+text: "Order: native, legacy, _json_calls (fills `data`, `between`), drop native/legacy inside data, fence rule (fenced calls with >PROSE_LIMIT prose after the fence), then the per-call prose rule: walking distinct call ends from the last, the first end with >PROSE_LIMIT prose after (markup + `between` excluded) rejects every JSON call ending there or earlier. Before 2026-12-18 only the LAST call was checked, so a mid-answer example ran beside a real tail call (this also means a real call followed by an invented result + pages + a quoted example now leaks while the example runs — HEAD ran both). No `until`/invented-turn cut any more. Then _frames/_surplus markup and de-dup. rollover.summary_problem also calls _find."
+evidence: "`for last in sorted({c.end for c in loose}, reverse=True):`"
+hash: "span2:0bde87ef12e2a35b"
+quote: "quote:1dbe713b74974227"
+written: "2026-12-18"
+commit: "adeca54"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
 symbol: "_frames"
 ordinal: 0
 kind: "how"
@@ -508,15 +550,33 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/tools.py"
+symbol: "_invented_turn"
+ordinal: 0
+kind: "how"
+text: "Called first in split_tool_calls. Finds the FIRST line-start result heading (`[User]\\n[Tool response: NAME (id=..)]` taking its whole line, or user style `Result of NAME (id=..):`) outside fences whose NAME resolves to an offered tool. If a call parsed from text[:heading] ends right before it (only whitespace/}/] between) and NAME is among those calls -> split_tool_calls cuts the text there (WARNING \"dropped the last N chars of the reply ...\"). Otherwise its position becomes _find(until=...): every call starting after it is rejected (\"it follows a tool result the model wrote itself\"). Only the first heading counts. Live cause of the 2026-12-18 qwen3.8-max leaks (model invented the result and kept writing; >1000 chars prose rule dropped the call). Tests: tests/test_tool_leak_tag.py LIVE_INVENTED/NOT_INVENTED; mutants _scratch/tool_leak3/mutants.py."
+evidence: "`return cut, named, bool(last and named in {c.name for c in calls} and _CLOSERS.fullmatch(text, last.end, cut))`"
+hash: "span2:a407c6f5586c2903"
+quote: "quote:3531fc67d370332e"
+written: "2026-12-18"
+commit: "adeca54"
+by: "coder"
+retired: true
+reason: "Removed 2026-12-18 fix round: a call + result heading + prose is textually identical to a quoted transcript (review case D ran a quoted rm -rf), and `until` dropped real calls after a quoted heading (C/C2). Such calls stay text as at HEAD."
+retired_by: "coder"
+retired_at: "2026-12-18"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
 symbol: "_json_calls"
 ordinal: 0
 kind: "how"
-text: "JSON calls count when the object starts a statement (_starts_statement: line start, after [ , >, or after a ```lang fence opener at line start), OR when it is a {\"tool_calls\":[...]} wrapper followed only by whitespace/``` to end of line (_LINE_END) - HEAD 2280c41 behaviour for well-formed envelopes, unchanged. An envelope start that _read_object rejects is retried with _salvage only at a _salvage_site, up to _SALVAGES times, and only if the text before is bracket-balanced. Surplus closers after the last kept envelope are NOT part of the call span (so they never affect the _LINE_END decision); _find's _surplus removes them from content only when they end the reply and the text before the envelope is balanced. Mid-sentence call-shaped objects go to `rejected`; wrapper chains reaching no tool go to `dropped`. Tests: tests/test_tool_leak_tag.py, test_fix_tool_leak.py, test_d_parse.py, test_tool_envelopes.py."
-evidence: "`fenced = _salvage_site(text, pos, fences)`"
-hash: "span2:87eaabd939511ba2"
-quote: "quote:a3099f12e6076880"
+text: "JSON calls count when the object starts a statement OR is a {\"tool_calls\":[...]} wrapper ending its line. Broken envelopes: _salvage only at a _salvage_site. Every successful read goes into `data`. A call-shaped `{` (_CALL_START) that does not parse becomes a broken `data` span ONLY if its raw brackets close (_raw_ends: one stack pass, types and strings ignored); one that never closes (a mention, an elided example) holds nothing. Inside a broken span a parsed call is data UNLESS: it is the next item of the envelope's own list (`item` chain), OR it stands in list position (_list_item: after [ or , — or `:` after a `}` or at list depth — and before , or ]) and is either outside a string by a naive quote count from the span start or at the list's raw depth (2), OR only whitespace/closers follow it to the end of the text (a tail call, as at HEAD). `between` = broken text between two such calls, excluded from _find's per-call prose rule. Invariant (checked by _scratch/tool_leak3/diff3.py): never runs a call HEAD does not run. Tests: tests/test_tool_leak_tag.py; mutants _scratch/tool_leak3/mutants_fix.py (7/7)."
+evidence: "`if pos < broken[1] and (pos == item or _list_item(text, pos, end, depth == listed)`"
+hash: "span2:b2b27ebef9fac8e8"
+quote: "quote:baffd731c38b9a28"
 written: "2026-12-18"
-commit: "2280c41"
+commit: "adeca54"
 by: "coder"
 ---
 

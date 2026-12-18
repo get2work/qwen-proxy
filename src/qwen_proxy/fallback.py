@@ -1,4 +1,5 @@
-"""Backup models: which model to try next when a text chat fails before output or is refused; pure.
+"""Backup models: which model to try next when a text chat fails before output or is refused, so the client gets
+the next model's answer instead of the error; pure.
 
 Public API: FALLBACK_REASONS, MAX_CHAIN, MAX_REFUSAL_RETRIES, MAX_SENDS, TEXT_CHAT_TYPES, FallbackRules, Switch,
 AttemptPlan, FallbackStats, FALLBACKS, SendBudget, parse_chain, parse_reasons, reason_for, is_rejection,
@@ -39,6 +40,7 @@ from .errors import (
     RateLimited,
     TransportError,
     UpstreamRejected,
+    UpstreamStalled,
     UpstreamTimeout,
     WafBlocked,
 )
@@ -182,9 +184,11 @@ def parse_reasons(text: str | None) -> frozenset[str]:
 # ---------------------------------------------------------------------------
 # Errors
 
-# Content-safety rejections: another model gets the same moderation, so they are final.
+# Content-safety rejections. One of the INPUT is final (every model's input gets the same check); any other may be
+# about what this model wrote, so another model is tried.
 _SECURITY = re.compile(r"inspection|security|sensitive|inappropriate|risk|violat|moderat|illegal|prohibit|"
                        r"安全|敏感|违规|违法|风险|审核", re.IGNORECASE)
+_INPUT = re.compile(r"\binput\b|输入", re.IGNORECASE)
 # Raised by upload/TTS before a model is involved; another model would fail the same way.
 _NOT_THE_MODEL = ("downloading ", "upload refused", "OSS upload", "TTS ")
 
@@ -192,19 +196,24 @@ _NOT_THE_MODEL = ("downloading ", "upload refused", "OSS upload", "TTS ")
 def reason_for(exc: BaseException, *, output_started: bool = False) -> str | None:
     """The fallback reason for an error before output: ``unavailable``, ``rate_limit``, ``upstream``, or None.
 
-    Only these fall back: ModelUnavailable; RateLimited (after client.py's own 429 retries; ModelQuotaExhausted, one
-    model's limit, at once);
-    UpstreamRejected (a 4xx or ``success:false`` before output) and a plain QwenError with
-    an HTTP 5xx status. Never: anything once ``output_started``, AuthError/KeyExpired/KeyRevoked,
-    QuotaExhausted (the chat limit is the account's, so every model shares it; chat.qwen.ai FE 0.3.65
-    names no model in it),
-    CaptchaRequired, InvalidRequest, ProjectError, WafBlocked, EmptyReply, UpstreamTimeout,
-    TransportError, a content-safety rejection, a 401/403, upload/TTS failures, client
-    disconnects (CancelledError) and every non-QwenError.
+    Everything another model could answer falls back: ModelUnavailable; RateLimited (after client.py's own 429
+    retries; ModelQuotaExhausted, one model's limit, at once, remembered or not); UpstreamRejected (a 4xx or
+    ``success:false`` before output, a content-safety verdict that is not about the input included); a plain
+    QwenError with an HTTP 5xx status; EmptyReply; UpstreamStalled before output (client.py sends it to a new chat).
+    Refusals are client.py's ``refusal`` reason. Never: anything once ``output_started``,
+    AuthError/KeyExpired/KeyRevoked, QuotaExhausted (the chat limit is the account's, so every model shares it;
+    chat.qwen.ai FE 0.3.65 names no model in it), CaptchaRequired and WafBlocked (the same tab: the Qwen Code route's
+    business), InvalidRequest, ProjectError, a plain UpstreamTimeout and TransportError (the way to Qwen, not the
+    model), an input content-safety verdict, a 401/403, upload/TTS failures, client disconnects (CancelledError)
+    and every non-QwenError.
     """
     if output_started or not isinstance(exc, QwenError):
         return None
-    if isinstance(exc, (AuthError, CaptchaRequired, InvalidRequest, ProjectError, WafBlocked, EmptyReply,
+    if isinstance(exc, UpstreamStalled):
+        return None if exc.output else "upstream"
+    if isinstance(exc, EmptyReply):
+        return "upstream"
+    if isinstance(exc, (AuthError, CaptchaRequired, InvalidRequest, ProjectError, WafBlocked,
                         UpstreamTimeout, TransportError, QuotaExhausted)):
         return None
     if isinstance(exc, ModelUnavailable):
@@ -212,7 +221,9 @@ def reason_for(exc: BaseException, *, output_started: bool = False) -> str | Non
     if isinstance(exc, RateLimited):
         return "rate_limit"
     said = f"{exc.message} {exc.details if exc.details is not None else ''}"
-    if _SECURITY.search(said) or exc.status in (401, 403) or exc.message.startswith(_NOT_THE_MODEL):
+    if exc.status in (401, 403) or exc.message.startswith(_NOT_THE_MODEL):
+        return None
+    if _SECURITY.search(said) and (_INPUT.search(said) or not isinstance(exc, UpstreamRejected)):
         return None
     if isinstance(exc, UpstreamRejected):
         return "upstream"

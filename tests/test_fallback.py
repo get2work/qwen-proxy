@@ -104,6 +104,11 @@ def test_parse_reasons():
 # -- reason_for -------------------------------------------------------------------
 
 
+def _streamed(exc: errors.UpstreamStalled) -> errors.UpstreamStalled:
+    exc.output = True
+    return exc
+
+
 @pytest.mark.parametrize(("exc", "reason"), [
     (errors.ModelUnavailable("x"), "unavailable"),
     (errors.RateLimited("x"), "rate_limit"),
@@ -121,13 +126,22 @@ def test_parse_reasons():
     (errors.ProjectNotFound("x"), None),
     (errors.ProjectRoutingDisabled("x"), None),
     (errors.WafBlocked("x"), None),
-    (errors.EmptyReply("x"), None),
-    (errors.UpstreamTimeout("x"), None),
+    (errors.EmptyReply("x"), "upstream"),           # another model may answer
+    (errors.UpstreamStalled("x"), "upstream"),      # before output; client.py sends it to a new chat
+    (_streamed(errors.UpstreamStalled("x")), None),
+    (errors.UpstreamTimeout("x"), None),              # the way to Qwen, not the model
     (errors.TransportError("x"), None),
     (errors.ConnectionLost("x"), None),
     (errors.UpstreamRejected("Qwen rejected the request: data_inspection_failed: Input data may contain "
                              "inappropriate content."), None),
-    (errors.UpstreamRejected("Qwen rejected the request: x", details={"code": "内容安全"}), None),
+    (errors.UpstreamRejected("Qwen rejected the request: 输入内容安全"), None),
+    # A verdict that may be about what this model wrote: another model is tried (a judgement call).
+    (errors.UpstreamRejected("Qwen rejected the request: x", details={"code": "内容安全"}), "upstream"),
+    (errors.UpstreamRejected("Qwen rejected the request: data_inspection_failed: Output data may contain "
+                             "inappropriate content."), "upstream"),
+    (errors.QwenError("HTTP 500: risk control", status=500), None),
+    (errors.QuotaExhausted("chat limit"), None),
+    (errors.ModelQuotaExhausted("model limit", model="qwen4-max"), "rate_limit"),
     (errors.UpstreamRejected("forbidden", status=403), None),
     (errors.UpstreamRejected("downloading https://x/a.png failed: HTTP 404", status=404), None),
     (errors.UpstreamRejected("upload refused by Qwen: quota", status=400), None),
@@ -160,7 +174,9 @@ def _raised(call, *args):
     ((raise_for_chunk, {"error": {"code": "RateLimited", "details": "too many"}}), "rate_limit"),
     ((raise_for_chunk, {"error": {"code": "Bad_Request", "details": "internal"}}), "upstream"),
     ((raise_for_chunk, {"error": {"code": "Unauthorized", "details": "token"}}), None),
-    ((raise_for_chunk, {"error": {"code": "data_inspection_failed", "details": "risk"}}), None),
+    ((raise_for_chunk, {"error": {"code": "data_inspection_failed", "details": "risk"}}), "upstream"),
+    ((raise_for_chunk, {"error": {"code": "data_inspection_failed", "details": "Input data may contain "
+                                                                             "inappropriate content."}}), None),
     ((raise_for_answer, {"status": 500, "raw": "oops"}, "completion"), "upstream"),
     ((raise_for_answer, {"status": 429, "raw": ""}, "completion"), "rate_limit"),
     ((raise_for_answer, {"status": 401, "raw": ""}, "completion"), None),

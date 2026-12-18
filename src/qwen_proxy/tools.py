@@ -11,8 +11,9 @@ calls are parsed back out of the reply text. The parser accepts, in any mix:
   is read call by call only when it ends the reply, starting a line (:func:`_salvage`).
 
 Examples are not calls: JSON must start a statement (a ``tool_calls`` wrapper may also
-end a line of prose), a fenced block followed by long prose is an example, and long
-prose after the last JSON call drops the JSON calls. Anything left in the text that
+end a line of prose), a fenced block followed by long prose is an example, and a JSON
+call followed by long prose is dropped. Call markup inside a JSON value, or inside a call
+that is not valid JSON but whose brackets close, is data. Anything left in the text that
 still looks like a call to an offered tool is logged as a WARNING.
 """
 
@@ -75,6 +76,10 @@ _FENCE_END = re.compile(r"```[ \t]*\s*\Z")
 _JSON_FENCE = re.compile(r"```(?:json\w*)?[ \t]*", re.IGNORECASE)
 _BRACKET = re.compile(r"[{}\[\]]")
 _LIST_CLOSE = re.compile(r"\s*</tool_calls>")
+_CALL_START = re.compile(r'\{[\s,]*"(?:tool_calls|name|tool|function)"\s*:')
+_CLOSERS = re.compile(r"[\s}\]]*")
+_RAW = re.compile(r'\\.|["{}\[\]]', re.DOTALL)
+_ITEM_AFTER = re.compile(r"\s*[,\]]")
 _SALVAGES = 4
 """Broken envelopes per reply read call by call: each read may run to the end of the text."""
 
@@ -871,13 +876,63 @@ def _legacy_calls(text: str, names: set[str], blocked: list[tuple[int, int]], sc
     return found
 
 
+def _raw_ends(text: str) -> dict[int, int]:
+    """Where each opening bracket closes, counting every bracket (strings may be broken); one that never closes is
+    missing. One pass, so a long reply full of unclosed fragments costs no more than one scan."""
+    ends: dict[int, int] = {}
+    stack: list[int] = []
+    for match in _BRACKET.finditer(text):
+        if match.group() in _CLOSER:
+            stack.append(match.start())
+        elif stack:
+            ends[stack.pop()] = match.end()
+    return ends
+
+
+def _raw_state(text: str, start: int, stop: int, quoted: bool, depth: int) -> tuple[bool, int]:
+    """``quoted`` and ``depth`` carried from ``start`` to ``stop`` counting every quote and bracket (strings may be broken)."""
+    for match in _RAW.finditer(text, start, stop):
+        ch = match.group()
+        if ch == '"':
+            quoted = not quoted
+        elif len(ch) == 1:
+            depth += 1 if ch in _CLOSER else -1
+    return quoted, depth
+
+
+def _list_item(text: str, start: int, end: int, colon: bool) -> bool:
+    """Whether the object at ``start``..``end`` stands where a list item does: after ``[`` or ``,``, before ``,`` or
+    ``]``. Qwen writes ``:`` for ``,``: that counts after a ``}``, or anywhere with ``colon`` (``"shape":`` in a broken
+    string reads the same)."""
+    def before(i: int) -> int:
+        while i >= 0 and text[i].isspace():
+            i -= 1
+        return i
+
+    i = before(start - 1)
+    if i >= 0 and text[i] == ":":
+        j = before(i - 1)
+        i = i if colon or j >= 0 and text[j] == "}" else -1
+    return i >= 0 and text[i] in "[,:" and bool(_ITEM_AFTER.match(text, end))
+
+
 def _json_calls(
     text: str, names: set[str], blocked: list[tuple[int, int]], rejected: list[tuple[int, int, str]],
-    dropped: list[tuple[int, int, str]], scanner: _Scanner,
+    dropped: list[tuple[int, int, str]], scanner: _Scanner, data: list[tuple[int, int]],
+    between: list[tuple[int, int]],
 ) -> list[_Found]:
+    """JSON calls; ``data`` collects the span of every JSON value read and of every call-shaped ``{`` that does not
+    parse but whose brackets close, so nothing inside them is taken for a call; ``between`` the broken text between
+    two calls of such a list (not prose after the first)."""
     found: list[_Found] = []
     fences: list[tuple[int, int]] | None = None
+    raw_ends: dict[int, int] | None = None
     salvages = 0
+    broken: tuple[int, int] = (0, 0)
+    item = -1  # where the next item of the broken envelope's own list may start
+    listed = -1  # the depth of that list's items
+    scanned, quoted, depth = 0, False, 0  # at ``scanned``, counted raw from the broken span's start
+    called = -1  # end of the last call of that list
     pos = text.find("{")
     while pos != -1:
         span = _inside(pos, blocked)
@@ -896,12 +951,45 @@ def _json_calls(
                 if read and not _brackets_closed(text, pos, blocked + [(f.start, f.end) for f in found]):
                     read = None
         if read is None:
+            # Its strings may be broken, so an example quoted in one (`"content": "...{"tool_calls": ...`) reads
+            # as JSON of its own here.
+            # One that never closes is a mention (`starts with {"tool_calls": [`, an elided example): it holds
+            # nothing, or a real call after it would leak.
+            close = None
+            if pos >= broken[1] and _CALL_START.match(text, pos):
+                raw_ends = _raw_ends(text) if raw_ends is None else raw_ends
+                close = raw_ends.get(pos)
+            if close is not None:
+                broken = (pos, close)
+                data.append(broken)
+                scanned, quoted, depth, called = pos, False, 0, -1
+                head = _ENVELOPE.match(text, pos)
+                list_at = _SPACE.match(text, head.end()).end() if head else -1
+                listed = 2 if text.startswith("[", list_at) else -1
+                item = _GAP.match(text, list_at + 1).end() if listed > 0 else -1
             pos = text.find("{", pos + 1)
             continue
         end, value = read
+        data.append((pos, end))
         # A whole object is consumed even when it is no call, so nothing nested in an example matches.
         chains: list[str] = []
         calls = _calls_in(value, names, chains) or []
+        if pos < broken[1]:
+            quoted, depth = _raw_state(text, scanned, pos, quoted, depth)
+            scanned = pos
+        if pos < broken[1] and (pos == item or _list_item(text, pos, end, depth == listed)
+                                and (not quoted or depth == listed)):
+            # A whole call of the list runs, as at HEAD, also after a broken item; one in a broken string is data.
+            item = _GAP.match(text, end).end()
+            scanned = end
+            if calls:
+                if called >= 0:
+                    between.append((called, pos))
+                called = end
+        elif pos < broken[1] and (calls or chains) and not _CLOSERS.fullmatch(text, end):  # a tail call runs, as at HEAD
+            rejected.append((pos, end, "it sits inside a tool call that is not valid JSON, so it was taken for data"))
+            pos = text.find("{", end)
+            continue
         # The wrapper is the format the prompt asks for: after prose on the same line it still counts
         # when it ends the line (qwen4-max wrote "...conventions: {"tool_calls": [...]}", 2026-12-17).
         if _starts_statement(text, pos) or (_is_wrapper(value) and _LINE_END.match(text, end)):
@@ -1020,7 +1108,12 @@ def _find(
     scanner = _Scanner(text)
     legacy = _legacy_calls(text, names, native_spans, scanner)
     blocked = native_spans + [(f.start, f.end) for f in legacy]
-    calls = native + legacy + _json_calls(text, names, blocked, rejected, dropped, scanner)
+    data: list[tuple[int, int]] = []
+    between: list[tuple[int, int]] = []
+    json_calls = _json_calls(text, names, blocked, rejected, dropped, scanner, data, between)
+    # Markup in a JSON string is what an argument says (a file that documents the native form), not a call.
+    native_spans = [span for span in native_spans if not _inside(span[0], data)]
+    calls = [c for c in native + legacy if not _inside(c.start, data)] + json_calls
     markup = native_spans + [(f.start, f.end) for f in calls]
 
     for start, end in _fences(text):
@@ -1029,12 +1122,15 @@ def _find(
             rejected += [(c.start, c.end, "it is in a fenced example followed by prose") for c in inside]
             calls = [c for c in calls if c not in inside]
 
+    # Each JSON call, not only the last: an example mid-answer ran beside a real call at the end (before 2026-12-18).
+    # Prose after a call only grows towards the start, so the first late one from the end makes all before it late.
     loose = [c for c in calls if not c.native]
-    if loose:
-        last = max(c.end for c in loose)
-        if _prose_after(text, last, markup) > PROSE_LIMIT:
-            rejected += [(c.start, c.end, f"more than {PROSE_LIMIT} chars of prose follow it") for c in loose]
-            calls = [c for c in calls if c.native]
+    for last in sorted({c.end for c in loose}, reverse=True):
+        if _prose_after(text, last, markup + between) > PROSE_LIMIT:
+            late = [c for c in loose if c.end <= last]
+            rejected += [(c.start, c.end, f"more than {PROSE_LIMIT} chars of prose follow it") for c in late]
+            calls = [c for c in calls if c not in late]
+            break
 
     calls.sort(key=lambda c: c.start)
     markup += _frames(text, sorted({(c.start, c.end) for c in calls if not c.native}))

@@ -362,6 +362,9 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROXY_FALLBACK_ON", "str", "fallback_on", "unavailable,rate_limit,upstream,refusal",
                 "When to move to a backup model: unavailable, rate_limit, upstream, refusal (comma-separated), or off.",
                 check=_check_fallback_on, off="off", placeholder="unavailable,rate_limit", input="list"),
+    SettingSpec("QWEN_PROXY_FALLBACK_NOTE", "bool", "fallback_note", False,
+                "When a backup model answers, say which one in a line of reasoning_content before the answer (the "
+                "answer itself is never changed).", soft=True),
     SettingSpec("QWEN_PROXY_REASONING", "bool", "reasoning", True,
                 "Pass Qwen's thinking on to your client as reasoning_content next to the answer. Off sends only the "
                 "answer."),
@@ -509,6 +512,7 @@ class Settings:
     refusal_undo: bool = True
     fallback_models: str = ""
     fallback_on: str = "unavailable,rate_limit,upstream,refusal"
+    fallback_note: bool = False
     reasoning: bool = True
     context_length: str = ""
     max_concurrent: int = 4

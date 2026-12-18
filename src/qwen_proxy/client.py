@@ -256,8 +256,9 @@ class QwenClient:
         :class:`RefusalStats` allows it). A turn that Qwen rejects in a chat that existed before the
         request, and a rejected branch, each move the turn once to a new chat with the whole history;
         ``request.on_leave`` names the chat left and why (``rejected``). A t2t turn that stalls before any
-        output (:class:`UpstreamStalled`, QWEN_PROXY_STALL_TIMEOUT) moves the same way (``stalled``), once; a
-        second stall is raised. At most ``fallback.MAX_SENDS`` sends go out per
+        output (:class:`UpstreamStalled`, QWEN_PROXY_STALL_TIMEOUT) moves the same way (``stalled``): to the next
+        backup while one is left, else once to the same model; a second stall is raised. A model whose limit
+        is remembered is skipped without a send. The client gets an error only when no model answered. At most ``fallback.MAX_SENDS`` sends go out per
         request (``request.sends``, shared with the server's 401 re-run); then the last error stands.
         Image, video and TTS turns never go to another model or chat. The turn holds a
         ``concurrency.TURNS`` slot.
@@ -280,6 +281,7 @@ class QwenClient:
         whole = None if request.followup else target.request
         rate_sends = refusals = 0
         moved_turn = moved_branch = shown = reasoned = stalled = False
+        note = bool(getattr(settings, "fallback_note", False))  # QWEN_PROXY_FALLBACK_NOTE: name the backup that answers
         # The requested model's own limit, and the backups found limited after it: the client hears of the first.
         requested_limit: ModelQuotaExhausted | None = None
         limited_backups: list[str] = []
@@ -331,6 +333,10 @@ class QwenClient:
                                       info=info)
                     try:
                         async for event in turn:
+                            if note and plan.fell_back and isinstance(event, _ANSWER_EVENTS):
+                                # Reasoning, never content: tool-call text and the reply stay byte for byte.
+                                note = False
+                                yield ReasoningEvent(_backup_note(plan, reasoned))
                             if isinstance(event, DoneEvent):
                                 # Before the yield: a consumer may close this generator as soon as it has the DoneEvent.
                                 self._turn_done(event)
@@ -371,7 +377,9 @@ class QwenClient:
                     elif not budget.left:
                         pass
                     elif isinstance(exc, UpstreamStalled) and not exc.output:
-                        if stalled or not can_leave:
+                        if can_leave and plan.has_next("upstream"):
+                            pass  # a backup model takes it, in a new chat (below)
+                        elif stalled or not can_leave:
                             logger.warning("%s; not sent to the web chat again (%s): Qwen Code takes the turn if "
                                            "QWEN_CODE_MODE allows it, else it fails", exc.message,
                                            "it stalled twice" if stalled else "it cannot move to a new chat")
@@ -413,12 +421,21 @@ class QwenClient:
                         target = _Target(whole, None, None)
                         continue
                     reason = fallback.reason_for(exc, output_started=info.output)
-                    undo = self._undo(target, can_leave) if reason else None
+                    if not reason:
+                        undo = None
+                    elif known is not None:
+                        undo = "again"  # nothing was sent: the next model goes where this one would have
+                    elif isinstance(exc, UpstreamStalled):
+                        undo = "new_chat" if can_leave else None  # Qwen may still be writing in that chat
+                    else:
+                        undo = self._undo(target, can_leave)
                 next_model = plan.next(reason) if reason and undo and budget.left else None
                 if next_model is None:
                     failure = error or QwenError("the reply was a refusal and could not be sent again")
-                    if requested_limit is not None and isinstance(failure, ModelQuotaExhausted):
-                        failure = _limited_too(requested_limit, limited_backups)
+                    if requested_limit is not None and reason:
+                        # The client asked for a model that is limited; a backup's own failure is told with it.
+                        failure = _limited_too(requested_limit, limited_backups,
+                                               None if isinstance(failure, ModelQuotaExhausted) else (model, failure))
                     if not budget.left:
                         logger.warning("Gave up after %d sends to Qwen for one request: %s", budget.limit,
                                        failure.message)
@@ -433,9 +450,12 @@ class QwenClient:
                 if reason == "refusal":
                     REFUSALS.retried += 1
                 why = "refused the request" if error is None else f"failed before output ({reason}: {error.message})"
-                where = f"as an edit in chat {target.chat_id}" if undo == "branch" else "in a new chat"
+                where = (f"as an edit in chat {target.chat_id}" if undo == "branch"
+                         else f"in chat {target.chat_id}" if undo == "again" and target.chat_id else "in a new chat")
                 logger.warning("%s %s; sending the turn to %s %s", model, why, next_model, where)
                 _note_switch(model, next_model, reason)
+                if undo == "new_chat" and isinstance(error, UpstreamStalled) and request.on_leave is not None:
+                    request.on_leave(target.chat_id, "stalled")
                 if reasoned:
                     yield ReasoningEvent(f"\n\n[{'retrying' if next_model == model else 'switched to'} {next_model}]\n\n")
                 if undo == "branch":
@@ -1042,13 +1062,29 @@ def _raise_model_limit(answer: str, decoder: ChunkDecoder) -> None:
     raise quota_error(answer, None)
 
 
-def _limited_too(requested: ModelQuotaExhausted, backups: list[str]) -> ModelQuotaExhausted:
-    """The requested model's limit, when every backup tried was limited too: it is the model the client asked for."""
-    if not backups:
+_ANSWER_EVENTS = (ContentEvent, ToolCallsEvent, MediaEvent, DoneEvent)  # the attempt that sends one is the answer
+
+
+def _backup_note(plan: fallback.AttemptPlan, reasoned: bool) -> str:
+    """QWEN_PROXY_FALLBACK_NOTE's line: which model answered instead of the requested one, and why it moved."""
+    reasons = ", ".join(dict.fromkeys(s.reason for s in plan.switches if s.from_model != s.to_model))
+    gap = "\n\n" if reasoned else ""
+    return f"{gap}[{plan.current} answered instead of {plan.requested}: {reasons}]\n\n"
+
+
+def _limited_too(requested: ModelQuotaExhausted, backups: list[str],
+                 failed: tuple[str, QwenError] | None = None) -> ModelQuotaExhausted:
+    """The requested model's limit, when no backup answered: it is the model the client asked for. ``backups`` were
+    limited too; ``failed`` is the last backup's other failure."""
+    if not backups and failed is None:
         return requested
     many = len(backups) > 1
-    message = (f"{requested.message}; the backup model{'s' if many else ''} {', '.join(backups)} "
-               f"{'are' if many else 'is'} limited too")
+    message = requested.message
+    if backups:
+        message += (f"; the backup model{'s' if many else ''} {', '.join(backups)} "
+                    f"{'are' if many else 'is'} limited too")
+    if failed is not None:
+        message += f"; the backup model {failed[0]} failed too ({failed[1].message})"
     return ModelQuotaExhausted(message, model=requested.model, recovers_at=requested.recovers_at, said=requested.said,
                                details=requested.details)
 
