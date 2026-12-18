@@ -29,7 +29,7 @@ export function createUpdate(slot) {
 
   const behindNode = el("span", { class: "update-behind" });
   const notice = el("button", { class: "update-notice", type: "button", hidden: true, "aria-haspopup": "dialog", onclick: openPanel },
-    "Update available", behindNode);
+    "Update", el("span", { class: "update-word", text: " available" }), behindNode);
   slot.append(notice);
 
   function details() {
@@ -100,7 +100,7 @@ export function createUpdate(slot) {
     }, { wide: true });
   }
 
-  const section = el("div", { class: "section" }, el("h3", { text: "Update" }), details().node);
+  const section = el("div", { class: "section card" }, el("h3", { text: "Update" }), details().node);
 
   let timer = null;
   function schedule() {

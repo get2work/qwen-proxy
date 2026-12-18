@@ -16,6 +16,20 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/attachments.py"
+symbol: "file_part"
+ordinal: 0
+kind: "how"
+text: "file/input_file parts -> FilePart (cleaned filename, data repr=False, content_type for Qwen, kind document|text|image); the decoding is in _decode, which first runs check_encodable (lone surrogate in any string or key of the part -> 400 naming the field; check_messages does the same for image_url/input_image parts). Names: clean_name = last path component (/ and \\), Cc/Cf/Zl/Zp/Cs removed, Zs made plain; 1-255 chars after cleaning else 400. Kind by extension, then declared type, then bytes; kind \"text\" ONLY if _decoded: UTF-8 or BOM UTF-16 decodes cleanly AND no C0 control but \\t \\n \\f \\r (_CONTROLS) in either branch; text-named/declared bytes that are not = (\"document\", text/plain), with a NUL = 400. BMP is not in IMAGE_TYPES (file part refused; image_url BMP still uploaded). Decoded ONCE per request: check_messages sets the ContextVar _DECODED (id(part) -> (part, FilePart)); file_part reads it; client._attach_parts calls forget() after upload/inline. Base64 via binascii.a2b_base64(strict_mode=True) over a memoryview of url.encode(). Tests: tests/test_file_parts.py; mutants _scratch/file_parts/mutants.py (54/54 on 2026-12-18)."
+evidence: "`found = memo.get(id(part)) if memo is not None else None`"
+hash: "span2:7188a23c6a3af9fa"
+quote: "quote:72e78125fc0cf10d"
+written: "2026-12-18"
+commit: "b84227a"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/browser.py"
 symbol: "_captcha_up"
 ordinal: 0
@@ -117,6 +131,20 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/chat_cache.py"
+symbol: "_chars"
+ordinal: 0
+kind: "trap"
+text: "The reuse size count strips base64 data: URLs (attachments.without_data). The conversation KEY (_content_key) must still tell files apart: since 2026-12-18 it replaces each data: URL by its header + sha256 (_digested, hashed in 1 MB slices) instead of the full base64 (which copied a 27 MB string ~4 times). So _content_key(content) alone is already small; the old mutant \"count without without_data\" became equivalent and was replaced by \"count _canonical(content)\". Proven by tests/test_file_parts.py::test_a_later_turn_reuses_the_chat_without_uploading_the_old_turns_file_again and ::test_the_reuse_key_holds_a_digest_of_a_file_not_its_base64."
+evidence: "`size = len(_content_key(without_data(message.get(\"content\"))))`"
+hash: "span2:cb418fca80e5cb64"
+quote: "quote:e58ab7b211a8592b"
+written: "2026-12-18"
+commit: "b84227a"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/chat_cache.py"
 symbol: "_mismatch"
 ordinal: 0
 kind: "trap"
@@ -183,6 +211,20 @@ text: "ChatRequest.on_leave(chat_id, why): why is \"rejected\" or \"stalled\" (c
 hash: "span2:3176689fd24b700f"
 written: "2026-12-18"
 commit: "8258931"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "_attach_parts"
+ordinal: 0
+kind: "how"
+text: "The upload pass of a turn (_prepare calls it). 1) Scans request.messages for image_url parts (kind image) and file parts (FilePart.kind), deduped, checking every part before any upload. 2) Calls _offload_large_results (HEAD b84227a's code, verbatim): every tool result > LARGE_RESULT_CHARS uploaded first, preview inline; they are NOT in attachments.fit and never give way. 3) attachments.fit over the parts' kinds with room = MAX_DOCUMENTS/MAX_IMAGES minus the request's OWN files (`own`, taken before the offload) by file_class: text gives way first (inline_text part), then oldest PDFs/Office and images -> left_out text part. One WARNING; timing.not_attached += left. Files order: own, offloaded results, parts in message order. A request without file/image parts sends HEAD's exact completion payload (_scratch/file_parts/run_compare.cmd). Tests: tests/test_file_parts.py test_large_tool_results_*."
+evidence: "`own = request.files`"
+hash: "span2:9b9a0a5912077bee"
+quote: "quote:1840e2108ac474a2"
+written: "2026-12-18"
+commit: "b84227a"
 by: "coder"
 ---
 

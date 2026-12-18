@@ -346,7 +346,8 @@ def timing_line(summary: RequestSummary) -> str | None:
     + other 0.0 (attempts 1, captcha 0.0, mode Auto)``; ``mode`` is the thinking mode sent (left out when no turn was
     sent), ``retry`` joins the sum when an earlier attempt failed, ``rollover`` when the old chat was asked for a
     summary (``rollover summary`` or ``rollover full`` goes in the brackets when the conversation moved), ``upload``
-    when the turn uploaded files (their count goes in the brackets), ``setup`` from 0.05 s on (chat creation, a
+    when the turn uploaded files (their count goes in the brackets, and ``not attached N`` for files Qwen's
+    per-message caps left out), ``setup`` from 0.05 s on (chat creation, a
     captcha on ``chats/new``); ``stalls N`` goes in the brackets when the stall guard ended an attempt. ``other`` is what no phase covers (the login and project lookup, the end of the
     response), as on the page. None for a request that sent no chat turn."""
     times = summary.chat_timing
@@ -363,6 +364,7 @@ def timing_line(summary: RequestSummary) -> str | None:
     retry += f" + upload {s['upload_ms']:.1f}" if times["uploads"] else ""
     retry += f" + setup {s['setup_ms']:.1f}" if times["setup_ms"] >= 50 else ""
     uploads = f", uploads {times['uploads']}" if times["uploads"] else ""
+    uploads += f", not attached {times['not_attached']}" if times["not_attached"] else ""
     uploads += f", stalls {times['stalls']}" if times["stalls"] else ""
     mode = f", mode {times['thinking_mode']}" if times["thinking_mode"] else ""
     mode += f", rollover {summary.rollover}" if summary.rollover else ""

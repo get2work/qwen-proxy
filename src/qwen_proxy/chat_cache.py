@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from . import rollover, timing as timings
+from .attachments import without_data
 from .contracts import ContentEvent, DoneEvent, ErrorEvent, ToolCallsEvent
 
 if TYPE_CHECKING:
@@ -67,9 +68,26 @@ def _content_key(content: Any) -> str:
             if isinstance(part, dict) and part.get("type") in ("text", "input_text"):
                 pieces.append(str(part.get("text", "")))
             else:
-                pieces.append(_canonical(part))
+                pieces.append(_canonical(_digested(part)))
         return _collapse(" ".join(pieces))
     return _collapse(_canonical(content))
+
+
+def _digested(value: Any) -> Any:
+    """``value`` with each base64 ``data:`` URL as its header and a sha256 of it: the same key for the same file, without
+    copying a 27 MB string several times over (a 20 MB attachment peaked at 207 MB traced while keyed in full)."""
+    if isinstance(value, str):
+        if value[:5].lower() != "data:" or ";base64," not in value[:200]:
+            return value
+        digest = hashlib.sha256()
+        for start in range(0, len(value), 1 << 20):
+            digest.update(value[start:start + (1 << 20)].encode("utf-8"))
+        return f"{value[:value.index(',')]},sha256:{digest.hexdigest()}"
+    if isinstance(value, list):
+        return [_digested(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _digested(item) for key, item in value.items()}
+    return value
 
 
 def _call_key(call: Any) -> list[str]:
@@ -111,7 +129,8 @@ def _link(previous: str, key: str) -> str:
 
 
 def _chars(message: Message) -> int:
-    size = len(_content_key(message.get("content")))
+    # An attachment's base64 is not text in the chat: counted, a 2 MB file would roll the chat over on the next turn.
+    size = len(_content_key(without_data(message.get("content"))))
     for call in message.get("tool_calls") or []:
         size += sum(len(part) for part in _call_key(call))
     return size

@@ -11,6 +11,7 @@ import dataclasses
 import functools
 import json
 import logging
+import mimetypes
 import re
 import time
 from collections.abc import AsyncIterator, Callable
@@ -174,6 +175,18 @@ class _Target:
     def attempt(self, model: str) -> ChatRequest:
         return dataclasses.replace(self.request, model=model, conversation_id=self.chat_id, parent_id=self.parent,
                                    user_action=self.action)
+
+
+@dataclasses.dataclass
+class _Attachment:
+    """One distinct attachment a client put in a turn (``_attach_parts``): an image URL or a decoded file part, and
+    where it occurs as (message, part) indexes."""
+
+    kind: str                      # "document", "text" or "image" (attachments.fit)
+    item: Any
+    name: str                      # how logs and the prompt name it
+    places: list[tuple[int, int]]
+    upload_name: str | None = None  # an image URL's upload name (_image_name)
 
 
 def _media_kind(chat_type: str) -> Any:
@@ -433,8 +446,7 @@ class QwenClient:
         ))
 
     async def _prepare(self, request: ChatRequest) -> ChatRequest:
-        request = await self._offload_large_results(request)
-        return await self._attach_images(request)
+        return await self._attach_parts(request)
 
     # -- the chat record and titles -------------------------------------------
 
@@ -713,23 +725,81 @@ class QwenClient:
                 )
             await asyncio.sleep(self.video_poll_interval)
 
-    async def _attach_images(self, request: ChatRequest) -> ChatRequest:
-        """Upload ``image_url`` message parts (data: or http(s) URLs only) and attach them as Qwen files."""
-        urls: list[str] = []
-        for message in request.messages:
+    async def _attach_parts(self, request: ChatRequest) -> ChatRequest:
+        """Upload the turn's attachments and attach them as Qwen files, each once: tool results over
+        :data:`LARGE_RESULT_CHARS` as before (``_offload_large_results``), then ``image_url`` parts (data: or http(s)
+        URLs only) and file parts (``attachments.file_part``) in message order. Every part is checked before the first
+        upload. The turn is ONE Qwen message however many messages it folds (a new chat with the whole history), so
+        Qwen's per-message caps apply to the parts with the request's own ``files`` (``attachments.fit``); offloaded
+        tool results neither count nor give way. Text over the caps is written into the prompt, and a PDF, Office
+        file or image over them is named at its place instead, with one WARNING and ``timing.not_attached``."""
+        from .attachments import (MAX_DOCUMENTS, MAX_IMAGES, check_count, file_part, fit, forget, image_label,
+                                  inline_text, left_out)
+
+        found: list[_Attachment] = []
+        keys: dict[Any, _Attachment] = {}
+        images = 0
+        for i, message in enumerate(request.messages):
             content = message.get("content") if isinstance(message, dict) else None
-            for part in content if isinstance(content, list) else []:
+            check_count(i, content)
+            for j, part in enumerate(content if isinstance(content, list) else []):
                 url = _image_part_url(part)
-                if url is not None and url not in urls:
-                    urls.append(url)
-        if not urls:
+                if url is not None and not url.startswith(("data:", "https://", "http://")):
+                    raise InvalidRequest("image_url must be a data: URL or an http(s) URL")
+                item = url if url is not None else file_part(part, f"messages[{i}].content[{j}]")
+                if item is None:
+                    continue
+                key = item if isinstance(item, str) else (item.filename, item.data)
+                if key in keys:
+                    keys[key].places.append((i, j))
+                    continue
+                if isinstance(item, str):
+                    images += 1
+                    name = _image_name(item, images)
+                    found.append(_Attachment("image", item, name or image_label(item), [(i, j)], name))
+                else:
+                    found.append(_Attachment(item.kind, item, item.filename, [(i, j)]))
+                keys[key] = found[-1]
+        keys.clear()  # its keys hold the files' bytes, which go as each is uploaded
+        own = request.files
+        request = await self._offload_large_results(request)
+        if not found:
             return request
+        taken_images = sum(1 for f in own if f.get("file_class") == "vision")
+        inline, left = fit([a.kind for a in found], documents=MAX_DOCUMENTS - (len(own) - taken_images),
+                           images=MAX_IMAGES - taken_images)
+        messages = [dict(m) if isinstance(m, dict) else m for m in request.messages]
+        for n in sorted(inline | left):
+            attachment = found[n]
+            for i, j in attachment.places:
+                content = messages[i]["content"] = list(messages[i]["content"])
+                forget(content[j])
+                text = (inline_text(attachment.name, attachment.item.text()) if n in inline
+                        else left_out(attachment.name, attachment.kind))
+                content[j] = {"type": "text", "text": text}
+        if inline or left:
+            logger.warning(
+                "Qwen takes at most %d documents and %d images in one message, and this turn holds %d and %d: %s",
+                MAX_DOCUMENTS, MAX_IMAGES, sum(a.kind != "image" for a in found) + len(own) - taken_images,
+                sum(a.kind == "image" for a in found) + taken_images, "; ".join(
+                    f"{what} {len(group)} ({', '.join(found[n].name for n in sorted(group))})"
+                    for what, group in (("written into the prompt as text", inline),
+                                        ("named in it but not attached", left)) if group))
+            timings.current().not_attached += len(left)
         files = list(request.files)
-        for url in urls:
-            if not url.startswith(("data:", "https://", "http://")):
-                raise InvalidRequest("image_url must be a data: URL or an http(s) URL")
-            files.append(await self._timed_upload(UploadSource(url=url), request.token))
-        return dataclasses.replace(request, files=files)
+        for n in [n for n in range(len(found)) if n not in inline and n not in left]:
+            attachment = found[n]
+            if isinstance(attachment.item, str):
+                source = UploadSource(url=attachment.item, filename=attachment.upload_name)
+                files.append(await self._timed_upload(source, request.token))
+            else:
+                logger.info("Uploading %s for the turn", attachment.item.describe())
+                files.append(await self._timed_upload(attachment.item.source(), request.token,
+                                                      parse=attachment.kind != "image"))
+                for i, j in attachment.places:
+                    forget(request.messages[i]["content"][j])
+            attachment.item = None  # its bytes can go
+        return dataclasses.replace(request, messages=messages, files=files)
 
     async def _model_message(self, model: str, token: str | None, exc: ModelUnavailable) -> str:
         try:
@@ -795,11 +865,17 @@ class QwenClient:
 
         return await upload(self._transport, source, token=token)
 
-    async def _timed_upload(self, source: UploadSource, token: str | None) -> UploadedFile:
-        """An upload for the turn's own messages, counted in the request's ``upload_ms`` and ``uploads``."""
+    async def _timed_upload(self, source: UploadSource, token: str | None, *, parse: bool = False) -> UploadedFile:
+        """An upload for the turn's own messages, counted in the request's ``upload_ms`` and ``uploads``; ``parse``:
+        a document Qwen parses before it is attached (``upload.parse_file``), its wait counted too."""
+        from .upload import parse_file
+
         started = timings.clock()
         try:
-            return await self.upload(source, token=token)
+            uploaded = await self.upload(source, token=token)
+            if parse:
+                await parse_file(self._transport, uploaded, token=token)
+            return uploaded
         finally:
             timings.current().uploaded(started)
 
@@ -862,6 +938,19 @@ def _image_part_url(part: Any) -> str | None:
     if isinstance(value, dict):
         value = value.get("url")
     return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _image_name(url: str, n: int) -> str | None:
+    """The name Qwen gets for the turn's ``n``-th ``image_url`` upload from a ``data:`` URL, which carries none:
+    ``image-1.png``, the extension from its MIME type. None for an http(s) URL: upload._read takes its last path
+    segment (``attachments.clean_name``). Not part of the chat-reuse key, which is the part as the client sent it."""
+    from .attachments import IMAGE_TYPES
+
+    if not url.startswith("data:"):
+        return None
+    mime = url[5:].partition(",")[0].split(";", 1)[0].strip().lower()
+    extension = next((e for e, t in IMAGE_TYPES.items() if t == mime), None) or mimetypes.guess_extension(mime) or ""
+    return f"image-{n}{extension}"
 
 
 def _is_large_result(message: Message) -> bool:

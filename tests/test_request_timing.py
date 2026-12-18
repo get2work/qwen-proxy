@@ -390,7 +390,7 @@ def test_the_summary_and_the_log_never_contain_text(clock, caplog):
     assert set(summary["timing"]) == {"total_ms", "queued_ms", "retry_ms", "first_byte_ms", "thinking_ms",
                                       "answer_ms", "captcha_ms", "attempts", "reasoning_chars", "answer_chars",
                                       "tool_calls", "finish_reason", "thinking_mode", "rollover_ms", "waiting_ms",
-                                      "setup_ms", "upload_ms", "uploads", "bytes", "empty_chunks",
+                                      "setup_ms", "upload_ms", "uploads", "not_attached", "bytes", "empty_chunks",
                                       "alternative_chunks", "stalls"}
     assert summary["timing"].pop("thinking_mode") == "Auto"  # the one string: a fixed name, never text
     assert summary["timing"].pop("finish_reason") is None  # the web route has none
@@ -490,7 +490,7 @@ def test_uploads_are_counted_and_timed_outside_every_other_phase(clock):
     with serve(qwen, upload=slow_upload(clock, 1.5, seen)) as http:
         chat(http, stream=False, tools=[LOOKUP], messages=messages)
         got = last_timing(http)
-    assert seen == ["tool-result-c1.txt", "data:image/png;base64,iVBORw0KGgo=", "https://example.com/b.png"]
+    assert seen == ["tool-result-c1.txt", "image-1.png", "https://example.com/b.png"]
     assert (got["uploads"], got["upload_ms"]) == (3, 4500)
     assert phases(got) == (500, 500, 1000, 0, 0)  # the uploads are in none of these
 

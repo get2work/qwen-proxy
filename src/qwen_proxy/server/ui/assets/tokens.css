@@ -1,0 +1,186 @@
+/* qwen-proxy design tokens: type, space, radius, motion, and the light and dark palettes.
+   theme-boot.js sets data-mode (light|dark) and data-accent on <html> before the first paint; a custom accent
+   arrives as inline custom properties computed there (contrast-checked), so it wins over the presets below. */
+
+:root {
+  /* type */
+  --font-sans: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", ui-monospace, "SF Mono", Consolas, "Liberation Mono", monospace;
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 26px;
+  --text-3xl: 40px;
+  --leading: 1.5;
+  --leading-tight: 1.25;
+  --weight-medium: 550;
+  --weight-strong: 650;
+
+  /* space (4 px grid) */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-8: 32px;
+  --s-10: 40px;
+
+  /* shape */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-pill: 999px;
+  --rail-w: 228px;
+  --content-max: 1480px;
+
+  /* motion */
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --ease-in-out: cubic-bezier(0.6, 0, 0.3, 1);
+  --t-fast: 120ms;
+  --t-med: 200ms;
+  --t-slow: 320ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --t-fast: 0ms;
+    --t-med: 0ms;
+    --t-slow: 0ms;
+  }
+}
+
+/* ---- dark (default before the boot script runs) ---- */
+:root,
+:root[data-mode="dark"] {
+  color-scheme: dark;
+  --bg: #0d0f12;
+  --bg-elev: #111418;
+  --surface: #15181c;
+  --surface-2: #1b1f24;
+  --surface-3: #232830;
+  --hover: #20252b;
+  --border: #272c33;
+  --border-strong: #3a414a;
+  --text: #e8ebef;
+  --text-muted: #a3acb7;
+  --text-faint: #8a939e;
+  --ok: #5ccf8c;
+  --warn: #f0b54a;
+  --bad: #ff7b72;
+  --info: #72b4ff;
+  --ok-soft: rgb(92 207 140 / 0.13);
+  --warn-soft: rgb(240 181 74 / 0.13);
+  --bad-soft: rgb(255 123 114 / 0.13);
+  --info-soft: rgb(114 180 255 / 0.13);
+  --shadow-1: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 1px 2px rgb(0 0 0 / 0.4);
+  --shadow-2: 0 1px 0 rgb(255 255 255 / 0.04) inset, 0 8px 24px rgb(0 0 0 / 0.45);
+  --shadow-3: 0 24px 64px rgb(0 0 0 / 0.6), 0 0 0 1px rgb(255 255 255 / 0.06);
+  --scrim: rgb(5 6 8 / 0.62);
+  --code-bg: #0f1215;
+  --mark: rgb(240 181 74 / 0.32);
+  --track: #262b32;
+}
+
+:root[data-mode="light"] {
+  color-scheme: light;
+  --bg: #f4f5f7;
+  --bg-elev: #fafbfc;
+  --surface: #ffffff;
+  --surface-2: #f1f3f5;
+  --surface-3: #e8ebef;
+  --hover: #eef0f3;
+  --border: #e1e4e9;
+  --border-strong: #c9ced6;
+  --text: #15181d;
+  --text-muted: #535c67;
+  --text-faint: #5b6470;
+  --ok: #126c37;
+  --warn: #975400;
+  --bad: #c0302b;
+  --info: #1d5fc2;
+  --ok-soft: rgb(18 108 55 / 0.09);
+  --warn-soft: rgb(151 84 0 / 0.09);
+  --bad-soft: rgb(192 48 43 / 0.08);
+  --info-soft: rgb(29 95 194 / 0.08);
+  --shadow-1: 0 1px 2px rgb(16 24 40 / 0.06), 0 0 0 1px rgb(16 24 40 / 0.02);
+  --shadow-2: 0 4px 16px rgb(16 24 40 / 0.08), 0 1px 3px rgb(16 24 40 / 0.06);
+  --shadow-3: 0 24px 64px rgb(16 24 40 / 0.18), 0 0 0 1px rgb(16 24 40 / 0.06);
+  --scrim: rgb(20 24 30 / 0.36);
+  --code-bg: #f6f7f9;
+  --mark: rgb(240 181 74 / 0.42);
+  --track: #e4e7ec;
+}
+
+/* ---- accents: --accent fills (buttons, meters), --accent-ink is text on surfaces, --on-accent text on a fill.
+   The six names are the old rt_ui presets, kept as accent hues; each pair measured >= 4.5:1 (shots/contrast.txt). ---- */
+:root[data-accent="Vermilion"] { --accent: #ef6b5e; --accent-ink: #ff8b7f; --on-accent: #16090a; }
+:root[data-mode="light"][data-accent="Vermilion"] { --accent: #c2372c; --accent-ink: #b2302a; --on-accent: #ffffff; }
+:root[data-accent="Basalt"] { --accent: #d4d8de; --accent-ink: #e2e6eb; --on-accent: #111418; }
+:root[data-mode="light"][data-accent="Basalt"] { --accent: #262b33; --accent-ink: #262b33; --on-accent: #ffffff; }
+:root[data-accent="Slate"] { --accent: #78acff; --accent-ink: #8ebbff; --on-accent: #07111f; }
+:root[data-mode="light"][data-accent="Slate"] { --accent: #2c60d2; --accent-ink: #2552b8; --on-accent: #ffffff; }
+:root[data-accent="Cinder"] { --accent: #f0a060; --accent-ink: #f6b07a; --on-accent: #1a0e04; }
+:root[data-mode="light"][data-accent="Cinder"] { --accent: #a9500e; --accent-ink: #8c430b; --on-accent: #ffffff; }
+/* Tundra is the default: a red or green accent would read as the bad or ok status on every meter. */
+:root, :root[data-accent="Tundra"] { --accent: #4fcfe0; --accent-ink: #6ad9e7; --on-accent: #041417; }
+:root[data-mode="light"], :root[data-mode="light"][data-accent="Tundra"] { --accent: #0a7685; --accent-ink: #075f6b; --on-accent: #ffffff; }
+:root[data-accent="Nebula"] { --accent: #5ccf9f; --accent-ink: #72dbaf; --on-accent: #04140d; }
+:root[data-mode="light"][data-accent="Nebula"] { --accent: #13785a; --accent-ink: #116d51; --on-accent: #ffffff; }
+
+:root {
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 45%, transparent);
+  --focus: var(--accent-ink);
+
+  /* the request timing segments (requests.js SEGMENTS): eight hues kept apart from each other in both modes,
+     independent of the accent so a red accent never reads as "retry" */
+  --seg-retry: #ff7b72;
+  --seg-rollover: #f472b6;
+  --seg-upload: #a3e635;
+  --seg-setup: #8a939e;
+  --seg-first-byte: #60a5fa;
+  --seg-silent: #f0b54a;
+  --seg-thinking: #a78bfa;
+  --seg-answer: #34d399;
+
+  /* code colours in chat replies (highlight.js), each >= 4.5:1 on --code-bg (shots/contrast.txt) */
+  --tk-com: #8a939e;
+  --tk-str: #a6d189;
+  --tk-num: #f5a97f;
+  --tk-kw: #c6a0f6;
+  --tk-fn: #8aadf4;
+  --tk-prop: #7dc4e4;
+  --tk-tag: #ed8796;
+  --tk-ins: #a6da95;
+  --tk-del: #ed8796;
+  --tk-meta: #8bd5ca;
+}
+
+:root[data-mode="light"] {
+  /* lighter tint in light mode: accent text keeps 4.5:1 on it over --surface-2 */
+  --accent-soft: color-mix(in srgb, var(--accent) 9%, transparent);
+  --seg-retry: #d03a32;
+  --seg-rollover: #c0307a;
+  --seg-upload: #5f8f0a;
+  --seg-setup: #7d8693;
+  --seg-first-byte: #2563eb;
+  --seg-silent: #c27c10;
+  --seg-thinking: #7c4dd6;
+  --seg-answer: #0e9f6e;
+  --tk-com: #5b6470;
+  --tk-str: #116329;
+  --tk-num: #953800;
+  --tk-kw: #8250df;
+  --tk-fn: #0550ae;
+  --tk-prop: #0a5c69;
+  --tk-tag: #b31d28;
+  --tk-ins: #116329;
+  --tk-del: #b31d28;
+  --tk-meta: #6639ba;
+}

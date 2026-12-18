@@ -4,6 +4,105 @@ The page at `/ui` (files in `src/qwen_proxy/server/ui/`) talks only to the route
 `src/qwen_proxy/server/dashboard.py`. This file describes what the server actually does; where that differs
 from the first contract (`_scratch/dashboard/CONTRACT.md`), the difference is marked **(deviation)**.
 
+## The page
+
+Plain HTML, CSS and ES modules in `ui/` (no build step, no CDN, nothing fetched from outside): `index.html`,
+`assets/tokens.css` (type, spacing and the light and dark palettes), `assets/app.css`, `assets/app.js` (navigation,
+heartbeat, banners, shortcuts) and one module per tab. Every value from the server or from a model goes into the
+page as text (`textContent` or text nodes); nothing sets `innerHTML`.
+
+- **Navigation.** A rail on the left groups the tabs: *Monitor* (Overview, Chat, Requests, Logs) and *Configure*
+  (Projects, Qwen chats, MCP, Models, Settings). The open tab is in the URL hash (`/ui#requests`), so a reload or a
+  bookmark comes back to it. Below 900 px the rail becomes a bar across the top whose tabs scroll sideways (below 820 px
+  only the open tab keeps its name beside its icon). The top bar shows the usage strip (Agent limit, chat limit, reset cards) and the
+  update notice on every tab; the captcha and "not responding" banners sit under it.
+- **Overview.** The limits hero, the recent chat requests (median total and first byte, errors, a sparkline of the
+  last turns from `/ui/api/requests`), the doctor checks with *Re-read the account*, twelve health tiles (the last,
+  *Typical chat turn*, reads `/health.timing`), the Qwen Code card, the update card, reset cards and credits, and the
+  server's version, base URL and start time. The status is polled every 5 s on this tab and while a chat reply
+  streams, else every 10 s, and never while the page is hidden.
+- **Requests.** The ring buffer as a sortable table with *All / Errors / Running / Web chat / Qwen Code* filters and a
+  text filter. Each row's timing bar is split into the `timing` segments above; the details add the request's
+  *Web stream* (`bytes`, `empty_chunks`, `alternative_chunks`), *Stall guard* (`stalls`, whose time is in retry) and
+  a *stalled* badge on the row. The summary line counts stalled requests too.
+- **Modes and appearance.** Light, dark, or the system's setting, and an accent colour: six named accents (the old
+  rt_ui theme names, Tundra by default) or a custom colour that is moved in lightness until its text and fills reach
+  4.5:1 (3:1 for fills) in the current mode. `theme-boot.js` applies the saved choice before the first paint;
+  `theme.js` is the *Appearance* dialog behind the rail's palette button; the moon/sun button switches the mode.
+- **Command palette.** `Ctrl+K` (`Cmd+K` on a Mac) or the search button in the top bar: go to any tab, switch the
+  mode, open Appearance, open or re-read the usage, start a new chat, attach files to a chat message. Type to filter,
+  arrows to move, Enter to run, Esc to close.
+- **Keyboard.** The tab list is one Tab stop; arrow keys (up/down in the rail, left/right in the narrow bar), Home and
+  End move between tabs. `/` focuses the open tab's filter, or the chat's message box. In the chat: Enter sends,
+  Shift+Enter starts a new line, Esc stops a reply, Ctrl+U attaches files. Every control shows a focus ring; dialogs
+  keep Tab inside them and give focus back when they close.
+
+### The Chat tab
+
+Talks to the proxy's own `POST /v1/chat/completions` with `stream: true`, the way an agent does (same origin, so the
+CSP's `connect-src 'self'` covers it; `/v1` needs no dashboard token). Its turns count against the same Qwen limits
+as your agents' turns: the chat limit on the web models, the weekly Agent limit on `code/` models; they show up in
+Requests. The model list is `GET /v1/models`, grouped by route (web chat, each project, Qwen Code). Replies stream
+with the reasoning collapsed above the answer, Markdown built as DOM (links only for http, https and mailto), code
+blocks coloured by `highlight.js` (a small tokenizer for C-like, Python, shell, SQL, JSON, CSS, HTML/XML, YAML/TOML
+and diff; text nodes only; plain above 60 000 characters), and the first-token time, total and token counts under
+each reply. A captcha, a hard block, keep-alives ("Qwen is quiet") and errors show in the reply itself; a 429 also
+refreshes the usage strip. A failed reply offers *Retry* and *Edit and send again* (the message and its attachments
+go back into the box; later turns are removed).
+
+- **Rendering cost and failures.** `markdown.js` is linear in the reply (one inline pass, emphasis on a delimiter
+  stack, a link's text never parsed for links again); quotes and lists nest at most 16 deep, inline elements 16 deep,
+  tables 64 columns; deeper markup reads as text. While a reply streams, its finished blocks (up to the last blank
+  line outside a fence, `settled()`) are rendered once and only the rest again, at most every 60 ms (longer when a
+  redraw is slow, up to 1 s); the whole reply is rendered once more when it ends. If the renderer throws, the reply
+  shows as plain text with "Could not format this reply"; the turn always ends with Send, Stop and the model picker
+  usable and the stream reader released. Tables keyed by server or model values (error codes, fence languages, file
+  extensions, check states) have no inherited keys. In Requests, Logs and Overview one row the page cannot show is
+  logged to the console and the others keep updating.
+
+- **Attachments.** The clip button (or Ctrl+U) opens a file picker for several files; files can also be dropped
+  anywhere on the tab or pasted into the message box (a pasted screenshot is named `pasted-HHMMSS.png`). Each shows
+  as a chip with a thumbnail or type icon, its name, size and type, and a Remove button (a Tab stop; while a file is
+  being read it stops the read). Files are read with `FileReader` into base64 `data:` URLs, with progress on the
+  chip, so the page does not freeze; Send waits until they are read. A sent message shows its images as thumbnails
+  that open larger and its files with name and size.
+- **What is sent.** The user message's `content` becomes an array: the typed text as `{"type": "text"}` (left out
+  when there is none), PNG, JPEG, GIF, WebP and BMP images as `{"type": "image_url", "image_url": {"url":
+  "data:..."}}`, and every other file as `{"type": "file", "file": {"filename", "file_data": "data:..."}}`. A message
+  without attachments stays a plain string. Every turn sends the whole conversation again, earlier attachments
+  included, exactly as first sent (the proxy reuses its Qwen chat only while the earlier messages come back
+  unchanged); the reply's status line says how much is on its way ("Sending 3 attachments, 20.6 MB in all") and Stop
+  cancels the upload too.
+- **Limits checked before reading**, as `src/qwen_proxy/attachments.py` has them (the constants are at the top of
+  `assets/attachments.js`): 20 MB per file; 5 files besides images and 5 images per message (`MAX_FILES_PER_MESSAGE`,
+`MAX_IMAGES`; files or images over the count are not added and a note says so); a name
+  of at most 255 characters without control characters; no empty files, folders, archives, programs, audio or video
+  (Qwen takes PDF, Word, Excel, PowerPoint, text and images; an unknown type is left to the server, which takes any
+  file whose bytes are text). A refused file stays as a red chip saying why and blocks Send until it is removed;
+  files over the count are not added and a note says so. With a `code/` model selected, a file that is neither an
+  image nor text is marked amber (Qwen Code takes images and inlines text files only): the first Send only warns,
+  a second one sends it anyway. When the server refuses a request (a 400), its own message is shown in the reply.
+- **API key.** *API key* in the chat's header opens a field for a Qwen API key, only needed when the server has no
+  Qwen login of its own (browser-less without `QWEN_API_KEY`); it is sent as `Authorization: Bearer` with the chat's
+  `/v1` requests. A 401 reply offers *Set an API key*. The key is held in the page's memory only: it is never
+  written to the browser's storage, the field shows it masked, and it stays set across *New chat* until *Clear* or a
+  reload.
+- **Retry-After.** When the proxy answers 429 with `Retry-After`, the error card counts down to that time each
+  second, then marks *Retry* as the button to press. The countdown stops when the card is gone (Retry, Edit) or a
+  new chat starts.
+
+### What is stored where
+
+| What | Where | How long |
+|---|---|---|
+| Appearance (`{"mode", "accent", "custom"}`) | `localStorage["qwen-proxy.theme"]` | until changed |
+| The chat's chosen model | `localStorage["qwen-proxy.chat.model"]` | until changed |
+| The conversation and its attachments | this page's memory only | until New chat, a reload or closing the tab |
+| The chat's API key | this page's memory only | until Clear, a reload or closing the tab (New chat keeps it) |
+| The dashboard token (`/ui/api/session`) | `api.js` module memory | until a reload |
+
+Nothing else is written to the browser's storage; prompts and replies are never kept by the server's request log.
+
 ## Serving and security
 
 - `GET /ui`, `GET /ui/` → `index.html`; `GET /ui/assets/{file}` → `.css`, `.js`, `.svg` from `ui/assets/` only.

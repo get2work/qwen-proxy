@@ -2,7 +2,7 @@
 
 **Use your own [chat.qwen.ai](https://chat.qwen.ai) account as a local, OpenAI-compatible API** (`http://127.0.0.1:8090/v1`), so any OpenAI client, such as [Enma Studio](https://enma.studio/), an editor, an SDK or a coding agent, can talk to Qwen models like `qwen4-max`.
 
-![The qwen-proxy dashboard, Status tab: the usage strip with the weekly Agent limit at the top, the overview cards, and the Qwen Code card showing a logged-in Pro plan, 72.5% of the weekly limit left and 88% of input served from the prompt cache](.github/readme/dashboard-status.png)
+![The qwen-proxy dashboard in dark mode, Overview tab: the navigation rail on the left, the usage strip at the top, the weekly Agent limit at 72.5% with the plan, credits and reset cards, the recent chat requests with their median times and a sparkline, and the account checks](.github/readme/dashboard-status.png)
 
 qwen-proxy is an unofficial project: read the [Disclaimer](#disclaimer) before you use it.
 
@@ -11,7 +11,8 @@ qwen-proxy is an unofficial project: read the [Disclaimer](#disclaimer) before y
 - **OpenAI-compatible API on your own Qwen account.** Chat completions with streaming, reasoning (`reasoning_content`), web search and Qwen's other chat modes, picked by [model suffix](#models). By default every request runs in a real Chrome tab on chat.qwen.ai, signed in with your login.
 - **[Qwen Code route](#qwen-code-route).** With a Plus or Pro plan, agent turns can go to Qwen Code's API (api.qwen.ai) instead: no browser and no captcha.
 - **[Tool calling](#tool-calling)** for OpenAI clients (`tools` / `tool_calls`).
-- **[Dashboard](#dashboard)** at `http://127.0.0.1:8090/ui`: status, usage, requests, logs, chats, MCP servers, settings and models.
+- **[Dashboard](#dashboard)** at `http://127.0.0.1:8090/ui`: limits and health, requests with a timing breakdown, logs, projects, chats, MCP servers, models and settings, in light or dark mode, with a built-in chat.
+- **[File attachments](#file-attachments)** in chat requests: PDF, Word, Excel, PowerPoint, text and code files and images, uploaded to Qwen for you.
 - **[Qwen Projects](#qwen-projects).** File chats under a project, chosen per request by header, `model@project` or the system prompt's project folder.
 - **[Captcha handling](#captchas).** The Chrome window comes forward and beeps for you; an opt-in solver can drag Qwen's slider; [unattended mode](#running-unattended) makes captchas rarer.
 - **[MCP](#mcp) both ways.** `qwen-proxy-mcp` lets other agents ask Qwen, and Qwen can use the tools of your MCP servers.
@@ -49,7 +50,7 @@ That is all. For more ways to install, a first request with curl or Python, and 
 ## Contents
 
 - **Start here:** [How it works](#how-it-works) · [Common tasks](#common-tasks) · [Disclaimer](#disclaimer) · [Install](#install) · [First run](#first-run) · [Use with Enma Studio](#use-with-enma-studio) · [Coming from qwen-portal](#coming-from-qwen-portal) · [Updates](#updates)
-- **Features:** [Dashboard](#dashboard) · [Qwen Code route](#qwen-code-route) · [Usage and limits](#usage-and-limits) · [Login and tokens](#login-and-tokens) · [Captchas](#captchas) · [Running unattended](#running-unattended) · [When Qwen stalls](#when-qwen-stalls) · [Qwen Projects](#qwen-projects) · [Chat reuse](#chat-reuse) · [Chat titles and cleanup](#chat-titles-and-cleanup) · [Prompt style](#prompt-style) · [Tool calling](#tool-calling) · [Backup models and refusals](#backup-models-and-refusals) · [Running several agents at once](#running-several-agents-at-once) · [Images, video and speech](#images-video-and-speech) · [MCP](#mcp) · [Security](#security) · [Recommended Qwen account settings](#recommended-qwen-account-settings)
+- **Features:** [Dashboard](#dashboard) · [Qwen Code route](#qwen-code-route) · [Usage and limits](#usage-and-limits) · [Login and tokens](#login-and-tokens) · [Captchas](#captchas) · [Running unattended](#running-unattended) · [When Qwen stalls](#when-qwen-stalls) · [Qwen Projects](#qwen-projects) · [Chat reuse](#chat-reuse) · [Chat titles and cleanup](#chat-titles-and-cleanup) · [Prompt style](#prompt-style) · [Tool calling](#tool-calling) · [Backup models and refusals](#backup-models-and-refusals) · [Running several agents at once](#running-several-agents-at-once) · [File attachments](#file-attachments) · [Images, video and speech](#images-video-and-speech) · [MCP](#mcp) · [Security](#security) · [Recommended Qwen account settings](#recommended-qwen-account-settings)
 - **Reference:** [Configuration](#configuration) · [CLI](#cli) · [Endpoints](#endpoints) · [Models](#models) · [Errors](#errors) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Credits](#credits) · [License](#license)
 
 ## How it works
@@ -79,6 +80,8 @@ flowchart LR
 | Deal with a captcha | Solve it in the Chrome window that came forward | [Captchas](#captchas) |
 | Check my Qwen account setup | `qwen-proxy doctor` | [Recommended Qwen account settings](#recommended-qwen-account-settings) |
 | See my plan, weekly limit and credits | `qwen-proxy usage`, or the dashboard | [Usage and limits](#usage-and-limits) |
+| Try a model myself, with files | The dashboard's Chat tab, `http://127.0.0.1:8090/ui#chat` | [The Chat tab](#the-chat-tab) |
+| Send a PDF or other file with a request | A `file` content part | [File attachments](#file-attachments) |
 | Change a setting | `qwen-proxy config set KEY VALUE`, or the dashboard's Settings tab | [Configuration](#configuration) |
 | Update qwen-proxy | `qwen-proxy update` prints the command | [Updates](#updates) |
 | Delete old chats it created | `qwen-proxy chats prune` | [Chat titles and cleanup](#chat-titles-and-cleanup) |
@@ -295,16 +298,54 @@ GitHub's rate limit (60 requests an hour without a login) and network errors are
 
 ## Dashboard
 
-While the server runs, open `http://127.0.0.1:8090/ui` (the start log prints the address). It shows what qwen-proxy is doing: your Qwen [usage and limits](#usage-and-limits), the server and account checks, recent requests with a timing bar each, live logs, projects, chats, MCP servers, settings and models. You can change settings and manage MCP servers there; it never shows a secret.
+While the server runs, open `http://127.0.0.1:8090/ui` (the start log prints the address). It shows what qwen-proxy is doing: your Qwen [usage and limits](#usage-and-limits), the server and account checks, recent requests with a timing breakdown each, live logs, projects, chats, MCP servers, models and settings, and it has a Chat tab to talk to the proxy's models yourself. You can change settings and manage MCP servers there; it never shows a secret.
 
-![The dashboard's Requests tab: one row per chat request with its model, project, chat, status, a route badge (code or web) and a coloured timing bar; one row is expanded and shows the route that answered, the time split, the thinking mode, the tool calls and the cached tokens](.github/readme/dashboard-requests.png)
+A rail on the left groups the tabs:
+
+| Tab | What it is for |
+|---|---|
+| **Overview** | Your limits, the latest chat requests (typical total and first-byte time, errors), the account checks with *Re-read the account*, health tiles, the [Qwen Code](#qwen-code-route) card with its login, the update notice, reset cards and credits |
+| **Chat** | A chat with the proxy's own models, with file and image attachments ([below](#the-chat-tab)) |
+| **Requests** | The last 200 requests: model, project, chat, route, status and a timing bar split into its phases; filters for errors, running, web chat and Qwen Code; click a row for the details |
+| **Logs** | The last 2000 log lines, live, with keys and tokens masked |
+| **Projects** | The [Qwen Projects](#qwen-projects) qwen-proxy may use, their folders and the default |
+| **Qwen chats** | The chats qwen-proxy created, to prune or forget |
+| **MCP** | Your [MCP servers](#let-qwen-use-tools) and their tools |
+| **Models** | The models and their context windows, and the backup-model rules |
+| **Settings** | Every [setting](#configuration), grouped, with drop-downs, switches and number fields |
+
+The usage strip at the top shows on every tab. The open tab is in the address (`/ui#requests`), so a reload or a bookmark comes back to it. Below 900 px wide the rail becomes a bar across the top.
+
+**Light or dark.** The moon/sun button in the rail switches between light, dark and the system's setting; the palette button next to it picks an accent colour (six named ones, or your own, adjusted until text stays readable). The choice is kept in the browser.
+
+**Command palette and shortcuts.** `Ctrl+K` (`Cmd+K` on a Mac), or the search button in the top bar, opens a palette: go to any tab, switch the mode, open the usage details, start a new chat or attach files. `/` jumps to the open tab's filter, or to the chat's message box. The tabs can be walked with the arrow keys.
+
+![The dashboard's Requests tab in dark mode: the filters, a summary of the typical turn, and one row per request with its model, project, route (code or web), status, duration and tokens; one row is open and shows the route that answered and its time split into setup, first byte, model silent and answer](.github/readme/dashboard-requests.png)
 
 `QWEN_PROXY_UI=0` or `qwen-proxy --no-ui` turns it off: everything under `/ui` is then 404. The API the page uses is described in [docs/DASHBOARD.md](docs/DASHBOARD.md).
+
+### The Chat tab
+
+The Chat tab talks to the proxy's own `/v1/chat/completions` the way an agent does, so its messages use the same Qwen limits as your agents: the chat limit on web models, the weekly Agent limit on `code/` models; they show up under Requests like any other. Pick a model from the list (grouped into web chat, each project, and Qwen Code), type, and press Enter (Shift+Enter for a new line, Esc to stop a reply). Replies stream with the thinking folded above the answer, Markdown and coloured code blocks, and the time to the first token, the total and the token counts under each one. A failed reply offers *Retry* and *Edit and send again*.
+
+Attach files with the clip button or `Ctrl+U`, by dropping them on the tab, or by pasting (a pasted screenshot becomes a PNG). The page checks the [limits](#file-attachments) before it sends: up to 20 MB a file, and per message up to 5 files besides images and 5 images (more are not added, and the page says so); PDF, Word, Excel, PowerPoint, text and images are accepted. A `code/` model reads only images and text files, so the page warns before it sends another kind there, which Qwen Code then refuses. The conversation and its attachments stay in the page's memory only and are gone when you reload, start a new chat or close the tab; only the chosen model is remembered.
+
+![The dashboard's Chat tab in dark mode: a message to qwen4-max-thinking with an image, a Markdown file and a PDF attached, and the reply with its folded reasoning, a table and a list, then the time to the first token, the total and the token counts](.github/readme/dashboard-chat.png)
+
+*API key* in the chat's header takes a Qwen API key for the chat's requests, needed only when the server has no Qwen login of its own ([browser-less mode](#browser-less-mode) without `QWEN_API_KEY`).
 
 <details>
 <summary><b>Details:</b> what the dashboard shows, what it can and cannot change, and how it is protected</summary>
 
-**What it shows:** on every tab, a strip in the top bar with Qwen's [usage and limits](#usage-and-limits) (the weekly Agent limit as a bar with the % left and "resets in 2d 4h", credits left, the number of reset cards, and a red "chat limit reached, back at 14:32" when Qwen's chat limit was hit); click it for the details. An "Update available" notice appears there when a newer commit is on GitHub ([Updates](#updates)). Below that: the server and account checks, the last 200 requests (model, project, chat, status, time waited and duration, never their text), the last 2000 log lines live with keys and tokens masked, the projects, the chats qwen-proxy created, the MCP servers, the settings and the models. A captcha banner has a button that brings the browser window forward.
+**What it shows:** on every tab, a strip in the top bar with Qwen's [usage and limits](#usage-and-limits) (the weekly Agent limit as a bar with the % left and "resets in 2d 4h", credits left, the number of reset cards, and a red "chat limit reached, back at 14:32" when Qwen's chat limit was hit); click it for the details. An "Update available" notice appears there when a newer commit is on GitHub ([Updates](#updates)). Below that: the server and account checks, the last 200 requests (model, project, chat, route, status, time waited and duration, never their text), the last 2000 log lines live with keys and tokens masked, the projects, the chats qwen-proxy created, the MCP servers, the settings and the models. A captcha banner has a button that brings the browser window forward.
+
+**Where a request's time went.** Each chat request's timing bar, and one INFO line in the log when it ends, split its time into phases that add up to the total:
+
+```text
+timing qwen4-max@my-app: total 35.2s = wait 0.0 + first byte 0.8 + waiting 3.3 + thinking 18.7 + answer 12.4 + other 0.0 (attempts 1, captcha 0.0, mode Auto)
+```
+
+`wait` is the queue and [pacing](#running-several-agents-at-once); `first byte` runs from the request to Qwen until its first byte; `waiting` is the silence after that, while Qwen reads the prompt and thinks without showing it (on the web route most of a thinking turn's wait); `thinking` runs until the first answer text; `answer` to the end; `other` is what no phase covers (the login and project lookup, the end of the response). When they happen, `+ retry` (attempts that did not answer), `+ rollover` ([chat reuse](#chat-reuse)), `+ upload` (attachments and long tool results uploaded, with `, uploads N` in the brackets, and `, not attached N` when Qwen's [per-message caps](#file-attachments) left attachments out) and `+ setup` (creating the chat, from 0.05 s) join the sum, and `, stalls N` ([When Qwen stalls](#when-qwen-stalls)) the brackets. The request's details also count the bytes Qwen sent and its empty chunks. `/health`'s `timing` has the medians of the latest 50 chat requests.
 
 **What it can change:**
 
@@ -315,7 +356,7 @@ While the server runs, open `http://127.0.0.1:8090/ui` (the start log prints the
 - Chats qwen-proxy created: prune (you type `DELETE <n>`) or forget them.
 - The Qwen Code login: the **Log in to Qwen Code** button (see [Qwen Code route](#qwen-code-route)).
 
-**What it cannot do:** show a key, token or any other secret; send a chat; change your Qwen account or its settings; stop or restart the server; run a command.
+**What it cannot do:** show a key, token or any other secret; change your Qwen account or its settings; stop or restart the server; run a command. Its Chat tab sends chats through the same `/v1` API as any client, not through the dashboard's own routes.
 
 **Security.** The page is plain local files with a strict Content-Security-Policy, loads nothing from elsewhere and cannot be framed, and like the API it is refused to foreign `Host` names and web pages (it gets no CORS). Reading never starts anything: no `GET` under `/ui/api` starts an MCP server, calls Qwen or changes a file, and one sent by another site's page (`Sec-Fetch-Site` other than `same-origin` or `none`) is refused, so a link or image elsewhere cannot even read it. Everything else (every change, listing an MCP server's tools, which starts it, and listing Claude Code's servers) is a `POST`, `PUT` or `DELETE` that needs a session token only the page's own origin can fetch AND the browser's `Sec-Fetch-Site: same-origin`, so scripts and other tools cannot make changes by accident. Every MCP server added, edited, deleted or imported is logged at WARNING with its masked command line. Anyone who can reach the port can still use the dashboard, as they can use the API: keep the server on loopback.
 
@@ -339,7 +380,7 @@ qwen-proxy config set QWEN_CODE_MODE prefer    # then restart qwen-proxy
 | `prefer` | Plain text turns of a model in `QWEN_CODE_MODELS`, while the weekly Agent limit is above `QWEN_CODE_RESERVE` % (default 20). |
 | `fallback` | Only while the web route has a captcha waiting or a hard block, and for a turn the web route [stalled on twice](#when-qwen-stalls). |
 
-`QWEN_CODE_CACHE` (on by default) sends Qwen Code's prompt-cache markers, so the history a turn shares with the one before it is billed as a cache hit. The dashboard's Status tab has a Qwen Code card with the login, the weekly % left and the cache hit rate.
+`QWEN_CODE_CACHE` (on by default) sends Qwen Code's prompt-cache markers, so the history a turn shares with the one before it is billed as a cache hit. The dashboard's Overview tab has a Qwen Code card with the login, the weekly % left and the cache hit rate.
 
 `QWEN_CODE_DEDUPE` (off by default) sends a tool result that repeats an earlier tool result of the same request character for character (2000 characters or more) as a one-line pointer to the first copy, such as `[Same output as the earlier result of tool call call_1 (read_file), 5321 characters, unchanged.]`, but only when that first copy can be named unambiguously: its tool call id appears on no other tool result before the repeat and on exactly one earlier tool call, and the id and tool name are plain (letters, digits, `_.:-`, at most 120 characters). Otherwise the repeat is sent whole. So nothing is lost and earlier messages never change, which keeps the prompt cache working. Even while it is off, `/health`'s `code.duplicate_chars` and `code.history_chars` count how much of the history such repeats are, so you can see the possible saving before you turn it on (`code.deduped_chars` is what was actually taken out).
 
@@ -349,13 +390,14 @@ qwen-proxy config set QWEN_CODE_MODE prefer    # then restart qwen-proxy
 The weekly Agent limit is shared with Agent, Coder and Deep Research, and resets every week whether used or not. Ordinary chat through the browser tab does not touch that limit.
 
 - **No browser, no captcha.** Tool calls, thinking (`reasoning_content`) and streaming are native. The answer is passed through byte for byte, so the [tool-call parser](#tool-calling) never runs on it. The route is chosen before anything waits on the Chrome tab (its login, a captcha, a block).
-- **What goes there** (`QWEN_CODE_MODE=prefer`): plain text turns of a model in `QWEN_CODE_MODELS`, while the weekly Agent limit (the dashboard's "Agent limit … % left", read at most every 5 minutes) is above `QWEN_CODE_RESERVE` %. That % is read through the web route, so while the web route is logged out or blocked the reads fail. A % last read more than 30 minutes ago counts as unknown, and `prefer` then keeps turns on the web route (reason "usage unknown"). Turns with a chat-type suffix (`-search`, `-deep-research`, `-web-dev`, `-artifacts`, `-slides`, `-image`, `-video`, …), images or files, or a `conversation_id` stay on the web route.
+- **What goes there** (`QWEN_CODE_MODE=prefer`): plain text turns of a model in `QWEN_CODE_MODELS`, while the weekly Agent limit (the dashboard's "Agent limit … % left", read at most every 5 minutes) is above `QWEN_CODE_RESERVE` %. That % is read through the web route, so while the web route is logged out or blocked the reads fail. A % last read more than 30 minutes ago counts as unknown, and `prefer` then keeps turns on the web route (reason "usage unknown"). Turns with a chat-type suffix (`-search`, `-deep-research`, `-web-dev`, `-artifacts`, `-slides`, `-image`, `-video`, …), images, [attached files](#file-attachments) other than text files, a `files` field or a `conversation_id` stay on the web route. Text files go along inline (below).
 - **`QWEN_CODE_MODE=fallback`** uses Qwen Code only while the web route has a captcha waiting or a hard block. As the web route cannot serve the turn then, it also uses Qwen Code when the % is unknown, without the reserve, and logs one WARNING ("Qwen Code used without a fresh weekly %") until a fresh % is read. `/health`'s `code.remaining_pct_age_s` says how old the % is.
 - **Fallback.** A Qwen Code turn that fails before the gateway's first event (weekly limit used up, 429, a gateway error, no login) runs on the web route instead. After a 402 (`insufficient_quota`) the route is skipped until Qwen's `reset_at` (for an hour when `reset_at` is missing or already past). After a 429 it is skipped for its `Retry-After` (60 s by default). After the first event the turn is metered and never runs again on the web route: a stream ends with an error event, as on the web route, and a 402 or 429 the gateway sends as a later event is passed on and marks the route the same way.
 - **Streaming.** A streamed turn sends the model's reasoning live, and a `: keep-alive` line every 10 s while it thinks, so a client sees it working.
 - **Empty replies.** A turn that ends with no content and no tool call (thinking only, or nothing at all) is asked again once, in the same response. If the second reply is empty too and the mode is `prefer` or `fallback`, the turn continues on the web route, still in the same response (the request details say "Qwen Code failed before output: empty reply"), while a `code/<model>` turn gets the second reply as it came. An empty reply that ran out of output tokens (`finish_reason: length`) is not asked again, since it would run out again: it goes straight to the web route, or as it came to a `code/<model>` client. A turn that moved to the web route mid-stream still carries the response header `X-Qwen-Backend: code` (it was sent with the first byte); the dashboard's request record shows the route that really answered. Each empty reply logs one WARNING with its `finish_reason`, completion tokens and reasoning length (never the text) and counts in `/health`'s `code.empty_replies`. The dashboard's request details count, per turn: `attempts`, `reasoning_chars`, `answer_chars`, `tool_calls` and the gateway's `finish_reason`.
 - **Without `stream`.** A non-streamed request is still streamed from the gateway and put back together into one answer (content, `reasoning_content`, `tool_calls`, `finish_reason`, `usage`), so a long thinking turn is not cut off by an idle timeout. When the client disconnects, the gateway stream is dropped.
-- **`code/<model>`** (for example `code/qwen4-max-thinking`) always uses Qwen Code, in every mode but `off`, and its errors reach the client; nothing falls back silently.
+- **`code/<model>`** (for example `code/qwen4-max-thinking`) always uses Qwen Code, in every mode but `off`, and its errors reach the client; nothing falls back silently. Its `image_url` parts go to the gateway as they are.
+- **Attached files.** Qwen Code has no file upload, so a text file [attachment](#file-attachments) is sent inline, as a text part: a `File NAME:` line, then the file in a backtick fence longer than any run of backticks in it (so nothing in the file can close it or pass for another file). A PDF, Office file, image, or text that is not clean UTF-8 or UTF-16 (control characters other than tab, line breaks and form feed count as binary) sent as a `file` part cannot go: a `code/<model>` turn gets 400 (`... cannot go to Qwen Code, which reads only text files; the web route takes it: use the model id without code/`), and in `prefer` or `fallback` the turn stays on the web route. Such a turn that [stalls twice](#when-qwen-stalls) on the web route is not moved to Qwen Code either; it ends with the stall's 504.
 - **Thinking.** `-nothink`/`none` and `-fast`/`low`/`minimal` turn thinking off. The default (`medium`) and `-thinking` (`high`) send Qwen Code's budgets (`qwen4-max`: 131072; `xhigh`: 262144), always kept below `max_tokens`.
 - **Projects.** `model@project` works: the project's instruction is put in front of the system message. Its files cannot be carried (logged once per project). The instruction is read through the web route. While that has a captcha or a block, or gives no answer within 10 s (a logged-out tab being logged back in), the turn goes without it, with a WARNING in the log and a note in the dashboard's request details.
 - **Stateless.** Every turn sends the whole history and is metered.
@@ -663,9 +705,9 @@ OpenAI clients resend the whole conversation every turn. When a request continue
 <details>
 <summary><b>Details:</b> when a new chat starts, size caps, retries, and <code>conversation_id</code></summary>
 
-- Applies to `/v1/chat/completions` in the normal and search modes, without `files` and without an explicit `conversation_id`.
+- Applies to `/v1/chat/completions` in the normal and search modes, without a `files` field and without an explicit `conversation_id`. Messages with images or [attached files](#file-attachments) are reused like any other; a follow-up uploads only its own. A turn that goes to a new chat with the whole history (a first request, a rejected or stalled follow-up, a full rollover) is one Qwen message, so it carries at most 5 attached documents and 5 images ([how the rest are kept](#file-attachments)); long tool results are uploaded as files outside that count, all of them, as before.
 - A new chat starts when anything earlier differs: an edited or regenerated message, another model or suffix, other tools, system prompt, project or login, a chat still busy with another request, or a chat that would grow past `QWEN_REUSE_MAX_CHARS` (default 1500000 characters) or the model's own cap.
-- **At the size limit** the conversation rolls over: the old chat is first asked for a handoff summary (the request takes that much longer, shown as `rollover` in its timing), and the new chat starts with the system messages, that summary and the latest messages, so the following turns continue the new chat. The summary may be at most 10% of the cap and 40000 characters. `QWEN_PROXY_ROLLOVER=full` sends the whole history to the new chat instead, and keeps the outgrown chat in the cache as before; so does a summary that fails (an empty, too short or too long reply, a tool call, an error in the old chat, or an old chat busy with another request), with one WARNING in the log. A captcha, a block, a login failure or a rate limit during the summary turn does not fall back: the request fails with that error, like any other turn. No new summary is asked within 3 turns of the last one: a conversation that outgrows its chat again that soon gets the whole history, with a WARNING that the summary did not shrink the chat enough. `/health`'s `chat_reuse.rollovers` counts both kinds as `{summary, full}`.
+- **At the size limit** the conversation rolls over: the old chat is first asked for a handoff summary (the request takes that much longer, shown as `rollover` in its timing), and the new chat starts with the system messages, that summary and the latest messages, so the following turns continue the new chat. The summary may be at most 10% of the cap and 40000 characters. Attachments: the latest messages, kept word for word, keep their files and images, which are uploaded to the new chat again (within the per-message caps); the files and images of the summarized messages are not, and the summary ends with their names (`Files and images attached in the summarized part, not attached in this chat: report.pdf, an image (image/png).`), so the model knows they existed. `QWEN_PROXY_ROLLOVER=full` sends the whole history to the new chat instead, and keeps the outgrown chat in the cache as before; so does a summary that fails (an empty, too short or too long reply, a tool call, an error in the old chat, or an old chat busy with another request), with one WARNING in the log. A captcha, a block, a login failure or a rate limit during the summary turn does not fall back: the request fails with that error, like any other turn. No new summary is asked within 3 turns of the last one: a conversation that outgrows its chat again that soon gets the whole history, with a WARNING that the summary did not shrink the chat enough. `/health`'s `chat_reuse.rollovers` counts both kinds as `{summary, full}`.
 - For a model whose context window is known, that cap is the window less its answer length (32000 when unknown) and 82000 tokens for the prompt, at two characters per token and never below 100000: about 229000 characters for `qwen3.5-omni-plus`. A model whose window is unknown is capped at 400000. The live model list is read when the server starts with a logged-in browser, so the caps use Qwen's own numbers from the first request. The log says when a chat is left for its size.
 - If Qwen rejects a follow-up before answering (any Qwen error except a login error, a captcha, a rate limit or an unknown model), the request is sent once more as a new chat with the full history. The rejected chat is forgotten at once, so even if that new chat fails too, the next request starts fresh instead of returning to it.
 - A reply from a [backup model](#backup-models-and-refusals) does not break reuse: the next request (same requested model) continues the same chat, starting from the requested model again.
@@ -828,6 +870,42 @@ Sends are also paced, so a burst from several agents does not reach Qwen all at 
 
 </details>
 
+## File attachments
+
+Chat requests can attach files to any message's `content` list, as OpenAI `file` parts or Responses `input_file` parts. `file_data` is the file itself as a base64 `data:` URL:
+
+```json
+{"role": "user", "content": [
+  {"type": "text", "text": "Summarise the report."},
+  {"type": "file", "file": {"filename": "report.pdf", "file_data": "data:application/pdf;base64,JVBERi0x..."}},
+  {"type": "input_file", "filename": "notes.md", "file_data": "data:text/markdown;base64,IyBOb3Rlcw..."}
+]}
+```
+
+Images can still come as `image_url` (or `input_image`) parts, as `data:` or http(s) URLs. qwen-proxy uploads every attachment to Qwen and attaches it to the turn the way chat.qwen.ai does; the file goes into the prompt text only when Qwen's per-message caps leave no room for it (below).
+
+| | |
+|---|---|
+| **Accepted** | PDF, Word (`.doc`, `.docx`), Excel (`.xls`, `.xlsx`), PowerPoint (`.ppt`, `.pptx`), images (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`), and text: `.txt`, `.md`, `.csv`, `.json`, `.xml`, `.html`, `.yaml`, code files and the like, any `text/*` type, or any file whose bytes are text |
+| **Size** | Up to 20 MB (20971520 bytes) a file, after decoding, as chat.qwen.ai allows |
+| **Count** | Up to 5 `file`/`input_file` parts a message; `image_url` parts are not counted. What one Qwen message carries is capped too (5 documents, 5 images), which matters when a new chat gets the whole history: see below |
+| **Name** | Only the last part of a path is kept (`../a/b\c.pdf` goes as `c.pdf`), control and invisible characters (bidi overrides, zero-width characters, line separators) are removed, other spaces become plain ones; then 1 to 255 characters |
+| **Web route** | Uploaded and attached; Qwen reads documents and text files first, and the request waits for that (up to 120 s) |
+| **[Qwen Code route](#qwen-code-route)** | Only text files (UTF-8, or UTF-16 with a byte order mark, without control characters other than tab, line breaks and form feed), sent inline as a text part: `File NAME:` and the file in a backtick fence; a `code/<model>` request with any other file gets 400, and in `prefer` or `fallback` such a turn stays on the web route |
+
+<details>
+<summary><b>Details:</b> how the type is decided, errors, chat reuse and logging</summary>
+
+- **Type.** The file name's extension decides first, because browsers declare many files as `application/octet-stream`; then the declared type; then whether the bytes are text: they decode cleanly as UTF-8, or as UTF-16 with a byte order mark, and hold no control character but tab, line feed, carriage return and form feed (with a NUL, an escape or a bell they are not). Text files go up as `text/plain` with their name. A file named or declared as text whose bytes are not text that way goes up as a `text/plain` document for Qwen to read (a CSV in Windows-1252, a log with colour escapes), and is refused on Qwen Code; with NUL bytes in it, it is binary and refused everywhere. BMP goes only as an `image_url`, as before: nothing shows that chat.qwen.ai takes BMP files, so a `file` part `x.bmp` is refused. Anything else (archives, programs, audio, video) is refused.
+- **One Qwen message, many files.** chat.qwen.ai takes at most 5 documents (text files count as documents) and 5 images in one message (`doc_max_count` and `image_max_count` in its configuration). A follow-up in a reused chat carries only its own files, but a new chat with the whole history (the first request of a long conversation, a rejected or stalled follow-up moved to a new chat, a full rollover) folds every earlier message into one, with all their files. Over the caps, nothing is dropped silently: text files are written into the prompt at their place instead (`File NAME:` and a fenced copy; oldest first, until the rest fit), and only when PDF/Office files or images alone exceed 5 are the oldest of them named at their place without being attached (`File report.pdf was attached here; it is not attached again: one message carries at most 5 documents.`). The request's own `files` count toward the caps. Tool results over 30000 characters do not: each is uploaded as a text file as it always was, however many there are, and never takes an attachment's place. One WARNING lists the names and counts, and the request's timing counts `not_attached`.
+- **Errors.** A file that cannot be sent is a 400 `invalid_request` before anything is routed or uploaded, naming the part and the file, never its content: `messages[0].content[1] (report.pdf): the file is over the 20971520-byte (20 MB) limit per file`, `messages[0]: 6 files in one message; the limit is 5`, `... Qwen does not take application/zip files; send PDF, Word, Excel, PowerPoint, text or image (PNG, JPEG, GIF, WebP) files`, an empty file, `file_data` that is not a base64 `data:` URL or not valid base64, a missing `filename` or one with no name left once its folders and invisible characters are removed (`... filename must name a file in at most 255 characters (folders, control and invisible characters are left out)`), binary bytes in a file named or declared as text (`... the file is named or declared as text but holds binary data; ...`), `file_id` (not supported: send the file itself), and a lone surrogate (half of a UTF-16 pair, which cannot be encoded) in any string of a file or image part (`messages[0].content[1]: file.filename holds a lone surrogate (half of a UTF-16 pair), which cannot be encoded; send it as valid Unicode`). A document Qwen cannot read is a 400 `Qwen could not read 'NAME'`; one still being read after 120 s is a 504 `upstream_timeout`.
+- **Names of images.** An `image_url` with a `data:` URL is uploaded as `image-1.png`, `image-2.jpg`, ... (the extension from its type); an http(s) one under the last part of its path.
+- **Chat reuse.** The same file twice in one turn is uploaded once. A follow-up in the same Qwen chat uploads only the new messages' files; a turn that has to start a new chat with the whole history uploads them again, within the caps above. A summary [rollover](#chat-reuse) uploads the files of the messages it keeps word for word and names those of the summarized ones. The base64 does not count toward the chat's size, so an attachment does not make a conversation [roll over](#chat-reuse).
+- **Logging.** The log and the dashboard name each file with its type and size, never its content. Upload time shows as `upload` in the request's [timing](#dashboard).
+- **Request size.** qwen-proxy sets no limit on the request body, so five 20 MB files (about 140 MB as base64) are accepted; the whole body is held in memory while it is read. Each file is decoded once per request and its bytes are let go once it is uploaded.
+
+</details>
+
 ## Images, video and speech
 
 These endpoints take an optional `model`. OpenAI model names (`dall-e-3`, `gpt-image-1`, `tts-1`, `sora`, ...) and an empty `model` are replaced by `qwen4-max`. Each request creates a chat in your chat.qwen.ai history.
@@ -860,7 +938,7 @@ print(image.data[0].url)
 
 `POST /v1/images/edits` takes a multipart upload (`image` file, `prompt`, `model`, `size`) or JSON whose `image` is an `https://` or `data:` URL. Very small images (such as 1x1 pixels) are refused by Qwen.
 
-Chat requests can include images as OpenAI `image_url` parts (`data:` or http(s) URLs). qwen-proxy uploads them to Qwen first. The model suffixes `-image` and `-video` also work in chat; the result arrives as a Markdown link in the reply.
+Chat requests can include images as OpenAI `image_url` parts (`data:` or http(s) URLs), and files as [`file` parts](#file-attachments). qwen-proxy uploads them to Qwen first. The model suffixes `-image` and `-video` also work in chat; the result arrives as a Markdown link in the reply.
 
 ### Video
 
@@ -890,7 +968,7 @@ qwen-proxy speaks MCP in both directions. Both need the `mcp` extra (see [Instal
 | [Other agents ask Qwen](#use-qwen-from-other-agents) | `qwen-proxy-mcp`, an MCP server with the tools `ask_qwen`, `list_qwen_models` and `qwen_agent` | `claude mcp add qwen -- qwen-proxy-mcp --start-server` |
 | [Qwen uses your tools](#let-qwen-use-tools) | `qwen_agent` hands Qwen a task it may solve with the tools of your MCP servers | `qwen-proxy mcp add fetch -- uvx mcp-server-fetch` |
 
-![The dashboard's MCP tab: three MCP servers (fetch, filesystem and a disabled github server) with their commands or URLs, timeouts and how many tools are always allowed, and buttons to add a server or import from Claude Code](.github/readme/dashboard-mcp.png)
+![The dashboard's MCP tab in dark mode: three MCP servers (fetch, filesystem and a switched-off github server) with their commands or URLs, timeouts and how many tools are always allowed, and buttons to add a server or import from Claude Code](.github/readme/dashboard-mcp.png)
 
 ### Use Qwen from other agents
 
@@ -1005,7 +1083,7 @@ qwen-proxy --host 0.0.0.0
 - **CORS for allowed origins only.** Origins listed in `QWEN_PROXY_ALLOWED_ORIGINS` get CORS: their preflight `OPTIONS` requests are answered and responses carry `Access-Control-Allow-Origin`, so a web page you trust can call the API. Other origins get no CORS headers. The dashboard (`/ui`) never gets CORS.
 - **Dashboard changes need its session token and its own page.** Every change made through `/ui/api` needs the `X-QP-Token` header, which `/ui/api/session` gives only to the dashboard page's own origin, and `Sec-Fetch-Site: same-origin`; reads sent by another site's page are refused, and settings that widen access or choose a program are read-only there. The page sends a strict Content-Security-Policy and cannot be framed.
 - **JSON only.** JSON endpoints refuse any other `Content-Type` with 415 `unsupported_media_type`, so a web page cannot post a form or plain text to them. The only multipart endpoint is `/v1/images/edits`.
-- **No local file paths.** Images are accepted as uploads, `data:` URLs or http(s) URLs, never as paths on your disk. An http(s) URL is downloaded only from public addresses, up to 64 MB. In browser mode the download runs in the chat.qwen.ai tab and does not follow redirects, since their targets cannot be checked there: pass the final URL. In browser-less mode each redirect is checked like the first URL.
+- **No local file paths.** Images are accepted as uploads, `data:` URLs or http(s) URLs, and [file attachments](#file-attachments) only as base64 `data:` URLs, never as paths on your disk. An http(s) URL is downloaded only from public addresses, up to 64 MB. In browser mode the download runs in the chat.qwen.ai tab and does not follow redirects, since their targets cannot be checked there: pass the final URL. In browser-less mode each redirect is checked like the first URL.
 - **Chats are deleted only on request.** `qwen-proxy chats prune` deletes only chats in `chats.json` for the current login, and qwen-proxy refuses to send `DELETE /api/v2/chats/`, which would delete every chat of the account. Only plain chat ids (8-64 of `A-Z a-z 0-9 _ -`) are put into a URL, and both transports check every DELETE after URL normalisation (`%2e`, `.`, `..`, whitespace).
 
 </details>
@@ -1052,7 +1130,7 @@ qwen-proxy config unset QWEN_PROJECT_FROM_PROMPT
 qwen-proxy config path            # where the file is
 ```
 
-![The dashboard's Settings tab: the Qwen Code group with its description, a drop-down for the route ("Qwen Code first"), a number field for the reserve, a list of models and an on/off switch for prompt caching, then the Captchas group with on/off switches and a drop-down for the number of drags](.github/readme/dashboard-settings.png)
+![The dashboard's Settings tab in light mode, filtered to QWEN_CODE: the Qwen Code group with a drop-down for the route ("First"), a number field for the reserve, the list of models, switches for the prompt cache markers and for dedupe, and the User-Agent field](.github/readme/dashboard-settings.png)
 
 <details>
 <summary><b>Details:</b> value formats, Windows paths, <code>.env</code> files, and which flags exist</summary>
@@ -1294,7 +1372,7 @@ qwen-proxy-mcp [--url URL] [--model MODEL] [--timeout S] [--start-server] [--log
 
 | Endpoint | Notes |
 |---|---|
-| `POST /v1/chat/completions` | Streaming (`"stream": true`) and non-streaming; `reasoning_content`; [tool calls](#tool-calling); `image_url` parts. Extra body fields: `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`; default `medium`), `thinking_mode` (`Auto`, `Thinking`, `Fast`), `chat_type`, `conversation_id`, `parent_id`, `files`, `aspect_ratio`, `token`. Optional `X-Qwen-Project` header |
+| `POST /v1/chat/completions` | Streaming (`"stream": true`) and non-streaming; `reasoning_content`; [tool calls](#tool-calling); `image_url` and [`file` / `input_file`](#file-attachments) parts. Extra body fields: `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`; default `medium`), `thinking_mode` (`Auto`, `Thinking`, `Fast`), `chat_type`, `conversation_id`, `parent_id`, `files`, `aspect_ratio`, `token`. Optional `X-Qwen-Project` header |
 | `POST /v1/completions` | Legacy completions: one prompt, `n=1`, reasoning off |
 | `GET /v1/models` | The account's live catalog with the [suffix variants](#models) and each model's context window |
 | `GET /v1/models/{id}` | One model card; 404 for a model not in the catalog |
@@ -1358,7 +1436,7 @@ Errors use the OpenAI shape:
 
 | Status | `code` | Cause |
 |---|---|---|
-| 400 | `invalid_request` | A malformed request: missing or wrong fields, `n` other than 1, an image that is a local path |
+| 400 | `invalid_request` | A malformed request: missing or wrong fields, `n` other than 1, an image that is a local path, a [file attachment](#file-attachments) that cannot be sent (too large, too many, a type Qwen does not take, or one a `code/` model cannot read) |
 | 400 | `project_not_found` | The header or `model@project` names a project that does not exist and is not in `QWEN_PROJECTS_ALLOWED`, or `QWEN_PROJECT_ID` does not exist |
 | 400 | `project_limit_reached` | The account is at its project limit, so the project cannot be created |
 | 400 | `project_routing_disabled` | `model@project` without `QWEN_PROJECT_HEADER=1` |

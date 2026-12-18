@@ -87,7 +87,7 @@ function serverMessage(s, error) {
  */
 export function createSettings(panel, { code = null } = {}) {
   const search = el("input", {
-    class: "input input-search", type: "search", placeholder: "Filter by name, KEY or help", "aria-label": "Filter settings",
+    class: "input input-search", type: "search", placeholder: "Filter by name, KEY or help", "aria-label": "Filter settings", "data-shortcut": "/",
     oninput: applyFilter,
   });
   const changedOnly = el("input", { type: "checkbox", onchange: applyFilter });

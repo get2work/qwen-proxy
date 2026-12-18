@@ -1,6 +1,6 @@
 """Uploads: STS token + OSS PUT, both through the Transport (spec §2.1).
 
-Public API: upload, oss_put_headers, file_object (also MAX_DOWNLOAD_BYTES).
+Public API: upload, parse_file, oss_put_headers, file_object (also MAX_DOWNLOAD_BYTES).
 
 An http(s) URL to upload comes from an API client, so it is fetched only from
 public addresses (checked after DNS resolution) and up to MAX_DOWNLOAD_BYTES.
@@ -13,6 +13,7 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import logging
 import mimetypes
 import re
 import socket
@@ -25,10 +26,18 @@ from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 import aiohttp
 from aiohttp.abc import AbstractResolver, ResolveResult
 
+from .attachments import clean_name
 from .contracts import Transport, UploadedFile, UploadSource
 from .errors import AuthError, InvalidRequest, QwenError, TransportError, UpstreamRejected, UpstreamTimeout
 
+logger = logging.getLogger(__name__)
+
 STS_PATH = "/api/v2/files/getstsToken"
+PARSE_PATH = "/api/v2/files/parse"
+PARSE_STATUS_PATH = "/api/v2/files/parse/status"
+PARSE_POLL_SECONDS = 2.0  # the site's own interval; read at use, so tests can shorten it
+PARSE_TIMEOUT = 120.0
+_PARSING = ("running", "pending", "processing", "waiting", "queued")
 MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 _MAX_REDIRECTS = 5
 _REDIRECTS = (301, 302, 303, 307, 308)
@@ -257,7 +266,7 @@ async def _read(transport: Transport, source: UploadSource) -> tuple[bytes, str,
             raise InvalidRequest("malformed data: URL") from None
         return data, source.filename or "upload", source.content_type or declared
     url = await _check_url(url)
-    name = source.filename or Path(urlsplit(url).path).name or "upload"
+    name = source.filename or clean_name(urlsplit(url).path) or "upload"
     if transport.kind == "http":
         data, declared = await _download(url)
     else:
@@ -301,3 +310,34 @@ async def upload(transport: Transport, source: UploadSource, *, token: str | Non
             status=response.status,
         )
     return file_object(sts, filename=filename, size=len(data), content_type=content_type)
+
+
+async def parse_file(transport: Transport, uploaded: UploadedFile, *, token: str | None) -> None:
+    """Have Qwen parse an uploaded document and wait until it has: what chat.qwen.ai does before it attaches a file to
+    a project (POST parse, then parse/status every 2 s; memory note "qwen project files"). Seen live for project
+    files only; for a chat attachment it is assumed to be the same. A status this code cannot read is logged and the
+    file is attached as it is."""
+    file_id = str(uploaded.get("id") or "")
+    name = str(uploaded.get("name") or file_id)
+    answer = await transport.fetch_json(PARSE_PATH, {"file_id": file_id}, token=token)
+    if answer.get("status") == 401:
+        raise AuthError("file parse refused: not authorised", status=401)
+    if answer.get("success") is False:
+        detail = answer.get("raw") or answer.get("data") or answer
+        raise UpstreamRejected(f"Qwen refused to parse {name!r}: {str(detail)[:300]}", status=answer.get("status"))
+    deadline = time.monotonic() + PARSE_TIMEOUT
+    while True:
+        answer = await transport.fetch_json(PARSE_STATUS_PATH, {"file_id_list": [file_id]}, token=token)
+        rows = answer.get("data") if isinstance(answer.get("data"), list) else []
+        status = next((str(row.get("status") or "").lower() for row in rows
+                       if isinstance(row, dict) and str(row.get("file_id")) == file_id), None)
+        if status == "success":
+            return
+        if status == "failed":
+            raise InvalidRequest(f"Qwen could not read {name!r}: its parse failed")
+        if status not in _PARSING:
+            logger.warning("Unreadable parse status for %s (%.200s); attaching it as it is", name, answer)
+            return
+        if time.monotonic() >= deadline:
+            raise UpstreamTimeout(f"Qwen was still parsing {name!r} after {PARSE_TIMEOUT:g} s")
+        await asyncio.sleep(PARSE_POLL_SECONDS)

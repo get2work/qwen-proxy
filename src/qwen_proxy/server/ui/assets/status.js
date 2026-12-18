@@ -1,9 +1,13 @@
-// Status tab: the health summary and the doctor checks. app.js owns the polling and feeds update().
+// Overview (the Status tab): the limits hero, recent activity, the health tiles and the doctor checks.
+// app.js owns the polling and feeds update() and activity().
 
 import { post } from "./api.js";
-import { el, setText, setTitle, setBadge, stateBox, fmtSpan, fmtTokens, fmtInt, fmtFull, fmtTime } from "./dom.js";
+import { el, setText, setTitle, setBadge, stateBox, fmtSpan, fmtTokens, fmtInt, fmtFull, fmtTime, fmtDuration, plural, copyButton } from "./dom.js";
+import { sparkline } from "./charts.js";
+import { icon } from "./icons.js";
 
-const STATE_TEXT = { ok: "OK", warn: "Warning", bad: "Problem", unknown: "Unknown" };
+// Keyed by the server's check states: nothing inherited.
+const STATE_TEXT = { __proto__: null, ok: "OK", warn: "Warning", bad: "Problem", unknown: "Unknown" };
 
 const TILES = [
   ["login", "Login"],
@@ -17,6 +21,7 @@ const TILES = [
   ["project", "Last project"],
   ["captcha", "Captcha"],
   ["solver", "Captcha auto-solve"],
+  ["timing", "Typical chat turn"],
 ];
 
 function findCheck(doctor, word) {
@@ -25,9 +30,16 @@ function findCheck(doctor, word) {
     ?? null;
 }
 
-export function createStatus(panel, { refresh, onChecks, sections = [] }) {
-  const updated = el("span", { class: "muted small", "aria-live": "off" });
-  const refreshButton = el("button", { class: "btn", type: "button", text: "Refresh", onclick: () => refresh() });
+function median(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+export function createStatus(panel, { refresh, onChecks, hero = null, usageSection = null, sections = [] }) {
+  const updated = el("span", { class: "muted small num", "aria-live": "off" });
+  const refreshButton = el("button", { class: "btn btn-sm", type: "button", onclick: () => refresh() }, icon("refresh", { size: 15 }), "Refresh");
   const state = stateBox();
   const warning = el("div", { class: "callout", role: "note", hidden: true });
 
@@ -39,6 +51,21 @@ export function createStatus(panel, { refresh, onChecks, sections = [] }) {
     tiles[key] = { value, sub };
     tileList.append(el("div", { class: "tile" }, el("dt", { text: label }), el("dd", {}, el("div", { class: "trunc" }, value), sub)));
   }
+
+  // Recent activity: the last chat requests' total time as a sparkline, with the medians beside it.
+  const spark = sparkline({ width: 320, height: 56 });
+  const actFigures = {};
+  const figure = (key, label) => {
+    actFigures[key] = el("div", { class: "act-value num" });
+    return el("div", { class: "act-figure" }, el("div", { class: "act-label", text: label }), actFigures[key]);
+  };
+  const actNote = el("div", { class: "act-note" });
+  const activityCard = el("section", { class: "card activity", "aria-labelledby": "act-title" },
+    el("div", { class: "card-head" }, el("h3", { id: "act-title", text: "Recent chat requests" }), el("span", { class: "spacer" }),
+      el("a", { class: "btn-link", href: "#requests", text: "All requests" })),
+    el("div", { class: "act-body" },
+      el("div", { class: "act-figures" }, figure("total", "Median total"), figure("first", "Median first byte"), figure("errors", "Errors")),
+      el("div", { class: "act-chart" }, spark.node, actNote)));
 
   const checks = el("ul", { class: "checks", "aria-label": "Checks" });
   const checkNodes = new Map();
@@ -55,22 +82,28 @@ export function createStatus(panel, { refresh, onChecks, sections = [] }) {
   const serverList = el("dl", { class: "kv" });
   const server = {};
   for (const [key, label] of [["version", "Version"], ["base_url", "Base URL for agents"], ["started", "Started"]]) {
-    server[key] = el("dd", { class: key === "base_url" ? "mono" : "" });
-    serverList.append(el("dt", { text: label }), server[key]);
+    server[key] = el("span", { class: key === "base_url" ? "mono" : "num" });
+    const extra = key === "base_url" ? copyButton(() => server.base_url.textContent, "Copy the base URL") : null;
+    serverList.append(el("dt", { text: label }), el("dd", {}, server[key], extra));
   }
 
-  const content = el("div", { hidden: true },
+  const content = el("div", { class: "overview", hidden: true },
     warning,
-    el("div", { class: "section" }, el("h3", { text: "Overview" }), tileList),
+    el("div", { class: "overview-top" }, activityCard,
+      el("section", { class: "card checks-card", "aria-labelledby": "checks-title" },
+        el("div", { class: "card-head" }, el("h3", { id: "checks-title", text: "Checks" }), el("span", { class: "spacer" }), recheckNote, recheckButton),
+        checks)),
+    el("section", { class: "section", "aria-labelledby": "health-title" }, el("div", { class: "section-head" }, el("h3", { id: "health-title", text: "Health" })), tileList),
     sections,
-    el("div", { class: "section" },
-      el("div", { class: "panel-head" }, el("h3", { text: "Checks" }), el("span", { class: "spacer" }), recheckNote, recheckButton),
-      checks),
-    el("div", { class: "section" }, el("h3", { text: "Server" }), serverList),
+    usageSection,
+    el("div", { class: "section card" }, el("div", { class: "section-head" }, el("h3", { text: "Server" })), serverList),
   );
 
   panel.append(
-    el("div", { class: "panel-head" }, el("h2", { text: "Status" }), el("span", { class: "spacer" }), updated, refreshButton),
+    el("div", { class: "panel-head" },
+      el("div", { class: "panel-title" }, el("h2", { text: "Overview" }), el("p", { class: "panel-sub", text: "Limits, health and what the proxy is doing now." })),
+      el("span", { class: "spacer" }), updated, refreshButton),
+    hero,
     state.node,
     content,
   );
@@ -91,28 +124,12 @@ export function createStatus(panel, { refresh, onChecks, sections = [] }) {
   function renderChecks(doctor) {
     const seen = new Set();
     for (const check of doctor) {
-      const id = String(check.id ?? check.label);
-      seen.add(id);
-      let node = checkNodes.get(id);
-      if (!node) {
-        node = {
-          li: el("li", { class: "check-item" }),
-          badge: el("span", { class: "badge" }),
-          label: el("span", { class: "check-label" }),
-          detail: el("span", { class: "check-detail" }),
-          fix: el("div", { class: "check-fix" }),
-        };
-        node.li.append(node.badge, el("div", {}, node.label, " ", node.detail), node.fix);
-        checkNodes.set(id, node);
+      try {
+        renderCheck(check, seen);
+      } catch (error) {
+        // One check the page cannot show must not keep the others (and the tiles) from updating.
+        console.error("overview: could not show a check", error);
       }
-      const kind = STATE_TEXT[check.state] ? check.state : "unknown";
-      setBadge(node.badge, STATE_TEXT[kind], kind);
-      setText(node.label, check.label ?? id);
-      setText(node.detail, check.detail ?? "");
-      const showFix = kind !== "ok" && Boolean(check.fix);
-      node.fix.hidden = !showFix;
-      setText(node.fix, showFix ? `Fix: ${check.fix}` : "");
-      checks.append(node.li);
     }
     for (const [id, node] of checkNodes) {
       if (!seen.has(id)) {
@@ -122,7 +139,32 @@ export function createStatus(panel, { refresh, onChecks, sections = [] }) {
     }
     if (doctor.length) noChecks.remove();
     else checks.append(noChecks);
-    onChecks?.(doctor.filter((check) => check.state === "bad" || check.state === "warn").length);
+    onChecks?.(doctor.filter((check) => check?.state === "bad" || check?.state === "warn").length);
+  }
+
+  function renderCheck(check, seen) {
+    const id = String(check.id ?? check.label);
+    seen.add(id);
+    let node = checkNodes.get(id);
+    if (!node) {
+      node = {
+        li: el("li", { class: "check-item" }),
+        badge: el("span", { class: "badge" }),
+        label: el("span", { class: "check-label" }),
+        detail: el("span", { class: "check-detail" }),
+        fix: el("div", { class: "check-fix" }),
+      };
+      node.li.append(node.badge, el("div", {}, node.label, " ", node.detail), node.fix);
+      checkNodes.set(id, node);
+    }
+    const kind = STATE_TEXT[check.state] ? check.state : "unknown";
+    setBadge(node.badge, STATE_TEXT[kind], kind);
+    setText(node.label, check.label ?? id);
+    setText(node.detail, check.detail ?? "");
+    const showFix = kind !== "ok" && Boolean(check.fix);
+    node.fix.hidden = !showFix;
+    setText(node.fix, showFix ? `Fix: ${check.fix}` : "");
+    checks.append(node.li);
   }
 
   async function recheck() {
@@ -142,14 +184,35 @@ export function createStatus(panel, { refresh, onChecks, sections = [] }) {
 
   function update(data) {
     const health = data.health ?? {};
-    const doctor = Array.isArray(data.doctor) ? data.doctor : [];
+    const doctor = Array.isArray(data.doctor) ? data.doctor.filter((check) => check && typeof check === "object") : [];
     const info = data.server ?? {};
+    // Each part on its own: one the page cannot show leaves the others updating.
+    try {
+      showTiles(health, doctor, info);
+    } catch (error) {
+      console.error("overview: could not show the tiles", error);
+    }
+    renderChecks(doctor);
+
+    setText(server.version, info.version ?? "");
+    setText(server.base_url, info.base_url ?? "");
+    setText(server.started, info.started_at ? fmtFull(info.started_at) : "");
+
+    setText(updated, `Updated ${fmtTime(new Date())}`);
+    if (!hasData) {
+      hasData = true;
+      state.hide();
+      content.hidden = false;
+    }
+  }
+
+  function showTiles(health, doctor, info) {
     const transport = info.transport ?? "unknown";
 
     const login = findCheck(doctor, "login");
     const loginState = login?.state ?? "unknown";
-    const loginText = { ok: "Logged in", bad: "Not logged in", warn: "Check the login" }[loginState] ?? "Unknown";
-    tile("login", loginText, login?.detail ?? "no login check reported", { ok: "ok", bad: "bad", warn: "warn" }[loginState]);
+    const loginText = { __proto__: null, ok: "Logged in", bad: "Not logged in", warn: "Check the login" }[loginState] ?? "Unknown";
+    tile("login", loginText, login?.detail ?? "no login check reported", { __proto__: null, ok: "ok", bad: "bad", warn: "warn" }[loginState]);
 
     const how = findCheck(doctor, "transport");
     tile("transport", transport === "http" ? "HTTP (browser-less)" : transport === "browser" ? "Browser" : transport,
@@ -203,21 +266,32 @@ export function createStatus(panel, { refresh, onChecks, sections = [] }) {
         solver.last ? `last: ${solver.last}` : null, solver.enabled ? null : "now off"].filter(Boolean).join(", "),
       solver.failed ? "warn" : null);
 
+    // /health.timing: medians over the latest 50 chat requests with a timing; null fields before the first.
+    const timing = health.timing ?? {};
+    if (timing.requests && typeof timing.total === "number") {
+      tile("timing", fmtDuration(timing.total),
+        [`first byte ${fmtDuration(timing.first_byte)}`, typeof timing.waiting === "number" ? `model silent ${fmtDuration(timing.waiting)}` : null,
+          `median of ${fmtInt(timing.requests)}`].filter(Boolean).join(", "));
+    } else {
+      tile("timing", "None yet", "medians appear after the first chat request");
+    }
+
     warning.hidden = !project.warning;
     setText(warning, project.warning ?? "");
+  }
 
-    renderChecks(doctor);
-
-    setText(server.version, info.version ?? "");
-    setText(server.base_url, info.base_url ?? "");
-    setText(server.started, info.started_at ? fmtFull(info.started_at) : "");
-
-    setText(updated, `Updated ${fmtTime(new Date())}`);
-    if (!hasData) {
-      hasData = true;
-      state.hide();
-      content.hidden = false;
-    }
+  /** The newest requests from /ui/api/requests (newest first); only finished chat turns with a timing count. */
+  function activity(list) {
+    const turns = list.filter((req) => req.timing && req.status).reverse();
+    const totals = turns.map((req) => Number(req.timing.total_ms) || 0);
+    const errors = list.filter((req) => req.endpoint === "/v1/chat/completions" && (req.error || req.status >= 400)).length;
+    const chats = list.filter((req) => req.endpoint === "/v1/chat/completions" && req.status).length;
+    setText(actFigures.total, turns.length ? fmtDuration(median(totals)) : "none yet");
+    setText(actFigures.first, turns.length ? fmtDuration(median(turns.map((req) => Number(req.timing.first_byte_ms) || 0))) : "none yet");
+    setText(actFigures.errors, chats ? `${fmtInt(errors)} of ${fmtInt(chats)}` : "none yet");
+    actFigures.errors.classList.toggle("is-bad", errors > 0);
+    spark.update(totals, turns.length ? `Total time of the last ${plural(turns.length, "chat request")}, oldest on the left; the longest ${fmtDuration(Math.max(...totals))}` : "");
+    setText(actNote, turns.length > 1 ? `Last ${plural(turns.length, "turn")}, oldest on the left; the tallest took ${fmtDuration(Math.max(...totals))}` : "Agents' turns appear here as they finish.");
   }
 
   function fail(error) {
@@ -228,5 +302,5 @@ export function createStatus(panel, { refresh, onChecks, sections = [] }) {
     });
   }
 
-  return { update, fail };
+  return { update, fail, activity };
 }

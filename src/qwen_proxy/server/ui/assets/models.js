@@ -1,10 +1,10 @@
 // Models tab: model ids with their limits, and the backup-model rules.
 
 import { get } from "./api.js";
-import { el, setText, stateBox, none, badge, fmtTokens, fmtInt, fmtTime, fill } from "./dom.js";
+import { el, setText, stateBox, none, badge, fmtTokens, fmtInt, fmtTime, fill, copyButton } from "./dom.js";
 
 export function createModels(panel) {
-  const search = el("input", { class: "input input-search", type: "search", placeholder: "Filter models", "aria-label": "Filter models", oninput: applyFilter });
+  const search = el("input", { class: "input input-search", type: "search", placeholder: "Filter models", "aria-label": "Filter models", "data-shortcut": "/", oninput: applyFilter });
   const updated = el("span", { class: "muted small" });
   const refresh = el("button", { class: "btn", type: "button", text: "Refresh", onclick: () => load() });
   const state = stateBox();
@@ -72,7 +72,7 @@ export function createModels(panel) {
     fill(tbody, ...models.map((model) => {
       const caps = Array.isArray(model.capabilities) ? model.capabilities : [];
       const tr = el("tr", {},
-        el("td", { class: "cell-wide" }, el("span", { class: "trunc mono", title: model.id, text: model.id })),
+        el("td", { class: "cell-wide" }, el("div", { class: "cell-copy" }, el("span", { class: "trunc mono", title: model.id, text: model.id }), copyButton(model.id, `Copy ${model.id}`))),
         el("td", { class: "hide-tiny" }, model.project ? badge(model.project, "accent") : none("base")),
         el("td", { class: "num nowrap", title: model.context ? `${fmtInt(model.context)} tokens` : null }, model.context ? fmtTokens(model.context) : none("unknown")),
         el("td", { class: "num nowrap", title: model.max_output ? `${fmtInt(model.max_output)} tokens` : null }, model.max_output ? fmtTokens(model.max_output) : none("unknown")),

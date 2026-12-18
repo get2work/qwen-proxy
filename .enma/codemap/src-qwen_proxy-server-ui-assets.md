@@ -3,17 +3,69 @@
 Written through codemap_write. One entry per --- block; values are JSON. Freshness is computed when read, never stored here.
 
 ---
+file: "src/qwen_proxy/server/ui/assets/app.css"
+kind: "trap"
+text: "A .visually-hidden span (position:absolute) inside a scroll box whose ancestors are all static is placed from its static position relative to the page, so it lengthens the document (measured scrollHeight 2866 on a 900 px chat page). Buttons and scroll boxes are therefore position:relative here; keep that when adding a new scroll container or icon button with a hidden label (.att-tray was added for that reason)."
+evidence: "`.btn, .icon-btn, .seg-btn, .chat-scroll, .log-view, .table-wrap, .dialog-body, .palette-list, .msg, .att-tray { position: relative; }`"
+hash: "content:f95ee3b7603d188e"
+quote: "quote:541b64df3c163685"
+written: "2026-12-18"
+commit: "b84227a"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/attachments.js"
+symbol: "attachment"
+ordinal: 0
+kind: "how"
+text: "Chat attachments. Limits mirror src/qwen_proxy/attachments.py (MAX_FILE_BYTES 20 MB, MAX_DOCUMENTS 5 = MAX_FILES_PER_MESSAGE for file parts, 255-char names; image_url parts have no count limit); keep them in step by hand. attachment() refuses at once (state \"error\") folders, empty, oversize, bad names and surely-binary types (BINARY_EXTENSIONS, audio/video); unknown types are left to the server. read() uses FileReader.readAsDataURL and rewrites an octet-stream data: header to the type guessed from the extension. Raster images (png/jpeg/gif/webp/bmp) become image_url parts, everything else a file part (part()). Thumbnails are canvas data: URLs because the CSP's img-src 'self' data: refuses blob: (checked on the real app 2026-12-18: a blob: image logged a CSP violation). isText() decides the code/ route warning in chat.js."
+evidence: "`else if (file.size > MAX_FILE_BYTES) refuse(att, `${fmtBytes(file.size)}: over the ${fmtBytes(MAX_FILE_BYTES)} limit per file`);`"
+hash: "span:7ecdf646b9d1fe34"
+quote: "quote:13c3236f2a4f695d"
+written: "2026-12-18"
+commit: "b84227a"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/chat.js"
+symbol: "createChat"
+ordinal: 0
+kind: "how"
+text: "Chat tab. Plain fetch POST /v1/chat/completions (stream: true, no X-QP-Token: /v1 is not /ui/api; Authorization: Bearer only when the in-memory API key field is filled), SSE parsed by hand in readStream (data: events; ':' comments are keep-alives -> 'Qwen is quiet'; a data {\"error\":...} frame ends as an error card). Conversation, attachments and the key live only in module memory; localStorage keeps only the model id (qwen-proxy.chat.model). history() sends user turns' `content` as the very value first sent (string, or the parts array with data: URLs) so the proxy's chat reuse sees identical earlier messages; replies with an error are left out. Attachments: add() -> attachments.js attachment/read/chip; syncAttachments() owns the tray, the note (dropped/refused/code-route/reading) and the is-blocked Send; a code/ model + non-image non-text file needs a second Send (acknowledged = conflictKey()). editFrom() puts a failed turn's text and attachments back. Captcha state from app.js's heartbeat via onCaptcha; a 429 calls onLimit -> usage.refresh()."
+evidence: "`if (!data) continue; // a keep-alive comment: the line is open, Qwen is quiet`"
+see_also: "_scratch/ui_redesign/mock_server.py (/mock/need-key, /400file, attachment echo), probe_states.py mock|real"
+hash: "span:0ac496c551543220"
+quote: "quote:05b4160712f9d0ef"
+written: "2026-12-18"
+commit: "b84227a"
+by: "frontend"
+---
+
+---
 file: "src/qwen_proxy/server/ui/assets/code.js"
 symbol: "createCode"
 ordinal: 0
 kind: "how"
-text: "Status tab's Qwen Code card (GET /ui/api/code, POST /code/login, /code/login/cancel, /code/logout). Hidden until the first GET answers; a 404 (older server) hides it for good and also hides the Settings 'Qwen Code' group link (settings.js gets {code} from app.js: available(), reveal(), refresh()). Polls every 2 s while login.state is pending, else 60 s, nothing while the page is hidden. The login callout is rebuilt only when the login object changes (flowKey) so polling does not steal focus. The approval link is offered only for URLs starting https://chat.qwen.ai/. Rows \"Cached input\" (cached_tokens/prompt_tokens, hidden while prompt_tokens is 0), \"Repeated tool results\" (duplicate_chars/history_chars, hidden while history_chars is 0/missing; \", removed: N\" when deduped_chars > 0; else a hint whose btn-link calls openSettings(\"Qwen Code\") = settings.js reveal(name), wired in app.js) and \"Empty replies\" (only when > 0) read router.CodeState running totals. settings.reveal sets location.hash=settings and scrolls/focuses the group after its load (clearing a filter that hid it)."
+text: "Overview tab's Qwen Code card (app.js passes code.section to createStatus's `sections`). GET /ui/api/code, POST /code/login, /code/login/cancel, /code/logout. Hidden until the first GET answers; a 404 (older server) hides it for good (goneNow) and available() turns false, which settings.js (given {code} by app.js) uses to hide its 'Qwen Code' group link. Polls every 2 s (PENDING_MS) while login.state is pending, else 60 s (POLL_MS), nothing while the page is hidden. The login callout is rebuilt only when the login object changes (flowKey) so polling does not steal focus. The approval link is offered only for URLs starting https://chat.qwen.ai/ (APPROVE_PREFIX). Rows \"Cached input\" (hidden while prompt_tokens is 0), \"Repeated tool results\" (duplicate_chars/history_chars; \", removed: N\" when deduped_chars > 0; else a hint whose btn-link calls openSettings(\"Qwen Code\") = settings.reveal(name), wired in app.js createCode({openSettings})) and \"Empty replies\" (only when > 0)."
 evidence: "`}, pending() ? PENDING_MS : POLL_MS);`"
-see_also: "_scratch/dashboard/frontend/mock_server.py: /mock/code-history?v=none|zero|share|removed plus the code-* toggles; requests carry random `history`"
-hash: "span:92dfd27a1dc65ed0"
+hash: "span:619724db7ddae64a"
 quote: "quote:a354b8d627f02974"
 written: "2026-12-18"
-commit: "8258931"
+commit: "b84227a"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/markdown.js"
+symbol: "urlEnd"
+ordinal: 0
+kind: "how"
+text: "Bare URLs: BARE_URL takes everything up to a space, <, > or CJK sentence punctuation (、。！，：；？), then urlEnd drops trailing .,;:!?*_~ and any closing bracket/quote whose opener the URL does not hold (OPENERS; symmetric quotes count parity), so **url** / (url) / 「url」 keep markers outside the href. SPECIAL uses (?<![A-Za-z0-9]) not \\b so _url_ links. Tests: tests/ui/markdown.test.mjs URL_EDGES."
+hash: "span:6bf2404abadf5528"
+written: "2026-12-18"
+commit: "b84227a"
 by: "frontend"
 ---
 
@@ -22,11 +74,10 @@ file: "src/qwen_proxy/server/ui/assets/requests.js"
 symbol: "SEGMENTS"
 ordinal: 0
 kind: "how"
-text: "Requests tab timing bar/legend/details are driven by SEGMENTS [field, name, title, optional], in the order of eventlog.timing_line: queued, retry, rollover*, upload*, setup*, first_byte, waiting* (\"model silent\"), thinking, answer (* optional). These 9 plus \"other\" sum to total_ms (timing.Timing.as_dict: upload is made in client._prepare BEFORE timing.attempt(), so it is disjoint from setup_ms (began->sent) and retry_ms; rollover's summary runs under its own Timing). \"other\" = total_ms minus all 9, floored at 0. Optional items: details show them only when > 0 (upload also when uploads > 0, with \"(N uploads)\"; rollover with the request's `rollover` mode), legend only when some shown row has the field > 0. Colours in app.css: --seg-upload = ok 50% + warn (lime, all themes), --seg-rollover = --info (--bad in Slate/Tundra/Nebula); both measured CIE76 dE >= 38 from every other segment, the wait outline and the track in all 6 themes."
-see_also: "_scratch/dashboard/frontend/mock_server.py make_timing: rows sum exactly; ~40% older rows without setup/waiting/upload"
+text: "Requests tab timing bar/legend/details are driven by SEGMENTS [field, name, title, optional], in the order of eventlog.timing_line: queued (\"wait\"), retry, rollover*, upload*, setup*, first_byte, waiting* (\"model silent\"), thinking, answer (* optional). These 9 plus \"other\" sum to total_ms (timing.Timing.as_dict). \"other\" = total_ms minus all 9, floored at 0. Optional items: details show them only when > 0 (upload also when uploads > 0, \"(N uploads)\"; rollover with the request's `rollover` mode; retry gets \"(N stalled attempts)\" from timing.stalls), legend only when some shown row has the field > 0. Not segments: timing.bytes/empty_chunks/alternative_chunks -> details row \"Web stream\" (streamDetail, absent on older servers), timing.stalls -> \"Stall guard\" row, a \"stalled\" badge in the status cell, the word \"stalled\" for the text filter. Colours: classes seg-* in app.css on --seg-* variables in tokens.css (fixed hues per light/dark mode, independent of the accent)."
 hash: "span:de7d0dc4d5197669"
 written: "2026-12-18"
-commit: "8258931"
+commit: "b84227a"
 by: "frontend"
 ---
 
@@ -35,13 +86,12 @@ file: "src/qwen_proxy/server/ui/assets/requests.js"
 symbol: "summarise"
 ordinal: 0
 kind: "how"
-text: "Requests tab summary line, over the shown requests with a timing (applyFilter passes the requests, not the timings): count, median total and first byte, captcha count over ALL of them; then \"; on the web chat (N turns, median T): model silent X (a%), thinking Y (b%)\" over rows with backend !== \"code\" AND a numeric timing.waiting_ms only (a row without backend counts as web: only the router sets it, and only \"code\" means Qwen Code). Each % is that field's median over T (the web rows' median total). No such rows: no web part and no tooltip."
+text: "Requests tab summary line, over the shown requests with a timing (applyFilter passes the requests, not the timings): count, median total and first byte, captcha count, then \", N stalled\" when any has timing.stalls > 0; then \"; on the web chat (N turns, median T): model silent X (a%), thinking Y (b%)\" over rows with backend !== \"code\" AND a numeric timing.waiting_ms only (a row without backend counts as web). Each % is that field's median over T. No such rows: no web part and no tooltip. Also updates the sparkline (total_ms, oldest first) and hides optional legend items no shown row has."
 evidence: "`const web = turns.filter((req) => req.backend !== \"code\" && typeof req.timing.waiting_ms === \"number\").map((req) => req.timing);`"
-see_also: "_scratch/dashboard/frontend/mock_server.py POST /mock/requests?v=mixed|code|old|random: fixed rows with the expected numbers in a comment above FIXED_REQUESTS"
-hash: "span:d37e73f755fb0b20"
+hash: "span:5be0106fde6044e3"
 quote: "quote:9516e49415bff55a"
 written: "2026-12-18"
-commit: "8258931"
+commit: "b84227a"
 by: "frontend"
 ---
 
@@ -84,4 +134,8 @@ quote: "quote:a880c4e5d6e60a0f"
 written: "2026-12-17"
 commit: "acef810"
 by: "frontend"
+retired: true
+reason: "themes.css was removed by the dashboard redesign (2026-12-18): palettes and the six accent names now live in src/qwen_proxy/server/ui/assets/tokens.css, written by hand; _scratch/dashboard/frontend/gen_themes.py no longer has an output in src."
+retired_by: "frontend"
+retired_at: "2026-12-18"
 ---

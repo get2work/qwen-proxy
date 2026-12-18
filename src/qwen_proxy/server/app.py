@@ -34,6 +34,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import UploadFile
 
+from ..attachments import check_messages
 from ..contracts import (
     ASPECT_RATIOS,
     ChatBackend,
@@ -1102,6 +1103,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         model = _opt_str(body, "model") or DEFAULT_MODEL
         ref = parse_model_id(model)
         messages = _messages(body)
+        check_messages(messages)  # both routes: a bad file is a 400 before Qwen Code or the web login is asked
         stream = _flag(body, "stream")
         note(model=model, stream=stream)
         files = _files(body)

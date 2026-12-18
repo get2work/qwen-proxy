@@ -1,23 +1,44 @@
 // Requests tab: the recent-request ring buffer, polled while visible, rows updated in place.
 
 import { get } from "./api.js";
-import { el, setText, setTitle, setBadge, stateBox, trunc, none, poller, fmtTime, fmtFull, fmtDuration, fmtInt, plural, fill } from "./dom.js";
+import { el, setText, setTitle, setBadge, stateBox, trunc, none, poller, fmtTime, fmtFull, fmtDuration, fmtInt, fmtBytes, plural, fill, copyButton } from "./dom.js";
+import { icon } from "./icons.js";
+import { sparkline } from "./charts.js";
 
+// [label, class, sort key]: a sort key makes the header a button that sorts by it.
 const COLUMNS = [
   ["", "cell-expand"],
-  ["Time", ""],
+  ["Time", "", "time"],
   ["Endpoint", "hide-tiny"],
-  ["Model", ""],
-  ["Project", "hide-narrow"],
+  ["Model", "", "model"],
+  ["Project", "hide-medium"],
   ["Chat", "hide-medium"],
-  ["Status", ""],
-  ["Duration", "num hide-tiny"],
-  ["Tokens in / out", "num hide-medium"],
+  ["Status", "", "status"],
+  ["Duration", "num hide-tiny", "duration"],
+  ["Tokens in / out", "num hide-medium", "tokens"],
 ];
 
-const CHAT = { new: ["new", "accent"], reused: ["reused", "ok"], none: ["none", "outline"] };
+const SORTS = {
+  time: (req) => Date.parse(req.t) || 0,
+  model: (req) => String(req.model ?? "").toLowerCase(),
+  status: (req) => Number(req.status) || 0,
+  duration: (req) => (req.duration_ms === null || req.duration_ms === undefined ? -1 : Number(req.duration_ms) || 0),
+  tokens: (req) => (Number(req.tokens?.prompt) || 0) + (Number(req.tokens?.completion) || 0),
+};
+
+// The quick filters beside the search box: [value, label, test].
+const VIEWS = [
+  ["all", "All", () => true],
+  ["errors", "Errors", (req) => statusKind(req) === "bad"],
+  ["running", "Running", (req) => !req.status],
+  ["web", "Web chat", (req) => req.backend === "web"],
+  ["code", "Qwen Code", (req) => req.backend === "code"],
+];
+
+// Both keyed by values from the server: nothing inherited.
+const CHAT = { __proto__: null, new: ["new", "accent"], reused: ["reused", "ok"], none: ["none", "outline"] };
 // The route that answered a chat request (code/router.py): [badge kind, name in the details].
-const ROUTE = { code: ["accent", "Qwen Code"], web: ["outline", "web (chat.qwen.ai)"] };
+const ROUTE = { __proto__: null, code: ["accent", "Qwen Code"], web: ["outline", "web (chat.qwen.ai)"] };
 
 // The timing segments, in the order of the server's timing log line; they and "other" add up to total_ms
 // (timing.Timing.as_dict). The colours are classes (seg-*) on theme variables, in app.css. Optional ones are
@@ -47,9 +68,13 @@ function svg(tag, attrs = {}, ...children) {
 
 const segClass = (name) => `seg seg-${name.replace(" ", "-")}`;
 
+// Attempts the stall guard ended (QWEN_PROXY_STALL_TIMEOUT): their time is part of the retry segment.
+const stallsOf = (timing) => Number(timing?.stalls) || 0;
+
 /** A stacked bar scaled to the request's total; what no segment covers ("other") stays empty. */
 function timingBar(timing, wide = false) {
-  const parts = SEGMENTS.map(([key, name]) => [name, Math.max(0, Number(timing[key]) || 0)]);
+  const stalls = stallsOf(timing);
+  const parts = SEGMENTS.map(([key, name]) => [name === "retry" && stalls ? `retry (${plural(stalls, "stall")})` : name, Math.max(0, Number(timing[key]) || 0)]);
   const total = Math.max(Number(timing.total_ms) || 0, parts.reduce((sum, [, ms]) => sum + ms, 0), 1);
   let x = 0;
   const rects = [];
@@ -58,7 +83,7 @@ function timingBar(timing, wide = false) {
     const width = (ms / total) * 1000;
     // The hollow wait segment is drawn inside its share, so its outline is not clipped by the bar's edges.
     const inset = name === "wait" && width > 16 ? 4 : 0;
-    rects.push(svg("rect", { class: segClass(name), x: (x + inset).toFixed(1), y: inset ? 0.15 : 0, width: (width - 2 * inset).toFixed(1), height: inset ? 0.7 : 1 },
+    rects.push(svg("rect", { class: segClass(name.split(" (")[0]), x: (x + inset).toFixed(1), y: inset ? 0.15 : 0, width: (width - 2 * inset).toFixed(1), height: inset ? 0.7 : 1 },
       svg("title", { text: `${name}: ${fmtDuration(ms)}` })));
     x += width;
   }
@@ -79,11 +104,24 @@ function legend() {
   return { node, optional };
 }
 
-/** A segment's note in the details: how many uploads, and how the conversation moved (`rollover` of the request). */
+/** A segment's note in the details: how many uploads and stalls, and how the conversation moved (`rollover`). */
 function segmentNote(key, timing, rollover) {
   if (key === "upload_ms") return ` (${plural(Number(timing.uploads) || 0, "upload")})`;
   if (key === "rollover_ms" && rollover) return ` (${rollover})`;
+  if (key === "retry_ms" && stallsOf(timing)) return ` (${plural(stallsOf(timing), "stalled attempt")})`;
   return null;
+}
+
+/** What came down the web route's streams (timing.bytes and the chunk counters), or null on an older server. */
+function streamDetail(t) {
+  if (typeof t.bytes !== "number") return null;
+  if (!t.bytes && !t.empty_chunks && !t.alternative_chunks) return none("nothing from the web route");
+  const parts = [`${fmtBytes(t.bytes)} from Qwen`];
+  const empty = Number(t.empty_chunks) || 0;
+  const other = Number(t.alternative_chunks) || 0;
+  parts.push(`${plural(empty, "chunk")} with nothing to show (status and usage chunks, search phases)`);
+  if (other) parts.push(`${plural(other, "chunk")} of an A/B alternative, set aside`);
+  return parts.join(", ");
 }
 
 function timingDetail(timing, rollover) {
@@ -142,31 +180,80 @@ function historyDetail(history) {
 }
 
 export function createRequests(panel) {
-  const search = el("input", { class: "input input-search", type: "search", placeholder: "Filter: model, project, endpoint", "aria-label": "Filter requests", oninput: applyFilter });
-  const errorsOnly = el("input", { type: "checkbox", onchange: applyFilter });
-  const updated = el("span", { class: "muted small" });
+  const search = el("input", { class: "input input-search", type: "search", placeholder: "Filter: model, project, endpoint, error", "aria-label": "Filter requests", "data-shortcut": "/", oninput: applyFilter });
+  let view = "all";
+  const viewButtons = VIEWS.map(([value, label]) => el("button", { class: "seg-btn", type: "button", "aria-pressed": String(value === view), "data-value": value,
+    onclick: () => {
+      view = value;
+      for (const button of viewButtons) button.setAttribute("aria-pressed", String(button.dataset.value === view));
+      applyFilter();
+    } }, label, el("span", { class: "seg-count num" })));
+  const views = el("div", { class: "segmented", role: "group", "aria-label": "Show" }, viewButtons);
+  const updated = el("span", { class: "muted small num live-note" });
   const state = stateBox();
   const tbody = el("tbody");
-  const table = el("table", { "aria-label": "Recent requests" },
-    el("thead", {}, el("tr", {}, COLUMNS.map(([label, cls]) =>
-      el("th", { class: cls, scope: "col" }, label || el("span", { class: "visually-hidden", text: "Details" }))))),
+  let sortKey = "time";
+  let sortDir = -1;
+  const sortHeads = new Map();
+  const table = el("table", { class: "table-requests", "aria-label": "Recent requests" },
+    el("thead", {}, el("tr", {}, COLUMNS.map(([label, cls, key]) => {
+      if (!label) return el("th", { class: cls, scope: "col" }, el("span", { class: "visually-hidden", text: "Details" }));
+      if (!key) return el("th", { class: cls, scope: "col", text: label });
+      const th = el("th", { class: cls, scope: "col" },
+        el("button", { class: "sort-btn", type: "button", onclick: () => sortBy(key) }, label, el("span", { class: "sort-icon" })));
+      sortHeads.set(key, th);
+      return th;
+    }))),
     tbody);
   const wrap = el("div", { class: "table-wrap", hidden: true }, table);
-  const summaryText = el("span");
+  const summaryText = el("span", { class: "summary-text" });
+  const summarySpark = sparkline({ width: 140, height: 28, className: "spark-inline" });
   const tlegend = legend();
-  const summary = el("div", { class: "timing-summary", hidden: true }, summaryText, tlegend.node);
-  const foot = el("div", { class: "table-foot", hidden: true });
-  const filteredEmpty = el("div", { class: "state", hidden: true, text: "No request matches the filter" });
+  const summary = el("div", { class: "timing-summary", hidden: true }, el("div", { class: "summary-top" }, summarySpark.node, summaryText), tlegend.node);
+  const foot = el("div", { class: "table-foot num", hidden: true });
+  const filteredEmpty = el("div", { class: "state", hidden: true },
+    el("div", { class: "state-title", text: "No request matches the filter" }),
+    el("button", { class: "btn btn-sm", type: "button", text: "Show all", onclick: clearFilter }));
+  const fresh = el("button", { class: "fresh-pill", type: "button", hidden: true, onclick: () => {
+    fresh.hidden = true;
+    panel.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  } });
 
   panel.append(
     el("div", { class: "panel-head" },
-      el("h2", { text: "Requests" }),
-      el("span", { class: "spacer" }),
-      search,
-      el("label", { class: "check" }, errorsOnly, "Errors only"),
-      updated),
-    state.node, summary, wrap, filteredEmpty, foot,
+      el("div", { class: "panel-title" }, el("h2", { text: "Requests" }),
+        el("p", { class: "panel-sub", text: "The newest 200 requests from your agents. Prompts and replies are never kept." })),
+      el("span", { class: "spacer" }), updated),
+    el("div", { class: "toolbar toolbar-panel" }, el("div", { class: "search-box" }, icon("search", { size: 16 }), search), views),
+    state.node, summary, wrap, filteredEmpty, foot, fresh,
   );
+
+  window.addEventListener("scroll", () => {
+    if (!fresh.hidden && wrap.getBoundingClientRect().top >= 0) fresh.hidden = true;
+  }, { passive: true });
+
+  function clearFilter() {
+    search.value = "";
+    viewButtons[0].click();
+    search.focus();
+  }
+
+  function sortBy(key) {
+    sortDir = key === sortKey ? -sortDir : key === "model" ? 1 : -1;
+    sortKey = key;
+    syncSort();
+    render(lastList);
+  }
+
+  function syncSort() {
+    for (const [key, th] of sortHeads) {
+      const on = key === sortKey;
+      if (on) th.setAttribute("aria-sort", sortDir < 0 ? "descending" : "ascending");
+      else th.removeAttribute("aria-sort");
+      fill(th.querySelector(".sort-icon"), icon(on ? (sortDir < 0 ? "down" : "up") : "sort", { size: 14 }));
+    }
+  }
+  syncSort();
 
   const rows = new Map();
   let hasData = false;
@@ -194,6 +281,10 @@ export function createRequests(panel) {
 
     const kind = statusKind(req);
     setBadge(c.status, req.status ? String(req.status) : "running", kind);
+    const stalls = stallsOf(req.timing);
+    setBadge(c.stall, stalls > 1 ? `${stalls} stalls` : "stalled", "warn");
+    setTitle(c.stall, stalls ? `The stall guard ended ${plural(stalls, "attempt")}: Qwen sent nothing usable for too long after its first byte` : null);
+    c.stall.hidden = !stalls;
     setBadge(c.route, req.backend ?? "", ROUTE[req.backend]?.[0] ?? "unknown");
     c.route.classList.add("route-badge");
     setTitle(c.route, req.backend ? `Answered by ${ROUTE[req.backend]?.[1] ?? req.backend}${req.backend_reason ? `: ${req.backend_reason}` : ""}` : null);
@@ -219,13 +310,13 @@ export function createRequests(panel) {
 
   function detailFor(req) {
     const items = [
-      ["Request id", el("span", { class: "mono", text: req.id ?? "" })],
+      ["Request id", req.id ? [el("span", { class: "mono", text: req.id }), copyButton(req.id, "Copy the request id")] : none()],
       ["Time", fmtFull(req.t)],
       ["Endpoint", el("span", { class: "mono", text: req.endpoint ?? "" })],
       ["Model asked", el("span", { class: "mono", text: req.model ?? "" })],
       ["Model that answered", req.model_used ? el("span", { class: "mono", text: req.model_used }) : none("not recorded")],
       ["Project", req.project ? `${req.project}${req.project_source ? ` (from ${req.project_source})` : ""}` : none()],
-      ["Chat", req.chat_id ? el("span", { class: "mono", text: `${req.chat ?? ""} ${req.chat_id}` }) : req.chat ?? ""],
+      ["Chat", req.chat_id ? [el("span", { class: "mono", text: `${req.chat ?? ""} ${req.chat_id}` }), copyButton(req.chat_id, "Copy the chat id")] : req.chat ?? ""],
       ["Streamed", req.stream ? "yes" : "no"],
       ["Status", req.status ? String(req.status) : "running"],
       ["Duration", fmtDuration(req.duration_ms) || none("n/a")],
@@ -246,6 +337,11 @@ export function createRequests(panel) {
       );
       if (typeof t.tool_calls === "number") items.push(["Tool calls", fmtInt(t.tool_calls)]);
       if (t.finish_reason) items.push(["Finish reason", el("span", { class: "mono", text: t.finish_reason })]);
+      const stream = streamDetail(t);
+      if (stream) items.push(["Web stream", stream]);
+      if (stallsOf(t)) {
+        items.push(["Stall guard", `ended ${plural(stallsOf(t), "attempt")} after Qwen went quiet; ${stallsOf(t) > 1 ? "their" : "its"} time is in retry`]);
+      }
     }
     items.push(["Tokens", req.tokens ? tokensDetail(req.tokens) : none("not reported")]);
     const repeated = req.history ? historyDetail(req.history) : null;
@@ -261,9 +357,10 @@ export function createRequests(panel) {
   function toggle(row) {
     const open = row.button.getAttribute("aria-expanded") !== "true";
     row.button.setAttribute("aria-expanded", String(open));
+    row.tr.classList.toggle("is-open", open);
     if (open) {
       row.detail = el("tr", { class: "detail", id: `req-detail-${row.key}` },
-        el("td", { colspan: COLUMNS.length }, detailFor(row.data)));
+        el("td", { colspan: COLUMNS.length }, safeDetail(row.data)));
       row.tr.after(row.detail);
       row.detail.hidden = row.tr.hidden;
     } else {
@@ -284,6 +381,7 @@ export function createRequests(panel) {
       chat: el("span", { class: "badge" }),
       status: el("span", { class: "badge" }),
       route: el("span", { class: "badge", hidden: true }),
+      stall: el("span", { class: "badge", hidden: true }),
       error: el("span", { class: "cell-err" }),
       duration: el("span", { class: "nowrap" }),
       timing: el("span", { class: "cell-sub" }),
@@ -294,26 +392,31 @@ export function createRequests(panel) {
       class: "expander", type: "button", "aria-expanded": "false",
       "aria-controls": `req-detail-${key}`, "aria-label": `Details for the request at ${fmtTime(req.t)}`,
       onclick: () => toggle(row),
-    });
-    row.tr = el("tr", {},
+    }, icon("chevron", { size: 16 }));
+    // A click anywhere on the row opens it too; the button stays the keyboard's way in.
+    row.tr = el("tr", { class: "row-click", onclick: (event) => {
+      if (event.target.closest("button, a, input") || String(getSelection()).length) return;
+      toggle(row);
+    } },
       el("td", { class: "cell-expand" }, row.button),
       el("td", {}, cells.time),
       el("td", { class: "cell-max hide-tiny" }, cells.endpoint, cells.stream),
       el("td", { class: "cell-wide" }, cells.model, cells.modelUsed),
-      el("td", { class: "hide-narrow" }, cells.project),
+      el("td", { class: "hide-medium" }, cells.project),
       el("td", { class: "hide-medium" }, cells.chat),
-      el("td", {}, cells.status, cells.route, cells.error),
+      el("td", {}, cells.status, cells.route, cells.stall, cells.error),
       el("td", { class: "num hide-tiny" }, cells.duration, cells.timing),
       el("td", { class: "num hide-medium" }, cells.tokens),
     );
     return row;
   }
 
-  function matches(req) {
-    if (errorsOnly.checked && statusKind(req) !== "bad") return false;
+  function matches(req, test = VIEWS.find(([value]) => value === view)[2]) {
+    if (!test(req)) return false;
     const text = search.value.trim().toLowerCase();
     if (!text) return true;
-    return [req.endpoint, req.model, req.model_used, req.project, req.error, req.chat, req.backend, String(req.status)]
+    return [req.endpoint, req.model, req.model_used, req.project, req.error, req.chat, req.backend, String(req.status),
+      stallsOf(req.timing) ? "stalled" : null]
       .some((value) => value && String(value).toLowerCase().includes(text));
   }
 
@@ -322,10 +425,14 @@ export function createRequests(panel) {
     const timings = turns.map((req) => req.timing);
     summary.hidden = !timings.length;
     if (!timings.length) return;
+    const series = [...turns].sort((a, b) => (Date.parse(a.t) || 0) - (Date.parse(b.t) || 0)).map((req) => Number(req.timing.total_ms) || 0);
+    summarySpark.update(series, `Total time of the ${plural(series.length, "shown request")}, oldest on the left`);
     for (const [field, item] of tlegend.optional) item.hidden = !timings.some((t) => Number(t[field]) > 0);
     const captchas = timings.filter((t) => t.captcha_ms > 0).length;
+    const stalled = timings.filter((t) => stallsOf(t) > 0).length;
     let text = `${plural(timings.length, "chat request")} shown: median total ${fmtDuration(median(timings.map((t) => t.total_ms)))}, ` +
-      `first byte ${fmtDuration(median(timings.map((t) => t.first_byte_ms)))}, ${fmtInt(captchas)} with a captcha wait`;
+      `first byte ${fmtDuration(median(timings.map((t) => t.first_byte_ms)))}, ${fmtInt(captchas)} with a captcha wait` +
+      (stalled ? `, ${fmtInt(stalled)} stalled` : "");
     // "Model silent" is the thinking the web chat hides; a Qwen Code turn's silence is something else, so it stays out.
     const web = turns.filter((req) => req.backend !== "code" && typeof req.timing.waiting_ms === "number").map((req) => req.timing);
     if (web.length) {
@@ -355,17 +462,69 @@ export function createRequests(panel) {
       shown += visible;
       if (visible && row.data.timing) turns.push(row.data);
     }
-    summarise(turns);
+    try {
+      summarise(turns);
+    } catch (error) {
+      console.error("requests: could not sum up the requests", error);
+      summary.hidden = true;
+    }
     filteredEmpty.hidden = !rows.size || shown > 0;
+    for (const button of viewButtons) {
+      const test = VIEWS.find(([value]) => value === button.dataset.value)[2];
+      setText(button.querySelector(".seg-count"), button.dataset.value === "all" ? "" : fmtInt([...rows.values()].filter((row) => test(row.data)).length));
+    }
     const errors = [...rows.values()].filter((row) => statusKind(row.data) === "bad").length;
     setText(foot, `${plural(total, "request")} kept (the newest 200), ${plural(errors, "error")}${shown !== total ? `, ${fmtInt(shown)} shown` : ""}`);
   }
 
-  function render(list) {
+  let lastList = [];
+  let topId = null;
+
+  function safeDetail(req) {
+    try {
+      return detailFor(req);
+    } catch (error) {
+      console.error("requests: could not show a request's details", error);
+      return el("p", { class: "muted", text: "These details could not be shown." });
+    }
+  }
+
+  /** Fills a row's cells; a request the page cannot show gets a note in its row and the others still update. */
+  function showRow(row, req) {
+    try {
+      cellsFor(row, req);
+    } catch (error) {
+      console.error("requests: could not show a request", error);
+      setText(row.cells.error, "This request could not be shown in full.");
+      row.cells.error.hidden = false;
+    }
+    if (row.detail) fill(row.detail.firstChild, safeDetail(req));
+  }
+
+  function render(all) {
+    const list = all.filter((req) => req && typeof req === "object");
+    lastList = list;
     total = list.length;
     const seen = new Set();
     let ref = tbody.firstChild;
-    list.forEach((req, index) => {
+    const keyed = list.map((req, index) => [req, index]);
+    const value = SORTS[sortKey];
+    keyed.sort(([a, i], [b, j]) => {
+      const x = value(a);
+      const y = value(b);
+      return (x < y ? -1 : x > y ? 1 : 0) * sortDir || i - j;
+    });
+    // Arrivals while the reader is further down: say so instead of moving what they read (the browser's scroll
+    // anchoring keeps the rows in place).
+    const newest = list[0] ? String(list[0].id ?? list[0].t) : null;
+    if (topId !== null && newest !== topId && wrap.getBoundingClientRect().top < 0) {
+      const count = list.findIndex((req) => String(req.id ?? req.t) === topId);
+      setText(fresh, count > 0 ? `${plural(count, "new request")} above` : "New requests above");
+      fresh.hidden = false;
+    }
+    if (wrap.getBoundingClientRect().top >= 0) fresh.hidden = true;
+    topId = newest;
+    keyed.forEach(([req, index]) => {
       const id = String(req.id ?? `${req.t}-${index}`);
       seen.add(id);
       let row = rows.get(id);
@@ -377,8 +536,7 @@ export function createRequests(panel) {
       if (json !== row.json) {
         row.data = req;
         row.json = json;
-        cellsFor(row, req);
-        if (row.detail) fill(row.detail.firstChild, detailFor(req));
+        showRow(row, req);
       }
       if (row.tr !== ref) tbody.insertBefore(row.tr, ref);
       ref = row.tr.nextSibling;
