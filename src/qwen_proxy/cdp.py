@@ -1,6 +1,6 @@
 """Minimal Chrome DevTools Protocol client and Chrome launch (spec §2.7).
 
-Public API: probe, chrome_candidates, find_browser, launch_chrome, CDPPage (also DEFAULT_PORT, BROWSER_NAMES).
+Public API: probe, chrome_candidates, find_browser, profile_path, launch_chrome, CDPPage (also DEFAULT_PORT, BROWSER_NAMES).
 """
 
 from __future__ import annotations
@@ -22,8 +22,12 @@ from typing import Any
 import aiohttp
 
 from .errors import ConnectionLost, TransportError, UpstreamTimeout
+from .settings import config_dir
 
-__all__ = ["DEFAULT_PORT", "BROWSER_NAMES", "probe", "chrome_candidates", "find_browser", "launch_chrome", "CDPPage"]
+__all__ = [
+    "DEFAULT_PORT", "BROWSER_NAMES", "probe", "chrome_candidates", "find_browser", "profile_path",
+    "launch_chrome", "CDPPage",
+]
 
 log = logging.getLogger(__name__)
 
@@ -157,18 +161,43 @@ def _chrome_args(executable: Path, port: int, profile: Path, headless: bool) -> 
     return args
 
 
+def profile_path(profile: Path) -> Path:
+    """Anchor relative profiles to the proxy directory, not the caller's working directory."""
+    try:
+        path = profile.expanduser()
+        if path.is_absolute():
+            return path
+        if path.anchor:  # Windows drive-relative or rooted without a drive
+            raise TransportError(f"QWEN_BROWSER_PROFILE={path}: use a full path or a relative folder name")
+        return config_dir() / path
+    except (OSError, RuntimeError) as exc:
+        raise TransportError(f"cannot resolve QWEN_BROWSER_PROFILE={profile}: {exc}") from exc
+
+
+def _prepare_profile(profile: Path) -> None:
+    try:
+        profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not os.access(profile, os.R_OK | os.W_OK | os.X_OK):
+            raise TransportError(f"QWEN_BROWSER_PROFILE={profile}: check read, write and search permissions")
+    except (FileExistsError, NotADirectoryError) as exc:
+        raise TransportError(f"QWEN_BROWSER_PROFILE={profile}: the profile or a parent is not a directory") from exc
+    except (OSError, ValueError) as exc:
+        raise TransportError(f"cannot prepare QWEN_BROWSER_PROFILE={profile}: {exc}") from exc
+
+
 async def launch_chrome(
     *, port: int, profile: Path, headless: bool, executable: str | os.PathLike[str] | None,
 ) -> subprocess.Popen:
     """Start a Chromium-based browser with remote debugging on ``port`` and wait until it answers.
 
     ``executable`` is resolved with :func:`find_browser` (None = auto-detect).
-    Raises TransportError when no browser is found or it does not come up in time;
-    a process we started is terminated in that case.
+    Raises TransportError for browser, profile or startup failures. On timeout
+    terminate only the process we started.
     """
     executable = find_browser(executable)
+    profile = profile_path(profile)
+    _prepare_profile(profile)
     log.info("launching %s", executable)
-    profile.mkdir(parents=True, exist_ok=True)
     try:
         proc = subprocess.Popen(
             _chrome_args(executable, port, profile, headless),
@@ -180,9 +209,17 @@ async def launch_chrome(
     while time.monotonic() < deadline:
         if await probe(port) is not None:
             return proc
-        if proc.poll() is not None:
+        if (code := proc.poll()) is not None:
             break
         await asyncio.sleep(0.25)
+    else:
+        code = proc.poll()  # it may have exited during the last sleep
+    if code is not None:
+        raise TransportError(
+            f"Chrome exited with code {code} before DevTools opened on port {port}. "
+            f"Another process may be using the dedicated profile {profile}. "
+            "If so, close that process and try again."
+        )
     _terminate(proc)
     raise TransportError(f"Chrome did not open DevTools on port {port} within {_LAUNCH_WAIT:.0f} s")
 

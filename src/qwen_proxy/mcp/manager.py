@@ -1,7 +1,7 @@
 """McpManager: one owner task per MCP server (spec §9).
 
 Public API: ToolInfo, McpManager. Extra public names: ConnectFn, sdk_connect, tool_name,
-format_result.
+format_result, allow_transport_log.
 
 The SDK's transports are anyio context managers, which must be exited by the task that
 entered them. So each server gets an owner task that enters the context, lists the
@@ -23,14 +23,22 @@ import shutil
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
 from ..errors import ConfigError
-from .config import ServerEntry, expand_vars, is_self_command
+from .config import ServerEntry, expand_vars, self_reason
 
 log = logging.getLogger(__name__)
+_in_transport = ContextVar("mcp_transport", default=False)
+
+
+def allow_transport_log(record: logging.LogRecord) -> bool:
+    """The SDK and HTTP client log raw URLs. Keep only our summary from the owner task and its children."""
+    return not _in_transport.get() or record.name == __name__
+
 
 ConnectFn = Callable[[ServerEntry, TextIO], AbstractAsyncContextManager[Any]]
 """``connect(entry, errlog)`` -> async context yielding an initialized session
@@ -39,7 +47,6 @@ ConnectFn = Callable[[ServerEntry, TextIO], AbstractAsyncContextManager[Any]]
 CONNECT_TIMEOUT = 30.0
 CLOSE_TIMEOUT = 10.0
 MAX_NAME = 64
-SELF_SKIPPED = "skipped: runs qwen-proxy-mcp itself (recursion guard)"
 
 
 @dataclass
@@ -112,13 +119,20 @@ def _leaf(exc: BaseException) -> BaseException:
 
 
 def _describe(exc: BaseException, entry: ServerEntry) -> str:
+    # Shared with MCP callers and the dashboard. Even a nested SDK message can contain the full URL.
     leaf = _leaf(exc)
     if isinstance(leaf, FileNotFoundError) and entry.transport == "stdio":
-        return f"command not found: {entry.command}"
+        return "command not found"
     if isinstance(leaf, (TimeoutError, asyncio.TimeoutError)):
         return "timed out"
-    message = str(leaf).strip()
-    return f"{type(leaf).__name__}: {message}" if message else type(leaf).__name__
+    name = type(leaf).__name__
+    if name == "HTTPStatusError":  # httpx or httpx2, both optional
+        status = getattr(getattr(leaf, "response", None), "status_code", None)
+        return f"HTTP {status}" if type(status) is int and 100 <= status <= 599 else "HTTP error"
+    if name in {"ConfigError", "ConnectError", "ConnectTimeout", "ConnectionError", "InvalidURL", "McpError",
+                "OSError", "PermissionError", "ReadTimeout", "RuntimeError", "TypeError", "ValueError"}:
+        return name
+    return "connection failed"
 
 
 def _resolve_command(entry: ServerEntry) -> str:
@@ -206,7 +220,7 @@ class _Server:
 class McpManager:
     """Connects to the configured MCP servers and runs their tools.
 
-    Disabled entries and entries that would run qwen-proxy-mcp itself are not started.
+    Disabled entries and entries that would call the proxy itself are not started.
     One failing server only marks its own state. Server stderr goes to ``log_path``.
     """
 
@@ -241,11 +255,13 @@ class McpManager:
         for entry in self._entries:
             if entry.disabled:
                 self._states[entry.name] = "disabled"
-            elif entry.transport == "stdio" and is_self_command(entry.command or "", entry.args):
-                self._states[entry.name] = SELF_SKIPPED
-                log.warning("mcp server %s not started: it runs qwen-proxy-mcp itself", entry.name)
+                continue
+            expanded = expand_vars(entry)
+            if reason := self_reason(expanded):
+                self._states[entry.name] = f"skipped: {reason} (recursion guard)"
+                log.warning("mcp server %s not started: it %s", entry.name, reason)
             else:
-                runnable.append(_Server(expand_vars(entry)))
+                runnable.append(_Server(expanded))
         if not runnable:
             return
         self._errlog = self._open_log(runnable)
@@ -278,6 +294,7 @@ class McpManager:
 
     async def _own(self, server: _Server) -> None:
         entry = server.entry
+        token = _in_transport.set(True)
         try:
             async with self._connect(entry, self._errlog) as session:  # type: ignore[arg-type]
                 raw_tools = await _list_all_tools(session)
@@ -295,6 +312,7 @@ class McpManager:
             server.state = "error: " + _describe(exc, entry)
             log.warning("mcp server %s: %s", entry.name, server.state)
         finally:
+            _in_transport.reset(token)
             server.session = None
             server.ready.set()
 

@@ -66,6 +66,8 @@ from ..errors import (
     UpstreamStalled,
     classify,
 )
+from ..mcp.http import McpEndpoint, endpoint_url
+from ..mlx_support import MLX, MLX_HEADER
 from ..models import DEFAULT_MODEL, FALLBACK_MODELS, ModelRef, expand_variants, parse_model_id, project_variants
 from ..settings import check_settings, display_url, get_settings
 from . import eventlog
@@ -385,14 +387,19 @@ class _EventPump:
 
     async def next(self, timeout: float) -> Any:
         """The next event, ``_END``, or ``_WAITING`` after ``timeout``; raises the stream's error."""
-        if self._getter is None:
-            # Kept across timeouts, so an item is never lost to a cancelled get().
-            self._getter = asyncio.ensure_future(self._queue.get())
-        done, _ = await asyncio.wait({self._getter}, timeout=timeout)
-        if not done:
-            return _WAITING
-        item, error = self._getter.result()
-        self._getter = None
+        if self._getter is None and self._queue.qsize() > 1:
+            # The only reader can yield for fairness and cancellation without losing its place.
+            await asyncio.sleep(0)
+            item, error = self._queue.get_nowait()
+        else:
+            if self._getter is None:
+                # Kept across timeouts, so an item is never lost to a cancelled get().
+                self._getter = asyncio.ensure_future(self._queue.get())
+            done, _ = await asyncio.wait({self._getter}, timeout=timeout)
+            if not done:
+                return _WAITING
+            item, error = self._getter.result()
+            self._getter = None
         if error is not None:
             raise error
         return item
@@ -774,6 +781,8 @@ def health_body() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "qwen-proxy",
+        "mcp_url": endpoint_url(settings),
+        "mlx": MLX.snapshot(),
         "captcha": _health_part("captcha", _captcha_snapshot, {
             "pending": False, "since": None, "waited": 0.0, "remaining": 0.0, "count": 0, "last_outcome": None,
         }),
@@ -957,6 +966,8 @@ async def _watch_updates() -> None:
 def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
     """Build the server. ``backend_factory`` (sync or async) replaces ``client.get_backend``, for tests."""
 
+    mcp = McpEndpoint()
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings = get_settings()
@@ -975,8 +986,11 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         checking = asyncio.ensure_future(_watch_updates()) if backend_factory is None else None
         code_login = asyncio.ensure_future(_offer_code_login(browser_done))
         try:
-            yield
+            async with mcp.run(settings):
+                MLX.start(settings)
+                yield
         finally:
+            await MLX.close()
             if settings.ui:
                 eventlog.uninstall()
             for task in (checking, code_login):
@@ -1016,6 +1030,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
     app.state.backend = None
     install_handlers(app)
     app.add_middleware(eventlog.RequestRecorder)
+    app.add_middleware(mcp.middleware)
     app.add_middleware(RequestGuard)
 
     async def get_backend() -> ChatBackend:
@@ -1024,7 +1039,15 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         app.state.backend = backend
         return backend
 
-    install_dashboard(app, get_backend)  # after the guard: its headers also go on the guard's own refusals
+    def current_backend() -> ChatBackend | None:
+        if backend_factory is not None:
+            return app.state.backend
+        # Startup and the account watcher use the process client without going through this app's getter.
+        from ..client import existing_backend
+
+        return existing_backend()
+
+    install_dashboard(app, get_backend, current_backend)  # after the guard: cover its refusals too
 
     @app.api_route("/health", methods=["GET", "HEAD"])
     async def health() -> dict[str, Any]:
@@ -1099,6 +1122,8 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
+        if MLX_HEADER in request.headers:
+            raise InvalidRequest("MLX requests must go to a local MLX-VLM server, not qwen-proxy")
         body = await _json_body(request)
         model = _opt_str(body, "model") or DEFAULT_MODEL
         ref = parse_model_id(model)

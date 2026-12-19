@@ -6,11 +6,12 @@ new_chat_body.
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from typing import Any
 
-from .contracts import ChatMode, ChatRequest, JsonDict
+from .contracts import ChatMode, ChatRequest, JsonDict, OpenAITool
 from .errors import InvalidRequest
 
 MEDIA_CHAT_TYPES = ("t2i", "image_edit", "t2v")
@@ -50,6 +51,34 @@ def thinking_mode_of(config: dict) -> str:
     return config.get("thinking_mode") or "off"
 
 
+# Pre-4 web families, including the two unnumbered series in FALLBACK_MODELS.
+_EARLIER_QWEN = re.compile(r"qwen(?:[1-3](?:\.[0-9]+)?|-plus|-latest-series-invite-beta)(?:-[a-z0-9.-]+)?")
+
+
+def _tool_clarification(model: str, tools: list[OpenAITool]) -> str:
+    from .tools import _schemas
+
+    if not _EARLIER_QWEN.fullmatch(model.strip().lower()):
+        return ""
+    schemas = _schemas(tools)
+    if not schemas:
+        return ""
+    text = (
+        ' The JSON starts on a new line and ends the reply. Each call has two fields, "name" and "arguments"; '
+        'even a single argument is named inside the "arguments" object.'
+    )
+    if "spawn_agent" in schemas:
+        props = (schemas["spawn_agent"] or {}).get("properties")
+        fields = " and ".join(f'"{key}"' for key in ("agent", "task") if isinstance(props, dict) and key in props)
+        named = f" (including {fields})" if fields else ""
+        text += (
+            f' For spawn_agent, the "arguments" object uses declared fields{named} and any listed enum values. '
+            'Parallel calls are separate objects in the same tool_calls array, each with its own "arguments". '
+            'The application supplies results later; the reply contains no simulated tool responses.'
+        )
+    return text
+
+
 def build_prompt(request: ChatRequest) -> str:
     """The single user text Qwen receives for ``request``.
 
@@ -77,7 +106,8 @@ def build_prompt(request: ChatRequest) -> str:
             messages = tool_text.inject_tools(messages, request.tools)
         prompt = tool_text.render_history(tool_text.preprocess(messages))
     if request.tools:
-        prompt = f"{prompt}\n\n{tool_text.tool_reminder(request.tools)}"
+        reminder = tool_text.tool_reminder(request.tools) + _tool_clarification(request.model, request.tools)
+        prompt = f"{prompt}\n\n{reminder}"
     return prompt
 
 

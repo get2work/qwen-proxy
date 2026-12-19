@@ -15,7 +15,7 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 | QuotaExhausted        | 429  | rate_limit_error      | quota_exhausted          |
 | ModelQuotaExhausted   | 429  | rate_limit_error      | model_quota_exhausted (+ model, recovers_at) |
 | CaptchaRequired       | 503  | server_error          | captcha_required         |
-| QwenBlocked           | 503  | server_error          | qwen_blocked (Retry-After) |
+| QwenBlocked           | 503  | server_error          | qwen_blocked (Retry-After; + scope, retry_after, retry_at) |
 | UpstreamTimeout (+UpstreamStalled), TimeoutError | 504 | server_error | upstream_timeout |
 | other QwenError, ConnectionError, aiohttp errors | 502 | server_error | upstream_error |
 | anything else (a bug) | 500  | server_error          | internal_error           |
@@ -24,7 +24,9 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+import math
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -163,14 +165,22 @@ class CaptchaRequired(QwenError):
 
 
 class QwenBlocked(CaptchaRequired):
-    """Qwen hard-blocked its captcha (nc.js verdict 300/69634, or the WAF block page): nothing is sent to Qwen
-    until the block ends. ``retry_after`` is the seconds left, for the ``Retry-After`` header."""
+    """Web session verification cooldown. ``retry_after`` is the seconds left when noticed;
+    ``retry_at`` is the local deadline in epoch seconds when known, not an upstream reset time."""
 
     code = "qwen_blocked"
 
-    def __init__(self, message: str = "", *, retry_after: float, status: int | None = None, details: Any = None):
+    def __init__(self, message: str = "", *, retry_after: float, retry_at: float | None = None,
+                 clock: Callable[[], float] = time.time, status: int | None = None, details: Any = None):
         super().__init__(message, status=status, details=details)
         self.retry_after = retry_after
+        self.retry_at = retry_at
+        self._clock = clock
+
+    def retry_seconds(self) -> int:
+        # Checking whether the page changed or delivering a stream event can take time.
+        remaining = self.retry_after if self.retry_at is None else self.retry_at - self._clock()
+        return max(1, math.ceil(remaining))
 
 
 class UpstreamTimeout(QwenError):
@@ -277,7 +287,15 @@ def classify(exc: BaseException) -> ErrorInfo:
     if isinstance(exc, QwenError):
         message = exc.message or exc.__class__.__name__
         extra = None
-        if isinstance(exc, ModelQuotaExhausted):
+        if isinstance(exc, QwenBlocked):
+            until = exc.retry_at
+            if until is None:
+                until = time.time() + max(0, exc.retry_after)
+            else:
+                message = "The proxy web session is in a local cooldown after a verification block; retry later"
+            extra = {"scope": "proxy_web_session", "retry_after": exc.retry_seconds(),
+                     "retry_at": datetime.fromtimestamp(until, timezone.utc).astimezone().isoformat()}
+        elif isinstance(exc, ModelQuotaExhausted):
             extra = {"model": exc.model, "recovers_at": iso_time(exc.recovers_at)}
         return ErrorInfo(exc.http_status, exc.error_type, exc.code, message, extra)
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):

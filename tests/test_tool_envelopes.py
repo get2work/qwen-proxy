@@ -428,6 +428,19 @@ def reference_scan(text: str, start: int) -> tuple[int, int] | None:
     return None if in_string else (len(text), depth)
 
 
+@pytest.mark.parametrize("text", ['{"a": {}}', '{"a": {', '{"a": {"cut'])
+def test_the_scan_table_waits_for_a_second_distinct_start(text):
+    from qwen_proxy.tools import _Scanner
+
+    scanner = _Scanner(text)
+    for _ in range(2):
+        assert scanner.object_end(0) == reference_scan(text, 0)
+        assert scanner._pos is None
+    inner = text.index("{", 1)
+    assert scanner.object_end(inner) == reference_scan(text, inner)
+    assert scanner._pos is not None
+
+
 def test_the_scan_table_answers_like_a_scan_from_each_start():
     import random
 

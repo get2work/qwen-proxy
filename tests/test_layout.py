@@ -22,7 +22,7 @@ def test_every_lane_module_exists():
         "tools", "apikey", "projects", "chat_cache", "models",
         "server.app", "server.errors",
         "settings", "settings_store", "cli", "migrate", "warmup",
-        "mcp.config", "mcp.manager", "mcp.agent", "mcp.server",
+        "mcp.config", "mcp.manager", "mcp.agent", "mcp.server", "mcp.http",
         "errors", "contracts",
     }
     assert {f"qwen_proxy.{m}" for m in expected} <= set(MODULES)
@@ -30,6 +30,17 @@ def test_every_lane_module_exists():
 
 def test_entry_points_exist():
     from qwen_proxy import cli
-    from qwen_proxy.mcp import server
+    from qwen_proxy.mcp.http import McpEndpoint, endpoint_url
 
-    assert callable(cli.main) and callable(server.main)
+    assert callable(cli.main)
+    endpoint = McpEndpoint()
+    assert callable(endpoint.run) and callable(endpoint.middleware)
+    assert callable(endpoint_url)
+
+
+def test_mcp_endpoint_uses_the_proxy_port():
+    pytest.importorskip("mcp")
+    from qwen_proxy.mcp.http import endpoint_url
+    from qwen_proxy.settings import Settings
+
+    assert endpoint_url(Settings(host="127.0.0.1", port=8123)) == "http://127.0.0.1:8123/mcp"

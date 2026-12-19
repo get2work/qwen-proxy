@@ -1,6 +1,6 @@
 """QwenClient: contracts.ChatBackend over a Transport (spec §2.4-2.6, §5).
 
-Public API: QwenClient, make_transport, get_backend, close_backend.
+Public API: QwenClient, make_transport, existing_backend, get_backend, close_backend.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ from .errors import (
     UpstreamStalled,
     UpstreamTimeout,
 )
-from .payload import build_prompt, completion_payload, thinking_mode_of
+from .payload import MEDIA_CHAT_TYPES, build_prompt, completion_payload, thinking_mode_of
 from .refusals import decide_early, looks_like_refusal, parse_detect, parse_patterns
 from .settings import Settings, get_settings
 from .sse import ChunkDecoder, SseDump, iter_sse_json, may_be_model_limit, model_limit_name, quota_error, raise_for_answer
@@ -565,6 +565,12 @@ class QwenClient:
         decoder = ChunkDecoder(media_kind=_media_kind(request.chat_type))
         hold_content = bool(request.tools) and request.emit_tool_calls
         offered = set(tool_names(request.tools or [])) if hold_content else set()
+        settings = self.settings
+        # Internal TTS repeats and rollover summaries aren't answers for the caller.
+        mlx = (getattr(settings, "mlx_mode", "off") != "off" and request.chat_type not in MEDIA_CHAT_TYPES
+               and request.fallback and not (request.followup and request.history is None))
+        review = getattr(settings, "mlx_review", "off") if mlx else "off"
+        review_plain = review == "all" and not hold_content
         held: list[str] = []
         # Reasoning is held too while a refusal could still be retried: nothing may reach the caller before that.
         held_reasoning: list[StreamEvent] = []
@@ -573,15 +579,18 @@ class QwenClient:
         opening: list[ContentEvent] | None = [] if info.may_retry and info.detect == "all" and not hold_content else None
         # An answer that may turn out to be, as a whole, Qwen's per-model limit sentence is held until it cannot.
         limit_held: list[str] | None = None if hold_content else []
-        folder = self.settings.dump_sse
+        folder = settings.dump_sse
         dump = SseDump(folder) if folder else None
         timing = info.timing
         timing.send(thinking_mode_of(payload["messages"][0]["feature_config"]))
         watch = StallWatch(info.stall, decoder, timing, chat_id)
         raw = self._transport.stream(completion_path(chat_id), payload, token=request.token)
         try:
-            async for chunk in iter_sse_json(_teed(guarded(raw, watch), dump)):
+            chunks = _teed(guarded(raw, watch), dump)
+            async for chunk in iter_sse_json(chunks, on_skip=decoder.mark_incomplete):
                 events = decoder.feed(chunk)
+                if mlx and (offered or review_plain) and _skip_assist(chunk):
+                    mlx = False
                 watch.fed()
                 timing.chunk(events, decoder.function_calls or decoder.generating)
                 for event in events:
@@ -609,10 +618,16 @@ class QwenClient:
                                 self._refused(info, "text")
                         released, opening = opening, None
                         for item in released:
-                            info.output = True
-                            yield item
+                            if review_plain:
+                                held.append(item.text)
+                            else:
+                                info.output = True
+                                yield item
                         if isinstance(event, ContentEvent):
                             continue
+                    if review_plain and isinstance(event, ContentEvent):
+                        held.append(event.text)
+                        continue
                     if isinstance(event, (ContentEvent, MediaEvent, ToolCallsEvent)):
                         info.output = True
                     yield event
@@ -621,9 +636,10 @@ class QwenClient:
                     break
         except (QwenError, asyncio.TimeoutError, TimeoutError) as exc:
             error = exc if isinstance(exc, QwenError) else UpstreamTimeout(str(exc) or "Qwen went silent")
+            partial = review_plain and bool(held)
             if isinstance(error, UpstreamStalled):
                 self._stop_later(chat_id, error.response_id, request.token)
-                error.output = info.output
+                error.output = info.output or partial
                 if info.output:
                     logger.warning("%s; ending the reply with an error: part of it already reached the client",
                                    error.message)
@@ -631,7 +647,7 @@ class QwenClient:
                 # The task exists and is paid for: a raise would make a caller resend it; poll it instead.
                 logger.warning("The stream of video task %s (chat %s) failed after the task started (%s); polling it.",
                                decoder.video_task, chat_id, error.message)
-            elif not info.output:
+            elif not info.output and not partial:
                 if error is exc:
                     raise
                 raise error from exc
@@ -641,6 +657,10 @@ class QwenClient:
                 elif isinstance(error, ModelQuotaExhausted):
                     error.model = error.model or _model_key(request.model)
                     _note_model_limit(error)
+                if partial:
+                    # A partial answer would already have streamed without review. Never retry it.
+                    info.output = True
+                    yield ContentEvent("".join(held))
                 yield ErrorEvent(error)
                 return
         finally:
@@ -652,19 +672,24 @@ class QwenClient:
         if limit_held:
             text = "".join(limit_held)
             _raise_model_limit(text, decoder)
-            if opening is None:
+            if opening is not None:
+                opening.append(ContentEvent(text))
+            elif review_plain:
+                held.append(text)
+            else:
                 info.output = True
                 yield ContentEvent(text)
-            else:
-                opening.append(ContentEvent(text))
         if opening:
             # The answer ended while its opening was still held.
             text = "".join(e.text for e in opening)
             if decide_early(text, reasoning="".join(reasoning), extra_patterns=info.patterns, final=True) == "refusal":
                 self._refused(info, "text")
-            for item in opening:
-                info.output = True
-                yield item
+            if review_plain:
+                held.append(text)
+            else:
+                for item in opening:
+                    info.output = True
+                    yield item
         native = _native_calls(decoder.function_calls, request.tools or []) if hold_content else []
         if not decoder.events and not native and not decoder.video_task:
             raise EmptyReply("Qwen sent an empty reply; check the browser window for a captcha")
@@ -682,31 +707,55 @@ class QwenClient:
             finally:
                 timing.end()  # polling for the video is part of its generation
         calls: list[ToolCall] = []
-        content = ""
+        answer = content = "".join(held)
         if hold_content:
             if not native:
-                _raise_model_limit("".join(held), decoder)
-            calls, content = split_tool_calls("".join(held), request.tools or [])
+                _raise_model_limit(answer, decoder)
+            calls, content = split_tool_calls(answer, request.tools or [])
             if not native and not calls and info.detect != "off":
                 thinking = "".join(reasoning)
                 if looks_like_tool_refusal(content, thinking, sorted(offered)):
                     self._refused(info, "tool")
                 elif info.detect == "all" and looks_like_refusal(content, reasoning=thinking, extra_patterns=info.patterns):
                     self._refused(info, "text")
+        warning = None
+        if (mlx and content and not calls and not native and not info.output and not info.refused
+                and not decoder.function_calls and not decoder.function_results and not decoder.generating):
+            # Leave the runtime time to record its own timeout before the caller's backstop.
+            timeout = getattr(settings, "mlx_timeout", 4.0) + 0.1
+            if (decoder.answer_finished and offered and content == answer and request.tools
+                    and answer.lstrip().startswith("{")):
+                # Never repair a fragment left by stripping native markup or a stray tag.
+                from .mlx_repair import repair
+
+                call = await repair(answer, request.tools, timeout=timeout)
+                if call is not None:
+                    calls, content = [call], ""
+            if (review == "all" or (review == "suspicious" and offered)) and content.strip():
+                warning = await _review_warning(content, review, bool(offered), timeout)
+                if warning:
+                    content = warning
         for event in held_reasoning:
             yield event
-        if decoder.usage:
+        if decoder.usage and not review_plain:
             yield UsageEvent(**decoder.usage)
         if content:
             info.output = True
             yield ContentEvent(content)
+        if decoder.usage and review_plain:
+            yield UsageEvent(**decoder.usage)
         if native or calls:
             info.output = True
-            timing.tool_calls = len(native) + len(calls)
-            yield ToolCallsEvent(tuple(native + calls))
+            if native and calls:
+                # Qwen can echo a native function_call in the answer text. Keep the native call and its id.
+                native_keys = {_call_key(call) for call in native}
+                calls = [call for call in calls if _call_key(call) not in native_keys]
+            emitted = tuple(native + calls)
+            timing.tool_calls = len(emitted)
+            yield ToolCallsEvent(emitted)
         # A chat with Qwen's own failed tool run, or one where the model rejected the tools, is a poor base for a follow-up.
-        yield DoneEvent(chat_id, decoder.response_id, decoder.reusable and not native and not info.refused,
-                        model=request.model)
+        reusable = decoder.reusable and not native and not info.refused and not warning
+        yield DoneEvent(chat_id, decoder.response_id, reusable, model=request.model)
 
     def _stop_later(self, chat_id: str, response_id: str | None, token: str | None) -> None:
         """Tell Qwen to stop writing a stalled reply, in the background: it goes on after the fetch is aborted."""
@@ -950,6 +999,32 @@ class QwenClient:
         return await tts_config(self._transport, token)
 
 
+def _skip_assist(chunk: JsonDict) -> bool:
+    # Even incomplete native deltas (no name) or an explicit truncation rule out a text-only repair.
+    for choice in chunk.get("choices") or []:
+        if not isinstance(choice, dict) or choice.get("finish_reason") not in (None, "stop"):
+            return True
+        delta = choice.get("delta") or {}
+        if not isinstance(delta, dict) or delta.get("role") in ("function", "tool"):
+            return True
+        if delta.get("function_call") is not None or delta.get("tool_calls") is not None:
+            return True
+    return False
+
+
+async def _review_warning(content: str, mode: str, tools: bool, timeout: float) -> str | None:
+    try:
+        from .mlx_review import review_answer
+
+        return await asyncio.wait_for(review_answer(content, mode=mode, tools=tools), timeout)
+    except Exception:  # an unavailable reviewer must not cost the caller the answer
+        return None
+
+
+def _call_key(call: ToolCall) -> tuple[str, str]:
+    return call.name, json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)
+
+
 def _native_calls(raw: list[list[str]], tools: list[Any]) -> list[ToolCall]:
     from .tools import native_tool_call
 
@@ -958,7 +1033,7 @@ def _native_calls(raw: list[list[str]], tools: list[Any]) -> list[ToolCall]:
         call = native_tool_call(name, arguments, tools)
         if call is None:
             continue
-        key = (name, json.dumps(call.arguments, sort_keys=True, ensure_ascii=False))
+        key = _call_key(call)
         if key not in seen:
             seen.add(key)
             calls.append(call)
@@ -1129,6 +1204,11 @@ def make_transport(settings: Settings) -> Transport:
 
 
 _backend: QwenClient | None = None
+
+
+def existing_backend() -> QwenClient | None:
+    """The process-wide client, without creating one."""
+    return _backend
 
 
 async def get_backend() -> QwenClient:

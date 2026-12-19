@@ -135,6 +135,26 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) for (const fn of [...ticking]) fn();
 });
 
+export const WEB_CHECK = "The next web request can check again.";
+export const WEB_VERIFY = "Check the proxy's Qwen tab and verify manually if prompted.";
+
+/** Local web cooldown, not a model limit. Each status poll replaces the previous deadline. */
+export function watchWebCooldown(remaining, render) {
+  if (!Number.isFinite(remaining) || remaining <= 0) {
+    render(Number.isFinite(remaining) ? "now" : null);
+    return null;
+  }
+  const until = Date.now() + remaining * 1000;
+  function tick() {
+    const left = Math.ceil((until - Date.now()) / 1000);
+    if (left <= 0) stop();
+    render(left <= 0 ? "now" : `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`);
+  }
+  const stop = everySecond(tick);
+  tick();
+  return stop;
+}
+
 // Countdown spans on the page; one that has left the page is dropped at the next tick.
 const live = new Set();
 let stopLive = null;

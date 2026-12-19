@@ -22,9 +22,11 @@ from __future__ import annotations
 import bisect
 import json
 import logging
+import math
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .contracts import Message, OpenAITool, ToolCall
@@ -65,6 +67,16 @@ _BARE_TAG = re.compile(r"^[ \t]*(?:<tool_call>\s*</tool_call>|</?tool_call>)[ \t
 _CALL_TAG = re.compile(r"<(/?)tool_call>")
 _OPENER_LINE = re.compile(r"[ \t]*<tool_call>[ \t]*(?:\r?\n|\Z)")
 _ENVELOPE = re.compile(r'\{[\s,]*"tool_calls"\s*:')
+# A marker for keeping a broken batch together, not a parser for its arguments.
+_DIRECT = re.compile(r'\{\s*"name"\s*:\s*"(?:[^"\\]|\\.)*"\s*:\s*\{')
+# A blank line doesn't distinguish an action from a displayed example. Accept only a plain action lead-in.
+_ACTION = re.compile(
+    r"(?:ready|(?:checking|reading|reviewing|inspecting|looking up|searching|fetching|"
+    r"(?:i['’]ll|i will|let me) (?:check|read|review|inspect|look up|search|fetch))"
+    r"(?: (?:it|this|that|them|both|these|those|the|all|two|three|first|next|current|relevant|"
+    r"files?|entries|items?|notes?|pages?|results?|sources?|details|code|tests?|data|settings)){0,5}(?: now)?)\.",
+    re.IGNORECASE,
+)
 _FENCE_OPENER = re.compile(r"[ \t]*```[\w+-]*[ \t]*")
 _LINE_END = re.compile(r"[ \t]*(?:```[ \t]*)?(?:\r?\n|\Z)")
 _SPACE = re.compile(r"\s*")
@@ -357,24 +369,31 @@ class _Scanner:
     """The bracket scans of one reply. Every ``{`` is tried as a start, and from inside an unclosed object or
     envelope each scan would run to the end of the text: quadratic (a cut 96 KB reply took 41 s, 2026-12-17).
 
-    :meth:`object_end` answers from a table built in one backward pass; :meth:`envelope` remembers the envelope
-    starts that a failed scan proved fail too."""
+    :meth:`object_end` scans once and remembers the answer. A second distinct start pays for a table built in
+    one backward pass. :meth:`envelope` remembers the envelope starts that a failed scan proved fail too."""
 
     def __init__(self, text: str) -> None:
         self.text = text
         self.failed: set[int] = set()
+        self.guarded: set[int] = set()  # broken batches that must not be rescanned item by item
+        self._first_start: int | None = None
         self._pos: list[int] | None = None
 
     def envelope(self, start: int) -> tuple[int, str] | None:
         if start in self.failed:
             return None
-        return _balanced(self.text, start, self.failed)
+        return _balanced(self.text, start, self.failed, self.guarded)
 
     def object_end(self, start: int) -> tuple[int, int] | None:
         """End (exclusive) of the ``{...}`` at ``start`` and how many ``}`` are missing at the end of text.
 
         None when the text ends inside a string."""
         if self._pos is None:
+            if self._first_start is None:
+                self._first_end = self._scan(start)
+                self._first_start = start
+            if start == self._first_start:
+                return self._first_end
             self._build()
         assert self._pos is not None
         succ = self._succ[3 * bisect.bisect_left(self._pos, start) + _OUT]
@@ -384,6 +403,27 @@ class _Scanner:
         if close >= 0:
             return self._pos[close // 3] + 1, 0
         return None if self._in_string[succ] else (len(self.text), 1 + self._sum[succ])
+
+    def _scan(self, start: int) -> tuple[int, int] | None:
+        text = self.text
+        depth, in_string, skip = 1, False, -1
+        for match in _SCANNED.finditer(text, start + 1):
+            i = match.start()
+            if i == skip:
+                continue
+            ch = text[i]
+            if ch == '"':
+                in_string = not in_string
+            elif in_string:
+                if ch == "\\":
+                    skip = i + 1
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return i + 1, 0
+        return None if in_string else (len(text), depth)
 
     def _build(self) -> None:
         """For each (bracket/quote/backslash, string state) node: the next node, the ``{``-minus-``}`` sum from
@@ -478,7 +518,8 @@ class _Frame:
         self.args = False  # an "arguments" (or "parameters") key came, here or in its "function" object
 
 
-def _balanced(text: str, start: int, failed: set[int] | None = None) -> tuple[int, str] | None:
+def _balanced(text: str, start: int, failed: set[int] | None = None,
+              guarded: set[int] | None = None) -> tuple[int, str] | None:
     """End of the ``{"tool_calls": ...}`` envelope at ``start`` and its text with up to :data:`_REPAIRS` missing
     ``}``/``]`` added: before a ``]`` or ``}`` that closes an outer bracket, before the ``,`` of a ``{`` that follows
     a comma inside an object (the next call), and at the end. None when that is not enough or the text ends in a
@@ -506,6 +547,8 @@ def _balanced(text: str, start: int, failed: set[int] | None = None) -> tuple[in
     last = ""  # the last character outside strings and whitespace (a string counts as its closing ")
     comma = 0  # where in ``out`` the last run of commas starts
     opened = 0  # where the last string starts
+    key_start = False
+    item: dict[str, Any] = {}  # only the current list item's keys, including its function's
     said: str | None = None  # the last short string: a key when a ":" follows
     for i in range(start, len(text)):
         ch = text[i]
@@ -521,8 +564,23 @@ def _balanced(text: str, start: int, failed: set[int] | None = None) -> tuple[in
             continue
         if ch == '"':
             in_string, opened = True, i
+            key_start = last in ("{", ",")
         elif ch == ":" and stack and stack[-1].opener == "{":
-            stack[-1].key = said
+            frame = stack[-1]
+            # Keep the batch together even if cut inside a value or a duplicate key hides it.
+            if guarded is not None and start not in guarded and key_start and last == '"':
+                inner = len(stack) == 4 and stack[-2].call and stack[-2].key == "function"
+                if frame.call or inner:
+                    fields = item["function"] if inner else item
+                    key = said or ""  # a long key cannot be a call key
+                    if key in fields:
+                        guarded.add(start)
+                    fields[key] = None
+                    if _misplaced(item):
+                        guarded.add(start)
+                elif len(stack) == 1 and frame.key is not None and said == "tool_calls":
+                    guarded.add(start)
+            frame.key = said
             if said in ("arguments", "parameters"):
                 stack[-1].args = True
         elif ch == "," and last != ",":
@@ -546,6 +604,12 @@ def _balanced(text: str, start: int, failed: set[int] | None = None) -> tuple[in
             parent = stack[-1] if stack else None
             inside = parent is not None and (parent.inside or parent.key in ("arguments", "parameters"))
             call = ch == "{" and len(stack) == 2 and stack[1].opener == "["  # an item of the tool_calls list
+            if call:
+                item = {}
+            elif ch == "{" and parent and parent.call and parent.key == "function":
+                item["function"] = {}
+                if guarded is not None and _misplaced(item):
+                    guarded.add(start)
             stack.append(_Frame(ch, i, added, inside, call))
         if added > _REPAIRS:
             return None
@@ -594,7 +658,37 @@ def _no_constant(name: str) -> Any:
     raise ValueError(name)
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def _finite_number(raw: str) -> float:
+    value = float(raw)
+    # Compare decimal values as written and as JSON will send them, not the binary approximation of e.g. 0.1.
+    try:
+        if not math.isfinite(value) or Decimal(raw) != Decimal(str(value)):
+            raise ValueError("lossy number")
+    except InvalidOperation as exc:
+        raise ValueError("number out of range") from exc
+    return value
+
+
 _DECODER = json.JSONDecoder(strict=False, parse_constant=_no_constant)
+_DIRECT_DECODER = json.JSONDecoder(object_pairs_hook=_unique_object, parse_constant=_no_constant, parse_float=_finite_number)
+
+
+def _valid_strings(value: Any) -> bool:
+    # JSON accepts isolated surrogate escapes, but the cache and the response need UTF-8.
+    if isinstance(value, str):
+        return value.isascii() or not re.search(r"[\ud800-\udfff]", value)
+    if isinstance(value, list):
+        return all(_valid_strings(v) for v in value)
+    if isinstance(value, dict):
+        return all(_valid_strings(k) and _valid_strings(v) for k, v in value.items())
+    return True
 
 
 def _holds_object(value: Any) -> bool:
@@ -662,21 +756,24 @@ def _fits(value: Any, prop: Any) -> bool:
     return bool(declared & _kinds(value))
 
 
-def _flat_call(text: str, i: int, schemas: dict[str, dict[str, Any] | None]) -> tuple[dict[str, Any], int] | None:
+def _flat_call(text: str, i: int, schemas: dict[str, dict[str, Any] | None],
+               direct: bool = False, mixed: bool = False) -> tuple[dict[str, Any], int] | None:
     """The call at ``i`` written without its ``arguments`` object, and where it ends:
     ``{"name": "fetch_url": "https://...", "max_chars": 10000}`` (live 2026-12-18, qwen3.8-max). The arguments are
     rebuilt only when the offered tool's schema leaves one reading (:func:`_flat_arguments`), else None.
 
     ``name`` comes first, a ``:`` may stand for the ``,`` only after it, and the ``}`` must be there. A member is
-    ``"key": value``, or a bare value (one no ``:`` follows)."""
+    ``"key": value``, or a bare value (one no ``:`` follows). In a direct batch, ``"name":"X":{...}`` may instead
+    give the entire argument dictionary. Never assign it to a parameter or combine it with other members."""
+    decoder = _DIRECT_DECODER if direct else _DECODER
     members: list[tuple[str | None, Any]] = []
     fused = False
     try:
-        key, i = _DECODER.raw_decode(text, _SPACE.match(text, i + 1).end())
+        key, i = decoder.raw_decode(text, _SPACE.match(text, i + 1).end())
         i = _SPACE.match(text, i).end()
         if key != "name" or not text.startswith(":", i):
             return None
-        name, i = _DECODER.raw_decode(text, _SPACE.match(text, i + 1).end())
+        name, i = decoder.raw_decode(text, _SPACE.match(text, i + 1).end())
         while True:
             i = _SPACE.match(text, i).end()
             sep = text[i:i + 1]
@@ -685,11 +782,11 @@ def _flat_call(text: str, i: int, schemas: dict[str, dict[str, Any] | None]) -> 
             if sep != "," and not (sep == ":" and not members):
                 return None
             fused = fused or sep == ":"
-            value, i = _DECODER.raw_decode(text, _SPACE.match(text, i + 1).end())
+            value, i = decoder.raw_decode(text, _SPACE.match(text, i + 1).end())
             i = _SPACE.match(text, i).end()
             if isinstance(value, str) and text.startswith(":", i):
                 key = value
-                value, i = _DECODER.raw_decode(text, _SPACE.match(text, i + 1).end())
+                value, i = decoder.raw_decode(text, _SPACE.match(text, i + 1).end())
                 members.append((key, value))
             else:
                 members.append((None, value))
@@ -697,8 +794,56 @@ def _flat_call(text: str, i: int, schemas: dict[str, dict[str, Any] | None]) -> 
         return None
     if not isinstance(name, str) or name not in schemas or not members:
         return None
-    args = _flat_arguments(members, schemas[name], fused)
+    if not fused and all(key is not None for key, _ in members):
+        # Intact keyed items only go through the checked reader, never a lenient retry.
+        return None
+    schema = schemas[name]
+    if direct:
+        if not schema or schema.get("type") != "object":
+            return None
+        key, value = members[0]
+        if mixed and fused and len(members) == 1 and key == "arguments" and isinstance(value, dict):
+            call = _checked_call({"name": name, "arguments": value}, schemas)
+            return (call, i + 1) if call else None
+        if len(members) == 1 and fused and key is None and isinstance(value, dict):
+            props = schema.get("properties")
+            # Even an optional object slot (or an untyped one) could take the whole value.
+            if not value or not isinstance(props, dict) or any(
+                    not _types(p) or "object" in _types(p) or "anyOf" in p or "oneOf" in p for p in props.values()):
+                return None
+            members = list(value.items())
+            schema = {"required": [], **schema}
+        required = schema.get("required")
+        if not isinstance(required, list) or not all(isinstance(k, str) for k in required):
+            return None
+    args = _flat_arguments(members, schema, fused)
+    if direct and args and (not _valid_strings(args) or not _checked_value(args, schema)):
+        return None
     return ({"name": name, "arguments": args}, i + 1) if args is not None else None
+
+
+def _checked_value(value: Any, prop: Any) -> bool:
+    """Check declared array items and nested object fields too, without coercing their values."""
+    if not _fits(value, prop):
+        return False
+    # A union's type alone says nothing about the branch's enum or array items.
+    for key in ("anyOf", "oneOf"):
+        if key in prop:
+            if not isinstance(prop[key], list):
+                return False
+            matches = sum(_checked_value(value, branch) for branch in prop[key])
+            if not matches or key == "oneOf" and matches != 1:
+                return False
+    if "type" in prop and not _types(prop) & _kinds(value):
+        return False
+    if isinstance(value, list) and "items" in prop:
+        return all(_checked_value(item, prop["items"]) for item in value)
+    if isinstance(value, dict):
+        props, required = prop.get("properties"), prop.get("required", [])
+        return (isinstance(props, dict) and isinstance(required, list)
+                and all(isinstance(k, str) and k in value for k in required)
+                and all(_checked_value(v, props.get(k)) for k, v in value.items()))
+    return True
 
 
 def _flat_arguments(members: list[tuple[str | None, Any]], schema: dict[str, Any] | None,
@@ -736,7 +881,7 @@ def _flat_arguments(members: list[tuple[str | None, Any]], schema: dict[str, Any
 
 
 def _salvage(text: str, start: int, names: set[str], fenced: bool,
-             schemas: dict[str, dict[str, Any] | None]) -> tuple[int, Any] | None:
+             schemas: dict[str, dict[str, Any] | None], mode: str = "") -> tuple[int, Any] | None:
     """A ``{"tool_calls": [...]}`` envelope that does not parse, read call by call (:func:`_salvage_call`), when it
     is the tail of the reply (see :func:`_salvage_site` for where it may start).
 
@@ -744,27 +889,78 @@ def _salvage(text: str, start: int, names: set[str], fenced: bool,
     (``]}}``, ``]}}]``, ``]``; live 2026-12-18), always as the last thing in the reply. Only commas may lie between
     the calls; after them the list's ``]`` must come, then only whitespace and closers to the end of the reply (or
     of a ``fenced`` block that ends it). Every call must name an offered tool and have an ``arguments`` object, or
-    be a flattened call the tool's schema reads one way only (:func:`_flat_call`); otherwise None."""
+    be a flattened call the tool's schema reads one way only (:func:`_flat_call`); otherwise None.
+
+    Direct argument dictionaries need their own unfenced paragraph and an intact list. Only the outer ``}`` may
+    be absent; every sibling must pass the same schema checks. Keyed calls require the outer brace too, even
+    when mixed with a bare scalar or colon-for-comma sibling. Inline and fenced forms stay text."""
     head = _ENVELOPE.match(text, start)
     i = _SPACE.match(text, head.end()).end() if head else -1
     if not text.startswith("[", i):
         return None
+    if mode:
+        previous = text[text.rfind("\n", 0, start - 1) + 1:start] if start else ""
+        prefix = text[:start].strip()
+        if previous.strip() or fenced or (prefix and not _ACTION.fullmatch(prefix)) or "," in text[start:i]:
+            return None
     calls = []
+    if mode == "keyed":
+        # Re-read the original, not the comma/bracket-repaired or last-key-wins version.
+        try:
+            value, end = _DIRECT_DECODER.raw_decode(text, start)
+        except ValueError:
+            return None
+        if text[end:].strip() or not _is_wrapper(value) or value.keys() != {"tool_calls"}:
+            return None
+        for item in value["tool_calls"]:
+            call = _checked_call(item, schemas)
+            if call is None:
+                return None
+            calls.append(call)
+        return end, {"tool_calls": calls}
     end = i + 1
+    mixed = mode == "mixed"
+    saw_keyed = False
     while True:
         i = _GAP.match(text, end).end()
         if not text.startswith("{", i):
             break
-        read = _salvage_call(text, i) or _flat_call(text, i, schemas)
+        if mode:
+            if text[end:i].strip() != ("," if calls else ""):
+                return None
+            if not _DIRECT.match(text, i):
+                try:
+                    item, end = _DIRECT_DECODER.raw_decode(text, i)
+                except json.JSONDecodeError:
+                    pass  # A bare scalar or a colon for a comma still needs the flat reader.
+                except ValueError:
+                    return None
+                else:
+                    call = _checked_call(item, schemas)
+                    if call is None:
+                        return None
+                    saw_keyed |= _misplaced(item)
+                    calls.append(call)
+                    continue
+            read = _flat_call(text, i, schemas, direct=True, mixed=mixed)
+        else:
+            read = _salvage_call(text, i) or _flat_call(text, i, schemas)
         if read is None:
             return None
         call, end = read
         name = call.get("name")
-        if not isinstance(name, str) or not isinstance(call.get("arguments"), dict) or _resolve(name, names) is None:
+        if (_misplaced(call) or not isinstance(name, str) or not isinstance(call.get("arguments"), dict)
+                or _resolve(name, names) is None):
             return None
         calls.append(call)
     i = _ITEM_GAP.match(text, end).end()
     gap = text[end:i]
+    if mixed and not saw_keyed:
+        return None
+    if saw_keyed and not gap.rstrip().endswith("}"):
+        return None
+    if mode and not re.fullmatch(r"\s*\]\s*\}?\s*", gap):
+        return None
     if not calls or "]" not in gap or "," in gap[gap.index("]"):]:
         return None
     if i < len(text):
@@ -807,12 +1003,71 @@ def _brackets_closed(text: str, end: int, skip: list[tuple[int, int]]) -> bool:
     return not stack
 
 
+def _misplaced(obj: Any, schemas: dict[str, Any] | None = None) -> bool:
+    """Would the ordinary call reader ignore fields or choose between two argument sources?"""
+    if not isinstance(obj, dict):
+        return False
+    fn = obj.get("function")
+    if isinstance(fn, dict):
+        if obj.keys() - {"function", "id", "type"} or fn.keys() - {"name", "tool", "arguments", "parameters"}:
+            return True
+        obj = fn
+    elif obj.keys() & {"name", "tool", "function"} and obj.keys() - _CALL_KEYS:
+        return True
+    if len(obj.keys() & {"name", "tool", "function"}) > 1 or "arguments" in obj and "parameters" in obj:
+        return True
+    if schemas is None:
+        return False
+    if "arguments" in obj or "parameters" in obj:
+        raw = obj.get("arguments", obj.get("parameters"))
+        return not isinstance(_loads(raw) if isinstance(raw, str) else raw, dict)
+    # A flattened id/type could instead be call metadata. Don't silently turn it into {}.
+    name = obj.get("name")
+    schema = schemas.get(name) if isinstance(name, str) else None
+    props = schema.get("properties") if schema else None
+    return isinstance(props, dict) and bool(obj.keys() & props.keys() & {"id", "type"})
+
+
+def _checked_call(item: Any, schemas: dict[str, dict[str, Any] | None]) -> dict[str, Any] | None:
+    """One exact name and one location for all arguments. Never merge inner and outer fields."""
+    if not isinstance(item, dict):
+        return None
+    fields = item.copy()
+    if "function" in fields:
+        fn = fields.pop("function")
+        if not isinstance(fn, dict) or fields.keys() - {"id", "type", "arguments"}:
+            return None
+        if not isinstance(fields.get("id", ""), str) or fields.get("type", "function") != "function":
+            return None
+        if "arguments" in fields and fn.keys() != {"name"}:
+            return None
+        fields = {**fn, "arguments": fields["arguments"]} if "arguments" in fields else fn.copy()
+    name = fields.pop("name", None)
+    schema = schemas.get(name) if isinstance(name, str) else None
+    if not schema or schema.get("type") != "object":
+        return None
+    if fields.keys() == {"arguments"}:
+        args = fields["arguments"]
+        if isinstance(args, str):
+            try:
+                args = _DIRECT_DECODER.decode(args)
+            except (ValueError, RecursionError):
+                return None
+    elif fields.keys() & _CALL_KEYS:
+        return None
+    else:
+        args = fields
+    if not isinstance(args, dict) or not _valid_strings(args) or not _checked_value(args, schema):
+        return None
+    return {"name": name, "arguments": args}
+
+
 def _name_args(obj: Any, *, bare: bool) -> tuple[str, dict[str, Any]] | None:
     """``(name, arguments)`` of a call-shaped object, whatever the name.
 
     A bare object (not inside a ``tool_calls`` wrapper) must carry its arguments explicitly.
     """
-    if not isinstance(obj, dict) or not obj or not set(obj) <= _CALL_KEYS:
+    if not isinstance(obj, dict) or not obj or not set(obj) <= _CALL_KEYS or _misplaced(obj):
         return None
     fn = obj.get("function")
     source = fn if isinstance(fn, dict) else obj
@@ -826,9 +1081,7 @@ def _name_args(obj: Any, *, bare: bool) -> tuple[str, dict[str, Any]] | None:
     else:
         args = {}
     if isinstance(args, str):
-        args = _loads(args) if args.strip() else {}
-    if args is None:
-        args = {}
+        args = _loads(args)
     if not isinstance(name, str) or not isinstance(args, dict):
         return None
     return name, args
@@ -1032,6 +1285,7 @@ def _json_calls(
     fences: list[tuple[int, int]] | None = None
     raw_ends: dict[int, int] | None = None
     salvages = 0
+    marker = -1
     broken: tuple[int, int] = (0, 0)
     item = -1  # where the next item of the broken envelope's own list may start
     listed = -1  # the depth of that list's items
@@ -1043,17 +1297,53 @@ def _json_calls(
         if span:
             pos = text.find("{", span[1])
             continue
-        read = _read_object(text, pos, scanner)
-        if read is None and salvages < _SALVAGES and _ENVELOPE.match(text, pos):
+        # Check before bracket repair: a misplaced comma can make _balanced close the batch early.
+        envelope = _ENVELOPE.match(text, pos)
+        direct_end = 0
+        if envelope:
+            if marker < pos:
+                match = _DIRECT.search(text, pos)
+                marker = match.start() if match else len(text)
+            if marker < len(text):
+                scanned_end = scanner.object_end(pos)
+                stop = scanned_end[0] if scanned_end else len(text)
+                if marker < stop:
+                    direct_end = stop
+        read = None if direct_end else _read_object(text, pos, scanner)
+        keyed = False
+        if read and _is_wrapper(read[1]):
+            keyed = pos in scanner.guarded or any(_misplaced(c, schemas) for c in read[1]["tool_calls"])
+            if keyed:
+                direct_end = read[0]
+                read = None
+        if read is None and salvages < _SALVAGES and envelope:
             if fences is None:
                 fences = [m.span() for m in _FENCE.finditer(text)]
             fenced = _salvage_site(text, pos, fences)
-            if fenced is not None:
+            # Removing a long direct batch from the prose count could turn an earlier example into a call.
+            earlier = found or any(a < pos for a, _ in blocked)
+            if fenced is not None and not (direct_end and earlier):
                 salvages += 1
-                read = _salvage(text, pos, names, fenced, schemas)
+                mode = "keyed" if keyed else "direct" if direct_end else ""
+                try:
+                    read = _salvage(text, pos, names, fenced, schemas, mode)
+                    # A malformed sibling can hide an intact keyed call from the whole-object reader.
+                    if not read and not mode and pos in scanner.guarded and not earlier and salvages < _SALVAGES:
+                        salvages += 1
+                        read = _salvage(text, pos, names, fenced, schemas, "mixed")
+                except RecursionError:
+                    read = None
                 # Closers after it that close prose before it make it part of that code, not the reply's tail.
                 if read and not _brackets_closed(text, pos, blocked + [(f.start, f.end) for f in found]):
                     read = None
+        if read is None and pos in scanner.guarded:
+            scanned_end = scanner.object_end(pos)
+            direct_end = max(direct_end, scanned_end[0] if scanned_end else len(text))
+        if read is None and direct_end:
+            # Never rescan a rejected batch for a valid sibling or a call inside its arguments.
+            data.append((pos, direct_end))
+            pos = text.find("{", direct_end)
+            continue
         if read is None:
             # Its strings may be broken, so an example quoted in one (`"content": "...{"tool_calls": ...`) reads
             # as JSON of its own here.

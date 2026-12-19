@@ -104,9 +104,11 @@ go back into the box; later turns are removed).
   when, with a live countdown. A 429 `model_quota_exhausted` (its body's `error.model` and `error.recovers_at`, else
   `Retry-After`) shows a card naming the model and its reset time, with *Send to X* for up to two other models of the
   same route (plain ids first) besides *Retry* and *Edit*; it has no Retry-After countdown.
-- **Retry-After.** When the proxy answers 429 with `Retry-After`, the error card counts down to that time each
+- **Retry-After.** For other 429s and 503 `qwen_blocked` with `Retry-After`, the error card counts down each
   second, then marks *Retry* as the button to press. The countdown stops when the card is gone (Retry, Edit) or a
-  new chat starts.
+  new chat starts. For `qwen_blocked`, `error.scope` is `proxy_web_session`, `error.retry_after` matches the header
+  in seconds and `error.retry_at` is the local deadline (ISO 8601 with offset), not a reset time from Qwen.
+  An already open stream carries the same error fields in SSE, without a new header.
 
 ### What is stored where
 
@@ -137,16 +139,25 @@ Nothing else is written to the browser's storage; prompts and replies are never 
 
 ### Tokens and origins
 
+The dashboard is on loopback by default. The optional [WireGuard listener](../README.md#wireguard) serves the
+same `/ui` on the private IP and port. Every permitted peer can administer the proxy. The checks below protect
+against other sites, not against a peer: there is no separate dashboard password. Open the page at the private
+address so its API requests use that same origin. `--no-ui` disables the dashboard on both listeners.
+
 | Route kind | Needs |
 |---|---|
 | `GET /ui/api/session` | `Sec-Fetch-Site` absent or `same-origin`, and no `Origin` other than the page's own → else 403 `forbidden` |
 | other `GET /ui/api/*` | `Sec-Fetch-Site` absent (curl, scripts), `same-origin` or `none` (typed in the address bar) → else 403 `forbidden` |
-| every POST/PUT/DELETE | `X-QP-Token` (403 `bad_ui_token`, constant-time compare) AND `Sec-Fetch-Site: same-origin` (403 `forbidden`) |
+| every POST/PUT/DELETE | `X-QP-Token` (403 `bad_ui_token`, constant-time compare) AND the same-origin check below |
+
+The primary listener requires `Sec-Fetch-Site: same-origin` for writes. Browsers can omit Fetch Metadata over
+private HTTP, so the WireGuard listener requires the exact `Origin` (e.g. `http://10.77.0.5:8090`) for every
+write. If `Sec-Fetch-Site` is present it must be `same-origin`. A failed check returns 403.
 
 No GET starts a process, calls Qwen, writes a file or changes the server's state. That is why listing an MCP
 server's tools (it starts the server) and listing Claude Code's servers (it replaces the import keys) are POSTs
-**(deviation from the first contract, where both were GETs)**. The page is always same-origin, so the
-`Sec-Fetch-Site` rule costs it nothing; it stops other tools and pages from making changes by accident.
+**(deviation from the first contract, where both were GETs)**. The same-origin checks stop other tools and pages
+from making changes by accident.
 
 The token is `secrets.token_urlsafe(32)`, made when the app is built and kept only in memory.
 
@@ -156,6 +167,14 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
 - `GET /ui/api/status` → `{"health": <the /health object>, "doctor": [{"id","label","state","detail","fix"}], "server": {"version","base_url","started_at","uptime_s","transport"}}`.
   `doctor` rows: `config`, `transport`, `login`, `memory`, `custom_instruction`, `tools`, `update`, from what the server
   last read (nothing is sent to Qwen by this GET). `login` is `unknown` until the server or a recheck has looked.
+  On the primary listener, `health.mcp_url` gives the local Streamable HTTP endpoint when available.
+  For trusted WireGuard peers, `server.base_url` uses the tunnel address and port with `/v1`. The response
+  replaces `health.mcp_url` with the tunnel's `/mcp` URL and adds `server.mcp_url` with the same value.
+  Both MCP fields are `null` if MCP is unavailable.
+  `health.mlx` reports the local
+  assistant's `mode`, `state`, managed MLX-VLM `version`, `model` and `auto_update`, the repair counts `attempts`,
+  `repaired` and `rejected`, the last attempt's duration in milliseconds (`last_ms`) and `error`.
+  Answer review has its own mode (`review`), counts (`reviews`, `flagged`) and `last_verdict`.
 - `GET /ui/api/logs?after=&limit=(1-500)&level=` → `{"lines": [{"seq","t","level","logger","message"}], "next", "dropped"}`.
   An `after` beyond the newest line (the server restarted) starts again from the oldest.
 - `GET /ui/api/logs/stream?after=` → SSE, one line object per `data:` event, `: keep-alive` after 15 s of
@@ -233,10 +252,11 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   "input_s": seconds since the page's last trusted input (a person's or the proxy's mouse moves; null = none since
   the page loaded), "tick_s": seconds since the proxy's own last mouse move (null = none yet)}`. Focus emulation
   makes `focus` true while qwen-proxy is attached. The request's details show it as "Qwen tab at send".
-- The captcha banner (from `/health.captcha`): "waiting for you" or "dragging the slider" while a captcha is pending;
-  during a hard block (`captcha.blocked` not null) it turns red and says Qwen is blocking for now, how long requests
-  still get 503, and that reloading the Qwen tab ends it sooner. The Status tab's Captcha tile reads "Blocked" then,
-  and counts captchas by tab: "N with the tab hidden, M visible".
+- The captcha banner shows who is handling a pending captcha. After a verification block, the red banner and the
+  Status tile (*Web cooldown*) count down `health.captcha.blocked.remaining`, not the pending captcha's timer.
+  Only the proxy's web sends are paused locally. Qwen Code has a separate quota.
+  Choose **Show the browser**, complete any verification in the attached Qwen tab, refresh that tab, then choose
+  **Recheck proxy tab**. Your regular Chrome window may use a different profile.
 - `GET /ui/api/projects` →
   `{"default", "allowed", "map", "from_prompt", "header", "known", "last", "warning", "models": [str], "restart": bool, "entries": [...], "note": str|null}`.
   `entries` cover every configured name (allowed, mapped, default), each
@@ -268,6 +288,14 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   | `pending` | the value config.env holds when the running server uses another one (a restart-only setting saved since the start, or one a flag, the environment or `.env` overrides), in `value`'s form; a key the file no longer holds while the running value came from it shows its default. Secrets show `"set"`, or `""` for a value removed. Null when nothing is pending. Values are compared parsed, so `~/x` or `on` vs `1` are not pending |
 
   `description` is one sentence about what the group is for. Every setting is in a named group (no "Other").
+  **Local assistance** groups the eight `QWEN_PROXY_MLX_*` settings. All require a restart. The page can save
+  the MLX preset (`auto`, `4b`, `9b`) and timeout (0.1-30 s). Set the mode, port (1-65535), external URL,
+  custom model ID, automatic updates and review with the [local CLI](../README.md#local-assistance).
+  `external` uses a running OpenAI-compatible server on loopback, such as llama.cpp on Windows.
+  On Apple Silicon, `managed` authorizes installing MLX-VLM and downloading weights.
+  [Answer review](../README.md#optional-answer-review) is a separate opt-in: unlike masked punctuation repair,
+  `suspicious` and `all` send potentially sensitive assistant text excerpts to the local model. `all` also delays
+  streaming by buffering web text answers.
   Choices and ranges are checked by `settings.check_value`, the same check `qwen-proxy config set` and server start use.
 - `GET /ui/api/code` → the `/health.code` object (`mode`, `logged_in`, `plan`, `reserve`, `remaining_pct`,
   `remaining_read_at`, `remaining_pct_age_s`, `exhausted_until`, `cooldown_until`, `requests`, `fallbacks`,
@@ -302,9 +330,11 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   and nothing is stored.
   The settings that widen who can reach the server or choose a program, profile, folder or config it uses are
   refused with 403 `setting_locked` ("… change this with `qwen-proxy config set`"), set or unset:
-  `QWEN_HOST`, `QWEN_PUBLIC_URL`, `QWEN_PROXY_ALLOWED_HOSTS`, `QWEN_PROXY_ALLOWED_ORIGINS`, `QWEN_PROXY_UI`,
-  `QWEN_PROXY_BROWSER_PATH`, `QWEN_CHROME`, `QWEN_BROWSER_PROFILE`, `QWEN_PROXY_MCP_CONFIG`, `QWEN_PROXY_URL`,
-  `QWEN_PROXY_DUMP_SSE`, `QWEN_PROXY_ALLOW_API_RESET`, `QWEN_PROXY_UPDATE_REPO` (`dashboard.LOCKED`).
+  `QWEN_HOST`, `QWEN_PROXY_WIREGUARD`, `QWEN_PUBLIC_URL`, `QWEN_PROXY_ALLOWED_HOSTS`, `QWEN_PROXY_ALLOWED_ORIGINS`,
+  `QWEN_PROXY_UI`, `QWEN_PROXY_BROWSER_PATH`, `QWEN_CHROME`, `QWEN_BROWSER_PROFILE`, `QWEN_PROXY_MCP_CONFIG`,
+  `QWEN_PROXY_URL`, `QWEN_PROXY_DUMP_SSE`, `QWEN_PROXY_ALLOW_API_RESET`, `QWEN_PROXY_UPDATE_REPO`,
+  `QWEN_PROXY_MLX_MODE`, `QWEN_PROXY_MLX_PORT`, `QWEN_PROXY_MLX_URL`, `QWEN_PROXY_MLX_MODEL_ID`,
+  `QWEN_PROXY_MLX_AUTO_UPDATE`, `QWEN_PROXY_MLX_REVIEW` (`dashboard.LOCKED`).
   `applied` is true only when the running server now uses the value. When a flag, the environment or a `.env`
   file wins, the answer is `applied: false, restart: false` with a `note` saying which source wins
   **(deviation: a restart would not help)**; settings read only at start give `restart: true`.
@@ -314,6 +344,11 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
 - `POST /ui/api/mcp/{name}` `{"disabled"?, "auto_approve"?: {tool: bool}, "allowed"?: {tool: bool}}` → the server object.
   Blocking a tool of a server with no `allowedTools` lists its tools once (starts it).
 - `POST /ui/api/captcha/focus` → `{"ok"}`; false when no browser tab is open (it never launches one).
+- `POST /ui/api/captcha/recheck` → `{"state": "clear"}` or state `cooldown`, `verification` or `unavailable`.
+  Only *Recheck proxy tab* sends this request ([token and same-origin checks](#tokens-and-origins)),
+  not the status poll. It inspects the attached tab without launching or refreshing it or sending a chat.
+  The recheck can end a cooldown only if the same tab loaded a new Qwen page after the block and no verification
+  is detected. Neither `clear` nor an elapsed timer guarantees Qwen will accept the next web request.
 - `POST /ui/api/usage/refresh` `{"refresh"?: true}` → the usage object. Reads Qwen when the last read is over 3 min old;
   `refresh: true` reads now, at most every 30 s **(addition)**.
 - `POST /ui/api/usage/reset` `{"grantId", "confirm": "USE <grantId>"}` → `{"ok", "grant_id", "note", "usage"}`. Spends the
@@ -337,10 +372,14 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
 
 ### MCP servers
 
+The MCP tab and `/ui/api/mcp` manage the servers Qwen can call (stdio, Streamable HTTP or SSE).
+Other agents call Qwen at `/mcp` on the running proxy (Streamable HTTP, [SPEC §10](SPEC.md)).
+
 - `POST /ui/api/mcp` body `{"name","transport","command","args","env","url","headers","timeout","disabled"}` →
   the new server object. Unknown fields are a field error. A new server never has auto-approved tools.
-  400 with `fields` for invalid input; 400 `mcp_self` (field `command`) for a server that would run
-  qwen-proxy-mcp; 409 `mcp_exists` for a taken name.
+  400 with `fields` for invalid input; 409 `mcp_exists` for a taken name. On add or edit, the recursion guard
+  returns 400 `mcp_self` for this proxy's own `/mcp` URL (field `url`) or a command that would run the legacy
+  `qwen-proxy-mcp` or `qwen-portal-mcp` server (field `command`).
 - `PUT /ui/api/mcp/{name}` same body, every field optional → the updated object. Fields left out keep their
   value; a new `name` renames the server in place (409 if taken). Unknown keys of the entry,
   `autoApprove` and `allowedTools` are kept. For `env`/`headers`: `"***"`, `""` or the mask of the stored value keeps

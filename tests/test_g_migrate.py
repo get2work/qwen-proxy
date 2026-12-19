@@ -99,9 +99,10 @@ def test_mcp_json_is_merged_when_target_exists_and_self_is_flagged(portal, targe
     assert {e.name for e in mcp_config.load_servers(mcp_file)} == {"fs", "web"}
 
 
-def test_self_entry_forces_merge_even_without_target(portal, target, mcp_file):
-    (portal / "mcp.json").write_text(json.dumps({"mcpServers": {"qwen": {"command": "qwen-portal-mcp.exe"}}}),
-                                     encoding="utf-8")
+@pytest.mark.parametrize("entry", [{"command": "qwen-portal-mcp.exe"}, {"url": "http://localhost:18432/mcp"}])
+def test_self_entry_forces_merge_even_without_target(portal, target, mcp_file, monkeypatch, entry):
+    monkeypatch.setenv("QWEN_PORT", "18432")
+    (portal / "mcp.json").write_text(json.dumps({"mcpServers": {"qwen": entry}}), encoding="utf-8")
     assert migrate.import_portal().mcp == ["qwen: self"]
     assert mcp_config.load_servers(mcp_file) == []
 

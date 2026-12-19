@@ -137,7 +137,8 @@ def test_every_write_needs_the_page_itself(app, mcp_path, probes, headers):
     before = mcp_path.read_bytes()
     routes = ui_routes(app, get=False)
     assert {("POST", "/ui/api/settings"), ("POST", "/ui/api/chats/prune"), ("POST", "/ui/api/chats/forget"),
-            ("POST", "/ui/api/mcp/files"), ("POST", "/ui/api/captcha/focus"), ("POST", "/ui/api/account/recheck"),
+            ("POST", "/ui/api/mcp/files"), ("POST", "/ui/api/captcha/focus"), ("POST", "/ui/api/captcha/recheck"),
+            ("POST", "/ui/api/account/recheck"),
             ("POST", "/ui/api/mcp/files/tools"), ("POST", "/ui/api/mcp/import/claude/list")} <= set(routes)
     for method, path in routes:
         response = app.request(method, path, headers=sent, json={"key": "QWEN_REUSE_CHATS", "value": "0"})

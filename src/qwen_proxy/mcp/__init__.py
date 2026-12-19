@@ -1,6 +1,7 @@
-"""MCP client, agent loop and the qwen-proxy-mcp server (spec §8 mcp, §9, §10).
+"""MCP client, agent loop and Streamable HTTP endpoint (spec §8–10).
 
-Modules: ``config`` (mcp.json, import from Claude), ``manager`` (McpManager), ``agent`` (Agent),
-``server`` (``qwen-proxy-mcp``). The MCP SDK (the ``mcp`` extra) is imported lazily, so
-``config`` works without it. ``import mcp`` inside this package still loads the SDK.
+``http`` serves the tools in ``server`` at ``/mcp``. ``agent`` and ``manager`` let Qwen
+call servers listed in ``mcp.json`` over stdio, Streamable HTTP or SSE. The MCP SDK
+(the ``mcp`` extra) is imported lazily, so ``config`` works without it. ``import mcp``
+inside this package still loads the SDK.
 """

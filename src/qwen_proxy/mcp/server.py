@@ -1,6 +1,6 @@
-"""The qwen-proxy-mcp stdio server (spec §10).
+"""The tools served to MCP clients at /mcp (spec §10).
 
-Public API: main. Extra public names: QwenTools, ToolError, LocalServer, TOOL_SPECS,
+Public API: QwenTools, ToolError, TOOL_SPECS,
 build_model_id, base_model, explain, build_server.
 
 Exposes ``ask_qwen``, ``list_qwen_models`` and ``qwen_agent`` to an MCP client (Claude
@@ -9,26 +9,17 @@ Code, Cursor...). Every Qwen call goes over HTTP to a running qwen-proxy.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import inspect
-import io
 import logging
-import os
-import signal
-import sys
-import threading
 import time
-import urllib.request
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any, BinaryIO
-from urllib.parse import urlsplit
+from typing import Any
 
 from ..contracts import DEFAULT_MODEL
 from ..errors import ConfigError
 from ..models import parse_model_id
-from ..settings import get_settings
 from .agent import Agent, HttpStatusError, api_base, request_json
 from .config import config_path, load_servers, log_path_for
 from .manager import McpManager
@@ -37,9 +28,7 @@ log = logging.getLogger("qwen_proxy.mcp.server")
 
 CATALOG_TTL = 60.0
 CATALOG_TIMEOUT = 20.0
-HEALTH_WAIT = 60.0
 MAX_AGENT_STEPS = 50
-APP_TARGET = "qwen_proxy.server.app:app"
 
 HttpFn = Callable[[str, str, "dict | None", float], Awaitable[dict]]
 """``http(method, url, payload, timeout)`` -> decoded JSON object."""
@@ -111,68 +100,14 @@ def explain(exc: BaseException, *, root: str, timeout: float) -> str:
         return f"qwen-proxy answered HTTP {exc.status}: {message or 'no details'}"
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return (f"qwen-proxy did not answer within {timeout:g} s. If a captcha is showing in its Chrome "
-                "window, solve it; otherwise retry or raise --timeout.")
+                "window, solve it; otherwise retry or raise QWEN_PROXY_MCP_TIMEOUT.")
     if _is_unreachable(exc):
-        return f"qwen-proxy is not running at {root}; start it with `qwen-proxy` or pass --start-server."
+        return f"qwen-proxy is not running at {root}; start it with `qwen-proxy`."
     return f"{type(exc).__name__}: {exc}"
 
 
 async def _default_http(method: str, url: str, payload: dict | None, timeout: float) -> dict:
-    return await request_json(method, url, payload, timeout=timeout)
-
-
-# ---------------------------------------------------------------------------
-# --start-server
-
-
-class LocalServer:
-    """qwen-proxy run in a daemon thread for ``--start-server`` (local URLs only)."""
-
-    LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
-
-    def __init__(self, root: str, *, server_factory: Callable[[Any], Any] | None = None) -> None:
-        parts = urlsplit(root)
-        self.root = root
-        self.host = parts.hostname or "127.0.0.1"
-        self.port = parts.port or (443 if parts.scheme == "https" else 80)
-        self._server_factory = server_factory
-        self.server: Any = None
-        self.thread: threading.Thread | None = None
-
-    @property
-    def is_local(self) -> bool:
-        return self.host in self.LOCAL_HOSTS
-
-    def healthy(self, timeout: float = 1.0) -> bool:
-        try:
-            with urllib.request.urlopen(self.root + "/health", timeout=timeout) as response:
-                return 200 <= response.status < 300
-        except Exception:
-            return False
-
-    def start(self) -> bool:
-        """Start the server unless the URL is remote or one already answers. True if started."""
-        if not self.is_local:
-            log.warning("--start-server ignored: %s is not a local address", self.host)
-            return False
-        if self.healthy(1.0):
-            log.info("qwen-proxy already answers at %s", self.root)
-            return False
-        import uvicorn
-
-        config = uvicorn.Config(APP_TARGET, host=self.host, port=self.port, log_config=None,
-                                timeout_graceful_shutdown=5)
-        self.server = (self._server_factory or uvicorn.Server)(config)
-        self.thread = threading.Thread(target=self.server.run, name="qwen-proxy-server", daemon=True)
-        self.thread.start()
-        log.info("started qwen-proxy at %s", self.root)
-        return True
-
-    def stop(self, join_timeout: float = 15.0) -> None:
-        if self.server is not None:
-            self.server.should_exit = True
-        if self.thread is not None:
-            self.thread.join(join_timeout)
+    return await request_json(method, url, payload, timeout=timeout, allow_redirects=False)
 
 
 # ---------------------------------------------------------------------------
@@ -189,37 +124,17 @@ class QwenTools:
         model: str = DEFAULT_MODEL,
         timeout: float = 300,
         mcp_config: Path | None = None,
-        allow_tools: Sequence[str] = (),
-        allow_all_tools: bool = False,
         http: HttpFn | None = None,
         manager_factory: Callable[..., McpManager] = McpManager,
-        local_server: LocalServer | None = None,
     ) -> None:
         self.api = api_base(url)
         self.root = self.api[: -len("/v1")]
         self.model = model
         self.timeout = float(timeout)
         self.mcp_config = mcp_config
-        self.allow_tools = list(allow_tools)
-        self.allow_all_tools = allow_all_tools
         self._http: HttpFn = http or _default_http
         self._manager_factory = manager_factory
-        self._local_server = local_server
-        self._server_ready = local_server is None or local_server.thread is None
         self._catalog: tuple[float, list[str]] | None = None
-
-    async def _wait_for_server(self) -> None:
-        if self._server_ready:
-            return
-        deadline = time.monotonic() + HEALTH_WAIT
-        while time.monotonic() < deadline:
-            try:
-                await self._http("GET", self.root + "/health", None, 2.0)
-                self._server_ready = True
-                return
-            except Exception:
-                await asyncio.sleep(0.5)
-        raise ToolError(f"qwen-proxy started by --start-server did not answer at {self.root} within {HEALTH_WAIT:g} s")
 
     async def _call(self, method: str, path: str, payload: dict | None, timeout: float) -> dict:
         try:
@@ -253,7 +168,6 @@ class QwenTools:
     ) -> str:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ToolError("prompt is required")
-        await self._wait_for_server()
         model_id = build_model_id(model or self.model, thinking=bool(thinking), search=bool(search))
         try:
             bases = await self.base_models()
@@ -278,7 +192,6 @@ class QwenTools:
         return answer
 
     async def list_qwen_models(self) -> str:
-        await self._wait_for_server()
         bases = await self.base_models()
         default = base_model(self.model)
         lines = [f"- {b}" + (" (default)" if b == default else "") for b in bases]
@@ -292,6 +205,8 @@ class QwenTools:
         self, task: str, system: str | None = None, model: str | None = None, max_steps: int = 10,
         servers: Sequence[str] | None = None,
     ) -> str:
+        from anyio import CancelScope
+
         if not isinstance(task, str) or not task.strip():
             raise ToolError("task is required")
         if isinstance(max_steps, bool) or not isinstance(max_steps, int) or not 1 <= max_steps <= MAX_AGENT_STEPS:
@@ -311,14 +226,12 @@ class QwenTools:
             if unknown:
                 raise ToolError(f"unknown MCP server(s): {', '.join(unknown)}. Configured: {', '.join(names) or 'none'}")
             entries = [e for e in entries if e.name in servers]
-        await self._wait_for_server()
         manager = self._manager_factory(entries, log_path=log_path_for(path))
         try:
             await manager.start()
             agent = Agent(
                 manager, base_url=self.api, model=build_model_id(model or self.model), approver=None,
-                allow_all=self.allow_all_tools, allowed=self.allow_tools, max_steps=max_steps,
-                http=lambda url, payload: self._agent_post(url, payload),
+                max_steps=max_steps, http=self._agent_post,
             )
             offered = agent.offered()
             report = manager.report()
@@ -326,12 +239,14 @@ class QwenTools:
             if not offered:
                 lines = [f"  {name}: {state}" for name, state in report.items()] + [f"  {e}" for e in errors]
                 raise ToolError(
-                    "no MCP tool can run without approval. Pass --allow-tool SERVER__TOOL or --allow-all-tools "
-                    "to qwen-proxy-mcp, or set autoApprove in the config.\nServers:\n" + "\n".join(lines)
+                    "no MCP tool can run without approval. Set autoApprove in the MCP config.\nServers:\n"
+                    + "\n".join(lines)
                 )
             result = await agent.run(task, system=system)
         finally:
-            await manager.close()
+            # The SDK's disconnect scope otherwise cancels each await in close() too.
+            with CancelScope(shield=True):
+                await manager.close()
         log_text = "\n".join(result.calls) or "(none)"
         if result.stopped == "error":
             raise ToolError(f"the agent stopped: {result.error}\n\n## Tool calls\n{log_text}")
@@ -457,91 +372,3 @@ def build_server(tools: QwenTools) -> Any:
         return [types.TextContent(type="text", text=text)]
 
     return server
-
-
-def _claim_stdio() -> tuple[BinaryIO, BinaryIO]:
-    """Take fds 0/1 for the protocol; point fd 0 at devnull and fd 1 at stderr.
-
-    Child processes and stray prints would otherwise read or corrupt the JSON-RPC stream.
-    """
-    sys.stdout.flush()
-    proto_in, proto_out = os.dup(0), os.dup(1)
-    null = os.open(os.devnull, os.O_RDONLY)
-    os.dup2(null, 0)
-    os.close(null)
-    os.dup2(2, 1)
-    sys.stdout = sys.stderr
-    return os.fdopen(proto_in, "rb"), os.fdopen(proto_out, "wb")
-
-
-async def _serve(tools: QwenTools, proto_in: BinaryIO, proto_out: BinaryIO) -> None:
-    import anyio
-    from mcp.server.stdio import stdio_server
-
-    server = build_server(tools)
-    stdin = anyio.wrap_file(io.TextIOWrapper(proto_in, encoding="utf-8", errors="replace"))
-    stdout = anyio.wrap_file(io.TextIOWrapper(proto_out, encoding="utf-8", newline="\n", write_through=True))
-    async with stdio_server(stdin, stdout) as (read, write):
-        await server.run(read, write, server.create_initialization_options())
-
-
-def _parse_args(argv: list[str] | None) -> argparse.Namespace:
-    s = get_settings()
-    parser = argparse.ArgumentParser(prog="qwen-proxy-mcp", description="MCP server that asks Qwen via qwen-proxy.")
-    parser.add_argument("--url", default=s.proxy_url, help="qwen-proxy URL, with or without /v1 (QWEN_PROXY_URL)")
-    parser.add_argument("--model", default=s.mcp_model, help="default model (QWEN_PROXY_MCP_MODEL)")
-    parser.add_argument("--timeout", type=float, default=float(s.mcp_timeout),
-                        help="request timeout in seconds (QWEN_PROXY_MCP_TIMEOUT)")
-    parser.add_argument("--start-server", action="store_true", help="start qwen-proxy if it is not running (local only)")
-    parser.add_argument("--log-level", default=s.mcp_log_level, help="log level, logs go to stderr")
-    parser.add_argument("--mcp-config", type=Path, default=None, help="MCP servers file for qwen_agent")
-    parser.add_argument("--allow-tool", action="append", default=[], metavar="SERVER__TOOL",
-                        help="let qwen_agent run this tool without approval (repeatable)")
-    parser.add_argument("--allow-all-tools", action="store_true", help="let qwen_agent run every tool")
-    return parser.parse_args(argv)
-
-
-def _raise_interrupt(signum: int, frame: Any) -> None:
-    raise KeyboardInterrupt
-
-
-def main(argv: list[str] | None = None) -> int:
-    """Entry point of ``qwen-proxy-mcp``; serves MCP on stdio until stdin closes or a signal."""
-    args = _parse_args(argv)
-    logging.basicConfig(stream=sys.stderr, level=str(args.log_level).upper(),
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    try:
-        import mcp  # noqa: F401
-    except ImportError:
-        print("qwen-proxy-mcp needs the mcp extra: pip install 'qwen-proxy[mcp]'", file=sys.stderr)
-        return 2
-    root = api_base(args.url)[: -len("/v1")]
-    local = LocalServer(root) if args.start_server else None
-    if local is not None:
-        local.start()
-    tools = QwenTools(
-        url=args.url, model=args.model, timeout=args.timeout, mcp_config=args.mcp_config,
-        allow_tools=args.allow_tool, allow_all_tools=args.allow_all_tools, local_server=local,
-    )
-    proto_in, proto_out = _claim_stdio()
-    for name in ("SIGTERM", "SIGHUP"):
-        sig = getattr(signal, name, None)
-        if sig is not None:
-            try:
-                signal.signal(sig, _raise_interrupt)
-            except (ValueError, OSError):
-                pass
-    import anyio
-
-    try:
-        anyio.run(_serve, tools, proto_in, proto_out)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        if local is not None:
-            local.stop()
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

@@ -4,7 +4,7 @@
 
 Source of truth: the qwen-portal working tree, 2026-12-17. That is HEAD f76d199 plus the uncommitted MCP batch (mcp_config.py, cli.py `mcp` command). Every fact below was read from the code. Wherever qwen-portal hard-codes a value, the value is quoted. File references (`qwen_portal/x.py:Symbol`) point at the qwen-portal code that implemented the behaviour.
 
-**Scope.** qwen-proxy keeps the OpenAI-compatible server, the Python SDK (optional, see §11), the `qwen-proxy-mcp` MCP server, the MCP client/agent loop, the `config` and `mcp` CLI commands, and the warmup command.
+**Scope.** qwen-proxy keeps the OpenAI-compatible server, the Python SDK (optional, see §11), the integrated Streamable HTTP endpoint `/mcp`, the MCP client/agent loop, the `config` and `mcp` CLI commands, and the warmup command.
 **Out of scope:** the Textual TUI, the line REPL test terminal (`cli.py:Repl`, `run_repl`), the agent launcher menu (`--gemini/--cursor/--menu`), and the OAuth device login (`auth.py`; see §11).
 
 ## 0. Naming (qwen-portal → qwen-proxy)
@@ -12,20 +12,20 @@ Source of truth: the qwen-portal working tree, 2026-12-17. That is HEAD f76d199 
 | qwen-portal | qwen-proxy |
 |---|---|
 | package `qwen_portal` | `qwen_proxy` |
-| `qwen-portal`, `qwen-portal-mcp`, `qwen-portal-warmup` | `qwen-proxy`, `qwen-proxy-mcp`, `qwen-proxy warmup` (subcommand; a separate script is optional) |
+| `qwen-portal`, `qwen-portal-mcp`, `qwen-portal-warmup` | `qwen-proxy`, Streamable HTTP at `/mcp` (§10), `qwen-proxy warmup` |
 | `~/.qwen-portal/config.env`, `~/.qwen-portal/mcp.json`, `mcp-servers.log` next to it | `~/.qwen-proxy/config.env`, `~/.qwen-proxy/mcp.json`, `~/.qwen-proxy/mcp-servers.log` |
 | `QWEN_PORTAL_CONFIG` | `QWEN_PROXY_CONFIG` |
 | `QWEN_PORTAL_DUMP_SSE` | `QWEN_PROXY_DUMP_SSE` |
 | `QWEN_PORTAL_CAPTCHA_SOUND` / `_FOCUS` | `QWEN_PROXY_CAPTCHA_SOUND` / `_FOCUS` |
 | `QWEN_PORTAL_MCP_CONFIG` | `QWEN_PROXY_MCP_CONFIG` |
-| `QWEN_PORTAL_URL` | `QWEN_PROXY_URL` |
-| `QWEN_PORTAL_MCP_MODEL` / `_TIMEOUT` / `_LOG_LEVEL` | `QWEN_PROXY_MCP_MODEL` / `_TIMEOUT` / `_LOG_LEVEL` |
+| `QWEN_PORTAL_URL` | `QWEN_PROXY_URL` (unused legacy setting) |
+| `QWEN_PORTAL_MCP_MODEL` / `_TIMEOUT` / `_LOG_LEVEL` | `QWEN_PROXY_MCP_MODEL` / `_TIMEOUT` / `_LOG_LEVEL` (only `_LOG_LEVEL` is unused) |
 | unchanged, Qwen-facing: `QWEN_API_KEY`, `QWEN_TOKEN`, `QWEN_HOST`, `QWEN_PORT`, `QWEN_DEBUG`, `QWEN_PUBLIC_URL`, `QWEN_BROWSER`, `QWEN_BROWSER_HEADLESS`, `QWEN_BROWSER_PROFILE`, `QWEN_CHROME`, `QWEN_PROJECT*`, `QWEN_REUSE_*` | same |
 | refresh nonce query param `qwen_portal_refresh` | `qwen_proxy_refresh` (Qwen ignores it; any name works) |
 | in-page globals `window.__qwenFetch`, `__qwenBufs`… | any private names |
 | FastAPI title "Qwen-Portal API", models `owned_by: "qwen-portal"` | "qwen-proxy" |
 | `/health` | adds `"service": "qwen-proxy"` |
-| recursion guard matches `qwen-portal-mcp` and `qwen_portal.mcp_server` | matches `qwen-proxy-mcp` and `qwen_proxy.mcp_server`. Recommended: ALSO match the old names, so a shared mcp.json that still lists qwen-portal-mcp cannot recurse into the old server. |
+| recursion guard matches `qwen-portal-mcp` and `qwen_portal.mcp_server` | rejects legacy qwen-portal and qwen-proxy MCP commands in outbound server entries (§9) |
 | example API key in docs `qwen-portal` | `qwen-proxy` (any non-JWT string; see §3.1) |
 
 ## 1. Architecture (behaviour, not code)
@@ -34,8 +34,9 @@ Source of truth: the qwen-portal working tree, 2026-12-17. That is HEAD f76d199 
 OpenAI client ──HTTP──> qwen-proxy server (FastAPI) ──> QwenClient ──> Transport
                                                                      ├─ BrowserTransport (default): CDP → a real chat.qwen.ai tab; requests run as in-page fetch()
                                                                      └─ HttpTransport (QWEN_BROWSER=0): aiohttp + locally forged WAF headers/cookies
-qwen-proxy-mcp (stdio MCP) ──HTTP──> qwen-proxy server
-Agent loop (MCP client) ──HTTP──> qwen-proxy server /v1/chat/completions, tools from MCP servers
+MCP client ──Streamable HTTP──> qwen-proxy server /mcp
+qwen_agent ──HTTP──> qwen-proxy server /v1/chat/completions
+           └─stdio, Streamable HTTP or legacy HTTP+SSE──> third-party MCP servers
 ```
 
 Why the browser transport is the default: since the 2026 WAF rollout, `/api/v2/*` requires baxia signing (a `bx-ua` signed with the page's `performance.now()`) plus the full cookie state (`acw_tc`, `cna`, `tfstk`, `isg`, `ssxmod_itna`…). A browserless client gets the Aliyun WAF JS challenge (`aliyun_waf_aa`) or `RGV587_ERROR::SM`. Inside the page, Qwen's own baxiaCommon.js signs each request.
@@ -102,7 +103,7 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
   1. a framing line (only when something comes before the request);
   2. `Background for this conversation:` then the tool prompt (its result sentence says `starting with "Result of NAME (id=...):"`), the system/developer text and every harness block of the user messages (`context_blocks.split_text`: the `[...]` header lines go, their content stays);
   3. earlier turns as `Earlier, I asked: …` / `You answered: …` (calls as the same `{"tool_calls": [...]}` JSON) / `Result of NAME (id=ID): …`;
-  4. the messages after the last assistant turn, last; then the unchanged format reminder.
+  4. the messages after the last assistant turn, last; then the format reminder (§5).
 
   A follow-up is its new messages as plain text: harness blocks under `Background for this message:`, tool results as `Result of NAME (id=ID): …`. Nothing but header lines is ever dropped. [T] test_prompt_style.
 
@@ -133,7 +134,9 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
   - `GET http://127.0.0.1:9222/json/version` probes. `/json/list` finds a `page` whose URL contains `chat.qwen.ai`, else `PUT /json/new?about:blank`. Connect the ws with no message size cap. Commands go directly on the target ws: `Runtime.evaluate {returnByValue, awaitPromise, userGesture:true}`, `Page.navigate`, `Network.setCookie`, `Input.dispatchMouseEvent`, `Fetch.enable/continueRequest/disable`, `Browser.getWindowForTarget/setWindowBounds`, `Page.bringToFront`.
   - Concurrent calls must each get their own response (match by id) [T] test_cdp.
   - A dead ws (ConnectionError, aiohttp connection errors, non-TEXT frame) → `ConnectionLost`, and the page is marked closed.
-- **Launch** when the port is down: Chrome/Chromium/Edge candidates per OS; flags `--remote-debugging-port=9222 --user-data-dir=~/.qwen/browser-profile --no-first-run --no-default-browser-check --disable-blink-features=AutomationControlled --disable-background-networking --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows [--headless=new] about:blank` (the last three, 2026-12-17: a hidden or covered Qwen tab keeps its timers; a Chrome the user started is never changed, and attaching to one logs an INFO hint once: own window, not minimised); wait 20 s; on failure terminate the launched process [T] test_cdp. The process is terminated on close.
+- **Attach or launch**: the server and `warmup` attach if DevTools answers on 9222. `warmup` warns that the existing browser may use a different profile; it neither prepares nor switches profiles on attach. On launch it prints the resolved path. Chrome is the default on macOS and Windows; auto-detection also checks Chromium, Edge and Brave.
+- **Dedicated profile** (`cdp.profile_path`): expand `~`; the default `~/.qwen/browser-profile` and absolute paths are unchanged. Relative `QWEN_BROWSER_PROFILE` paths now resolve against `config_dir()` (`~/.qwen-proxy`), not the working directory. No automatic migration. Reject drive-relative or drive-less rooted Windows paths. Request `0700` only for a newly created leaf where supported; do not change existing permissions. Report path and access errors; an early browser exit reports the exit code and suggests checking for another process using that profile. [T] test_profile_start.
+- **Launch** flags: `--remote-debugging-port=9222 --user-data-dir=<profile> --no-first-run --no-default-browser-check --disable-blink-features=AutomationControlled --disable-background-networking --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows [--headless=new] about:blank` (the last three, 2026-12-17: a hidden or covered Qwen tab keeps its timers; a Chrome the user started is never changed, and attaching to one logs an INFO hint once: own window, not minimised); wait up to 20 s for DevTools. On timeout or server shutdown terminate only the process launched by the proxy. [T] test_b_cdp.
 - **New tab**: set cookie `qwen_age_verification=passed` on `.qwen.ai`, navigate to `https://chat.qwen.ai/`, wait until `readyState==='complete' && fetch` exists (20 s), then a warm-up: about 10 random mouse moves, scroll 260 and back, ~0.8 s. An existing tab is used as is.
 - **Fewer challenges (as built, 2026-12-17)** - the site's own habits, from FE 0.3.65 `main.js` (Pm/Fm, Nz, Kz, kV):
   - Readiness gate: before every in-page request to a `*.qwen.ai` URL (`_start`) and when a tab is attached (`_ensure`), evaluate `BAXIA_READY_JS` = `typeof AWSC.configFYEx === 'function' && baxiaCommon && __baxia__.baxiaPromptInit && baxiaInitialized && !!__baxia__.getFYModule.getUidToken()` plus `performance.timeOrigin` (the page load). Poll every 0.2 s up to 10 s; never fails: on timeout one WARNING and that page load is not waited for again. A reload (new timeOrigin) is gated again. Evaluated outside the `__qpxCall` helper (no `_HELPER_VERSION` change).
@@ -170,7 +173,7 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
   7. Result handling: `success` and `data.access_token` → tokens. A challenge → captcha error. Otherwise → KeyExpired, with a message pointing to the bookmarklet.
 - `logged_in` = `!!localStorage.getItem('token')`.
 
-### 2.8 Captcha (baxia) handling (`baxia.py`, `notify.py`)
+### 2.8 Captcha (baxia) handling (`captcha.py`, `notify.py`)
 - Visible check (JS):
   - `#aliyunCaptcha-img` visible → `puzzle`.
   - `#baxia-dialog-content` visible → `slider`.
@@ -184,7 +187,8 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
   5. Poll every 0.25 s until the captcha is gone (solved) or 180 s pass (timeout → `captcha_required` 503).
   6. `CAPTCHA.end(outcome)`.
 - As built (2026-12-17): the first waiter of a captcha reads `tab_state.read` before anything brings the window forward, counts it in `CAPTCHA.tab` (`hidden`/`visible`/`unknown`, `last_tab`) and logs it at INFO.
-- Hard block (`QWEN_PROXY_BLOCK_BACKOFF`, int seconds, default 300, 0 = off = the old wait, soft): a `block` kind, or `_NC_JS` state `blocked` (`.errloading` with `(error:`, nc.js verdict 300/69634), checked before and after the solver and every 2 s during the human wait, starts `CAPTCHA.block(seconds, code "300"|"waf_nc_block", detail)`. Every waiter, and `wait_for_human` itself while blocked, raises `QwenBlocked` (503, `qwen_blocked`, `Retry-After` = seconds left); outcome `blocked`. `BrowserTransport._start` raises it before any `*.qwen.ai` send while blocked, unless the page load (`performance.timeOrigin`) differs from the one the block came on (a reload): then `clear_block`. During the block the browser is brought forward once and the beep repeats every 30 s.
+- Hard block (`QWEN_PROXY_BLOCK_BACKOFF`, default 300 seconds): a `block` kind, or `_NC_JS` state `blocked` (`.errloading` with `(error:`, nc.js verdict 300/69634), checked before and after the solver and every 2 s during the human wait, starts `CAPTCHA.block(seconds, code "300"|"waf_nc_block", detail)`. Waiters raise `QwenBlocked` (§3.4); outcome `blocked`. During this local cooldown `BrowserTransport._check_block` stops web sends unless it detects a changed page load on the same attachment for the same block. The browser is brought forward once and the beep repeats every 30 s.
+- **Manual check**: *Show the browser*, verify if prompted in the attached Qwen tab, refresh it, then *Recheck proxy tab*. The [dashboard](DASHBOARD.md) authenticates `POST /ui/api/captcha/recheck` as a same-origin write. `recheck_captcha` can end an active local cooldown only for the same block and attached tab, with a newer, fully loaded `https://chat.qwen.ai` document after the block and no detected verification. It sends no chat and cannot confirm upstream clearance.
 - Escalations: `_NC_JS` reports `escalation` 100 (`#nc_<i>_clickCaptcha` shown), 200 (`#nc_<i>_imgCaptcha` shown) or 260 (`#nc_<i>_cc .nc-cc-body`), per nc_pc.js `onScaleReadyCallback`. After a failed drag `_verdict` waits up to 3 s for one; solver results `escalated:100|200|260`, `blocked:300`, else `failed`.
 - `CaptchaState` is refcounted. `count` goes up only on the first waiter. `snapshot()` = `{pending, since, waited, remaining, count, last_outcome, state, blocked, blocks, tab, last_tab, solver}` (`state` none|waiting|solving|blocked; `blocked` null or `{since, until, remaining, code, detail}`), `solver` = `{enabled, solving, attempts, solved, failed, handed_to_human, last}` (`CaptchaSolverSnapshot`): drags made and their outcomes since start, captchas handed to a person, and the last drag's result (`solved`, `escalated:100|200|260`, `blocked:300`, `failed`, `short`, `timeout`, `stuck`, `error`, or null). [T] test_baxia, test_notify, test_captcha_solver.
 - Auto-login (as built, `relogin.py`, `QWEN_PROXY_AUTO_LOGIN` off|google|password): `BrowserTransport._log_back_in` calls `relogin()` when `_check_login` finds no `localStorage.token`, when `_renew` raises `AuthError`/`KeyExpired` (from `_check_login` and `renew_login`), when `renew_login` finds no token, and when `logged_in(relogin=True)` would answer False (only `client._chat_mode`, before a new chat; `doctor`, `usage`, the dashboard recheck, `_watch_account` and startup call `logged_in()`, which only asks); success clears `_renewed_at`/`_renew_failed`. One shared shielded attempt per logout, then a 600 s cooldown (none after `already`); the time of the last attempt and salted PBKDF2 fingerprints of refused (email, password) pairs are kept in `relogin_state.json` next to the config file and read at every attempt; what needs a person is handed off as a captcha (focus, beep, 180 s). The activity tick waits while `RELOGIN.running`. `/health` `login` = `RELOGIN.snapshot()` = `{method, attempts, last, reason, cooldown, running}`. [T] test_relogin, test_relogin_wiring.
@@ -213,7 +217,13 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
 | `POST /v1/embeddings` | `{input, encoding_format float\|base64, dimensions ≤4096 (default 1536)}` | **Zero vectors** (placeholder so clients do not 404). |
 | `POST /v1/images/generations` | `{prompt, model, n=1, size, response_format:"url", token}` | `{created, data:[{url}]}`; chat_type t2i. `size` maps to an aspect ratio: `1024x1792`→9:16, `1792x1024`/`1280x720`/`1920`→16:9, `1024x768`→4:3, `768x1024`→3:4, else 1:1. n≠1 or b64 → 400. |
 | `POST /v1/images/edits` | multipart (`image` file, `prompt`, `model`, `size`, `token`) or JSON (`image` = URL/path/uploaded dict) | Same shape; chat_type image_edit; the image is uploaded first. Missing image or prompt → 400. |
-| `GET /health` | – | `{status:"ok", service:"qwen-proxy", captcha: snapshot, chat_reuse:{enabled, cached_chats, reused, new, last_reason, rollovers:{summary, full}}, project:{name, id, warning, last:{name,id,source}\|null}}`. Clients rely on `status`; the other keys are additive. As built it also has `refusals:{seen, tool, text, retried, recovered, undo_in_chat, branch_rejected, undo_back_in}`, `fallback:{by_reason, retries, last}`, `models:{largest:{id, context}}`, `concurrency:{limit, active, queued, peak}`, `account:{memory, custom_instruction}` (each `on`/`off`/`unknown`, from `GET /api/v2/users/user/settings` at start and hourly; never written) and `timing:{requests, total, wait, upload, setup, first_byte, waiting, thinking, answer}` (medians in ms of the latest 50 chat requests' `timing`, `eventlog.timing_health`; docs/DASHBOARD.md). |
+| `GET /health` | – | `{status:"ok", service:"qwen-proxy", captcha: snapshot, chat_reuse:{enabled, cached_chats, reused, new, last_reason, rollovers:{summary, full}}, project:{name, id, warning, last:{name,id,source}\|null}}`. Clients rely on `status`; the other keys are additive. `mcp_url` gives the local MCP endpoint when available (§10); `mlx` reports `{mode, state, version, model, attempts, repaired, rejected, last_ms, error, auto_update, review, reviews, flagged, last_verdict}` (§5). As built it also has `refusals:{seen, tool, text, retried, recovered, undo_in_chat, branch_rejected, undo_back_in}`, `fallback:{by_reason, retries, last}`, `models:{largest:{id, context}}`, `concurrency:{limit, active, queued, peak}`, `account:{memory, custom_instruction}` (each `on`/`off`/`unknown`, from `GET /api/v2/users/user/settings` at start and hourly; never written) and `timing:{requests, total, wait, upload, setup, first_byte, waiting, thinking, answer}` (medians in ms of the latest 50 chat requests' `timing`, `eventlog.timing_health`; docs/DASHBOARD.md). |
+
+`/mcp` (§10) serves Streamable HTTP on the actual `serve` port (default `http://127.0.0.1:8090/mcp`). It requires the optional `[mcp]` extra and a loopback bind, works independently of `/ui` and accepts only local clients by default.
+
+**Optional [WireGuard listener](../README.md#wireguard).** Substitute the proxy machine's actual WireGuard address and the prefix for your trusted subnet. In this example, `10.77.0.5/24` keeps `127.0.0.1` and binds the private interface address `10.77.0.5` on the same actual port. The prefix permits source addresses in `10.77.0.0/24` on the second listener. Peers get `/v1`, `/mcp` with the SDK and `/ui` when enabled, including dashboard administration. The [dashboard's same-origin and token checks](DASHBOARD.md#tokens-and-origins) still apply.
+
+Trust every permitted peer with the paid account and approved tools: there is no additional API password. The address and CIDR checks do not establish or verify a tunnel. This mode neither binds publicly nor configures a WireGuard daemon or firewall. Restrict access with private network and firewall rules.
 
 ### 3.2 Model id grammar (`_parse_model_suffix`) [T] test_special_modes, test_server_endpoints
 `base[-suffix…][@project]`.
@@ -241,10 +251,10 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
   - tool calls: one chunk per call with `delta.tool_calls:[tc]` (each tc = `{index, id:"call_<24hex>", type:"function", function:{name, arguments-json}}`), then `finish_reason:"tool_calls"`, then `[DONE]`
   - done: `finish_reason:"stop"`, then `[DONE]`
 - **Heartbeat**: `: keep-alive\n\n` every 10 s of upstream silence (captcha, tool buffering). On client disconnect, cancel upstream.
-- **Error after commit**: `data: {"error":{message,type,code}}` then `data: [DONE]`.
+- **Error after commit**: `data: {"error":{…}}` (same error fields as §3.4) then `data: [DONE]`.
 - Upstream ending without done → error "stream ended before the reply completed".
 
-### 3.4 Error mapping (`_classify_upstream_error`) [T] test_server_endpoints
+### 3.4 Error mapping (`errors.classify`) [T] test_server_endpoints
 | Exception | HTTP | type | code |
 |---|---|---|---|
 | ProjectError | 400 | invalid_request_error | `project_error` / `project_not_found` / `project_limit_reached` / `project_routing_disabled` |
@@ -255,11 +265,12 @@ Status legend: **[T]** = pinned by an existing qwen-portal test (name given); **
 | ModelQuotaExhausted (one model's limit, §2.5) | 429 | rate_limit_error | `model_quota_exhausted`; the body adds `model` and `recovers_at`; `Retry-After` |
 | ModelUnavailable | 404 | invalid_request_error | `model_not_found`. The message explains guest vs logged-in, using `/api/v1/auths/`. |
 | Captcha | 503 | server_error | `captcha_required` |
+| QwenBlocked (§2.8) | 503 | server_error | `qwen_blocked`; `Retry-After` |
 | Timeout | 504 | server_error | `upstream_timeout` |
 | other upstream (QwenError, CDP, connection errors) | 502 | server_error | `upstream_error` |
 | a bug | 500 | server_error | `internal_error`. Logged as one line, traceback at debug. |
 
-The body is always `{"error":{"message","type","code"}}` (`model_quota_exhausted` adds `model` and `recovers_at`).
+The `error` object contains `message`, `type` and `code`. `model_quota_exhausted` adds `model` and `recovers_at`. `qwen_blocked` adds `scope: "proxy_web_session"`, `retry_after` (seconds left at delivery, rounded up, minimum 1; matches HTTP `Retry-After`) and `retry_at` (ISO 8601 with offset). The deadline is local, not an upstream reset time. An already open stream keeps HTTP 200 and carries these fields in the SSE error instead. [T] test_block_cooldown.
 
 ### 3.5 File attachments (as built 2026-12-18; `attachments.py`, `client._attach_parts`, `upload.parse_file`) [T] test_file_parts
 - **Shapes** (in any message's `content` list):
@@ -330,8 +341,8 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 
   Declarative on purpose: `qwen4-max` called an imperative version a "prompt injection" and answered without a call (live, 2026-12-17).
 - **Refusal retry**: a new-chat turn with tools whose reply has no call and matches `tools.looks_like_tool_refusal` is sent again in a new chat, `QWEN_PROXY_REFUSAL_RETRIES` times (default 1, 0..3), chosen by `client.next_attempt`. Never for media, follow-ups or a client-chosen `conversation_id`, and never once anything was yielded (reasoning is held while a retry is possible). The last attempt's reply is returned as is, with `done.reusable` false when it refused. `/health.tool_refusals` = `{seen, retried, recovered}`.
-- **Reminder**, appended to the prompt text of every turn that has tools: `[Tool format] To call tools (a, b), reply with {…}, listing one or more calls. Otherwise answer normally.`
-- With tools present, content is buffered and parsed once at done. Without tools, content streams token by token.
+- **Reminder**, appended to the prompt text of every turn that has tools: `[Tool format] To call tools (a, b), reply with {…}, listing one or more calls. Otherwise answer normally.` For weaker Qwen web models (Qwen 1–3, `qwen-plus` and `qwen-latest-series-invite-beta`, including variants), `payload.build_prompt` adds that the JSON starts on a new line and ends the reply, and each call has `name` and `arguments`, with even a single argument named inside `arguments`. When the exact tool `spawn_agent` is offered, the extra reminder specifies schema fields (naming `agent` and `task` only when declared) and listed enum values, separate objects with their own `arguments` in one `tool_calls` array for parallel calls, and no simulated results: the application supplies them later. This applies to both prompt styles and follow-ups, not to `qwen4-max` or Qwen Code.
+- With tools present, content is buffered and parsed once at done. Without tools, content normally streams token by token; `QWEN_PROXY_MLX_REVIEW=all` buffers web text for review before delivery.
 - **Parser** (`parse_tool_response`). It runs on the full reply and accepts:
   1. Qwen native markup `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`, where the outer tags are optional. The span includes the closing `</tool_call>`. Values are typed with the tool's JSON schema: `string` keeps the raw text minus ONE layout newline/space at each end; other types are parsed as JSON; an undeclared type is JSON if it parses, else text.
   2. The legacy history form `[Tool call: NAME] (id=X)\nArguments: {json}`.
@@ -343,12 +354,15 @@ OpenAI clients resend the whole history each turn. When a request continues a co
   Rules:
   - A JSON call must start a statement: line start, after `[`, `,` or `>`, or after a fence opener at the start of its line (```` ```json {...}``` ````). A mid-sentence example is skipped whole.
   - As built: a `{"tool_calls":[…]}` wrapper also counts when only whitespace (or a closing ```` ``` ````) follows it to the end of its line, even after prose on that line. qwen4-max wrote `…conventions: {"tool_calls": […]}, ]}` and it leaked as text (2026-12-17).
+  - **Direct argument object**: `{"name":"lookup":{"query":"abc"}}` can be read as `{"name":"lookup","arguments":{"query":"abc"}}` only inside an unfenced `{"tool_calls":[…]}` wrapper starting at column zero and ending the reply, never inline after prose. The list must be intact and every call must match an offered tool's schema (known keys, required fields, types and enums). If the object could itself be one parameter, or any call fails the checks, the whole wrapper stays text.
   - As built: after parsing, anything left that looks like a call to an offered tool (`"name"/"tool"/"function": "NAME"`, `<function=NAME`, `[Tool call: NAME]`) is logged once per reply as a WARNING with the reason (mid-sentence, fenced example, trailing prose, not valid JSON) and a 160-char excerpt passed through `sse.redact`. Duplicates of a kept call are removed from the content too.
   - **Fenced example rule**: a code fence followed by more than 1000 chars of prose (call markup does not count as prose) is an example. Calls inside it are ignored, with a WARNING.
   - **Trailing-prose guard** (`PROSE_LIMIT`, 1000): measured per JSON call, after THAT call's end, not after the last call. A JSON call followed by more than 1000 chars of prose (call markup does not count) is treated as a quoted example and NOT executed, with a WARNING; every JSON call before it is dropped too, since prose after a call only grows towards the start. A real call at the tail still runs beside a dropped example earlier in the reply. Native calls are kept. Prose BEFORE a call never counts.
   - **Strings are data**: call markup or `{"tool_calls": …}` JSON inside a JSON string (a `write_file` content that documents the protocol, an example in an argument) is the argument's text, never a call, and does not count as a second envelope. So a tail envelope is parsed even when prose precedes it or its own arguments quote tool-call JSON. Intended rule while the parser is being reworked (2026-12-18): when it is unclear whether a call is the reply's tail call or a quoted example (substantial non-whitespace content follows it), it is not executed; an unattended client runs `write_file`/shell calls, so a missed call is the safe failure.
   - Unknown names are dropped. Duplicates (name+args) are removed. Order follows position.
   - Ids are `call_<uuid hex[:24]>` and unique across turns.
+- **Local assistance** (off by default): only after the web tool parser fails, and only for a complete reply consisting solely of invalid tool-call JSON. Never send surrounding prose, fenced examples, partial calls or images. Mask argument values before requesting a punctuation repair on loopback. Accept only a structural edit that preserves the original names and values and passes tool validation. No invented tools, arguments or values. On rejection, timeout or an unavailable helper, keep the original text. Native Qwen Code calls do not use this parser.
+- **Answer review** is independent of masked repair and requires explicit local opt-in. `suspicious` checks suspect tool-enabled replies with no parsed call; `all` also checks ordinary web text answers, delaying streaming. Send a bounded assistant text excerpt to the local model, not chat history or images. The excerpt may contain sensitive values. Classify leaked calls, simulated results and incomplete answers; a verdict is not proof. Only a high-confidence leak or simulated result with matching deterministic evidence permits replacing the answer with a fixed proxy warning. Never use generated review text to amend an answer or execute a call.
 - **History rendering** for the next turn: §2.4 step 2.
 - **Server mode** (`emit_tool_calls=True`): return the calls to the client; the server never executes them.
 - **SDK mode** executes tools that carry a `url` (POST JSON by default, `method` overrides) and posts the result back as a follow-up in the same chat. Results over 30 000 chars are uploaded as a text file, with a 2 000-char inline preview. Up to 3 tries per follow-up on 429.
@@ -390,6 +404,7 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 | QWEN_PROXY_AUTO_LOGIN (as built) | str, soft | off; `off`, `google` or `password`: log a logged-out tab back in (`relogin.py`) |
 | QWEN_PROXY_LOGIN_EMAIL, QWEN_PROXY_LOGIN_PASSWORD (as built) | secret | –; for `QWEN_PROXY_AUTO_LOGIN=password`; masked in logs (`eventlog.set_secrets`) |
 | QWEN_HOST | | 127.0.0.1 |
+| QWEN_PROXY_WIREGUARD | str | empty (disabled); RFC 1918 IPv4 host with explicit `/24` through `/32` for a second listener (§3.1), CLI only, restart required |
 | QWEN_PORT | int | 8090; 0-65535 (0: the system picks a free port); the next free port up to +100 when the default is busy, with a notice; an explicit `--port` is used as is; `serve` refuses a value out of range before it binds |
 | QWEN_DEBUG | bool | |
 | QWEN_PUBLIC_URL | | |
@@ -413,16 +428,27 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 | QWEN_CODE_DEDUPE (as built) | bool, soft | 0; `on` sends a `tool` message whose text (a string, or a list of plain text parts) is identical to an earlier tool result's in the same request and at least `DEDUPE_MIN` (2000) characters long as `[Same output as the earlier result of tool call ID (NAME), N characters, unchanged.]`, naming the first copy, only when the messages before it name that copy unambiguously (`_pointer`): its `tool_call_id` is on no other message before the repeat, exactly one assistant tool call before the first copy has that id (NAME is that call's), and ID and NAME are 1-120 characters of `[A-Za-z0-9_.:-]`; otherwise the repeat goes up whole (counted in `duplicate_chars`, not `deduped_chars`). `code/backend.py dedupe_tool_results`, run once per turn in `CodeRoute._dedupe` before the cache markers; the retry after an empty reply sends the same body. Only later copies change, and only from the messages before them, so every turn extends the last turn's messages exactly. `off` sends everything as before; both count `/health.code` `history_chars`, `duplicate_chars`, `deduped_chars` and the request record's `history`, for turns the gateway answered and that did not then go to the web route. A scan that fails (a bug) sends the turn as it came, uncounted, with one WARNING per process naming the exception type |
 | QWEN_CODE_USER_AGENT (as built) | str | empty = `qwen-proxy/<version> (QwenCode-compatible; <platform>; <arch>)` |
 | QWEN_PROXY_CAPTCHA_SOUND / _FOCUS | bool | 1 |
+| QWEN_PROXY_BLOCK_BACKOFF | int, soft | 300; local web cooldown in seconds after a verification block (§2.8) |
 | QWEN_PROXY_CAPTCHA_SOLVE (as built) | bool | 0; drag the slider captcha once before calling a person |
 | QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS (as built) | int | 1; 1-2 drags per slider captcha |
+| QWEN_PROXY_MLX_MODE | str, soft | off; `off`, `external` (existing local OpenAI-compatible server, e.g. llama.cpp or MLX-VLM) or `managed` (Apple Silicon only) |
+| QWEN_PROXY_MLX_PORT | int, soft | 8080; external server on `127.0.0.1` (1-65535) when `QWEN_PROXY_MLX_URL` is empty |
+| QWEN_PROXY_MLX_URL | str, soft | empty; optional external HTTP or HTTPS endpoint (root, `/v1` or `/v1/chat/completions`), e.g. `http://127.0.0.1:8080/v1`. Only `localhost`, `127.0.0.1` or `[::1]`; no LAN or public hosts |
+| QWEN_PROXY_MLX_MODEL_ID | str, soft | empty; optional external model ID or alias (e.g. `assistant-local`), otherwise the ID from `QWEN_PROXY_MLX_MODEL` |
+| QWEN_PROXY_MLX_MODEL | str, soft | auto; `auto` (speed first) and `4b` select `mlx-community/Qwen3.5-4B-4bit`, `9b` selects `mlx-community/Qwen3.5-9B-4bit` |
+| QWEN_PROXY_MLX_TIMEOUT | float, soft | 4; seconds per local model request (0.1-30) |
+| QWEN_PROXY_MLX_AUTO_UPDATE | bool, soft | false; opt in to weekly managed MLX-VLM upgrades, checked at startup |
+| QWEN_PROXY_MLX_REVIEW | str, soft | off; `off`, `suspicious` or `all` (§5); local CLI only, restart required |
 | QWEN_PROXY_MCP_CONFIG | | ~/.qwen-proxy/mcp.json |
-| QWEN_PROXY_URL | | http://127.0.0.1:8090 |
-| QWEN_PROXY_MCP_MODEL | | qwen4-max |
-| QWEN_PROXY_MCP_TIMEOUT | int | 300; 0 or more (s; 0 = no limit) |
-| QWEN_PROXY_MCP_LOG_LEVEL | str, soft | INFO; a name Python's logging takes, any case: DEBUG, INFO, WARNING, ERROR, CRITICAL, WARN, FATAL or NOTSET |
-| QWEN_CHROME | | |
-| QWEN_BROWSER_PROFILE | | ~/.qwen/browser-profile |
+| QWEN_PROXY_URL | | http://127.0.0.1:8090; unused legacy setting, kept for compatibility |
+| QWEN_PROXY_MCP_MODEL | | qwen4-max; default model for `ask_qwen` and `qwen_agent` |
+| QWEN_PROXY_MCP_TIMEOUT | int | 300; seconds per Qwen reply through `/mcp` (0 = no limit) |
+| QWEN_PROXY_MCP_LOG_LEVEL | str, soft | INFO; unused legacy setting, kept for compatibility. Still accepts Python log levels, any case: DEBUG, INFO, WARNING, ERROR, CRITICAL, WARN, FATAL or NOTSET |
+| QWEN_PROXY_BROWSER_PATH | str | auto; browser name or executable path (§2.7) |
+| QWEN_CHROME | path | older name; `QWEN_PROXY_BROWSER_PATH` wins |
+| QWEN_BROWSER_PROFILE | path | `~/.qwen/browser-profile`; relative paths use `config_dir()` (§2.7) |
 
+- **Local assistance** (§5): all eight settings require a restart. The dashboard locks mode, port, URL, custom model ID, automatic updates and review. The local command `qwen-proxy config set QWEN_PROXY_MLX_MODE managed` authorizes qwen-proxy to install MLX-VLM in a private virtual environment and download and load the selected weights at startup without modifying the existing install. `external` leaves installation, startup and updates to the operator. An explicit URL overrides `QWEN_PROXY_MLX_PORT` and selects the standard OpenAI Chat Completions request body without MLX's `enable_thinking` field. No endpoint credentials are sent. See [setup](../README.md#local-assistance).
 - **Validation**:
   - Keys are uppercased and must match `[A-Z_][A-Z0-9_]*`. Values are one line.
   - Unknown keys are refused without `--force`.
@@ -444,18 +470,20 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 ## 8. CLI (`qwen-proxy`)
 
 ```
-qwen-proxy [serve] [--host 127.0.0.1] [--port N] [--no-captcha-sound] [--no-captcha-focus]
+qwen-proxy [serve] [--host 127.0.0.1] [--wireguard IP/PREFIX] [--port N] [--no-captcha-sound] [--no-captcha-focus]
            [--project NAME] [--project-id ID] [--[no-]project-from-prompt] [--[no-]project-header]
-           [--projects-allowed A,B] [--project-map 'DIR=NAME;...'] [--log-level info]
+           [--projects-allowed A,B] [--project-map 'DIR=NAME;...'] [--log-level LEVEL] [--no-ui]
 qwen-proxy config set KEY VALUE [--force] | unset KEY | list [--all] | path | import-portal [--dry-run] [--overwrite]
 qwen-proxy mcp [--mcp-config PATH] list | add NAME [--env K=V]... [--timeout S] [--disabled] (-- CMD ARGS... | --url URL [--header K=V]... [--sse])
               | remove NAME | enable NAME | disable NAME | tools NAME [--timeout 20] | path
               | import claude [NAMES...] [--all] [--project DIR]... [--dry-run]
-qwen-proxy warmup          # open Chrome on 9222 with the profile, at https://chat.qwen.ai/, for login/captcha
+qwen-proxy warmup [--browser PATH]  # attach on 9222 or launch a visible browser; open chat.qwen.ai
 qwen-proxy chats list | prune | retitle [--older-than AGE] [--dry-run] [--yes] | forget ID... | path
 ```
 - Headless is the only mode: run uvicorn on the main thread; Ctrl+C stops it. Lifespan shutdown closes the browser transport (and a Chrome we launched).
-- Print a banner with the base URL, the endpoints and the default model.
+- At startup, show the default model, the Web UI (`/ui` when enabled), the OpenAI base URL (`/v1`), `/v1/models` and `/v1/chat/completions`. The `MCP (HTTP)` line shows the local `/mcp` URL (§3.1) or why it is unavailable. With the second listener enabled, the `WireGuard` line gives its private address, actual port and available paths.
+- `qwen-proxy --wireguard 10.77.0.5/24` adds the private listener for this run. `qwen-proxy config set QWEN_PROXY_WIREGUARD 10.77.0.5/24` saves it for the next start (§3.1). `QWEN_HOST` must be a literal loopback IP. `serve` binds the primary socket first, then the private address on the chosen port. Failure to bind either stops startup.
+- Routine console logs are off by default. See the dashboard's **Logs** tab, or enable console diagnostics with `--log-level info` or `QWEN_DEBUG=1`.
 - Project flags override every source for this run. `--project` clears QWEN_PROJECT_ID, and vice versa. Booleans are stored as 1/0.
 - **`config list --all`**: one line per known setting, `KEY  value  [source]`. `set`/`unset` print a note when a higher source (env, .env) overrides the stored value, and "takes effect the next time qwen-proxy starts".
 - **`mcp`** (`mcp_config.py`) [T] test_mcp_config, test_cli_config:
@@ -467,7 +495,7 @@ qwen-proxy chats list | prune | retitle [--older-than AGE] [--dry-run] [--yes] |
     1. `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`): user `mcpServers`, then every `projects.<dir>.mcpServers`
     2. `.mcp.json` in the cwd and each `--project`
     3. Claude Desktop config (`%APPDATA%\Claude\claude_desktop_config.json` plus the MS Store `Packages/Claude_*` glob on Windows, `~/Library/Application Support/Claude/` on macOS, `~/.config/Claude/` on Linux)
-  - Import status, in order: `self` (recursion guard, stdio only) > same name in our config (`duplicate` if the same server, else `conflict`) > same command+args or URL under another name (`duplicate`) > same name from an earlier source. Marks are `+ = ! x`.
+  - Import status, in order: `self` (recursion guard, §9) > same name in our config (`duplicate` if the same server, else `conflict`) > same command+args or URL under another name (`duplicate`) > same name from an earlier source. Marks are `+ = ! x`.
   - In a TTY the user picks by number or name, and `all` takes every new one. Without a TTY: name the servers or pass `--all`; otherwise exit 2, or 0 with `--dry-run`.
   - Values are copied verbatim (`${VAR}` included). Claude's autoApprove/alwaysAllow are NOT copied.
   - The first importable candidate per name wins, re-checked against the file.
@@ -479,17 +507,17 @@ qwen-proxy chats list | prune | retitle [--older-than AGE] [--dry-run] [--yes] |
 
 ## 9. MCP client + agent loop (`agent.py`) [T] test_agent, test_mcp_server
 
-- **Config**: path = `--mcp-config` > `QWEN_PROXY_MCP_CONFIG` > `~/.qwen-proxy/mcp.json`. No file = no tools. The file needs an `mcpServers` object; anything else is a ConfigError.
+- **Config** for third-party servers: `QWEN_PROXY_MCP_CONFIG` or `~/.qwen-proxy/mcp.json`. `qwen-proxy mcp --mcp-config PATH` overrides the path for that CLI invocation only. No file = no tools. The file needs an `mcpServers` object; anything else is a ConfigError.
 - **Server entry**: `command`, `args`, `env`, `cwd` (stdio) | `url`, `headers` (streamable HTTP; `type`/`transport: "sse"` = legacy HTTP+SSE), plus `allowedTools`, `autoApprove`, `disabled`, `timeout` (s, default 120).
   - Bad entries are skipped with an error; `disabled` entries are skipped.
   - `${VAR}` and `${VAR:-default}` are expanded at start in command/args/env/cwd/url/headers. An unset variable without a default stays literal, with a warning.
-- **Recursion guard** (`is_self_command`). Only the program position is checked:
+- **Recursion guard** (`self_reason`): reject an outbound HTTP URL pointing back to `/mcp` or `/mcp/` on the proxy's port at either loopback or the configured WireGuard address. For stdio, `is_self_command` checks only the program position:
   - the command basename without .exe/.cmd/.bat/.py and without version pins/extras
   - a launcher's package (uvx/pipx/npx/bunx/pnpx: the first non-flag arg, skipping run/tool/exec/dlx and value flags such as `--from` and `--spec`)
   - python*/py `-m module` or the first script arg (`-X`/`-W` values skipped; `-c` stops the check)
   - a path ending `qwen_proxy/mcp_server.py`
 
-  It matches `qwen-proxy-mcp` and `qwen_proxy.mcp_server`, and the qwen-portal names too (recommended). Other args never match. [T] test_agent::test_recursion_guard_*.
+  It matches the legacy MCP commands, modules and scripts of both qwen-proxy and qwen-portal. Other args never match. [T] test_agent::test_recursion_guard_*.
 - **Manager**:
   - One asyncio owner task per server enters the SDK context (`stdio_client` / `streamable_http_client` / `sse_client` + `ClientSession.initialize`), lists the tools, then waits for close. The SDK's anyio contexts must exit in the task that entered them.
   - Connect timeout is 30 s. One failing server only marks its own state as error (FileNotFoundError → "command not found: X").
@@ -502,7 +530,7 @@ qwen-proxy chats list | prune | retitle [--older-than AGE] [--dry-run] [--yes] |
   - No tool_calls → final (an empty answer is an error).
   - Otherwise append the assistant message with tool_calls. For each call: parse its args (invalid → bad_arguments), check for an unknown tool (the result lists the available tools), then decide:
     - name in the session's "always" set → always
-    - is_auto (allow_all, `--allow-tool` grants, ToolInfo.auto_approve) → auto
+    - is_auto → auto (`qwen_agent` uses only `ToolInfo.auto_approve`)
     - no approver → not_allowed
     - else ask: run / deny / always
   - Execute approved calls. Results go back as `role:"tool"` messages, truncated at 20 000 chars with a `[... truncated: showing X of Y characters]` note.
@@ -512,10 +540,11 @@ qwen-proxy chats list | prune | retitle [--older-than AGE] [--dry-run] [--yes] |
   - More than 60 tools offered → one WARNING.
 - Events (`on_event`): llm, text, call, result, final. Each call is recorded as `name(args≤120) - decision, N chars, T s, error`.
 
-## 10. MCP server `qwen-proxy-mcp` (`mcp_server.py`) [T] test_mcp_server
+## 10. MCP server for other agents (`mcp/http.py`, `mcp/server.py`) [T] test_mcp_http, test_mcp_server
 
-- **Flags**: `--url` (`QWEN_PROXY_URL`, default `http://127.0.0.1:8090/v1`, with or without `/v1`), `--model` (`QWEN_PROXY_MCP_MODEL`), `--timeout` (`QWEN_PROXY_MCP_TIMEOUT`, 300), `--start-server`, `--log-level`, `--mcp-config`, `--allow-tool S__T` (repeatable), `--allow-all-tools`.
-- **stdio hygiene** (`_claim_stdio`): dup fds 0 and 1 for the protocol, `dup2(devnull→0)`, `dup2(2→1)`, `sys.stdout = sys.stderr`, then serve the SDK's lowlevel server on the private fds. Logs go to stderr. [T] test_stdio_round_trip fails without it.
+- **Streamable HTTP only**: start `qwen-proxy` with the `[mcp]` extra installed and give the local agent the `MCP (HTTP)` URL printed at startup (§3.1). The server owns the MCP session manager for its lifetime. No separate process or port.
+- **Stateless endpoint**: `POST /mcp` without a redirect or session id. No standalone GET stream or session deletion (405). Only local clients and, on the optional private listener, peers in the configured CIDR (§3.1) may connect. Forwarded requests and foreign origins are refused (403), even if the OpenAI API permits that origin.
+- **Settings**: the tools call `/v1` on the proxy's own loopback address and port. `QWEN_PROXY_MCP_MODEL` supplies the default model and `QWEN_PROXY_MCP_TIMEOUT` the timeout per chat reply (§7). The dashboard's MCP tab configures third-party servers (§9), not this endpoint. `qwen_agent` offers only tools approved by `autoApprove` in the proxy's MCP config.
 - **Tools**:
   - `ask_qwen(prompt, system?, model?, thinking=false, search=false, include_reasoning=false)`:
     - Model id = base + `-search`? + `-thinking`?, never doubled; suffixes in the given id are parsed.
@@ -524,11 +553,7 @@ qwen-proxy chats list | prune | retitle [--older-than AGE] [--dry-run] [--yes] |
   - `list_qwen_models()`: base ids (variants dropped), the default marked `(default)`, a note when the default is missing (not logged in), and a hint about the flags.
   - `qwen_agent(task, system?, model?, max_steps 1..50 = 10, servers?)`: §9 without an approver. It is an error when there is no config, the config is invalid, `servers` names an unknown server, no runnable tool exists (the message includes a per-server report), or the run stops without an answer.
     - Output: `answer\n\n## Tool calls (N, S step(s))\n<log>\nTools Qwen could run: …\n[Not allowed without approval (hidden from Qwen): …]\n[Servers not used: …]`.
-- **Error texts for the calling agent** (`explain`): captcha (503 or "captcha" in the message), 401, 429, 504, unreachable ("not running at URL; start it with `qwen-proxy` or pass --start-server"), client timeout ("did not answer within N s; solve the captcha…"). The texts are in docs/mcp.md's table; keep their meaning.
-- **`--start-server`**:
-  - Only for a local host, and only if `/health` does not answer within 1 s.
-  - Run uvicorn in a daemon thread (`log_config=None`, `timeout_graceful_shutdown=5`). Tool calls wait up to 60 s for `/health`.
-  - On exit (stdin closed, SIGINT, SIGTERM, SIGHUP), set should_exit and join for 15 s.
+- **Error texts for the calling agent** (`explain`): hard block, captcha, 401, 429, 504, unreachable proxy (start `qwen-proxy`), client timeout (check for a captcha, retry or raise `QWEN_PROXY_MCP_TIMEOUT`).
 
 ## 11. Python SDK (optional lane)
 qwen-portal exports `Generative`, `Conversation`, `Image`, `ImageEdit`, `Video`, `TTS`, `create_chat`, `fetch_models`, `upload`, `resolve_files`, and the WAF helpers.
@@ -551,7 +576,7 @@ Port the behaviour each test asserts. Counts are `def test_` per file.
 - `test_browser_transport` (22): the refresh nonce/cookie injection, result cleanup, retry-once rules, no re-send after a parked captcha.
 - `test_apikey` (10): key forms, refresh timing, LRU.
 - `test_agent` (24): loop decisions, truncation, recursion guard cases, manager with an injected fake connect.
-- `test_mcp_server` (27): model id flags, catalog checks, error texts, the stdio round trip, `--start-server`.
+- `test_mcp_server` (27): port the model id flags, catalog checks and error texts. Test the integrated `/mcp` round trip in `test_mcp_http` (§10).
 - `test_mcp_config` (18): round-trip keeping unknown keys, import statuses and source order.
 - `test_cli_config` (20): config precedence, quoting, masking, project flags.
 - `test_shutdown` (8): server stop closes the browser; leftover sessions are closed at exit.
@@ -597,7 +622,7 @@ qwen_proxy/
   apikey.py  projects.py  chat_cache.py                              (lane E)
   server/app.py  server/settings.py  server/errors.py                (lane F)
   settings_store.py  cli.py  migrate.py  warmup.py                   (lane G)
-  mcp/config.py  mcp/manager.py  mcp/agent.py  mcp/server.py         (lane H)
+  mcp/config.py  mcp/manager.py  mcp/agent.py  mcp/server.py  mcp/http.py (lane H)
   sdk.py (optional)                                                  (lane I)
 ```
 
@@ -615,7 +640,7 @@ qwen_proxy/
 | E State | apikey.py, projects.py, chat_cache.py | `get_api_key`, `looks_like_api_key`, `PROJECTS.ensure`, `CACHE.chat` | apikey, projects, chat_reuse | 0 (fake create_chat/transport) |
 | F Server | server/* | FastAPI `app` | server_endpoints | contracts; integration after C and E |
 | G CLI/config | settings_store.py, cli.py, migrate.py, warmup.py | `load_env`, settings registry, `main` | cli_config, shutdown, migration | 0; runs F's app by import string |
-| H MCP | mcp/* | `qwen-proxy-mcp` main, `Agent`, `McpManager`, mcp config editing (used by G's `mcp` subcommand: G calls `mcp.config` functions; agree the names in step 0) | agent, mcp_server, mcp_config | 0 (talks HTTP to the server; tests use a fake server) |
+| H MCP | mcp/* | `McpEndpoint` at `/mcp`, `Agent`, `McpManager`, MCP config editing for G's `mcp` subcommand | agent, mcp_server, mcp_http, mcp_config | 0; integrate `/mcp` with F's app |
 | I SDK (optional) | sdk.py | `Conversation`, `Generative`, … | imports-style | C |
 
 The integration pass (one agent, after all lanes): wire C↔A/B/D, F↔C/E, run the whole suite, then one live smoke test (§15).
@@ -634,7 +659,7 @@ The integration pass (one agent, after all lanes): wire C↔A/B/D, F↔C/E, run 
 - Base deps: `aiohttp, fastapi, uvicorn[standard], python-multipart, python-dotenv`.
 - Move `pycryptodome` to an `http` extra, or use `cryptography`, since bx-ua is needed only by the HTTP transport. NOTE: uploads/TTS currently use that path too; see §2.3.
 - Extras: `mcp = ["mcp>=1.27"]`, `dev`. No `tui`.
-- Scripts: `qwen-proxy = qwen_proxy.cli:main`, `qwen-proxy-mcp = qwen_proxy.mcp.server:main`.
+- Script: `qwen-proxy = qwen_proxy.cli:main`.
 - `qwen-proxy` with no subcommand runs the server.
 
 ## 15. Hard-to-verify parts (need live Qwen)
@@ -658,9 +683,9 @@ The integration pass (one agent, after all lanes): wire C↔A/B/D, F↔C/E, run 
 | `QWEN_PORTAL_*` (CONFIG, DUMP_SSE, CAPTCHA_SOUND, CAPTCHA_FOCUS, MCP_CONFIG, URL, MCP_MODEL, MCP_TIMEOUT, MCP_LOG_LEVEL) | `QWEN_PROXY_*`, same suffix |
 | `QWEN_*` (API_KEY, TOKEN, PORT, HOST, BROWSER*, PROJECT*, REUSE_*, CHROME, BROWSER_PROFILE) | unchanged |
 | `qwen-portal --headless` | `qwen-proxy` |
-| `qwen-portal-mcp` | `qwen-proxy-mcp` (client configs must be re-registered: `claude mcp add qwen -- qwen-proxy-mcp`) |
+| `qwen-portal-mcp` | [Streamable HTTP at `/mcp`](../README.md#use-qwen-from-other-agents) |
 | `qwen-portal-warmup` | `qwen-proxy warmup` |
-| Chrome profile `~/.qwen/browser-profile` | unchanged, so the existing login is kept |
+| Default Chrome profile `~/.qwen/browser-profile` | unchanged; see §2.7 for relative paths |
 
 **Recommendation: a one-time import, not a silent fallback.** Add `qwen-proxy config import-portal [--dry-run] [--overwrite]`. It:
 1. Copies `~/.qwen-portal/config.env` keys into `~/.qwen-proxy/config.env`, renaming `QWEN_PORTAL_*` to `QWEN_PROXY_*`, skipping keys already set unless `--overwrite`, and keeping the values verbatim.

@@ -15,6 +15,7 @@ import { createModels } from "./models.js";
 import { initTheme, openAppearance, toggleMode } from "./theme.js";
 import { initPalette, register } from "./palette.js";
 import { createUsage } from "./usage.js";
+import { watchWebCooldown, WEB_CHECK, WEB_VERIFY } from "./limits.js";
 import { createUpdate } from "./update.js";
 import { createCode } from "./code.js";
 
@@ -40,16 +41,27 @@ const offlineSlot = $("banner-offline");
 
 const HUMAN_HEADLINE = "Qwen wants a captcha solved in the browser window.";
 const SOLVER_HEADLINE = "Qwen wants a captcha solved; the proxy is dragging the slider itself.";
-const BLOCK_HEADLINE = "Qwen is blocking requests for now (a hard block on its captcha).";
+const BLOCK_HEADLINE = "Verification blocked the proxy's web session.";
+const STILL_PAUSED = "The local cooldown is still active.";
+let stopCooldown = null;
+let cooldownGeneration = 0;
+let recheckRevision = 0;
 
 const captchaHeadline = el("strong", { text: HUMAN_HEADLINE });
 const captchaWait = el("span", { class: "banner-sub" });
+const retryTime = el("span", { class: "num", role: "timer", "aria-live": "off" });
+const webHelp = el("span", { class: "banner-sub" });
 const captchaNote = el("span", { class: "banner-note" });
 const focusButton = el("button", { class: "btn btn-primary btn-sm", type: "button", text: "Show the browser", onclick: showBrowser });
+const recheckButton = el("button", { class: "btn btn-sm", type: "button", text: "Recheck proxy tab", hidden: true,
+  title: "Check again after you complete verification and refresh the proxy's Qwen tab", onclick: recheckTab });
+const clearNotice = el("div", { class: "banner" },
+  el("span", { class: "banner-text", text: `No local cooldown. ${WEB_CHECK}` }),
+  el("button", { class: "btn btn-sm", type: "button", text: "Dismiss", onclick: () => clearNotice.remove() }));
 const captchaBanner = el("div", { class: "banner banner-warn" },
   el("span", { class: "banner-icon" }, icon("alert", { size: 18 })),
-  el("div", { class: "banner-text" }, captchaHeadline, " ", captchaWait),
-  captchaNote, focusButton);
+  el("div", { class: "banner-text" }, captchaHeadline, " ", captchaWait, retryTime, webHelp, captchaNote),
+  el("div", { class: "banner-actions" }, focusButton, recheckButton));
 
 const offlineSince = el("span", { class: "banner-sub" });
 const offlineBanner = el("div", { class: "banner banner-bad" },
@@ -57,7 +69,7 @@ const offlineBanner = el("div", { class: "banner banner-bad" },
   el("div", { class: "banner-text" }, el("strong", { text: "qwen-proxy is not responding." }), " ", offlineSince));
 
 async function showBrowser() {
-  focusButton.disabled = true;
+  focusButton.disabled = recheckButton.disabled = true;
   setText(captchaNote, "");
   try {
     const result = await post("/captcha/focus");
@@ -65,25 +77,71 @@ async function showBrowser() {
   } catch (error) {
     setText(captchaNote, error.message);
   } finally {
-    focusButton.disabled = false;
+    focusButton.disabled = recheckButton.disabled = false;
   }
 }
 
-function updateCaptcha(captcha) {
+async function recheckTab() {
+  if (!captchaNow?.blocked || recheckButton.disabled) return;
+  focusButton.disabled = recheckButton.disabled = true;
+  setText(captchaNote, "Checking the proxy tab…");
+  const checked = captchaNow;
+  const generation = cooldownGeneration;
+  try {
+    const result = await post("/captcha/recheck").catch(() => null);
+    if (generation !== cooldownGeneration) return;
+    // Without a generation identifier, defer to any newer snapshot.
+    if (checked !== captchaNow && checked.blocks == null && checked.blocked.since == null && checked.blocked.until == null) {
+      setText(captchaNote, "");
+      return;
+    }
+    if (result?.state === "clear") {
+      const cleared = { ...captchaNow, blocked: null };
+      updateCaptcha(cleared);
+      status.showCaptcha(cleared);
+      if (!cleared.pending) captchaSlot.append(clearNotice);
+    } else {
+      setText(captchaNote, result?.state === "cooldown" ? STILL_PAUSED
+        : result?.state === "verification" ? "Verification is still required in the proxy tab." : "Could not check the proxy tab.");
+    }
+  } finally {
+    focusButton.disabled = recheckButton.disabled = false;
+    recheckRevision++;
+    heartbeat.now();
+  }
+}
+
+function updateCaptcha(captcha, code) {
+  const previous = captchaNow?.blocked;
+  const blocked = captcha?.blocked ?? null;
+  if (Boolean(previous) !== Boolean(blocked) || captchaNow?.blocks !== captcha?.blocks
+      || previous?.since !== blocked?.since || previous?.until !== blocked?.until) {
+    cooldownGeneration++;
+    setText(captchaNote, "");
+  }
+  stopCooldown?.();
+  stopCooldown = null;
   captchaNow = captcha ?? null;
   for (const listener of captchaListeners) listener(captchaNow);
   const pending = Boolean(captcha?.pending);
-  const blocked = captcha?.blocked ?? null;
+  recheckButton.hidden = !blocked;
+  if (blocked || pending) clearNotice.remove();
   const className = blocked ? "banner banner-bad" : "banner banner-warn";
   if (captchaBanner.className !== className) captchaBanner.className = className;
   if (blocked) {
     setText(captchaHeadline, BLOCK_HEADLINE);
-    setText(captchaWait, `Requests get 503 at once, without reaching Qwen, for ${fmtSpan(blocked.remaining)} more; reloading the Qwen tab ends it sooner.`);
-    if (!captchaBanner.isConnected) {
-      setText(captchaNote, "");
-      captchaSlot.append(captchaBanner);
-    }
+    const exhausted = typeof code?.exhausted_until === "string" ? Date.parse(code.exhausted_until) : null;
+    stopCooldown = watchWebCooldown(blocked.remaining, (left) => {
+      const elapsed = left === "now";
+      if (elapsed && captchaNote.textContent === STILL_PAUSED) setText(captchaNote, "");
+      setText(captchaWait, elapsed ? `Local cooldown elapsed. ${WEB_CHECK}` : "Web sends are paused locally.");
+      setText(retryTime, left && !elapsed ? ` Retry in ${left}.` : "");
+      const quota = exhausted > Date.now() ? "Qwen Code's separate quota is used up." : "Qwen Code has a separate quota.";
+      setText(webHelp, ` Your regular Chrome window may use a different profile. ${WEB_VERIFY} Recheck after refreshing that tab. ${quota}`);
+    });
   } else if (pending) {
+    setText(retryTime, "");
+    setText(webHelp, "");
     // No solver key (app.py's fallback snapshot) reads as not solving: the human banner, unchanged.
     const solving = Boolean(captcha.solver?.solving);
     setText(captchaHeadline, solving ? SOLVER_HEADLINE : HUMAN_HEADLINE);
@@ -92,12 +150,13 @@ function updateCaptcha(captcha) {
     if (captcha.remaining) parts.push(`the request gives up in ${fmtSpan(captcha.remaining)}`);
     const wait = parts.join(", ");
     setText(captchaWait, solving ? `You don't need to do anything yet; if it fails, this banner will ask you.${wait ? ` ${wait}` : ""}` : wait);
-    if (!captchaBanner.isConnected) {
-      setText(captchaNote, "");
-      captchaSlot.append(captchaBanner);
-    }
-  } else if (captchaBanner.isConnected) {
+  } else {
     captchaBanner.remove();
+    return;
+  }
+  if (!captchaBanner.isConnected) {
+    setText(captchaNote, "");
+    captchaSlot.append(captchaBanner);
   }
 }
 
@@ -126,12 +185,14 @@ onConnection((value) => {
 const topbar = $("topbar");
 const usage = createUsage(topbar);
 const update = createUpdate(topbar);
-const code = createCode({ openSettings: (name) => tabs.settings.reveal(name) });
+const openSettings = (name) => tabs.settings.reveal(name);
+const code = createCode({ openSettings });
 
 // ---- tabs ----
 
 const status = createStatus(panels.status, {
   refresh: () => heartbeat.now(),
+  openSettings,
   hero: usage.hero,
   usageSection: usage.section,
   sections: [code.section, update.section],
@@ -247,22 +308,27 @@ initPalette();
 // ---- heartbeat ----
 
 async function beat() {
+  const revision = recheckRevision;
   let data;
   try {
     data = await get("/status");
   } catch (error) {
+    if (revision !== recheckRevision) return;
     status.fail(error);
     if (online === false) updateOffline();
     return;
   }
+  // A completed recheck queued a fresh read. Don't paint the earlier snapshot, even briefly.
+  if (revision !== recheckRevision) return;
   // The captcha state first and on its own: a reply in the chat waits on it, whatever the overview makes of the rest.
   try {
-    updateCaptcha(data.health?.captcha);
+    updateCaptcha(data.health?.captcha, data.health?.code);
   } catch (error) {
     console.error("could not show the captcha state", error);
   }
   try {
     status.update(data);
+    tabs.mcp.updateEndpoint(data.health?.mcp_url);
     const version = data.server?.version ?? getVersion();
     if (version) setText(versionNode, `v${version}`);
   } catch (error) {
@@ -274,7 +340,7 @@ async function beat() {
     try {
       status.activity((await get("/requests?limit=60")).requests ?? []);
     } catch {
-      // the heartbeat above already reports a server that stopped answering
+      status.activity(null);
     }
   }
 }

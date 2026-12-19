@@ -157,6 +157,12 @@ class SettingSpec:
         return 1 if self.kind == "int" else None
 
 
+def _check_wireguard(value: str) -> None:
+    from .wireguard import interface
+
+    interface(value)
+
+
 def _check_fallback_models(value: str) -> None:
     from .fallback import parse_chain
 
@@ -223,6 +229,24 @@ def _check_code_models(value: str) -> None:
     parse_models(value)
 
 
+def _check_mlx_url(value: str) -> None:
+    from .mlx_endpoint import completion_url
+
+    if value != "":
+        completion_url(value)
+
+
+def _check_mlx_model_id(value: str) -> None:
+    if value == "":
+        return
+    from .mcp.config import mask_arg
+
+    if (not isinstance(value, str) or len(value) > 256
+            or not re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*", value)
+            or any(mask_arg(part) != part for part in value.split("/"))):
+        raise ValueError("expected a simple model ID or alias without credentials")
+
+
 def _check_project_names(value: str | tuple[str, ...] | Mapping[str, str] | None) -> None:
     from .projects import check_project_name
 
@@ -256,6 +280,9 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PORT", "int", "port", 8090,
                 "The port the server listens on. When the default port is busy, the next free one (up to +100) is used; "
                 "0 lets the system pick a free port.", off=8090, minimum=0, maximum=65535),
+    SettingSpec("QWEN_PROXY_WIREGUARD", "str", "wireguard", "",
+                "Also listen on this computer's WireGuard IPv4 address. The prefix selects the peers trusted with the "
+                "API, MCP and dashboard. Leave empty to keep sharing off.", check=_check_wireguard, off=""),
     SettingSpec("QWEN_DEBUG", "bool", "debug", False, "Write much more detail to the log, for tracking down a problem."),
     SettingSpec("QWEN_PUBLIC_URL", "str", "public_url",
                 help="The address people use to reach this server when it sits behind another proxy; it is shown in "
@@ -418,6 +445,43 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_CODE_USER_AGENT", "str", "code_user_agent", "",
                 "The User-Agent sent to auth.qwen.ai and api.qwen.ai. Empty sends qwen-proxy/<version> "
                 "(QwenCode-compatible; <platform>; <arch>)."),
+    SettingSpec("QWEN_PROXY_MLX_MODE", "str", "mlx_mode", "off",
+                "External uses an existing local OpenAI-compatible server. Managed installs packages, downloads model "
+                "weights and starts the server automatically on Apple Silicon only.", off="off", soft=True, choices=(
+                    Choice("off", "Off", "Do not start or contact a local model."),
+                    Choice("external", "External", "Use an existing local server such as llama.cpp or MLX-VLM."),
+                    Choice("managed", "Managed", "Let qwen-proxy set up and run MLX-VLM on Apple Silicon."),
+                )),
+    SettingSpec("QWEN_PROXY_MLX_MODEL", "str", "mlx_model", "auto",
+                "Which local model to use. Auto favors speed and uses the smaller 4B model.",
+                off="auto", soft=True, choices=(
+                    Choice("auto", "Auto", "Use mlx-community/Qwen3.5-4B-4bit for speed."),
+                    Choice("4b", "Qwen3.5 4B", "Use the smaller 4-bit model."),
+                    Choice("9b", "Qwen3.5 9B", "Use the larger 4-bit model, which needs more memory."),
+                )),
+    SettingSpec("QWEN_PROXY_MLX_PORT", "int", "mlx_port", 8080,
+                "The port on 127.0.0.1 used in external mode when MLX URL is empty.",
+                off=8080, soft=True, minimum=1, maximum=65535),
+    SettingSpec("QWEN_PROXY_MLX_URL", "str", "mlx_url", "",
+                "External mode only. The local server's HTTP or HTTPS address, optionally ending in /v1 or "
+                "/v1/chat/completions. Leave empty to use the port above.",
+                check=_check_mlx_url, off="", soft=True, placeholder="http://127.0.0.1:8080/v1"),
+    SettingSpec("QWEN_PROXY_MLX_MODEL_ID", "str", "mlx_model_id", "",
+                "External mode only. The model ID or alias served by your local server. Leave empty to use the "
+                "MLX model preset.", check=_check_mlx_model_id, off="", soft=True, placeholder="local-model"),
+    SettingSpec("QWEN_PROXY_MLX_TIMEOUT", "float", "mlx_timeout", 4.0,
+                "How long to wait for the local model before continuing without its help.",
+                off=4.0, soft=True, minimum=0.1, maximum=30, step=0.1, unit="s"),
+    SettingSpec("QWEN_PROXY_MLX_AUTO_UPDATE", "bool", "mlx_auto_update", False,
+                "In managed mode, check for package upgrades at startup at most once a week and install them in "
+                "the private MLX virtual environment.", soft=True),
+    SettingSpec("QWEN_PROXY_MLX_REVIEW", "str", "mlx_review", "off",
+                "Let the local model review a limited excerpt of the assistant's reply before delivery, never the chat "
+                "history. This can delay streaming.", off="off", soft=True, choices=(
+                    Choice("off", "Off", "Send no reply text for review."),
+                    Choice("suspicious", "Suspicious", "Review only suspicious replies when tools are enabled."),
+                    Choice("all", "All", "Buffer and review every web text answer before sending it."),
+                )),
     SettingSpec("QWEN_PROXY_CAPTCHA_SOUND", "bool", "captcha_sound", True, "Beep while a captcha waits for you."),
     SettingSpec("QWEN_PROXY_CAPTCHA_FOCUS", "bool", "captcha_focus", True,
                 "Bring the browser window to the front when a captcha needs you."),
@@ -431,16 +495,16 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROXY_MCP_CONFIG", "path", "mcp_config", help="The file that lists your MCP servers.",
                 default_factory=lambda: config_dir() / "mcp.json", placeholder="~/.qwen-proxy/mcp.json"),
     SettingSpec("QWEN_PROXY_URL", "str", "proxy_url", "http://127.0.0.1:8090",
-                "The address of this server that qwen-proxy-mcp sends its requests to.",
+                "Legacy proxy URL for the old stdio helper. Accepted for compatibility but unused by /mcp.",
                 placeholder="http://127.0.0.1:8090"),
     SettingSpec("QWEN_PROXY_MCP_MODEL", "str", "mcp_model", DEFAULT_MODEL,
-                "The model qwen-proxy-mcp asks when a tool call names none.", placeholder=DEFAULT_MODEL),
+                "The default model for /mcp when ask_qwen or qwen_agent omits the model.", placeholder=DEFAULT_MODEL),
     SettingSpec("QWEN_PROXY_MCP_TIMEOUT", "int", "mcp_timeout", 300,
-                "How long qwen-proxy-mcp waits for an answer from this server (0 = no limit).", off=300, minimum=0,
-                unit="s"),
-    # Every name Python's logging takes, in any case: qwen-proxy-mcp passes the value to logging.basicConfig.
+                "How long /mcp waits for each chat response from Qwen (0 = no limit).", off=300, minimum=0, unit="s"),
+    # Keep accepting the old stdio helper's log levels, including aliases.
     SettingSpec("QWEN_PROXY_MCP_LOG_LEVEL", "str", "mcp_log_level", "INFO",
-                "How much qwen-proxy-mcp writes to its log (stderr).", off="INFO", soft=True, choices=(
+                "Legacy log level for the old stdio helper. Accepted for compatibility but unused by /mcp.",
+                off="INFO", soft=True, choices=(
                     Choice("DEBUG", "Debug", "Everything, for tracking down a problem."),
                     Choice("INFO", "Info", "Normal progress messages."),
                     Choice("WARNING", "Warnings", "Only warnings and errors."),
@@ -480,6 +544,7 @@ class Settings:
     login_password: str | None = field(default=None, repr=False)
     host: str = "127.0.0.1"
     port: int = 8090
+    wireguard: str = ""
     debug: bool = False
     public_url: str | None = None
     allowed_hosts: tuple[str, ...] = ()
@@ -528,6 +593,14 @@ class Settings:
     code_cache: bool = True
     code_dedupe: bool = False
     code_user_agent: str = ""
+    mlx_mode: str = "off"
+    mlx_model: str = "auto"
+    mlx_port: int = 8080
+    mlx_url: str = ""
+    mlx_model_id: str = ""
+    mlx_timeout: float = 4.0
+    mlx_auto_update: bool = False
+    mlx_review: str = "off"
     captcha_sound: bool = True
     captcha_focus: bool = True
     captcha_solve: bool = False
@@ -585,7 +658,13 @@ _settings_attrs_match_registry()
 
 def parse_value(spec: SettingSpec, raw: str) -> Any:
     """Convert a raw string to the setting's type. Raises ConfigError with the key in the message."""
-    value = raw.strip()
+    def expected(kind: str) -> ConfigError:
+        detail = "" if spec.attr.startswith("mlx_") else f", got {raw!r}"
+        return ConfigError(f"{spec.key}: expected {kind}{detail}")
+
+    if not isinstance(raw, str):
+        raise ConfigError(f"{spec.key}: expected a string")
+    value = raw if spec.attr in ("mlx_url", "mlx_model_id") else raw.strip()
     if "\n" in value or "\r" in value:
         raise ConfigError(f"{spec.key}: value must be one line")
     if spec.kind == "bool":
@@ -594,19 +673,19 @@ def parse_value(spec: SettingSpec, raw: str) -> Any:
             return True
         if low in _FALSE:
             return False
-        raise ConfigError(f"{spec.key}: expected 1/0/true/false/yes/no/on/off, got {raw!r}")
+        raise expected("1/0/true/false/yes/no/on/off")
     if spec.kind == "int":
         try:
             return int(value)
         except ValueError:
-            raise ConfigError(f"{spec.key}: expected an integer, got {raw!r}") from None
+            raise expected("an integer") from None
     if spec.kind == "float":
         try:
             number = float(value)
         except ValueError:
             number = math.nan
         if not math.isfinite(number):
-            raise ConfigError(f"{spec.key}: expected a number, got {raw!r}")
+            raise expected("a number")
         return number
     if spec.kind == "list":
         return tuple(part.strip() for part in value.split(",") if part.strip())
@@ -622,6 +701,11 @@ def parse_value(spec: SettingSpec, raw: str) -> Any:
         return result
     if spec.kind == "path":
         return Path(os.path.expanduser(value))
+    if spec.attr in ("mlx_mode", "mlx_model", "mlx_review"):
+        # The MLX runtime compares these choices literally.
+        if not value:
+            raise ConfigError(f"{spec.key}: expected a non-empty choice")
+        return value.lower()
     return value
 
 
@@ -716,6 +800,24 @@ def read_layers(
     )
 
 
+def _disable_invalid_mlx(settings: Settings, invalid: set[str]) -> None:
+    # A default must never redirect a request or select different weights to download.
+    if settings.mlx_mode == "external":
+        target = {"mlx_url", "mlx_model_id"}
+        if not settings.mlx_url:
+            target.add("mlx_port")
+        if not settings.mlx_model_id:
+            target.add("mlx_model")
+    elif settings.mlx_mode == "managed":
+        target = {"mlx_model"}
+    else:
+        return
+    if target & invalid:
+        logger.warning("Invalid %s assistant settings; turning off local assistance", settings.mlx_mode)
+        settings.mlx_mode = "off"
+        settings.sources["QWEN_PROXY_MLX_MODE"] = "default"
+
+
 def load_settings(
     flags: Mapping[str, str | None] | None = None,
     *,
@@ -728,11 +830,13 @@ def load_settings(
     ``flags`` maps setting KEYs to raw strings (None = flag not given); the CLI
     converts its options to keys. ``environ``/``cwd``/``config_path`` default to the
     real process values and exist for tests. Raises ConfigError naming the key and
-    source of a bad value; a bad value of a ``soft`` setting is logged (WARNING) and the default used.
+    source of a bad value. Invalid ``soft`` settings warn and revert to defaults;
+    a rejected assistant destination or model also turns assistance off.
     """
     layers = read_layers(flags, environ=environ, cwd=cwd, config_path=config_path)
     values: dict[str, Any] = {}
     sources: dict[str, Source] = {}
+    invalid: set[str] = set()
     for spec in SETTINGS:
         raw, source = layers.winner(spec.key)
         if raw is None:
@@ -745,12 +849,15 @@ def load_settings(
             except ConfigError as exc:
                 if not spec.soft:
                     raise ConfigError(f"{exc} (from {source})") from None
+                invalid.add(spec.attr)
                 logger.warning("%s (from %s); using the default %s", exc, source,
                                format_value(spec, spec.default_value()))
                 values[spec.attr] = spec.default_value()
                 source = "default"
         sources[spec.key] = source
-    return Settings(**values, sources=sources, config_path=layers.config_path)
+    settings = Settings(**values, sources=sources, config_path=layers.config_path)
+    _disable_invalid_mlx(settings, invalid)
+    return settings
 
 
 _current: Settings | None = None
@@ -776,6 +883,8 @@ def reset_settings() -> None:
 
 
 def _check_limits(spec: SettingSpec, value: Any) -> None:
+    if spec.attr == "mlx_port" and type(value) is not int:
+        raise ValueError("expected an integer")
     if spec.choices and value not in (None, ""):
         if format_value(spec, value).strip().lower() not in {c.value.lower() for c in spec.choices}:
             raise ValueError(f"must be one of {', '.join(c.value for c in spec.choices)}")
@@ -808,13 +917,18 @@ def check_settings(settings: Settings) -> list[str]:
     The server calls this at start: a bad backup-model or refusal setting must not stop it.
     """
     problems = []
+    invalid: set[str] = set()
     for spec in SETTINGS:
         try:
+            if spec.attr == "mlx_model":
+                settings.mlx_model = parse_value(spec, settings.mlx_model)
             check_value(spec, getattr(settings, spec.attr))
         except ConfigError as exc:
             setattr(settings, spec.attr, spec.off)
+            invalid.add(spec.attr)
             problems.append(f"{exc} ({settings.source_of(spec.key)}); using {format_value(spec, spec.off) or 'nothing'} "
                             "until it is fixed")
+    _disable_invalid_mlx(settings, invalid)
     return problems
 
 

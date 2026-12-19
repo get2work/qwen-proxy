@@ -80,7 +80,7 @@ async def post_json(url: str, payload: dict, *, timeout: float = DEFAULT_HTTP_TI
 
 
 async def request_json(method: str, url: str, payload: dict | None = None, *,
-                       timeout: float = DEFAULT_HTTP_TIMEOUT) -> dict:
+                       timeout: float = DEFAULT_HTTP_TIMEOUT, allow_redirects: bool = True) -> dict:
     """Send a JSON request with aiohttp and return the JSON object answered.
 
     Raises :class:`HttpStatusError` on a non-2xx status, aiohttp/OS errors when the
@@ -89,7 +89,7 @@ async def request_json(method: str, url: str, payload: dict | None = None, *,
     import aiohttp
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
-        async with session.request(method, url, json=payload) as response:
+        async with session.request(method, url, json=payload, allow_redirects=allow_redirects) as response:
             text = await response.text()
             try:
                 body = json.loads(text) if text else {}

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime
 from pathlib import Path
 
 import httpx
@@ -420,8 +421,11 @@ def test_the_server_answers_503_with_retry_after_and_no_backup(stream):
         answer = http.post("/v1/chat/completions", json={"model": "qwen4-max", "stream": stream,
                                                           "messages": [{"role": "user", "content": "hi"}]})
     assert answer.status_code == 503 and answer.headers["Retry-After"] == "121"
+    retry_at = answer.json()["error"]["retry_at"]
+    assert datetime.fromisoformat(retry_at).tzinfo is not None
     assert answer.json() == {"error": {"message": "Qwen is blocking requests from this browser for now; retry later",
-                                       "type": "server_error", "code": "qwen_blocked"}}
+                                       "type": "server_error", "code": "qwen_blocked", "scope": "proxy_web_session",
+                                       "retry_after": 121, "retry_at": retry_at}}
     assert [c["model"] for c in qwen.called("create_chat")] == ["qwen4-max"]
 
 

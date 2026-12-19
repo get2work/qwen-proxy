@@ -101,7 +101,10 @@ def test_a_number_range_is_what_config_set_and_the_dashboard_accept(spec, capsys
         refused = [http.post("/ui/api/settings", headers=headers, json={"key": spec.key, "value": v})
                    for v in outside(spec)]
     assert (row["min"], row["max"], row["unit"]) == (spec.minimum, spec.maximum, spec.unit)
-    assert all(r.status_code == 400 and f"{spec.key}: must be" in r.json()["error"]["message"] for r in refused)
+    if row["locked"]:
+        assert all(r.status_code == 403 and r.json()["error"]["code"] == "setting_locked" for r in refused)
+    else:
+        assert all(r.status_code == 400 and f"{spec.key}: must be" in r.json()["error"]["message"] for r in refused)
     assert config_file_path().read_text(encoding="utf-8") == stored
 
 
@@ -309,17 +312,13 @@ def test_a_value_that_worked_before_the_ranges_still_works(key, raw, tmp_path, c
     assert cli.main(["config", "set", key, raw]) == 0, capsys.readouterr().err
 
 
-def test_the_mcp_server_hands_an_old_log_level_to_logging(monkeypatch):
-    import logging
-
-    from qwen_proxy.mcp import server
-
-    set_settings(Settings(mcp_log_level="warn"))
-    level = server._parse_args([]).log_level
-    configured = []
-    monkeypatch.setattr(logging, "basicConfig", lambda **kw: configured.append(kw["level"]))
-    logging.basicConfig(level=str(level).upper())
-    assert logging.getLevelName(configured[0]) == logging.WARNING
+def test_the_dashboard_keeps_the_legacy_mcp_log_level_but_marks_it_unused():
+    key = "QWEN_PROXY_MCP_LOG_LEVEL"
+    with serve(load_settings(environ={key: "warn"})) as http:
+        row = rows_of(http.get("/ui/api/settings").json())[key]
+    assert (row["input"], row["default"], row["value"]) == ("select", "INFO", "warn")
+    assert {"WARN", "FATAL", "NOTSET"} <= {c["value"] for c in row["choices"]}
+    assert "unused by /mcp" in row["help"]
 
 
 @pytest.mark.parametrize(("key", "raw"), [("QWEN_PROXY_BACKOFF", "-1"), ("QWEN_REUSE_MAX_CHARS", "-1")])
@@ -344,12 +343,19 @@ def test_a_port_out_of_range_is_refused_before_the_socket_is_bound(port, monkeyp
     assert runs == [] and "QWEN_PORT: must be from 0 to 65535" in capsys.readouterr().err
 
 
-def test_port_0_is_bound_as_0(monkeypatch):
+def test_port_0_uses_the_reserved_port(monkeypatch):
     import uvicorn
 
     from qwen_proxy.settings import check_settings, get_settings
 
     runs = []
-    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: runs.append(kw["port"]))
+
+    def run(server, sockets):
+        [sock] = sockets
+        runs.append(sock.getsockname()[1])
+        assert server.config.port == get_settings().port == runs[0] > 0
+        server.started = True
+
+    monkeypatch.setattr(uvicorn.Server, "run", run)
     assert cli.main(["serve", "--port", "0"]) == 0
-    assert runs == [0] and check_settings(get_settings()) == [] and get_settings().port == 0
+    assert runs == [get_settings().port] and check_settings(get_settings()) == []

@@ -7,6 +7,7 @@ import pytest
 from qwen_proxy import tools as tools_mod
 from qwen_proxy.contracts import ChatRequest
 from qwen_proxy.errors import InvalidRequest
+from qwen_proxy.models import FALLBACK_MODELS
 from qwen_proxy.payload import build_prompt, completion_payload, feature_config, new_chat_body, tts_payload
 
 TOOL = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
@@ -149,6 +150,28 @@ def test_followup_skips_tool_prompt_but_keeps_reminder(fake_tools):
                           followup=True, conversation_id="c")
     assert build_prompt(request) == "user:more\n\nREMIND"
     assert "injected" not in fake_tools
+
+
+@pytest.mark.parametrize("style", ["labeled", "user"])
+@pytest.mark.parametrize("followup", [False, True])
+def test_tool_format_clarification_across_the_web_catalog(style, followup):
+    def prompt(model, tools):
+        messages = [{"role": "user", "content": "Summarize the garden guide."}]
+        return build_prompt(ChatRequest(model=model, messages=messages, tools=tools,
+                                        prompt_style=style, followup=followup, conversation_id="c" if followup else None))
+
+    standard = prompt("qwen4-max", [TOOL])
+    assert standard.endswith("\n\n" + tools_mod.tool_reminder([TOOL]))
+    clarification = (
+        ' The JSON starts on a new line and ends the reply. Each call has two fields, "name" and "arguments"; '
+        'even a single argument is named inside the "arguments" object.'
+    )
+    plain = prompt("qwen4-max", None)
+    for model in (*FALLBACK_MODELS, " QWEN3.8-FLASH ", "qwen2.5-72b-instruct"):
+        for tools in (None, []):
+            assert prompt(model, tools) == plain, model
+        if model != "qwen4-max":
+            assert prompt(model, [TOOL]) == standard + clarification, model
 
 
 @pytest.mark.parametrize("effort", ["none", "low", "medium", "high"])

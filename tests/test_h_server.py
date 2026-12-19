@@ -2,10 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import subprocess
 import sys
-import threading
-import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +11,7 @@ import pytest
 
 from qwen_proxy.mcp import server as srv
 from qwen_proxy.mcp.agent import HttpStatusError
-from qwen_proxy.mcp.config import ServerEntry, save_server
+from qwen_proxy.mcp.config import ServerEntry, save_server, set_auto_approve
 from qwen_proxy.mcp.manager import McpManager
 from qwen_proxy.mcp.server import QwenTools, ToolError, base_model, build_model_id, explain
 
@@ -58,7 +55,8 @@ def test_base_model(model, base):
     (HttpStatusError(504, "late"), "did not answer in time"),
     (HttpStatusError(400, "bad request"), "HTTP 400: bad request"),
     (asyncio.TimeoutError(), "did not answer within 300 s"),
-    (ConnectionRefusedError(), f"not running at {ROOT}; start it with `qwen-proxy` or pass --start-server"),
+    (asyncio.TimeoutError(), "raise QWEN_PROXY_MCP_TIMEOUT"),
+    (ConnectionRefusedError(), f"not running at {ROOT}; start it with `qwen-proxy`."),
 ])
 def test_explain(exc, needle):
     assert needle in explain(exc, root=ROOT, timeout=300)
@@ -224,16 +222,21 @@ async def test_qwen_agent_output(mcp_json):
     assert lines[3].startswith("a__read({}) - auto, ")
     assert "Tools Qwen could run: a__read" in out
     assert "Not allowed without approval (hidden from Qwen): a__write, b__x" in out
-    assert "Servers not used: b, c (error: RuntimeError: cannot start)" in out
+    assert "Servers not used: b, c (error: RuntimeError)" in out
+    assert "cannot start" not in out
 
 
-async def test_qwen_agent_allow_flags(mcp_json):
+async def test_qwen_agent_uses_current_auto_approvals(mcp_json):
     http = FakeHttp(**{"/v1/chat/completions": agent_llm})
     factory = fake_manager_factory({"a": ["read", "write"], "b": ["x"], "c": []})
-    out = await tools_with(http, mcp_config=mcp_json, manager_factory=factory, allow_tools=["b__x"]).qwen_agent("t")
+    tools = tools_with(http, mcp_config=mcp_json, manager_factory=factory)
+    set_auto_approve(mcp_json, "b", ["x"], True)
+    out = await tools.qwen_agent("t")
     assert "Tools Qwen could run: a__read, b__x" in out
-    out = await tools_with(http, mcp_config=mcp_json, manager_factory=factory, allow_all_tools=True).qwen_agent("t")
-    assert "hidden" not in out
+    assert [t["function"]["name"] for t in http.requests[0][2]["tools"]] == ["a__read", "b__x"]
+    set_auto_approve(mcp_json, "a", ["write"], True)
+    out = await tools.qwen_agent("t")
+    assert "Tools Qwen could run: a__read, a__write, b__x" in out and "hidden" not in out
 
 
 async def test_qwen_agent_errors(mcp_json, tmp_path):
@@ -251,6 +254,7 @@ async def test_qwen_agent_errors(mcp_json, tmp_path):
     with pytest.raises(ToolError) as info:
         await tools.qwen_agent("t", servers=["b"])
     assert "no MCP tool can run without approval" in str(info.value) and "b: ready (1 tools)" in str(info.value)
+    assert "autoApprove" in str(info.value) and "--allow" not in str(info.value)
     for steps in (0, 51, "3", True):
         with pytest.raises(ToolError, match="max_steps"):
             await tools.qwen_agent("t", max_steps=steps)
@@ -262,155 +266,99 @@ async def test_qwen_agent_errors(mcp_json, tmp_path):
         await tools_with(down, mcp_config=mcp_json, manager_factory=factory).qwen_agent("t")
 
 
-# --- --start-server ------------------------------------------------------------
+# --- MCP SDK -----------------------------------------------------------------
 
 
-class FakeUvicorn:
-    instances: list = []
+@asynccontextmanager
+async def memory_session(tools):
+    import anyio
+    from mcp import ClientSession
+    from mcp.shared.memory import create_client_server_memory_streams
 
-    def __init__(self, config):
-        self.config = config
-        self.should_exit = False
-        self.ran = threading.Event()
-        FakeUvicorn.instances.append(self)
-
-    def run(self):
-        self.ran.set()
-        while not self.should_exit:
-            time.sleep(0.01)
-
-
-def test_local_server_only_for_local_hosts(monkeypatch):
-    remote = srv.LocalServer("http://example.com:8090", server_factory=FakeUvicorn)
-    assert not remote.is_local and remote.start() is False and remote.thread is None
-    running = srv.LocalServer(ROOT, server_factory=FakeUvicorn)
-    monkeypatch.setattr(running, "healthy", lambda timeout=1.0: True)
-    assert running.start() is False and running.thread is None
+    server = srv.build_server(tools)
+    async with create_client_server_memory_streams() as (client_streams, server_streams):
+        async with anyio.create_task_group() as group:
+            group.start_soon(server.run, *server_streams, server.create_initialization_options())
+            async with ClientSession(*client_streams) as session:
+                await asyncio.wait_for(session.initialize(), 30)
+                yield session
+            group.cancel_scope.cancel()
 
 
-def test_local_server_starts_in_a_thread_and_stops(monkeypatch):
-    local = srv.LocalServer("http://localhost:8123", server_factory=FakeUvicorn)
-    monkeypatch.setattr(local, "healthy", lambda timeout=1.0: False)
-    assert local.start() is True
-    server = FakeUvicorn.instances[-1]
-    assert server.ran.wait(5) and local.thread.daemon
-    config = server.config
-    assert (config.app, config.host, config.port, config.log_config, config.timeout_graceful_shutdown) == (
-        "qwen_proxy.server.app:app", "localhost", 8123, None, 5)
-    local.stop()
-    assert server.should_exit and not local.thread.is_alive()
+async def test_sse_setup_error_is_safe_for_mcp_and_dashboard(tmp_path, monkeypatch, caplog, capsys):
+    pytest.importorskip("mcp")
+    import logging
+
+    import httpx
+    from mcp.shared import _httpx_utils
+
+    from qwen_proxy import cli
+    from qwen_proxy.server import eventlog
+    from qwen_proxy.server.app import create_app
+    from qwen_proxy.settings import Settings, set_settings
+
+    sdk_http = getattr(_httpx_utils, "httpx2", httpx)  # SDK v2 / v1
+    seen = []
+
+    async def unavailable(self, request):
+        seen.append(str(request.url))
+        return sdk_http.Response(404)
+
+    monkeypatch.setattr(sdk_http.AsyncHTTPTransport, "handle_async_request", unavailable)
+    monkeypatch.setattr(eventlog, "LOGS", eventlog.LogBuffer())
+    caplog.set_level(logging.INFO, logger=sdk_http.__name__)
+    root = "http://127.0.0.1:18432"
+    url = root + "/unavailable?key=TESTVALUE"
+    path = tmp_path / "mcp.json"
+    save_server(path, ServerEntry("sample", "sse", url=url))
+    set_settings(Settings(port=18432, mcp_config=path, browser=False, code_mode="off", update_check=False))
+    app = create_app(backend_factory=lambda: None)
+    call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "qwen_agent", "arguments": {"task": "sample", "servers": ["sample"]}}}
+    with cli._serve_logging("info"):
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=root, trust_env=False) as http:
+                response = await http.post("/mcp", json=call, headers={"Accept": "application/json, text/event-stream"})
+                logging.getLogger(sdk_http.__name__).info("unrelated request")
+                logs = (await http.get("/ui/api/logs")).json()["lines"]
+    assert seen == [url]
+    assert response.status_code == 200 and "no MCP tool can run without approval" in response.text
+    messages = [line["message"] for line in logs]
+    console = capsys.readouterr().err
+    assert "unrelated request" in messages and "unrelated request" in console
+    for output in (response.text, "\n".join(messages), console):
+        assert "TESTVALUE" not in output and "/unavailable" not in output
+        assert "error: HTTP 404" in output
 
 
-async def test_tool_calls_wait_for_a_started_server(monkeypatch):
-    local = srv.LocalServer(ROOT, server_factory=FakeUvicorn)
-    monkeypatch.setattr(local, "healthy", lambda timeout=1.0: False)
-    local.start()
-    seen = {"health": 0}
+async def test_mcp_round_trip_with_outbound_stdio(tmp_path):
+    pytest.importorskip("mcp")
 
-    def health(payload):
-        seen["health"] += 1
-        if seen["health"] < 3:
-            raise ConnectionRefusedError()
-        return {"status": "ok"}
-
-    monkeypatch.setattr(srv.asyncio, "sleep", _no_sleep)
-    http = FakeHttp(**{"/health": health, "/v1/chat/completions": lambda p: answer("ok")})
-    tools = tools_with(http, local_server=local)
-    assert await tools.ask_qwen("x") == "ok" and seen["health"] == 3
-    await tools.ask_qwen("y")
-    assert seen["health"] == 3
-    local.stop()
-
-
-async def _no_sleep(_seconds):
-    return None
-
-
-# --- stdio -------------------------------------------------------------------
-
-
-def test_claim_stdio_keeps_the_protocol_clean(tmp_path):
-    script = tmp_path / "claim.py"
-    script.write_text(
-        "import os, subprocess, sys\n"
-        "from qwen_proxy.mcp.server import _claim_stdio\n"
-        "proto_in, proto_out = _claim_stdio()\n"
-        "print('stray print')\n"
-        "subprocess.run([sys.executable, '-c', 'import sys; print(\"child\"); print(repr(sys.stdin.read()))'])\n"
-        "proto_out.write(b'PROTO:' + proto_in.readline())\n"
-        "proto_out.flush()\n",
-        encoding="utf-8",
-    )
-    done = subprocess.run([sys.executable, str(script)], input=b"line\n", capture_output=True, timeout=60)
-    assert done.stdout.replace(b"\r", b"") == b"PROTO:line\n", done
-    err = done.stderr.decode()
-    assert "stray print" in err and "child" in err and "''" in err
-
-
-@pytest.fixture
-async def fake_proxy():
-    """A fake qwen-proxy over real HTTP."""
-    from aiohttp import web
-
-    async def models(request):
-        return web.json_response({"object": "list", "data": [{"id": "qwen4-max"}, {"id": "qwen4-max-thinking"}]})
-
-    async def health(request):
-        return web.json_response({"status": "ok"})
-
-    async def chat(request):
-        payload = await request.json()
+    def chat(payload):
         tool_results = [m["content"] for m in payload["messages"] if m["role"] == "tool"]
         if tool_results:
-            return web.json_response(answer("agent saw: " + tool_results[0]))
+            return answer("agent saw: " + tool_results[0])
         if payload.get("tools"):
             call = {"id": "c1", "type": "function",
                     "function": {"name": "echo__echo", "arguments": json.dumps({"text": "hi"})}}
-            return web.json_response({"choices": [{"message": {"role": "assistant", "content": None,
-                                                               "tool_calls": [call]}}]})
-        return web.json_response(answer(f"{payload['model']}: {payload['messages'][-1]['content']}"))
-
-    app = web.Application()
-    app.router.add_get("/v1/models", models)
-    app.router.add_get("/health", health)
-    app.router.add_post("/v1/chat/completions", chat)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    yield f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
-    await runner.cleanup()
-
-
-async def test_stdio_round_trip(fake_proxy, isolated_home, tmp_path):
-    pytest.importorskip("mcp")
-    from mcp import ClientSession
-    from mcp.client.stdio import StdioServerParameters, stdio_client
+            return {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [call]}}]}
+        return answer(f"{payload['model']}: {payload['messages'][-1]['content']}")
 
     mcp_json = tmp_path / "agent" / "mcp.json"
-    save_server(mcp_json, ServerEntry("echo", "stdio", command=sys.executable, args=[ECHO]))
+    save_server(mcp_json, ServerEntry("echo", "stdio", command=sys.executable, args=[ECHO], auto_approve=["echo"]))
     save_server(mcp_json, ServerEntry("loop", "stdio", command="qwen-proxy-mcp"))
-    params = StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "qwen_proxy.mcp.server", "--url", fake_proxy + "/v1", "--mcp-config", str(mcp_json),
-              "--allow-tool", "echo__echo", "--log-level", "DEBUG"],
-        env={"HOME": str(isolated_home), "USERPROFILE": str(isolated_home),
-             "QWEN_PROXY_CONFIG": str(isolated_home / "missing.env")},
-    )
-    with open(tmp_path / "stderr.log", "w", encoding="utf-8") as errlog:
-        async with stdio_client(params, errlog=errlog) as streams:
-            async with ClientSession(streams[0], streams[1]) as session:
-                await asyncio.wait_for(session.initialize(), 30)
-                listed = await session.list_tools()
-                assert [t.name for t in listed.tools] == ["ask_qwen", "list_qwen_models", "qwen_agent"]
-                result = await session.call_tool("ask_qwen", {"prompt": "hello", "thinking": True})
-                assert not result.is_error and result.content[0].text == "qwen4-max-thinking: hello"
-                models = await session.call_tool("list_qwen_models", {})
-                assert "- qwen4-max (default)" in models.content[0].text
-                bad = await session.call_tool("ask_qwen", {"prompt": "x", "model": "nope"})
-                assert bad.is_error and "unknown model" in bad.content[0].text
-                agent = await asyncio.wait_for(session.call_tool("qwen_agent", {"task": "say hi"}), 60)
-                text = agent.content[0].text
-                assert not agent.is_error, text
-                assert text.startswith("agent saw: echo: hi") and "echo__echo" in text
-                assert "loop (skipped: runs qwen-proxy-mcp itself" in text
+    tools = tools_with(FakeHttp(**{"/v1/chat/completions": chat}), mcp_config=mcp_json)
+    async with memory_session(tools) as session:
+        listed = await session.list_tools()
+        assert [t.name for t in listed.tools] == ["ask_qwen", "list_qwen_models", "qwen_agent"]
+        result = await session.call_tool("ask_qwen", {"prompt": "hello", "thinking": True})
+        assert not result.model_dump(by_alias=True)["isError"] and result.content[0].text == "qwen4-max-thinking: hello"
+        models = await session.call_tool("list_qwen_models", {})
+        assert "- qwen4-max (default)" in models.content[0].text
+        bad = await session.call_tool("ask_qwen", {"prompt": "x", "model": "nope"})
+        assert bad.model_dump(by_alias=True)["isError"] and "unknown model" in bad.content[0].text
+        agent = await asyncio.wait_for(session.call_tool("qwen_agent", {"task": "say hi"}), 60)
+        text = agent.content[0].text
+        assert not agent.model_dump(by_alias=True)["isError"], text
+        assert text.startswith("agent saw: echo: hi") and "echo__echo" in text
+        assert "loop (skipped: runs qwen-proxy-mcp itself" in text

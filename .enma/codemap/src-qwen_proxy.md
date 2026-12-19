@@ -79,12 +79,24 @@ file: "src/qwen_proxy/browser.py"
 symbol: "fetch_entitlement"
 ordinal: 0
 kind: "trap"
-text: "The locale (la/tz) and X-DeviceId for Qwen's usage service are read with their own page.evaluate (LOCALE_JS, DEVICE_JS), NOT through the __qpxCall helper. Changing _HELPER_JS needs a _HELPER_VERSION bump, and a bumped helper fights any other qwen-proxy version attached to the same tab (the user's 8090 instance): each re-installs window.__qpxCall, whose closure holds in-flight request state, so the other's polls see 'page lost the request'. Test fakes: tests/test_usage.py patches FakeTab.evaluate for these two expressions."
+text: "locale() (la/tz via LOCALE_JS) and fetch_entitlement (X-DeviceId via DEVICE_JS for the member host) call page.evaluate directly, not the __qpxCall helper. Entitlement sends use _run_request with redirect='error' to avoid replaying a reset or forwarding a bearer to another host. Tests: test_usage.py, test_review_lows.py."
 evidence: "`device = await page.evaluate(DEVICE_JS, await_promise=False, timeout=10)`"
-hash: "span2:231b27a5f3c1c601"
+hash: "span2:deb7aadcc1fa892d"
 quote: "quote:beebf87dc3c85496"
-written: "2026-12-17"
-commit: "4bd6e9b"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/browser.py"
+symbol: "recheck_captcha"
+ordinal: 0
+kind: "how"
+text: "One Runtime.evaluate without a user gesture returns current origin, ready, performance.timeOrigin and existing verification visibility together. CDPPage.url is only the attach URL. No _ensure, page helper, readiness gate or fetch. The gate's cached load can predate a reload onto a block page (_recover); the dashboard also requires a load later than the actual local block start in milliseconds. No await between revalidating backend, attachment, generation and waiters and the synchronous _check_block_load shared with sends. Tests: tests/test_recheck_tab.py (ASGI + FakeChrome; JS simulated)."
+hash: "span2:b583e3ba9d1cd4a8"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -93,11 +105,10 @@ file: "src/qwen_proxy/captcha.py"
 symbol: "_hard_block"
 ordinal: 0
 kind: "how"
-text: "Hard block (QWEN_PROXY_BLOCK_BACKOFF, default 300 s, 0 = old wait, read via get_settings() at use, NOT the transport's own Settings). wait_for_human: raises QwenBlocked at once if CAPTCHA.blocked; first waiter reads tab_state (counted in CAPTCHA.tab); _hard_block before the solver, after it, and every _BLOCK_CHECK (2 s) in the human wait: kind 'block' (#waf_nc_block) -> code waf_nc_block; slider + _NC_JS state 'blocked' -> code 300. CAPTCHA.block() + WARNING + _block_alert task (focus once, beep while blocked; CAPTCHA.unblock() cancels it). BrowserTransport._check_block (in _start, before any *.qwen.ai send) raises captcha.block_error() unless BAXIA_READY_JS's page load differs from _block_load (set in _human on QwenBlocked) -> clear_block. server/errors.retry_after maps QwenBlocked.retry_after to Retry-After. conftest's _reset_process_state calls CAPTCHA.unblock()."
-see_also: "tests/test_hidden_tab.py; tests/test_captcha_solver.py test_hard_block_after_the_drag_answers_every_waiter_at_once; _scratch/hidden_tab/mutants.py"
-hash: "span2:6e2404dede862591"
-written: "2026-12-17"
-commit: "58deec6"
+text: "wait_for_human uses _hard_block to begin the local cooldown. block_seconds reads get_settings(), not transport settings. CaptchaState.block records the detecting CDPPage separately from the public snapshot, increments blocks only on a new cooldown, and block_started_on(page) gives the active generation's local start in seconds only on that exact attachment. BrowserTransport._human records the last gate load and generation on QwenBlocked. _check_block checks the active generation again after the DevTools await; _check_block_load obtains a fresh block_error for the decision. Tests: test_recheck_tab.py, test_hidden_tab.py, test_block_cooldown.py."
+hash: "span2:5efb04b3583be87d"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -106,11 +117,10 @@ file: "src/qwen_proxy/captcha.py"
 symbol: "_solve"
 ordinal: 0
 kind: "how"
-text: "Slider auto-solver (QWEN_PROXY_CAPTCHA_SOLVE, read with getattr so it works before settings.py declares it). wait_for_human -> _auto_solve (one shared, shielded task per captcha episode in CAPTCHA._solve; CAPTCHA._drags caps drags at solve_attempts(), 1..2) -> _solve: Page.bringToFront if focus is on, then _find_widget polls _NC_JS with {fx,fy} until state 'ready' (handle nc_<i>_n1z found by id regex in #baxia-dialog-content's contentDocument or #baxia-nc-container; distance = track.offsetWidth - handle.offsetWidth; press point mapped to top-viewport px incl. iframe scale; elementFromPoint must hit the handle, else 'covered') -> _attempt (approach moves, press, _drag_path, pause, release at distance+1 px, scaled) -> _verdict polls _NC_JS(null): btn_ok then dialog gone = solved, btn_warn/nc_err = failed, .errloading '(error:' = blocked, left back at 0 = short. Only 'short'/'failed' allow a 2nd drag. Anything not solved -> the unchanged human wait (beep, focus); CAPTCHA.handed_to_human counts those once per episode."
-see_also: "tests/test_captcha_solver.py; tests/fixtures/captcha/; _scratch/captcha_solver/mutants.py; _scratch/waf_research/alicdn/nc_pc.js (real handler and CSS: handle z-index 2 over text z-index 1, 1px border so 42 px wide)"
-hash: "span2:63571e6824768ceb"
-written: "2026-12-17"
-commit: "de30113"
+text: "This existing task belongs to the wait_for_human flow, not dashboard status reads. _auto_solve assigns the running task to CAPTCHA._solve; CaptchaState.solving checks that task, independently of pending (the waiter count). BrowserTransport.recheck_captcha checks both flags and does not call wait_for_human. Tests: test_recheck_tab.py for the busy states; test_captcha_solver.py is a separate Chrome suite."
+hash: "span2:1b7dabe7463b0a2e"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -126,6 +136,31 @@ hash: "span2:6ce442a666a42802"
 quote: "quote:0891d47e9c26917c"
 written: "2026-12-17"
 commit: "58deec6"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "block_error"
+ordinal: 0
+kind: "how"
+text: "Carries the captured local expiry and CaptchaState clock into QwenBlocked. errors.classify computes the public HTTP/SSE error from this deadline, not the rounded snapshot or the original wait. server.errors.error_response uses the body's seconds for Retry-After. BrowserTransport._check_block can observe a changed page at send time; an earlier queue veto using only block_error() would miss that recovery. Tests: test_block_cooldown.py, test_hidden_tab.py."
+hash: "span2:468550ce3918381d"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/cdp.py"
+symbol: "profile_path"
+ordinal: 0
+kind: "how"
+text: "BrowserTransport._ensure passes cfg.browser_profile straight to launch_chrome. Launch calls profile_path; warmup also calls it before launch to print the same path. Relative paths use settings.config_dir() (~/.qwen-proxy), not cwd or the parent of QWEN_PROXY_CONFIG. Warmup's attach branch skips resolution and creation. _prepare_profile requests 0700 on the new leaf, not a chmod on reuse."
+see_also: "src/qwen_proxy/warmup.py; tests/test_profile_start.py"
+hash: "span2:05bb7dbbdcbd9813"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -148,13 +183,13 @@ file: "src/qwen_proxy/chat_cache.py"
 symbol: "_mismatch"
 ordinal: 0
 kind: "trap"
-text: "\"too large\" is checked BEFORE \"busy\", and with QWEN_PROXY_ROLLOVER=full the rollover still never recovers: the new chat gets the whole history, its record counts it, so every later turn is \"too large\" again (21 in a row on the user's 8090 log, 2026-12-17). Since 2026-12-18 _plan stores the outgrown record in plan.rollover and chat() hands the turn to _roll_over; in the default summary mode the new chat holds summary + tail and the loop is gone (tests/test_rollover_wiring.py, both modes asserted). A busy outgrown chat reaches _roll_over as \"too large\", whose ask() refuses it (SummaryFailed -> full)."
+text: "Size is checked BEFORE busy: a busy outgrown chat still gets 'too large' (ask() in _roll_over refuses it -> full). On success only, _mismatch sets plan.chars to the exact checked size (record.chars + suffix); _plan counts full history for every miss including busy and too large. Full rollover keeps counting the whole history; summary uses a reduced count without shortening the key."
 evidence: "`if size > limit:`"
-see_also: "tests/test_backup_models.py test_reuse_is_capped_by_the_models_context_window"
-hash: "span2:429f974c522197fa"
+see_also: "tests/test_cache_speed.py, tests/test_rollover_wiring.py, tests/test_backup_models.py::test_reuse_is_capped_by_the_models_context_window"
+hash: "span2:820c4d58e9dd9987"
 quote: "quote:180b9eed7dd1d3e1"
-written: "2026-12-18"
-commit: "d970c62"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -178,12 +213,12 @@ file: "src/qwen_proxy/chat_cache.py"
 symbol: "_roll_over"
 ordinal: 0
 kind: "trap"
-text: "Whether the outgrown chat's record is dropped depends on the SETTING (QWEN_PROXY_ROLLOVER), not on decision.mode: setting summary drops it even when the summary failed and fell back to full; setting full keeps it (byte-identical to HEAD d970c62 per _scratch/review_batch5/scenario_full.py). The summary-gap counter (summarized) is carried across full rollovers via turn_plan."
+text: "Whether the outgrown chat's record is dropped depends on the SETTING (QWEN_PROXY_ROLLOVER), not decision.mode: summary drops it on a reusable done even if the summary failed and the turn fell back to full; full keeps it. turn_plan resets summarized if a summary was asked, else carries old.summarized."
 evidence: "`if (mode == \"summary\" and isinstance(event, DoneEvent) and event.reusable`"
-hash: "span2:ea7ce66da3e17aec"
+hash: "span2:a93b79c0594f4ce7"
 quote: "quote:e904d43394d4b893"
-written: "2026-12-18"
-commit: "d970c62"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -192,13 +227,11 @@ file: "src/qwen_proxy/chat_cache.py"
 symbol: "_store"
 ordinal: 0
 kind: "how"
-text: "Record key = _link(plan.end, message_key(reply)), plan.end = chain over the REQUEST's non-system messages (style-seeded); record.chars = plan.chars + _chars(reply). Since the rollover wiring (2026-12-18) plan.chars of a REUSED turn is record.chars + suffix chars (what the chat holds), not the client's whole history: identical for ordinary chats, and what keeps a summary-opened chat small on later turns. A new record copies plan.handoff/plan.tail (the summary it was opened with and the client's first non-system message it holds verbatim) so a rejected follow-up can be moved with rollover.rebuild instead of the whole history."
-evidence: "`key = _link(plan.end, message_key(reply))`"
+text: "Record key = _link(plan.end, message_key(reply)), plan.end = chain over the REQUEST's non-system messages (style-seeded); record.chars = plan.chars + _chars(reply). A reused turn counts what the chat holds, not the client's whole history after a summary rollover. New records copy plan.handoff/plan.tail so a rejected follow-up can be moved with rollover.rebuild. A non-None summarized counter advances with each stored reply."
 see_also: "tests/test_rollover_wiring.py; _scratch/rollover/mutants.py reuse_counts_whole_history"
-hash: "span2:a89dd694eca74d5f"
-quote: "quote:695fa341326861db"
-written: "2026-12-18"
-commit: "d970c62"
+hash: "span2:4f4ce6b9a9429fc0"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -211,6 +244,30 @@ text: "ChatRequest.on_leave(chat_id, why): why is \"rejected\" or \"stalled\" (c
 hash: "span2:3176689fd24b700f"
 written: "2026-12-18"
 commit: "8258931"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/cli.py"
+symbol: "_serve"
+ordinal: 0
+kind: "how"
+text: "Port 0 or WireGuard uses _reserve_sockets (ExitStack) before set_settings/banner. The first bind supplies the actual port to the tunnel bind and to guards and MCP. Both sockets go to one uvicorn.Server, proxy_headers disabled only with a tunnel. Other ports without a tunnel keep pick_port and uvicorn.run. Test: test_wireguard_serve.py (mock sockets), test_quiet_serve.py (real port 0)."
+hash: "span2:ebffe2c457511375"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/cli.py"
+symbol: "_serve_logging"
+ordinal: 0
+kind: "how"
+text: "serve uses log_config=None and a scoped root console handler. allow_transport_log runs before the level filter even when verbose. Quiet mode admits MCP HTTP startup warnings and the first qwen_proxy.mlx _prepare status or start/_configure_external warning per serve (not retries). The app logger stays at least INFO for the dashboard; replay the last two suppressed uvicorn errors only on failed SystemExit. Verbose uvicorn.access bypasses root (propagate=False); _AccessHandler copies the record and strips the query from args[2] before AccessFormatter builds request_line for stdout. Restore levels and access logging on exit. test_quiet_serve.py: real loopback uvicorn; MLX records synthetic."
+hash: "span2:62b51ff4f8675ed8"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -313,18 +370,65 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/mlx_managed.py"
+symbol: "ManagedMLX"
+ordinal: 0
+kind: "how"
+text: "One lifetime flock per config parent / mlx-vlm. Bootstrap or a due opt-in update builds the inactive private venv; checked mtime counts attempted upgrades. current switches only after the isolated mlx_worker.py has run a warm generation and returned its version. With an active slot, _start times out _install at the caller's upgrade_deadline; exceptions reap the candidate and retry the active slot, cancellation propagates to _operation for cleanup instead. Failed/cancelled complete() discards the pipe and releases the lease; start() can warm again, close() is terminal. tests/test_mlx_managed.py substitutes venv/pip and mlx_vlm but drives the worker over real child pipes."
+hash: "span2:180a7b22a1906af1"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/mlx_support.py"
+symbol: "_Runtime"
+ordinal: 0
+kind: "how"
+text: "MLX.start takes a settings snapshot inside the MCP lifespan. External is ready to try without a probe; managed schedules warmup. _prepare bounds all of start with _START_TIMEOUT and passes a loop-time upgrade_deadline at 75% for candidate setup + warmup only. suggest uses one shared slot for repair and opt-in review, asyncio.wait for a wall-time bound, and a done callback to consume late errors. On generation failure/cancel, the first request after 30 s retries external or starts background managed rewarm (ManagedMLX._operation tears down the pipe on cancellation); GETs only read snapshot(). close drains tasks and resets per-lifespan counters. Startup logger qwen_proxy.mlx."
+see_also: "tests/test_mlx_support.py; tests/test_mlx_managed.py; src/qwen_proxy/server/app.py; mlx_managed.py"
+hash: "span2:08155b14b2402fc0"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/mlx_support.py"
+symbol: "_external"
+ordinal: 0
+kind: "how"
+text: "Explicit mlx_url uses the standard OpenAI fields only; no URL uses the local MLX-VLM port and top-level enable_thinking=False. _configure_external validates with completion_url and settings.port, and _external pins localhost to IPv4 loopback preserving Host/TLS hostname, refuses redirects and environment proxies. The MLX_HEADER marker is rejected at app.chat_completions before any backend lookup in case ASGI was launched on another port."
+see_also: "https://github.com/Neywa-Labs/mlx-vlm#thinking-budget; tests/test_mlx_support.py"
+hash: "span2:9a7d6d477c9676b5"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/payload.py"
+symbol: "_tool_clarification"
+ordinal: 0
+kind: "how"
+text: "client.create_chat calls build_prompt on the current web attempt (including backup models), after the server resolves the model suffix. build_prompt appends _tool_clarification to the shared reminder in both styles, including followups. tools._schemas uses the first schema per offered function name (wrapped or bare), so the spawn_agent field list matches tool_prompt. Native Code uses code.backend.gateway_body instead. Tests: test_c_payload.py (catalog), test_agent_prompt.py (schemas and cached FakeQwen), test_direct_object_response.py (fallback)."
+hash: "span2:c075f1f01f3065b5"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/payload.py"
 symbol: "feature_config"
 ordinal: 0
 kind: "how"
-text: "Effort -> site thinking mode via _MODES (minimal/low Fast, medium Auto, high Thinking; none = no mode). Shape copied from chat.qwen.ai FE 0.3.65 main.js: thinking_enabled = mode in (Thinking, Auto), so Fast is thinking OFF on the site; thinking_format only when thinking is on (vendor js adds it only if thinking_enabled||auto_thinking). Model suffixes -thinking/-fast/-nothink (models._EFFORT_SUFFIXES) feed it; server/app.py chat_completions lets the body's reasoning_effort beat the suffix and maps minimal->low (contracts.REASONING_EFFORTS lacks minimal). client._turn stamps timing.Timing.thinking from thinking_mode_of(feature_config) -> /ui/api/requests timing.thinking_mode and the 'timing ...' log line ', mode X)'."
-evidence: "`thinking = mode in (\"Thinking\", \"Auto\")`"
-see_also: "tests/test_thinking_modes.py; D:\\code\\qwen-portal\\_scratch\\projects_research\\js\\main.js (search thinking_enabled:[\"Thinking\",\"Auto\"])"
-hash: "span2:f9dbb7156aa938ad"
-quote: "quote:ca1c68eb12337646"
-written: "2026-12-17"
-commit: "58deec6"
-by: "coder"
+text: "None effort defaults to medium. 'none' returns thinking_enabled=False and output_schema=phase only. For other efforts mode is thinking_mode override or _MODES[effort], thinking_enabled and thinking_format=summary only for Thinking and Auto (not Fast). auto_search=True for these non-'none' configs before completion_payload adjusts it."
+hash: "span2:cc8ee0645396b11b"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "core"
 ---
 
 ---
@@ -359,13 +463,13 @@ file: "src/qwen_proxy/relogin.py"
 symbol: "relogin"
 ordinal: 0
 kind: "how"
-text: "Auto-login after a logout (QWEN_PROXY_AUTO_LOGIN off|google|password; settings auto_login/login_email/login_password). relogin(page, base=, headless=) -> Outcome(result, method, reason); .ok = logged_in/by_person/already. One shared shielded task per logout (RELOGIN._task, RELOGIN.running); after it ends, _COOLDOWN (600 s) answers 'cooldown'; password without both credentials -> 'no_credentials'; a refused password (sha256 of email+password) -> 'refused', never sent again. google: login page, 'Continue with Google', chooser clicked once (RELOGIN.email, else the only account), popups via Target.setDiscoverTargets; password: Qwen form via Input.insertText. Hand-off = focus + beep + 180 s wait. WIRED (2026-12-17) through browser.py BrowserTransport._log_back_in, called by _check_login (no token), _renew_or_log_in (AuthError/KeyExpired from _renew), renew_login and logged_in; /health 'login' = RELOGIN.snapshot()."
-evidence: "`task = RELOGIN._task = asyncio.ensure_future(_attempt(page, method, base, headless, email, password))`"
-see_also: "tests/test_relogin.py (real _attempt, headless Chrome); tests/test_relogin_wiring.py (browser.py wiring, _attempt faked); _scratch/relogin_wiring/mutants.py"
-hash: "span2:2573a0f70c5729f3"
-quote: "quote:1b6d2bedd9a899ee"
-written: "2026-12-17"
-commit: "58deec6"
+text: "With the setting on, joins RELOGIN._task if running; otherwise checks cooldown, setup, refused password and schedules _run, not _attempt directly. asyncio.shield lets the attempt finish even if a waiter leaves. Returns Outcome."
+evidence: "`task = RELOGIN._task = asyncio.ensure_future(_run(page, method, base, headless, email, password))`"
+see_also: "tests/test_relogin.py, tests/test_relogin_wiring.py"
+hash: "span2:000c3031d0c48189"
+quote: "quote:a7be93790997f903"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -399,6 +503,30 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/settings.py"
+symbol: "load_settings"
+ordinal: 0
+kind: "how"
+text: "Only winning values are parsed. Only soft=True specs call check_value on load; invalid ones warn and take the default with source 'default'. load_settings and the startup check_settings both pass rejected attributes to _disable_invalid_mlx: external URL and model ID override port and preset independently, managed uses only the preset. CLI and dashboard writes go through settings_store._stored_form -> parse_value + check_value. Tests: test_mlx_settings.py, test_dashboard_settings_meta.py."
+hash: "span2:9222f95905700d39"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/sse.py"
+symbol: "_decode"
+ordinal: 0
+kind: "how"
+text: "ChunkDecoder tracks answer_finished only for the selected response and choice 0. Qwen may finish thinking_summary before answer, and the final answer delta can be empty with status finished, without [DONE] (tests/fixtures/live/native_function_call_zero_params.sse). client._turn passes mark_incomplete to iter_sse_json for skipped data. Only MLX repair requires answer_finished, not native or deterministic calls, review or normal streaming. Tests: test_mlx_repair.py."
+hash: "span2:9b3ed7d483b72d45"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/sse.py"
 symbol: "_decode"
 ordinal: 0
@@ -417,12 +545,10 @@ file: "src/qwen_proxy/stall.py"
 symbol: "StallWatch"
 ordinal: 0
 kind: "how"
-text: "QWEN_PROXY_STALL_TIMEOUT (client reads it per create_chat into _TurnInfo.stall; t2t only, STALL_CHAT_TYPES). client._turn builds StallWatch(limit, decoder, timing, chat_id) and iterates iter_sse_json(_teed(guarded(raw, watch))): received() on each raw chunk (bytes; arms `last` at the first byte), fed() after decoder.feed (ChunkDecoder.useful = an event, a function_call delta or a media phase resets `last`), check() at every loop turn of guarded (WARNING once at WARN_AFTER=30 s, also with limit 0; a captcha pending/solving resets `last`; at the limit raises stalled() = UpstreamStalled with seconds/response_id and timing.stalls += 1). close() in _turn's finally adds bytes/empty_chunks/alternative_chunks to the request's Timing (request-wide, not reset by attempt()). _turn's except: _stop_later (POST client.STOP_PATH in the background), sets exc.output; create_chat moves a first stall before output to a new chat (on_leave + _whole), raises the second. Server: app.chat_completions after_stall / code_frames -> CODE.serve(stalled=True, continues=(head, role)). Tests: tests/test_stall_guard.py; mutants _scratch/stall_guard/mutants.py (27/27)."
-evidence: "`raise self.stalled(quiet)`"
-hash: "span2:6d220f470cf3b0e2"
-quote: "quote:6fe0631efe849db7"
-written: "2026-12-18"
-commit: "8258931"
+text: "client._turn creates one StallWatch per attempt. guarded checks silence since the first byte or last decoder.useful event; received counts raw bytes, fed resets on useful chunks, close adds counts to timing. A captcha restarts silence. Only a limit above WARN_AFTER logs the 30 s warning; 0 disables both warning and timeout. With a limit, UpstreamTimeout after first byte also raises UpstreamStalled. client._turn calls _stop_later and sets error.output for emitted or buffered review_plain text; create_chat can move a stall before output to a backup or retry once on a new chat. Tests: test_stall_guard.py."
+hash: "span2:02b89e53dd04eea3"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -455,11 +581,11 @@ file: "src/qwen_proxy/timing.py"
 symbol: "Timing"
 ordinal: 0
 kind: "how"
-text: "Per-request timing. RequestRecorder sets timing.CURRENT to summary.timing for every /v1/* request (ContextVar); total_ms = summary.duration_ms. QwenClient.create_chat: failed() at entry (before _chat_mode/_prepare) and at each loop top, queued = base + slot.waited after each pace, attempt() resets per-attempt stamps (began). _prepare's uploads go through client._timed_upload -> Timing.uploaded (upload/uploads, request-wide). _turn: send() before transport.stream, chunk() after every decoder.feed, end() in the stream finally and after video polling; stall.StallWatch.close() adds bytes/empty_chunks/alternative_chunks there and stalled() counts stalls (request-wide). as_dict phases: queued, retry, rollover, upload, setup (began->sent), first_byte (sent->first_byte), waiting (first_byte->first reasoning/answer), thinking (thought->answered), answer (answered->ended); plus the counts; eventlog.timing_line's \"other\" = total minus all phases, \", stalls N\" in its brackets. code/router.py stamps the same object (attempt+send back to back: setup 0; _Watch sets first_byte/thought/answered). Shown/logged only when attempts > 0."
+text: "RequestRecorder sets timing.CURRENT to the request summary's Timing. as_dict reports queued, retry, rollover, upload, setup, first_byte, waiting, thinking and answer in ms; not_attached, uploads, bytes and stall counters span attempts. attempt() charges an open attempt to retry via failed(), resets per-attempt stamps and counts; first_event = earliest reasoning or answer (else end). eventlog.timing_line logs totals and unaccounted 'other' for requests with attempts."
 see_also: "tests/test_request_timing.py; tests/test_timing_code_route.py; tests/test_stall_guard.py"
-hash: "span2:ca6b34dad98eb171"
-written: "2026-12-18"
-commit: "8258931"
+hash: "span2:0ec710b0dac1d1c6"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -483,12 +609,12 @@ file: "src/qwen_proxy/tools.py"
 symbol: "_Scanner"
 ordinal: 0
 kind: "how"
-text: "One per split (_find makes it, _legacy_calls/_json_calls pass it to _read_object). object_end(start) == the old _scan_object (end, missing } count, None if text ends in a string) from a table built once by a backward pass over quote/backslash/brace positions x string state (OUT/IN/ESC): per node next node, {-minus-} sum to the end, ends-in-string, first node where the sum reaches -1. envelope(start) wraps _balanced and skips starts in self.failed: a failed _balanced that reached the end adds every still-open frame whose own scan fails the same way (in a string, or too many missing). Makes an unclosed 200 KB reply ~0.1 s instead of 10-40 s. Tests: tests/test_tool_envelopes.py test_the_scan_table_answers_like_a_scan_from_each_start (random fuzz vs reference_scan), test_a_long_unclosed_reply_is_parsed_quickly."
-evidence: "`return _balanced(self.text, start, self.failed)`"
-hash: "span2:8c947261245ab8ac"
-quote: "quote:31299722b3095604"
-written: "2026-12-18"
-commit: "d970c62"
+text: "One per _find, shared by _legacy_calls and _json_calls. object_end(start) runs _scan forward over _SCANNED once and caches (exclusive end, missing } count) or None (EOF in a string) for repeats of the first start. The second DISTINCT start triggers _build once over the whole reply's quote/backslash/brace positions × (OUT/IN/ESC); subsequent queries use that table, not repeated scans. envelope checks failed and passes failed and guarded to _balanced. Tests: tests/test_tool_envelopes.py -k \"scan_table or long_unclosed\". Offline split_tool_calls medians: .venv\\Scripts\\python.exe -I -B _scratch\\parser_speed\\bench.py (no --trial)."
+evidence: "`self._first_end = self._scan(start)`"
+hash: "span2:32c8c5b374dee5df"
+quote: "quote:7d51c9bd7b068db5"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -511,12 +637,12 @@ file: "src/qwen_proxy/tools.py"
 symbol: "_balanced"
 ordinal: 0
 kind: "how"
-text: "Repairs up to _REPAIRS missing brackets in a {\"tool_calls\": ...} envelope. End-of-text repair depends on where the text was cut: if only the outer envelope frame is still open (len(stack) == 1: the list's ] is in the text), it is completed whatever the calls hold, so `{\"tool_calls\": [{\"name\": X}]` becomes a call with {} (same as d970c62). If the cut is inside the list, the last call object (a _Frame with call=True: a { directly in the tool_calls list) must have an \"arguments\"/\"parameters\" key, itself or in its closed \"function\" object (propagated in pop()); otherwise None and the text stays (with the leftover WARNING). Tests: tests/test_tool_envelopes.py test_a_closed_list_missing_only_the_final_brace_is_completed, test_a_cut_inside_the_list_with_no_arguments_stays_text."
-evidence: "`if len(stack) > 1 and not (any(frame.args for frame in stack[open_call:]) if open_call is not None`"
-hash: "span2:a30dee834f6611bc"
-quote: "quote:2f5b97e136b1d7e5"
-written: "2026-12-18"
-commit: "d970c62"
+text: "Repairs up to _REPAIRS brackets. With a closed list, even a name-only call can lack the outer brace; with a cut inside the list, the last call needs arguments/parameters on itself or in its function (propagated in pop). Independently, tracks shallow call and function keys; misplaced or duplicate keys mark the envelope start in scanner.guarded even if decoding fails or the cut hides a value. The strict keyed reader checks the ORIGINAL text, not these repairs. Tests: test_tool_envelopes.py cut cases and test_agent_envelopes.py."
+evidence: "`fields = item[\"function\"] if inner else item`"
+hash: "span2:8d3f6467b0652a90"
+quote: "quote:5e934aaabb844338"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -525,12 +651,12 @@ file: "src/qwen_proxy/tools.py"
 symbol: "_find"
 ordinal: 0
 kind: "how"
-text: "Order: native, legacy, _json_calls (fills `data`, `between`), drop native/legacy inside data, fence rule (fenced calls with >PROSE_LIMIT prose after the fence), then the per-call prose rule: walking distinct call ends from the last, the first end with >PROSE_LIMIT prose after (markup + `between` excluded) rejects every JSON call ending there or earlier. Before 2026-12-18 only the LAST call was checked, so a mid-answer example ran beside a real tail call (this also means a real call followed by an invented result + pages + a quoted example now leaks while the example runs — HEAD ran both). No `until`/invented-turn cut any more. Then _frames/_surplus markup and de-dup. rollover.summary_problem also calls _find."
-evidence: "`for last in sorted({c.end for c in loose}, reverse=True):`"
-hash: "span2:0bde87ef12e2a35b"
-quote: "quote:1dbe713b74974227"
-written: "2026-12-18"
-commit: "adeca54"
+text: "Build names + schemas once; native and legacy calls block JSON starts, then _json_calls fills data and between using the same schemas. Native/legacy starts inside data are removed. Closed fences followed by >PROSE_LIMIT prose reject their calls. Walk non-native call ends from the last: the first with >PROSE_LIMIT prose after (markup and between excluded) rejects all ending there or earlier. Sort by start, add _frames and _surplus markup, then de-duplicate by (name, sorted arguments JSON). Both split_tool_calls and rollover.summary_problem use _find."
+evidence: "`json_calls = _json_calls(text, names, blocked, rejected, dropped, scanner, data, between, schemas)`"
+hash: "span2:9dab937313de569f"
+quote: "quote:ad87030cb78d0419"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -585,12 +711,12 @@ file: "src/qwen_proxy/tools.py"
 symbol: "_json_calls"
 ordinal: 0
 kind: "how"
-text: "JSON calls count when the object starts a statement OR is a {\"tool_calls\":[...]} wrapper ending its line. Broken envelopes: _salvage only at a _salvage_site. Every successful read goes into `data`. A call-shaped `{` (_CALL_START) that does not parse becomes a broken `data` span ONLY if its raw brackets close (_raw_ends: one stack pass, types and strings ignored); one that never closes (a mention, an elided example) holds nothing. Inside a broken span a parsed call is data UNLESS: it is the next item of the envelope's own list (`item` chain), OR it stands in list position (_list_item: after [ or , — or `:` after a `}` or at list depth — and before , or ]) and is either outside a string by a naive quote count from the span start or at the list's raw depth (2), OR only whitespace/closers follow it to the end of the text (a tail call, as at HEAD). `between` = broken text between two such calls, excluded from _find's per-call prose rule. Invariant (checked by _scratch/tool_leak3/diff3.py): never runs a call HEAD does not run. Tests: tests/test_tool_leak_tag.py; mutants _scratch/tool_leak3/mutants_fix.py (7/7)."
-evidence: "`if pos < broken[1] and (pos == item or _list_item(text, pos, end, depth == listed)`"
-hash: "span2:b2b27ebef9fac8e8"
-quote: "quote:baffd731c38b9a28"
-written: "2026-12-18"
-commit: "adeca54"
+text: "A _DIRECT marker inside scanner.object_end bypasses _read_object for direct salvage. Otherwise parsed wrappers with guarded or misplaced keys use keyed salvage. Only a failed ordinary salvage with a guarded start, no earlier calls/markup and remaining salvage budget retries in mixed mode. After _brackets_closed checks the prefix, rejected direct/keyed or guarded spans are skipped as a unit. Tests: test_agent_envelopes.py, test_tool_leak_tag.py."
+evidence: "`if not read and not mode and pos in scanner.guarded and not earlier and salvages < _SALVAGES:`"
+hash: "span2:0d6f13139afb1415"
+quote: "quote:3e41afcc3614311a"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -599,12 +725,12 @@ file: "src/qwen_proxy/tools.py"
 symbol: "_salvage"
 ordinal: 0
 kind: "how"
-text: "Call-by-call recovery of a {\"tool_calls\": [ envelope that _read_object rejects (qwen3.8-max shapes A-D). Gate in _json_calls: _salvage_site (envelope at column 0, i.e. text[pos-1]==\"\\n\" or pos 0; outside fences, or on the line right below a ``` / ```json* opener), at most _SALVAGES=4 attempts per reply, and _brackets_closed(text before it, less parsed-call spans). _salvage_call: keys in _CALL_KEYS, no key twice, values valid JSON without NaN (_DECODER parse_constant), `:` accepted for `,` between pairs, a call left open (no `}`) only before `,`/`]` and only if its arguments hold no object (else a `}` lost inside would move pairs). Between calls only commas; after them a `]`, no comma after it, then only whitespace/closers to the END of the reply (or to a closing fence that ends it). A cut list is NOT accepted. Every name via _resolve, arguments a dict. Tests: tests/test_tool_leak_tag.py (SHOWN/TAIL/OTHER tables, fuzz); mutants _scratch/tool_leak2/mutants.py (29/29 killed 2026-12-18)."
-evidence: "`if i < len(text):`"
-hash: "span2:71ea309b8d792e8a"
-quote: "quote:5dbbf192fad0bc8b"
-written: "2026-12-18"
-commit: "2280c41"
+text: "Keyed mode re-decodes the complete original wrapper. Direct and mixed modes check intact siblings with _checked_call, accumulate saw_keyed from _misplaced(item), and read malformed siblings with _flat_call. Mixed requires saw_keyed. Both require the outer brace if saw_keyed; a direct batch without keyed items needs the closing list only. Tests: test_agent_envelopes.py (FakeTransport), test_tool_leak_tag.py."
+evidence: "`if saw_keyed and not gap.rstrip().endswith(\"}\"):`"
+hash: "span2:860b7c36ad304cf0"
+quote: "quote:a6e521d78f6fac66"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -629,5 +755,17 @@ text: "USAGE: read() gathers the 5 parts (_READS) in parallel through transport.
 hash: "span2:2ebd967c7d902e07"
 written: "2026-12-18"
 commit: "2280c41"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/wireguard.py"
+symbol: "trusted"
+ordinal: 0
+kind: "how"
+text: "RequestGuard, McpEndpoint and dashboard share this HTTP socket/peer and header check. Port 80 permits independent bare or :80 forms of the configured IP in Host and Origin. The server socket still needs the actual port. tests/test_wireguard_guard.py port80 supplies the bound port because HTTPX ASGITransport uses URL.port (None for HTTP port 80)."
+hash: "span2:11d197175f2515a1"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---

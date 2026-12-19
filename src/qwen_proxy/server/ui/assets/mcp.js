@@ -3,6 +3,7 @@
 import { get, post, seg } from "./api.js";
 import { el, setText, stateBox, trunc, none, badge, toggle, fmtTime, plural, fill } from "./dom.js";
 import { openServerForm, openServerDelete, openImport } from "./mcp_form.js";
+import { endpoint } from "./connections.js";
 
 const TOOLS_TIMEOUT = 45000;
 
@@ -16,9 +17,26 @@ export function createMcp(panel) {
   const pathNote = el("p", { class: "muted small" });
   const list = el("div", { class: "servers" });
 
+  const incoming = endpoint("Local MCP");
+  const hint = el("p", { class: "panel-sub" });
+  const offered = el("p", { class: "panel-sub" }, "Tools: ", el("code", { text: "ask_qwen" }), ", ",
+    el("code", { text: "list_qwen_models" }), ", ", el("code", { text: "qwen_agent" }));
+  function updateEndpoint(url) {
+    incoming.update(url);
+    offered.hidden = typeof url !== "string" || !url.trim();
+    setText(hint, !offered.hidden ? "Use this URL in a Streamable HTTP client on this computer."
+      : url === null ? "Local MCP requires a loopback address and the qwen-proxy[mcp] extra." : "No local MCP URL reported by this server.");
+  }
+  updateEndpoint();
   panel.append(
-    el("div", { class: "panel-head" }, el("h2", { text: "MCP servers" }), el("span", { class: "spacer" }), updated,
-      el("div", { class: "toolbar" }, add, importButton, refresh)),
+    el("div", { class: "panel-head" }, el("h2", { text: "MCP" })),
+    el("section", { class: "card mcp-incoming", "aria-labelledby": "mcp-incoming-title" },
+      el("h3", { id: "mcp-incoming-title", text: "Incoming connections" }), hint,
+      el("dl", { class: "endpoints" }, incoming.node), offered),
+    el("div", { class: "panel-head" },
+      el("div", { class: "panel-title" }, el("h3", { text: "Downstream servers" }),
+        el("p", { class: "panel-sub" }, "These supply tools to ", el("code", { text: "qwen_agent" }), ". Only always-allowed tools are offered.")),
+      el("span", { class: "spacer" }), updated, el("div", { class: "toolbar" }, add, importButton, refresh)),
     warning, pathNote, state.node, list,
   );
 
@@ -216,7 +234,7 @@ export function createMcp(panel) {
     if (!servers.length) {
       list.replaceChildren();
       cards.clear();
-      state.empty("No MCP servers configured", "Add one with \"Add server\", or import the ones Claude Code already uses.");
+      state.empty("No downstream servers configured", "Add one with \"Add server\", or import the ones Claude Code already uses.");
       return;
     }
     state.hide();
@@ -252,5 +270,5 @@ export function createMcp(panel) {
     }
   }
 
-  return { show: load, hide() {} };
+  return { show: load, hide() {}, updateEndpoint };
 }

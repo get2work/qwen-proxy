@@ -288,7 +288,7 @@ class ChatCache:
             chains.append(chain)
         plan = _Plan(
             end=chain,
-            chars=sum(_chars(m) for m in turns),
+            chars=0,
             model=f"{request.model}|{request.chat_type}",
             model_id=request.model,
             account=_account(request),
@@ -304,20 +304,19 @@ class ChatCache:
         )
         if match is None:
             self.last_reason = "no cached chat"
-            return plan
-        key = chains[match]
-        record = self._records[key]
-        suffix = turns[match + 1:]
-        reason = self._mismatch(plan, record, suffix)
-        if reason:
+        else:
+            key = chains[match]
+            record = self._records[key]
+            suffix = turns[match + 1:]
+            reason = self._mismatch(plan, record, suffix)
+            if reason is None:
+                plan.key, plan.record, plan.suffix = key, record, _named_results(turns[match], suffix)
+                plan.handoff, plan.tail, plan.summarized = record.handoff, record.tail, record.summarized
+                return plan
             self.last_reason = reason
             if reason == "too large":
                 plan.rollover, plan.rollover_key, plan.new = record, key, len(suffix)
-            return plan
-        plan.key, plan.record, plan.suffix = key, record, _named_results(turns[match], suffix)
-        # What the chat holds, not the client's history: they differ after a summary rollover.
-        plan.chars = record.chars + sum(_chars(m) for m in suffix)
-        plan.handoff, plan.tail, plan.summarized = record.handoff, record.tail, record.summarized
+        plan.chars = sum(_chars(m) for m in turns)
         return plan
 
     @staticmethod
@@ -344,6 +343,8 @@ class ChatCache:
             return "too large"
         if record.busy:
             return "busy"
+        # What the chat holds, not the client's history: they differ after a summary rollover.
+        plan.chars = size
         return None
 
     def _store(self, plan: _Plan, done: DoneEvent, reply: Message, *, previous: str | None, record: _Record | None) -> None:

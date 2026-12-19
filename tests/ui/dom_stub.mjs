@@ -284,6 +284,7 @@ class ElementNode extends NodeBase {
 
   setAttribute(name, value) {
     this.attributes.set(String(name).toLowerCase(), String(value));
+    if (name.startsWith("data-")) this.dataset[name.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = String(value);
   }
 
   getAttribute(name) {

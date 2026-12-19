@@ -1,4 +1,4 @@
-"""End to end through the entry points: ``qwen-proxy serve``, ``qwen-proxy-mcp`` and the HTTP transport.
+"""End to end through the entry points: ``qwen-proxy serve``, the MCP tools and the HTTP transport.
 
 Faked only at the edges: uvicorn.run (serve), the MCP SDK connection (qwen_agent), the
 midtoken collector, and Qwen itself (FakeQwen, or a local aiohttp server for HttpTransport).
@@ -7,8 +7,6 @@ midtoken collector, and Qwen itself (FakeQwen, or a local aiohttp server for Htt
 from __future__ import annotations
 
 import json
-import socket
-import time
 from contextlib import asynccontextmanager
 
 import httpx
@@ -25,7 +23,7 @@ from qwen_proxy.http_transport import HttpTransport
 from qwen_proxy.mcp import config as mcp_config
 from qwen_proxy.mcp import manager as manager_mod
 from qwen_proxy.mcp.agent import HttpStatusError
-from qwen_proxy.mcp.server import LocalServer, QwenTools
+from qwen_proxy.mcp.server import QwenTools
 from qwen_proxy.projects import PROJECTS
 from qwen_proxy.server.app import create_app
 from qwen_proxy.settings import Settings, get_settings, set_settings
@@ -43,12 +41,6 @@ def fresh_state(monkeypatch):
     yield
     CACHE.clear()
     PROJECTS.clear()
-
-
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 # ---------------------------------------------------------------------------
@@ -87,7 +79,7 @@ def test_bare_flags_mean_serve(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# qwen-proxy-mcp tools against the in-process app
+# MCP tools against the in-process app
 
 
 def asgi_http(app):
@@ -174,28 +166,6 @@ async def test_qwen_agent_runs_an_mcp_tool_and_reuses_the_chat(isolated_home, mo
     assert len(qwen.called("create_chat")) == 1
     second = qwen.prompts()[1]
     assert "[Tool response: fs__read (id=call_" in second and "contents of a.txt: hello" in second
-
-
-# ---------------------------------------------------------------------------
-# qwen-proxy-mcp --start-server: the real app in a uvicorn thread
-
-
-def test_local_server_starts_the_real_app():
-    set_settings(Settings())
-    port = free_port()
-    local = LocalServer(f"http://127.0.0.1:{port}")
-    assert local.start() is True
-    try:
-        deadline = time.monotonic() + 15
-        while not local.healthy(0.5):
-            assert time.monotonic() < deadline, "qwen-proxy did not come up"
-            time.sleep(0.1)
-        body = httpx.get(f"http://127.0.0.1:{port}/health").json()
-        assert body["service"] == "qwen-proxy"
-        assert LocalServer(f"http://127.0.0.1:{port}").start() is False  # one already answers
-    finally:
-        local.stop()
-    assert not local.thread.is_alive()
 
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 """Mcp.json reading/writing and `mcp import claude` (spec §8, §9).
 
 Public API: ServerEntry, config_path, server_names, load_servers, save_server, replace_server, remove_server, set_disabled,
-set_auto_approve, set_allowed_tools, expand_vars, is_self_command, ImportCandidate, claude_candidates, merge_candidates.
+set_auto_approve, set_allowed_tools, expand_vars, is_self_command, self_reason, ImportCandidate, claude_candidates, merge_candidates.
 Extra public helpers (for the CLI's ``mcp`` subcommand and the dashboard): validate, field_problems, entry_from_json,
 log_path_for, is_mask, mask_arg, masked_args, unmask_args, mask_url, unmask_url, describe_target, list_lines, candidate_line,
 select_candidates, probe_tools, tool_lines.
@@ -22,7 +22,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from ..errors import ConfigError
 from ..settings import get_settings
@@ -559,6 +559,42 @@ def is_self_command(command: str, args: Sequence[str]) -> bool:
     return False
 
 
+def _upstream_path(path: str) -> str:
+    # HTTPX removes dot segments before ASGI decodes escapes. Empty segments count, even before '..'.
+    parts: list[str] = []
+    for part in path.removeprefix("/").split("/"):
+        if part == "..":
+            if parts:
+                parts.pop()
+        elif part != ".":
+            parts.append(part)
+    return unquote("/" + "/".join(parts))
+
+
+def self_reason(entry: ServerEntry) -> str | None:
+    """Why this upstream would call the proxy itself, if it would."""
+    if entry.transport == "stdio":
+        return "runs qwen-proxy-mcp itself" if is_self_command(entry.command or "", entry.args) else None
+
+    from ..server.guard import loopback_host
+
+    try:
+        url = urlsplit(entry.url or "")
+        host, port = url.hostname, url.port
+    except ValueError:
+        return None
+    if url.scheme != "http" or not host:
+        return None
+    if _upstream_path(url.path) not in ("/mcp", "/mcp/"):
+        return None
+    settings = get_settings()
+    if not loopback_host(settings.host) or (80 if port is None else port) != settings.port:
+        return None
+    if loopback_host(host) or host == settings.wireguard.partition("/")[0]:
+        return "points to this proxy's /mcp endpoint"
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Masking for listings
 
@@ -868,8 +904,8 @@ def _status_against(
     candidate: ImportCandidate, ours: Sequence[ServerEntry], earlier: Sequence[ImportCandidate]
 ) -> tuple[ImportStatus, str]:
     entry = candidate.entry
-    if entry.transport == "stdio" and is_self_command(entry.command or "", entry.args):
-        return "self", "runs qwen-proxy-mcp itself"
+    if reason := self_reason(entry):
+        return "self", reason
     for mine in ours:
         if mine.name == entry.name:
             if mine.same_server(entry):

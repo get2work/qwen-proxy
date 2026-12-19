@@ -1,9 +1,8 @@
 # Architecture
 
-qwen-proxy is one Python package, `qwen_proxy` (src layout), with two commands:
-`qwen-proxy` (`cli:main`) and `qwen-proxy-mcp` (`mcp.server:main`). The behaviour it
-implements is specified in [SPEC.md](SPEC.md) (§N below); user-facing behaviour is in the
-[README](../README.md).
+qwen-proxy is one Python package, `qwen_proxy` (src layout), with one command:
+`qwen-proxy` (`cli:main`). The behaviour it implements is specified in [SPEC.md](SPEC.md)
+(§N below); user-facing behaviour is in the [README](../README.md).
 
 ## Layers
 
@@ -23,8 +22,9 @@ OpenAI client ──HTTP──> server/app.py ─┬─> apikey.KEYS        (whi
                                                v
                                          chat.qwen.ai
 
-MCP client ──stdio──> mcp/server.py ──HTTP──> a running qwen-proxy (never imports client)
-                         └─ qwen_agent: mcp/agent.py + mcp/manager.py ──> configured MCP servers
+MCP client ──Streamable HTTP──> /mcp ──> mcp/server.py ──HTTP──> the same proxy's /v1 routes
+                                            └─ qwen_agent: mcp/agent.py + mcp/manager.py
+                                                               └─> configured MCP servers
 ```
 
 The two interfaces between layers are in `contracts.py`: **`Transport`** (how bytes reach
@@ -40,14 +40,15 @@ only after output has started. Settings are read at use time with `settings.get_
 | `errors.py` | `QwenError` hierarchy and `classify()` (status, OpenAI error type and code). |
 | `settings.py` | Setting registry, `Settings`, precedence flags > env > `.env` > `~/.qwen-proxy/config.env` > defaults (§7). |
 | `settings_store.py` | `config set/unset/list`: quoting, masking, atomic writes. |
-| `cli.py` | `qwen-proxy [serve] / config / mcp / warmup / chats / doctor / usage / update` (§8). `serve` installs the settings and runs `uvicorn.run("qwen_proxy.server.app:app")`; bare flags mean `serve`. |
+| `cli.py` | `qwen-proxy [serve] / config / mcp / warmup / chats / doctor / usage / update` (§8). Bare flags mean `serve`. It runs one uvicorn app on loopback by default. The optional [WireGuard listener](../README.md#wireguard) adds a private IP on the same actual port, not another process. |
+| `wireguard.py` | `interface` validates the private IPv4 address and prefix. `trusted` checks the actual socket addresses, source subnet, exact `Host` and same origin, rejecting forwarded requests. Both `RequestGuard` and `/mcp` use it. |
 | `migrate.py` | `config import-portal`: one-time copy from `~/.qwen-portal` (§16). |
 | `warmup.py` | Opens the DevTools Chrome at chat.qwen.ai to log in or finish a captcha. |
-| `server/app.py` | FastAPI app: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/embeddings`, images, video, `/v1/audio/speech`, `/v1/audio/voices`, `/health` (§3). `create_app(backend_factory=)` for tests. |
+| `server/app.py` | FastAPI app: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/embeddings`, images, video, `/v1/audio/speech`, `/v1/audio/voices`, `/health` (§3) and the `/mcp` endpoint with the `mcp` extra (§10). `create_app(backend_factory=)` for tests. |
 | `server/errors.py` | OpenAI-shaped error bodies and the SSE error frame. |
-| `server/dashboard.py` | The dashboard: `ui/` page files (extension allowlist, CSP and no-store headers via `UiHeaders`) and `/ui/api`. Writes need `X-QP-Token` (from `/ui/api/session`, same origin only) and reuse the CLI's functions (`settings_store`, `chats.delete_chats`, `mcp.config`); adding/editing MCP servers and projects also needs `Sec-Fetch-Site: same-origin`. `QWEN_PROXY_UI=0` makes every `/ui` path 404. API: [DASHBOARD.md](DASHBOARD.md). |
+| `server/dashboard.py` | The dashboard: `ui/` page files (extension allowlist, CSP and no-store headers via `UiHeaders`) and `/ui/api`. Writes need `X-QP-Token` (from `/ui/api/session`) and a same-origin check (`Sec-Fetch-Site` on the primary listener, exact `Origin` on WireGuard). They reuse the CLI's functions (`settings_store`, `chats.delete_chats`, `mcp.config`). `QWEN_PROXY_UI=0` makes every `/ui` path 404. API: [DASHBOARD.md](DASHBOARD.md). |
 | `server/eventlog.py` | In-memory log ring (2000 lines, `mask`ed) and request summaries (200, `RequestRecorder` middleware on `/v1/*`); lanes add to the current summary with `note()` (a context variable). |
-| `server/guard.py` | `RequestGuard` middleware: 403 for a non-loopback `Host` or a foreign `Origin` (QWEN_PROXY_ALLOWED_HOSTS / _ORIGINS, QWEN_PUBLIC_URL). |
+| `server/guard.py` | `RequestGuard` middleware: checks `Host` and `Origin` (loopback by default). The optional private listener restricts peers to the configured CIDR. `/ui` and `/mcp` get no CORS. |
 | `models.py` | Model-id grammar `base[-suffix…][@project]` (`parse_model_id`), fallback catalog, `/v1/models` variants. |
 | `apikey.py` | API-key forms, `account_id` (sha256 of the key), `KEYS` token store with refresh (in the background ahead of expiry), `pick_key`. |
 | `projects.py` | `project_from_request` (header > `@suffix` > prompt directory > default) and `PROJECTS` registry (find/create, 60 s re-check in the background, prompt-name fallback to the default) (§6). |
@@ -75,9 +76,10 @@ only after output has started. Settings are read at use time with `settings.get_
 | `http_transport.py` | Browser-less transport (aiohttp); every request carries WAF headers from `waf/`. |
 | `waf/fingerprint.py`, `ssxmod.py`, `bxua.py`, `midtoken.py` | Fingerprint row, `ssxmod_itna*` cookies, `bx-ua`, `bx-umidtoken` (§2.3). Import from the submodules; the package re-exports nothing. |
 | `mcp/config.py` | `mcp.json` (Claude Code format), validation, masking for listings, `mcp import claude`, recursion guard, `probe_tools`. |
-| `mcp/manager.py` | `McpManager`: one owner task per MCP server, tool naming `server__tool`, calls with timeouts. |
+| `mcp/manager.py` | `McpManager`: outbound connections over stdio, Streamable HTTP or SSE, one owner task per MCP server, tool naming `server__tool`, calls with timeouts. |
 | `mcp/agent.py` | `Agent`: the tool loop over `/v1/chat/completions` (§9). |
-| `mcp/server.py` | `qwen-proxy-mcp`: `ask_qwen`, `list_qwen_models`, `qwen_agent`; `--start-server` runs the app in a uvicorn thread (`LocalServer`) (§10). |
+| `mcp/http.py` | `McpEndpoint`: stateless Streamable HTTP at `POST /mcp` for loopback clients and, if enabled, permitted WireGuard peers. The app lifespan starts and stops the SDK session manager (§10). |
+| `mcp/server.py` | `build_server` exposes `QwenTools` (`ask_qwen`, `list_qwen_models`, `qwen_agent`) to the MCP client (§10). |
 
 ## One chat request
 
@@ -92,6 +94,15 @@ only after output has started. Settings are read at use time with `settings.get_
    key once and retries.
 5. `QwenClient` builds the prompt (`tools`), streams through the Transport, decodes chunks
    (`sse`), holds content when tools are offered and splits tool calls at the end.
+   Only if parsing fails on a complete reply of bare, invalid tool-call JSON can the optional
+   local model suggest punctuation changes. It receives the structure with values masked,
+   never images. A suggestion cannot supply names or values. A rejected suggestion or a
+   timeout leaves the text alone. This is not a chat route or a backup model.
+   [Answer review](../README.md#optional-answer-review) is a separate opt-in. It sends a bounded,
+   potentially sensitive assistant excerpt, not history, to classify suspect unparsed replies
+   with tools (`suspicious`) or also buffer and check ordinary web answers (`all`). Only a
+   high-confidence leak or simulated result backed by the proxy's own checks can trigger a fixed
+   warning in place of the answer. Review never turns generated text into calls or answer edits.
 6. Streaming responses wait up to 0.5 s for the first event (so early errors are HTTP errors),
    then send a role chunk, one chunk per event, keep-alives during silence, and an error frame
    if the stream fails later.
@@ -174,6 +185,14 @@ settings (`account.ACCOUNT`) and Qwen's usage (`usage.USAGE`), then read the acc
 All are GETs (and the member plan's read-only POST query); a failure is only logged. `_watch_updates`
 runs `updates.UPDATES.watch()` (GitHub, unless `QWEN_PROXY_UPDATE_CHECK=off`). Neither runs when
 `create_app` gets a `backend_factory` (tests).
+
+[Local assistance](../README.md#local-assistance) is off by default. `external` uses an existing
+loopback server such as llama.cpp on Windows or MLX-VLM. An explicit `QWEN_PROXY_MLX_URL` selects
+the standard OpenAI Chat Completions request body. No endpoint credentials are sent. Without a URL,
+the proxy uses `127.0.0.1` and `QWEN_PROXY_MLX_PORT`. `QWEN_PROXY_MLX_MODEL_ID` overrides the MLX
+preset's model ID for external requests. Only an explicit local choice of `managed` on Apple Silicon
+allows startup to install MLX-VLM in a private virtual environment and download and load the
+selected weights. Weekly upgrades of that environment are a separate opt-in, checked at startup.
 
 ## Tests
 

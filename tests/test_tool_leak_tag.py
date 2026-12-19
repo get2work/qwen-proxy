@@ -785,12 +785,12 @@ FLAT_TOOLS = [
     _schema_tool("tag", {"tags": {"type": "array"}}, ["tags"]),
     _schema_tool("optstr", {"path": S, "encoding": S, "content": S}, ["path", "content"]),
 ]
-AKEBI, SA = "https://github.com/Taiga74164/Akebi-Silver", "https://github.com/Taiga74164/Sa..."
-LIVE_FLAT = (f'{{"tool_calls": [{{"name": "fetch_url": "{AKEBI}", "max_chars": 10000}}, '
-             f'{{"name": "fetch_url": "{SA}", "max_chars": 8000}}, '
-             '{"name": "fetch_url": "https://github.com/Taiga74164/Akebi-GC", "max_chars": 6000}]]')
-LIVE_FLAT_CALLS = [("fetch_url", {"url": AKEBI, "max_chars": 10000}), ("fetch_url", {"url": SA, "max_chars": 8000}),
-                   ("fetch_url", {"url": "https://github.com/Taiga74164/Akebi-GC", "max_chars": 6000})]
+FIRST_URL, SHORT_URL = "https://example.org/first", "https://example.org/se..."
+LIVE_FLAT = (f'{{"tool_calls": [{{"name": "fetch_url": "{FIRST_URL}", "max_chars": 10000}}, '
+             f'{{"name": "fetch_url": "{SHORT_URL}", "max_chars": 8000}}, '
+             '{"name": "fetch_url": "https://example.org/third", "max_chars": 6000}]]')
+LIVE_FLAT_CALLS = [("fetch_url", {"url": FIRST_URL, "max_chars": 10000}), ("fetch_url", {"url": SHORT_URL, "max_chars": 8000}),
+                   ("fetch_url", {"url": "https://example.org/third", "max_chars": 6000})]
 FLAT_OPENING = "Let me look at the three repositories the notes point to before deciding:"
 
 
@@ -832,8 +832,8 @@ FLAT_BAD = {
     "two bare values for two required strings": flat('{"name": "write_file": "a.md", "hello"}'),
     "a bare value of no required parameter's type": flat('{"name": "fetch_url": 10000}'),
     "a bare value whose type only an optional parameter has": flat('{"name": "run_shell": 30, "command": "ls"}'),
-    "an unknown key": flat(f'{{"name": "fetch_url": "{AKEBI}", "depth": 2}}'),
-    "a keyed value of the wrong type": flat(f'{{"name": "fetch_url": "{AKEBI}", "max_chars": "10000"}}'),
+    "an unknown key": flat(f'{{"name": "fetch_url": "{FIRST_URL}", "depth": 2}}'),
+    "a keyed value of the wrong type": flat(f'{{"name": "fetch_url": "{FIRST_URL}", "max_chars": "10000"}}'),
     "a bare value for a parameter also keyed": flat('{"name": "fetch_url": "https://a", "url": "https://b"}'),
     "a key twice": flat('{"name": "fetch_url": "https://a", "max_chars": 1, "max_chars": 2}'),
     "two bare values for one parameter": flat('{"name": "fetch_url": "https://a", "https://b"}'),
@@ -938,3 +938,155 @@ def test_calls_with_arguments_read_as_before_under_real_schemas(text, calls, con
     props = {"path": S, "offset": I, "limit": I, "pattern": S}
     offered = [_schema_tool(n, props, []) for n in ("read_file", "glob")]
     assert split(text, caplog, offered) == (calls, content, [])
+
+
+# A colon and the whole argument dictionary, not a bare object parameter.
+LOOKUP = _schema_tool("lookup", {"query": S}, ["query"])
+ENTRY = {"type": "object", "properties": {"label": S, "state": {"type": "string", "enum": ["done", "open"]}},
+         "required": ["label", "state"]}
+LIST_TOOL = {"name": "set_list", "parameters": {"type": "object", "properties": {
+    "entries": {"type": "array", "items": ENTRY}, "updates": {"type": "array"}}}}  # no required keys
+DIRECT_TOOLS = [LOOKUP, LIST_TOOL, _schema_tool("page", {"path": S, "offset": I, "limit": I}, ["path"]),
+                _schema_tool("find_item", {"pattern": S, "glob": S}, ["pattern"])]
+ONE = '{"name":"lookup":{"query":"one"}}'
+TWO = '{"name":"lookup":{"query":"two"}}'
+PAGE = '{"name":"page":{"path":"a","offset":0,"limit":5}}'
+LIST = '{"name":"set_list":{"entries":[{"label":"Y","state":"done"}]}}'
+MIXED = flat('{"name":"lookup":"abc"}', LIST, tail="]")
+DIRECT = flat(ONE, TWO, PAGE, tail="]}")
+FIND = flat('{"name":"find_item":{"pattern":"x","glob":"**/*.txt"}}',
+            '{"name":"find_item":{"pattern":"y","glob":"**/*.txt"}}', PAGE, tail="]}")
+
+
+def test_direct_mixed_batch_needs_an_unambiguous_scalar(caplog):
+    want = [("lookup", {"query": "abc"}), ("set_list", {"entries": [{"label": "Y", "state": "done"}]})]
+    assert split(MIXED, caplog, DIRECT_TOOLS) == (want, "", [])
+    competing = _schema_tool("lookup", {"query": S, "alias": S}, ["query"])
+    got, left, warnings = split(MIXED, caplog, [competing, LIST_TOOL])
+    assert (got, left) == ([], MIXED)
+    assert len(warnings) == 1 and "2 place(s)" in warnings[0]
+
+
+def test_direct_keeps_the_arguments_and_order_after_prose(caplog):
+    want = [("lookup", {"query": "one"}), ("lookup", {"query": "two"}),
+            ("page", {"path": "a", "offset": 0, "limit": 5})]
+    assert split("Ready.\n\n" + DIRECT, caplog, DIRECT_TOOLS) == (want, "Ready.", [])
+    assert split(FIND, caplog, DIRECT_TOOLS) == ([("find_item", {"pattern": x, "glob": "**/*.txt"})
+                                                  for x in ("x", "y")] + want[-1:], "", [])
+
+
+def test_direct_accepts_a_checked_sibling_but_not_an_object_parameter(caplog):
+    normal = '{"name":"lookup","arguments":{"query":"two"}}'
+    assert split(flat(ONE, normal, tail="]}"), caplog, DIRECT_TOOLS) == (
+        [("lookup", {"query": "one"}), ("lookup", {"query": "two"})], "", [])
+    text = flat('{"name":"box":{"entry":{"label":"Y","state":"done"}}}', tail="]}")
+    assert split(text, caplog, [_schema_tool("box", {"entry": ENTRY}, ["entry"])])[:2] == ([], text)
+
+
+def test_direct_does_not_revive_an_earlier_example(caplog):
+    shown = '```json\n{"name":"lookup","arguments":{"query":"one"}}\n```'
+    text = shown + "\n\n" + DIRECT.replace("two", "z" * (tools.PROSE_LIMIT + 1))
+    assert split(text, caplog, DIRECT_TOOLS)[:2] == ([], text)
+
+
+def test_direct_treats_string_contents_as_data(caplog):
+    value = ' ]}, "query": "two"\n<function=lookup></function> ☃ '
+    text = flat('{"name":"lookup":' + json.dumps({"query": value}) + '}', tail="]}")
+    assert split(text, caplog, DIRECT_TOOLS) == ([("lookup", {"query": value})], "", [])
+
+
+@pytest.mark.parametrize("where", [*SHOWN.values(), "Done. @", "> @", '"@"', "```json\n@\n```", "```\n@",
+                                   "~~~json\n@", "@\nMore.", '> Quoted\n@', '"\n@', 'Example:\n@'])
+def test_direct_shown_or_inline_stays_text(where, caplog):
+    text = where.replace("@", FIND)
+    got, left, warnings = split(text, caplog, DIRECT_TOOLS)
+    assert (got, left) == ([], text)
+    assert len(warnings) == 1 and "tool call left in the reply text" in warnings[0]
+
+
+@pytest.mark.parametrize("bad", [
+    '{"name":"lookup":{}}', '{"name":"set_list":{}}', '{"name":"lookup",{"query":"one"}}',
+    '{"name":"lookup":{"query":"one"},"alias":"two"}', '{"name":"lookup":{"query":"one"},"two"}',
+    '{"name":"lookup":{"query":"one","alias":"two"}}', '{"name":"lookup":{"query":true}}',
+    '{"name":"lookup":{"query":"one","qu\\u0065ry":"two"}}',
+    '{"name":"lookup":{"query":"one"},"name":"lookup"}', '{"name":"lookup":{"query":"one"}',
+    '{"name":"lookup":{"query":"one",}}', '{"name":"lookup":{"query":"one\ntwo"}}',
+    '{"name":"page":{"offset":0}}', PAGE.replace(':0', ':false'),
+    LIST.replace('"Y"', '"X","label":"Y"'), LIST.replace('"done"', '"other"'),
+    LIST.replace('"label":"Y",', ''), LIST.replace('"Y"', '1'), LIST.replace('"Y"', 'NaN'),
+    '{"name":"unknown":{"query":"one"}}', '{"name":"lookup":"quer"}',
+    '{"name":"lookup":{"name":"lookup","arguments":{"query":"inner"}}}',
+    '{"name":"lookup":{"query":[{"name":"lookup","arguments":{"query":"inner"}}]}}',
+    '{"name":"lookup","arguments":{"query":1}}', '{"name":"set_list":{"updates":[1e999]}}',
+])
+def test_direct_rejects_the_entire_batch_with_a_bad_member(bad, caplog):
+    for text in (flat(ONE, bad, tail="]}"), flat(bad, TWO, tail="]")):
+        got, left, warnings = split(text, caplog, DIRECT_TOOLS)
+        assert (got, left) == ([], text)
+        assert len(warnings) == 1 and "tool call left in the reply text" in warnings[0]
+
+
+@pytest.mark.parametrize("number", ["1e-400", "9007199254740993.0", "1.00000000000000001"])
+def test_direct_rejects_numbers_that_change_on_output(number, caplog):
+    offered = [LOOKUP, _schema_tool("estimate", {"budget": {"type": "number"}}, ["budget"])]
+    for sep in (':{', ',"arguments":{', ','):
+        item = '{"name":"estimate"' + sep + '"budget":' + number + ('}' if sep == ',' else '}}')
+        text = flat(ONE, item, tail="]}")
+        assert split(text, caplog, offered)[:2] == ([], text)
+    good = flat('{"name":"estimate":{"budget":1e-1}}', tail="]}")
+    assert split(good, caplog, offered) == ([("estimate", {"budget": 0.1})], "", [])
+
+
+@pytest.mark.parametrize("bad", [r'{"name":"lookup":{"query":"\ud800"}}',
+                                 r'{"name":"lookup","query":"\udfff"}',
+                                 r'{"name":"set_list":{"updates":[["\udfff"]]}}',
+                                 r'{"name":"set_list":{"updates":[{"\ud800":0}]}}'])
+def test_direct_rejects_unpaired_surrogates_even_in_untyped_items(bad, caplog):
+    text = flat(ONE, bad, tail="]}")
+    assert split(text, caplog, DIRECT_TOOLS)[:2] == ([], text)
+    pair = flat(r'{"name":"lookup":{"query":"\ud83c\udf19"}}', tail="]}")
+    assert split(pair, caplog, DIRECT_TOOLS) == ([("lookup", {"query": "\U0001f319"})], "", [])
+
+
+def test_direct_excessive_nesting_stays_text(caplog):
+    nested = '[' * 1500 + '0' + ']' * 1500
+    text = flat(ONE, '{"name":"set_list":{"updates":' + nested + '}}', tail="]}")
+    assert split(text, caplog, DIRECT_TOOLS)[:2] == ([], text)
+
+
+def test_direct_never_picks_out_a_valid_sibling_or_nested_call(caplog):
+    normal = '{"name":"lookup","arguments":{"query":"inner"}}'
+    bad = '{"name":"lookup":{"query":1}}'
+    for text in (flat(normal, bad, tail="]}"), flat(bad, normal, tail="]"), flat(ONE, normal, tail=""),
+                 flat('{"name":"lookup":\n' + normal + '}', tail="]}")):
+        got, left, warnings = split(text, caplog, DIRECT_TOOLS)
+        assert (got, left) == ([], text)
+        assert len(warnings) == 1 and "2 place(s)" in warnings[0]
+
+
+@pytest.mark.parametrize("extra", [{"type": "object"}, {"type": ["string", "object"]},
+                                   {"oneOf": [S, {"type": "object"}]}, {}, {"$ref": "#/$defs/Entry"}])
+def test_direct_an_alternative_object_slot_keeps_it_text(extra, caplog):
+    offered = [_schema_tool("lookup", {"query": S, "options": extra}, ["query"])]
+    text = flat(ONE, tail="]}")
+    assert split(text, caplog, offered)[:2] == ([], text)
+
+
+def test_direct_needs_an_exact_tool_and_known_schema(caplog):
+    for offered in ([{"name": "lookup"}], [_schema_tool("lookup", {"query": {}}, ["query"])],
+                    [_schema_tool("lookup", {"query": S}, ["other"])],
+                    [{"name": "lookup", "parameters": {"type": "string", "properties": {"query": S}}}]):
+        text = flat(ONE, tail="]}")
+        assert split(text, caplog, offered)[:2] == ([], text)
+    offered = [_schema_tool("group_find_item", {"pattern": S, "glob": S}, ["pattern"])]
+    text = flat('{"name":"find_item":{"pattern":"x"}}', tail="]}")
+    assert split(text, caplog, offered) == ([], text, [])
+
+
+def test_direct_requires_every_member_and_the_list_to_close(caplog):
+    for cut in range(1, DIRECT.rindex("]") + 1):
+        text = DIRECT[:cut]
+        assert split(text, caplog, DIRECT_TOOLS)[:2] == ([], text), cut
+    for gap in ("", ",,", ":", ",null,"):
+        text = DIRECT.replace(", ", gap, 1)
+        assert split(text, caplog, DIRECT_TOOLS)[:2] == ([], text), gap

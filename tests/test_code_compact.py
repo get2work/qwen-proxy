@@ -9,6 +9,7 @@ to the first. The outgoing JSON is read from tests/code_fakes.py's FakeQwenCode,
 from __future__ import annotations
 
 import copy
+import gc
 import json
 import logging
 import time
@@ -241,6 +242,7 @@ def test_a_history_of_one_and_a_half_megabytes_takes_well_under_a_second():
     for n in range(600):
         messages += [ask(f"call_{n}"), result(f"call_{n}", distinct[n % 300])]
     assert sum(len(m.get("content") or "") for m in messages) > 1_500_000
+    gc.collect()  # Don't charge the scan for collecting cycles left by earlier tests.
     started = time.perf_counter()
     shorter, counts = dedupe_tool_results(messages, apply=True)
     took = time.perf_counter() - started

@@ -30,7 +30,6 @@ dev = [
 
 [project.scripts]
 qwen-proxy = "qwen_proxy.cli:main"
-qwen-proxy-mcp = "qwen_proxy.mcp.server:main"
 
 [tool.setuptools.dynamic]
 version = { attr = "qwen_proxy.__version__" }

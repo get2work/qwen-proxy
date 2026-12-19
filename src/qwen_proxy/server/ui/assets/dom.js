@@ -249,11 +249,17 @@ export function plural(n, word, many = `${word}s`) {
 export function poller(fn, interval) {
   let timer = null;
   let running = false;
+  let queued = false;
   let active = false;
 
   async function tick() {
     timer = null;
-    if (!active || running) return;
+    if (!active) return;
+    if (running) {
+      queued = true;
+      return;
+    }
+    queued = false;
     running = true;
     try {
       await fn();
@@ -262,7 +268,8 @@ export function poller(fn, interval) {
     } finally {
       running = false;
     }
-    if (active) timer = setTimeout(tick, typeof interval === "function" ? interval() : interval);
+    if (queued) tick();
+    else if (active) timer = setTimeout(tick, typeof interval === "function" ? interval() : interval);
   }
 
   return {
@@ -272,7 +279,7 @@ export function poller(fn, interval) {
       tick();
     },
     stop() {
-      active = false;
+      active = queued = false;
       if (timer) clearTimeout(timer);
       timer = null;
     },

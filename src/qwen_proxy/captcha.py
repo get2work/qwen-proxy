@@ -197,6 +197,7 @@ class CaptchaState:
         self.last_tab: dict[str, Any] | None = None
         self.blocks = 0
         self._block: dict[str, Any] | None = None
+        self._block_page: CDPPage | None = None
         self._alert: asyncio.Future | None = None
 
     def begin(self, timeout: float = 180) -> None:
@@ -227,17 +228,25 @@ class CaptchaState:
         self.tab["unknown" if hidden is None else "hidden" if hidden else "visible"] += 1
         self.last_tab = tab
 
-    def block(self, seconds: float, code: str, detail: str | None = None) -> bool:
+    def block(self, seconds: float, code: str, detail: str | None = None, *, page: CDPPage | None = None) -> bool:
         """Start a hard block of ``seconds``; False when one is already in force (it is not lengthened)."""
         if self.blocked:
             return False
         now = self._clock()
         self._block = {"since": now, "until": now + seconds, "code": code, "detail": detail}
+        self._block_page = page
         self.blocks += 1
         return True
 
+    def block_started_on(self, page: CDPPage) -> float | None:
+        """Start time only for the attachment that actually saw this block, not another waiter."""
+        if self._block_page is page and self._block is not None and self.blocked:
+            return self._block["since"]
+        return None
+
     def unblock(self) -> None:
         self._block = None
+        self._block_page = None
         alert, self._alert = self._alert, None
         if alert is not None:
             alert.cancel()
@@ -315,7 +324,8 @@ def block_error() -> QwenBlocked | None:
     code = CAPTCHA._block["code"]
     what = "its block page" if code == "waf_nc_block" else f"verdict {code}"
     return QwenBlocked(f"Qwen is blocking requests from this browser for now (a hard block on its captcha, {what}); "
-                       f"retry later, in about {math.ceil(remaining)} s", retry_after=remaining)
+                       f"retry later, in about {math.ceil(remaining)} s", retry_after=remaining,
+                       retry_at=CAPTCHA._block["until"], clock=CAPTCHA._clock)
 
 
 def clear_block(why: str) -> None:
@@ -356,7 +366,7 @@ async def _hard_block(page: CDPPage, kind: CaptchaKind) -> bool:
         code, detail = "300", str(state.get("code") or "") or None
     else:
         code = "waf_nc_block"
-    if CAPTCHA.block(seconds, code, detail):
+    if CAPTCHA.block(seconds, code, detail, page=page):
         log.warning("captcha: Qwen hard-blocked it (%s%s); every request gets 503 at once for %d s, or until the "
                     "Qwen tab is reloaded", "its block page" if code == "waf_nc_block" else "verdict 300/69634",
                     f", error:{detail}" if detail else "", seconds)

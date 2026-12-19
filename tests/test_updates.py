@@ -95,6 +95,10 @@ def test_a_source_checkout_without_pip_record(tmp_path):
 
 
 def test_unknown_and_plain_package_installs(tmp_path, monkeypatch):
+    # An unborn branch stops git_head from finding the checkout when tmp_path is inside it.
+    git = tmp_path / ".git"
+    git.mkdir()
+    (git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
     assert installed(package_dir=tmp_path, dist=Dist(None)) == Installed("0.1.0", None, "package", None)
     monkeypatch.setattr(updates.metadata, "distribution",
                         lambda name: (_ for _ in ()).throw(updates.metadata.PackageNotFoundError(name)))

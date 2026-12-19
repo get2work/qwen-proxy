@@ -31,6 +31,7 @@ import contextlib
 import itertools
 import json
 import logging
+import math
 import random
 import re
 import time
@@ -39,7 +40,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-from . import cdp, tab_state, timing as timings
+from . import captcha, cdp, tab_state, timing as timings
 from .apikey import REFRESH_MARGIN, jwt_expiry, refusal_details, refusal_text
 from .captcha import CAPTCHA, _NoCaptchaAppeared, block_error, clear_block, is_challenge, visible_captcha, wait_for_human
 from .cdp import DEFAULT_PORT, CDPPage
@@ -172,6 +173,13 @@ BAXIA_READY_JS = ("(() => { const load = performance.timeOrigin, tab = " + tab_s
                   "return {page: load, tab, ready: typeof (window.AWSC && window.AWSC.configFYEx) === 'function' "
                   "&& !!window.baxiaCommon && !!(b && b.baxiaPromptInit) && !!window.baxiaInitialized "
                   "&& !!(fy && fy.getUidToken && fy.getUidToken())}; } catch (e) { return {page: load, tab, ready: false}; } })()")
+# One document, one read: the same load marker as the send gate, without its listeners or token checks.
+_RECHECK_JS = ("(() => { const origin = location.origin; "
+               "if (location.protocol !== 'https:' || window.origin !== origin) return null; "
+               "const ready = document.readyState === 'complete' && typeof fetch === 'function'; "
+               "if (!ready || origin !== " + json.dumps(QWEN_BASE_URL) + ") return null; "
+               "return {origin, ready, page: performance.timeOrigin, verification: " + captcha._VISIBLE_JS +
+               " !== null}; })()")
 # The site's Accept-Language locale (its Kz()) and the UTC offset its Timezone header shows, read once per page load.
 PAGE_ENV_JS = ("(() => ({locale: localStorage.getItem('locale') || navigator.language || 'en-US', "
                "offset: -new Date().getTimezoneOffset()}))()")
@@ -179,6 +187,10 @@ PAGE_ENV_JS = ("(() => ({locale: localStorage.getItem('locale') || navigator.lan
 FOCUS_JS = ("(() => { const t = document.querySelector('textarea'), a = document.activeElement; "
             "if (!t || (a && a !== document.body && a !== t)) return false; "
             "if (a === t) t.blur(); t.focus({preventScroll: true}); return true; })()")
+
+
+def _valid_load(load: Any) -> bool:
+    return type(load) in (int, float) and 0 < load < math.inf
 
 
 def _expr(name: str, args: Mapping[str, Any] | None = None) -> str:
@@ -325,6 +337,7 @@ class BrowserTransport:
         self._last_input: float | None = None     # monotonic time of our last synthetic input
         self._focus_for: tuple[Any, Any] = (None, None)  # (page, load) focus emulation was sent for
         self._block_load: Any = None      # the page load a hard block came on; a reload ends the block
+        self._block_generation: int | None = None
 
     def _cfg(self) -> Settings:
         return self._settings if self._settings is not None else get_settings()
@@ -395,6 +408,46 @@ class BrowserTransport:
 
         await focus_chrome(page)
         return True
+
+    async def recheck_captcha(self, current: Callable[[], bool]) -> str:
+        """A dashboard click after a manual reload. Inspect only the already attached document."""
+        page = self._page
+        if self._closed or page is None or page.closed:
+            return "unavailable"
+        state = captcha.CAPTCHA
+        if self._humans or state.pending or state.solving:
+            return "verification"
+        generation, waits, original = state.blocks, state.count, self._block_load
+        if RELOGIN.running or (state.blocked and state.block_started_on(page) is None):
+            return "unavailable"
+        try:
+            # CDPPage.evaluate grants a user gesture. A status read must not.
+            reply = await page.send("Runtime.evaluate", {
+                "expression": _RECHECK_JS, "returnByValue": True, "userGesture": False,
+            }, timeout=5)
+            snapshot = reply["result"]["value"]
+        except Exception:
+            return "unavailable"
+        if (not current() or self._closed or self._page is not page or page.closed or RELOGIN.running
+                or state is not captcha.CAPTCHA or state.blocks != generation or self._block_load != original
+                or "exceptionDetails" in reply or not isinstance(snapshot, dict)
+                or snapshot.get("origin") != QWEN_BASE_URL or snapshot.get("ready") is not True):
+            return "unavailable"
+        if self._humans or state.pending or state.solving or state.count != waits or snapshot.get("verification") is True:
+            return "verification"
+        load = snapshot.get("page")
+        if snapshot.get("verification") is not False or not _valid_load(load):
+            return "unavailable"
+        if not state.blocked:
+            return "clear"
+        since = state.block_started_on(page)
+        if since is None or self._block_generation != generation or not _valid_load(original):
+            return "unavailable"
+        # The last send gate can predate a reload onto the block page itself (see _recover).
+        if load <= original or load <= since * 1000:
+            return "cooldown"
+        self._check_block_load(load)
+        return "clear"
 
     async def _drop_page(self) -> None:
         page, self._page = self._page, None
@@ -621,6 +674,7 @@ class BrowserTransport:
             await wait_for_human(page, appear_timeout=0.5 if seen else 5)
         except QwenBlocked:
             self._block_load = self._load
+            self._block_generation = captcha.CAPTCHA.blocks
             raise
         except _NoCaptchaAppeared:
             if not seen:
@@ -679,17 +733,30 @@ class BrowserTransport:
 
     async def _check_block(self, page: CDPPage) -> None:
         """During a captcha hard block nothing goes to Qwen: raise QwenBlocked, unless the tab was reloaded since."""
-        error = block_error()
-        if error is None:
+        active = captcha.CAPTCHA
+        if not active.blocked:
             return
+        generation = active.blocks
+        load = None
         if self._block_load is not None:
             with contextlib.suppress(TransportError):
                 state = await page.evaluate(BAXIA_READY_JS, await_promise=False, timeout=5)
-                load = state.get("page") if isinstance(state, dict) else None
-                if load is not None and load != self._block_load:
-                    self._block_load = None
-                    clear_block("the Qwen tab was reloaded")
-                    return
+                if (isinstance(state, dict) and active is captcha.CAPTCHA and generation == active.blocks
+                        and generation == self._block_generation and active.block_started_on(page) is not None
+                        and page is self._page and not page.closed):
+                    load = state.get("page")
+        self._check_block_load(load)
+
+    def _check_block_load(self, load: Any) -> None:
+        # The cooldown may have elapsed or been replaced while DevTools was answering.
+        error = block_error()
+        if error is None:
+            return
+        if _valid_load(self._block_load) and _valid_load(load) and load != self._block_load:
+            self._block_load = None
+            self._block_generation = None
+            clear_block("the Qwen tab was reloaded")
+            return
         raise error
 
     async def _state(self, page: CDPPage, op: str, rid: str) -> Any:

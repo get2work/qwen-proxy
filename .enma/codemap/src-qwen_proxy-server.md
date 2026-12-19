@@ -4,6 +4,18 @@ Written through codemap_write. One entry per --- block; values are JSON. Freshne
 
 ---
 file: "src/qwen_proxy/server/app.py"
+symbol: "_EventPump"
+ordinal: 0
+kind: "how"
+text: "_run only enqueues. _sse preflight and then _sse_body read serially; web_frames also sends its own pump to _sse_body. A getter retained over _WAITING may already hold the first event; consume it before touching a backlog. Only with no getter and qsize > 1 can next yield once then get_nowait. tests/test_buffered_events.py covers the reader counts, timeout race, cancellation and SSE heartbeats."
+hash: "span2:f3787f5c8dc17965"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/app.py"
 symbol: "_code_turn"
 ordinal: 0
 kind: "trap"
@@ -33,10 +45,10 @@ file: "src/qwen_proxy/server/dashboard.py"
 symbol: "_pending"
 ordinal: 0
 kind: "how"
-text: "GET /ui/api/settings row `pending`: config.env's value (settings_store.stored_values, read once per GET) parsed+formatted and compared with the running value; a key the file no longer holds but whose running source is \"config\" is pending its default; secrets give \"set\"/\"\". Row `separator` comes from SettingSpec.list_separator (\";;\" set explicitly on TITLE_SKIP/REFUSAL_PATTERNS, \";\" for map kind). Tests: tests/test_dashboard_settings_meta.py."
-hash: "span2:914271673552a653"
-written: "2026-12-18"
-commit: "d970c62"
+text: "GET /ui/api/settings row `pending`: config.env (settings_store.stored_values once per GET), masked via mask for non-secrets before parsing/formatting, compared with running value. Missing or blank config-sourced key is pending its default. Secrets give \"set\"/\"\". Row `separator` is SettingSpec.list_separator. Tests: tests/test_dashboard_settings_meta.py."
+hash: "span2:31bae9093ed42f80"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -45,12 +57,22 @@ file: "src/qwen_proxy/server/dashboard.py"
 symbol: "install_dashboard"
 ordinal: 0
 kind: "how"
-text: "All /ui routes live in install_dashboard (called by create_app after the guard is added, so UiHeaders is the outermost middleware). Router dependencies: enabled (QWEN_PROXY_UI, per request) and not_cross_site (a GET/HEAD under /ui/api with Sec-Fetch-Site other than same-origin/none is 403). Every non-GET route uses `writes` = token (hmac.compare_digest vs a per-app secrets.token_urlsafe) + same_origin (Sec-Fetch-Site must be same-origin). No GET may start a process/call Qwen/change state. Settings rows come from _setting_row (input/choices/min/max/step/unit/placeholder all read from settings.SettingSpec) grouped by _GROUPS (name, description, keys). Settings writes refuse keys in LOCKED (403 setting_locked), go through settings_store (whose settings.check_value enforces spec.choices and minimum/maximum), then mutate get_settings() unless the key is in _RESTART or a flag/env/.env source wins. Qwen Code: GET /ui/api/code = _code_body() (code.snapshot() + login_flow.LOGIN.snapshot(), imported at call time so tests can patch LOGIN); POST code/login, code/login/cancel, code/logout (CODE.auth.logout; a failed revoke still answers 200 with error). LOGIN.close() is called from app.py's shutdown, not here."
-evidence: "`writes = [Depends(token), Depends(same_origin)]`"
-hash: "span2:c2a12edd2a50535d"
-quote: "quote:f08fff2fa4dfbe11"
-written: "2026-12-17"
-commit: "d970c62"
+text: "create_app installs /ui after RequestGuard so UiHeaders covers refusals. GET/HEAD under /ui/api/ refuse supplied Sec-Fetch-Site other than same-origin or none; /session checks Origin and only accepts same-origin when Sec-Fetch-Site is present. Writes require X-QP-Token and same_origin (trusted WireGuard requires Origin; primary requires same-origin Fetch Metadata). Status advertises tunnel URLs only to trusted peers. /captcha/recheck uses current_backend, not get_backend: the default startup and watcher use client._backend outside the app getter, whereas an injected factory uses only app.state.backend. No client creation for this POST."
+hash: "span2:31f815e7a459200a"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/dashboard.py"
+symbol: "same_origin"
+ordinal: 0
+kind: "how"
+text: "All dashboard writes require token plus same_origin. On trusted WireGuard, trusted() checks a supplied Origin is single and exact and any Sec-Fetch-Site is same-origin for writes. This dependency also requires the Origin to be present; private HTTP may omit Sec-Fetch-Site. Otherwise the original same-origin Fetch Metadata requirement applies. Test: test_wireguard_serve.py through create_app + ASGITransport."
+hash: "span2:6a888fde4dd0be0a"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---
 
@@ -77,5 +99,17 @@ hash: "span2:af2b2eafc0b29ef8"
 quote: "quote:87492e436e416132"
 written: "2026-12-17"
 commit: "acef810"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/guard.py"
+symbol: "RequestGuard"
+ordinal: 0
+kind: "how"
+text: "With settings.wireguard set, _tunnel_request reserves non-loopback sockets and the tunnel Host on any socket. Only wireguard.trusted may pass those through to MCP and the app/dashboard; skip general Host/Origin allowlists and CORS even if wildcarded. test_wireguard_guard.py uses ASGITransport: the URL sets scope.server, client sets scope.client and a Host override does not change the socket."
+hash: "span2:1ab98ba5d723facb"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "coder"
 ---

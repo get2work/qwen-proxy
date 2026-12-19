@@ -2,6 +2,7 @@
 // Secrets are write-only: the field starts empty and only what is typed into it is ever sent.
 
 import { get, post } from "./api.js";
+import { ASSISTANCE, lockedSetup } from "./assistance.js";
 import { el, setText, setBadge, stateBox, fmtTime, fill, copyText } from "./dom.js";
 
 // Sources that win over the config file the dashboard writes: [badge, note].
@@ -91,6 +92,8 @@ export function createSettings(panel, { code = null } = {}) {
     oninput: applyFilter,
   });
   const changedOnly = el("input", { type: "checkbox", onchange: applyFilter });
+  const assistanceLink = el("button", { class: "btn-link", type: "button", text: ASSISTANCE, hidden: true,
+    onclick: () => goToGroup(ASSISTANCE) });
   const count = el("span", { class: "muted small", "aria-live": "polite" });
   const updated = el("span", { class: "muted small" });
   const state = stateBox();
@@ -103,7 +106,7 @@ export function createSettings(panel, { code = null } = {}) {
   panel.append(
     el("div", { class: "panel-head" }, el("h2", { text: "Settings" }), el("span", { class: "spacer" }), updated),
     el("div", { class: "toolbar settings-tools" }, search,
-      el("label", { class: "check" }, changedOnly, "Changed from default"), count),
+      el("label", { class: "check" }, changedOnly, "Changed from default"), assistanceLink, count),
     pathNote, state.node, groupsNode, noMatch,
   );
 
@@ -175,9 +178,11 @@ export function createSettings(panel, { code = null } = {}) {
 
   function lockedControl(row) {
     const s = row.setting;
+    row.lockedValue = el("div", { class: "setting-locked-value mono" });
+    const setup = lockedSetup(s.key);
+    if (setup) return [row.lockedValue, setup];
     const command = el("code", { class: "command mono", text: `qwen-proxy config set ${s.key} VALUE` });
     const copyNote = el("span", { class: "inline-note", "aria-live": "polite" });
-    row.lockedValue = el("div", { class: "setting-locked-value mono" });
     return [
       row.lockedValue,
       el("p", { class: "inline-note setting-lock-note" },
@@ -421,6 +426,7 @@ export function createSettings(panel, { code = null } = {}) {
 
   function render(data) {
     const groups = Array.isArray(data.groups) ? data.groups : [];
+    assistanceLink.hidden = !groups.some((group) => group.name === ASSISTANCE && group.settings?.length);
     fill(pathNote, data.path ? el("span", {}, "Saved to ", el("span", { class: "mono", text: data.path })) : "");
     const shape = JSON.stringify(groups.map((g) => [g.name, g.description ?? null,
       (g.settings ?? []).map((s) => [s.key, inputOf(s), Boolean(s.locked), s.choices ?? null, s.unit ?? null, s.min ?? null, s.max ?? null, s.step ?? null])]));
@@ -465,14 +471,16 @@ export function createSettings(panel, { code = null } = {}) {
       if (hasData) setText(updated, `Not updated: ${error.message}`);
       else state.error(error.message, () => load());
     }
-    goToWanted();
+    if (hasData && wanted) {
+      goToGroup(wanted);
+      wanted = "";
+    }
   }
 
-  function goToWanted() {
-    const group = [...groupsNode.children].find((node) => node.dataset.name === wanted);
-    wanted = "";
+  function goToGroup(name) {
+    const group = [...groupsNode.children].find((node) => node.dataset.name === name);
     if (!group) return;
-    if (group.hidden) clearFilter();
+    if (group.hidden || (name === ASSISTANCE && (search.value || changedOnly.checked))) clearFilter();
     group.scrollIntoView({ block: "start" });
     group.querySelector(".group-title").focus({ preventScroll: true });
   }

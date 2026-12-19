@@ -232,6 +232,42 @@ def test_recursion_guard_ignores_argument_values(command, args):
     assert not cfg.is_self_command(command, args)
 
 
+@pytest.mark.parametrize("url,expected", [
+    ("http://127.0.0.1:18432/mcp", "self"),
+    ("http://LOCALHOST.:18432/mcp/?key=private", "self"),
+    ("http://[::1]:18432/mcp?key=private", "self"),
+    ("http://127.0.0.1:18432/./mcp", "self"),
+    ("http://localhost:18432/a/.././m%63p/?key=private", "self"),
+    ("http://[::1]:18432/../../mcp", "self"),
+    ("http://localhost:18432/a%2Fb/../mcp", "self"),
+    ("http://127.0.0.1:18433/mcp", "new"),
+    ("http://127.0.0.1:18433/./mcp", "new"),
+    ("http://localhost:18432/./mcp/../other", "new"),
+    ("http://localhost:18432/other/./mcp", "new"),
+    ("http://localhost:18432/other//../mcp", "new"),
+    ("http://localhost.example:18432/a/../mcp", "new"),
+    ("http://localhost:18432/mcp/tools", "new"),
+    ("http://localhost:18432/sse?path=/mcp", "new"),
+    ("http://localhost.example:18432/mcp", "new"),
+    ("https://localhost:18432/mcp", "new"),
+    ("http://localhost:bad/mcp", "new"),
+])
+def test_import_recursion_guard_for_local_mcp(tmp_path, url, expected):
+    settings_mod.set_settings(settings_mod.Settings(port=18432))
+    entry = ServerEntry("web", "http", url=url)
+    path = tmp_path / "mcp.json"
+    result, = cfg.merge_candidates(path, [cfg.ImportCandidate(entry, "test")])
+    assert result.status == expected and "private" not in result.reason
+    assert path.exists() == (expected == "new")
+
+
+def test_no_self_url_when_the_proxy_does_not_serve_mcp():
+    settings_mod.set_settings(settings_mod.Settings(host="0.0.0.0", port=18432))
+    write(Path.cwd() / ".mcp.json", {"mcpServers": {"web": {"url": "http://localhost:18432/mcp"}}})
+    candidate, = cfg.claude_candidates()
+    assert candidate.status == "new"
+
+
 # --- masking ---------------------------------------------------------------
 
 

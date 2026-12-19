@@ -216,9 +216,11 @@ async def test_attach_without_chrome_is_transport_error():
         await CDPPage.attach(9)
 
 
-def test_chrome_candidates_are_existing_paths():
-    found = cdp.chrome_candidates()
-    assert all(isinstance(p, Path) and p.is_file() for p in found)
+def test_chrome_candidates_are_existing_paths(tmp_path, monkeypatch):
+    chrome = tmp_path / "chrome"
+    chrome.touch()
+    monkeypatch.setattr(cdp, "_which", lambda name: str(tmp_path / name))
+    assert cdp.chrome_candidates(platform="linux") == [chrome]
 
 
 class FakeProc:

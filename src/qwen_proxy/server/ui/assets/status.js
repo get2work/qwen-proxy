@@ -1,9 +1,12 @@
-// Overview (the Status tab): the limits hero, recent activity, the health tiles and the doctor checks.
+// Overview: client connections, local assistance, limits, activity and health.
 // app.js owns the polling and feeds update() and activity().
 
 import { post } from "./api.js";
-import { el, setText, setTitle, setBadge, stateBox, fmtSpan, fmtTokens, fmtInt, fmtFull, fmtTime, fmtDuration, plural, copyButton } from "./dom.js";
+import { el, setText, setTitle, setBadge, stateBox, fmtSpan, fmtTokens, fmtInt, fmtFull, fmtTime, fmtDuration, plural } from "./dom.js";
 import { sparkline } from "./charts.js";
+import { watchWebCooldown, WEB_CHECK } from "./limits.js";
+import { createConnections } from "./connections.js";
+import { createAssistance } from "./assistance.js";
 import { icon } from "./icons.js";
 
 // Keyed by the server's check states: nothing inherited.
@@ -37,7 +40,7 @@ function median(values) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-export function createStatus(panel, { refresh, onChecks, hero = null, usageSection = null, sections = [] }) {
+export function createStatus(panel, { refresh, onChecks, openSettings, hero = null, usageSection = null, sections = [] }) {
   const updated = el("span", { class: "muted small num", "aria-live": "off" });
   const refreshButton = el("button", { class: "btn btn-sm", type: "button", onclick: () => refresh() }, icon("refresh", { size: 15 }), "Refresh");
   const state = stateBox();
@@ -59,13 +62,14 @@ export function createStatus(panel, { refresh, onChecks, hero = null, usageSecti
     actFigures[key] = el("div", { class: "act-value num" });
     return el("div", { class: "act-figure" }, el("div", { class: "act-label", text: label }), actFigures[key]);
   };
-  const actNote = el("div", { class: "act-note" });
+  const actNote = el("div", { class: "act-note", text: "Reading recent requests" });
+  const actFiguresRow = el("div", { class: "act-figures", hidden: true },
+    figure("total", "Median total"), figure("first", "Median first byte"), figure("errors", "Errors"));
+  const chart = el("div", { class: "act-chart", hidden: true }, spark.node);
   const activityCard = el("section", { class: "card activity", "aria-labelledby": "act-title" },
     el("div", { class: "card-head" }, el("h3", { id: "act-title", text: "Recent chat requests" }), el("span", { class: "spacer" }),
       el("a", { class: "btn-link", href: "#requests", text: "All requests" })),
-    el("div", { class: "act-body" },
-      el("div", { class: "act-figures" }, figure("total", "Median total"), figure("first", "Median first byte"), figure("errors", "Errors")),
-      el("div", { class: "act-chart" }, spark.node, actNote)));
+    el("div", { class: "act-body" }, actFiguresRow, chart, actNote));
 
   const checks = el("ul", { class: "checks", "aria-label": "Checks" });
   const checkNodes = new Map();
@@ -79,37 +83,35 @@ export function createStatus(panel, { refresh, onChecks, hero = null, usageSecti
     onclick: recheck,
   });
 
-  const serverList = el("dl", { class: "kv" });
-  const server = {};
-  for (const [key, label] of [["version", "Version"], ["base_url", "Base URL for agents"], ["started", "Started"]]) {
-    server[key] = el("span", { class: key === "base_url" ? "mono" : "num" });
-    const extra = key === "base_url" ? copyButton(() => server.base_url.textContent, "Copy the base URL") : null;
-    serverList.append(el("dt", { text: label }), el("dd", {}, server[key], extra));
-  }
+  const connections = createConnections();
+  const assistance = createAssistance(openSettings);
+  const access = el("div", { class: "card proxy-access", hidden: true }, connections.node, assistance.node);
+  const server = el("span", { class: "muted small num" });
 
   const content = el("div", { class: "overview", hidden: true },
-    warning,
     el("div", { class: "overview-top" }, activityCard,
       el("section", { class: "card checks-card", "aria-labelledby": "checks-title" },
         el("div", { class: "card-head" }, el("h3", { id: "checks-title", text: "Checks" }), el("span", { class: "spacer" }), recheckNote, recheckButton),
         checks)),
-    el("section", { class: "section", "aria-labelledby": "health-title" }, el("div", { class: "section-head" }, el("h3", { id: "health-title", text: "Health" })), tileList),
+    el("section", { class: "section", "aria-labelledby": "health-title" },
+      el("div", { class: "section-head" }, el("h3", { id: "health-title", text: "Health" }), server), tileList),
     sections,
     usageSection,
-    el("div", { class: "section card" }, el("div", { class: "section-head" }, el("h3", { text: "Server" })), serverList),
   );
 
   panel.append(
     el("div", { class: "panel-head" },
-      el("div", { class: "panel-title" }, el("h2", { text: "Overview" }), el("p", { class: "panel-sub", text: "Limits, health and what the proxy is doing now." })),
-      el("span", { class: "spacer" }), updated, refreshButton),
-    hero,
+      el("h2", { text: "Overview" }), el("span", { class: "spacer" }), updated, refreshButton),
     state.node,
+    warning,
+    access,
+    hero,
     content,
   );
   state.loading("Reading the proxy status");
 
   let hasData = false;
+  let stopCooldown = null;
 
   function tile(key, value, sub, tone = null, subTitle = null) {
     const { value: valueNode, sub: subNode } = tiles[key];
@@ -194,14 +196,15 @@ export function createStatus(panel, { refresh, onChecks, hero = null, usageSecti
     }
     renderChecks(doctor);
 
-    setText(server.version, info.version ?? "");
-    setText(server.base_url, info.base_url ?? "");
-    setText(server.started, info.started_at ? fmtFull(info.started_at) : "");
+    connections.update(info.base_url, health.mcp_url);
+    assistance.update(health.mlx);
+    setText(server, [info.version ? `Server v${info.version}` : null, info.started_at ? `Started ${fmtFull(info.started_at)}` : null].filter(Boolean).join(" · "));
 
     setText(updated, `Updated ${fmtTime(new Date())}`);
     if (!hasData) {
       hasData = true;
       state.hide();
+      access.hidden = false;
       content.hidden = false;
     }
   }
@@ -255,11 +258,7 @@ export function createStatus(panel, { refresh, onChecks, hero = null, usageSecti
 
     const captcha = health.captcha ?? {};
     const solver = captcha.solver ?? {};
-    const tabs = captcha.tab;
-    tile("captcha", captcha.blocked ? "Blocked" : captcha.pending ? (solver.solving ? "Solving the slider" : "Waiting for you") : "None pending",
-      [`${fmtInt(captcha.count ?? 0)} so far`, tabs ? `${fmtInt(tabs.hidden)} with the tab hidden, ${fmtInt(tabs.visible)} visible` : null,
-        captcha.last_outcome ? `last: ${captcha.last_outcome}` : null].filter(Boolean).join(", "),
-      captcha.blocked ? "bad" : captcha.pending ? "warn" : null);
+    showCaptcha(captcha);
     if (!solver.enabled && !solver.attempts) tile("solver", "Off", "QWEN_PROXY_CAPTCHA_SOLVE is off; every captcha waits for you");
     else tile("solver", `${fmtInt(solver.solved ?? 0)} solved, ${fmtInt(solver.failed ?? 0)} failed`,
       [`${fmtInt(solver.attempts ?? 0)} drags`, `${fmtInt(solver.handed_to_human ?? 0)} left to you`,
@@ -280,18 +279,42 @@ export function createStatus(panel, { refresh, onChecks, hero = null, usageSecti
     setText(warning, project.warning ?? "");
   }
 
+  function showCaptcha(captcha) {
+    const tabs = captcha.tab;
+    const history = [`${fmtInt(captcha.count ?? 0)} so far`, tabs ? `${fmtInt(tabs.hidden)} with the tab hidden, ${fmtInt(tabs.visible)} visible` : null,
+      captcha.last_outcome ? `last: ${captcha.last_outcome}` : null].filter(Boolean).join(", ");
+    stopCooldown?.();
+    stopCooldown = null;
+    if (captcha.blocked) {
+      stopCooldown = watchWebCooldown(captcha.blocked.remaining, (left) => {
+        if (left === "now") tile("captcha", "Web cooldown elapsed", WEB_CHECK, "warn", `${WEB_CHECK} ${history}`);
+        else tile("captcha", "Web cooldown", `${left ? `Retry in ${left}` : "Web sends paused"} · ${history}`, "bad");
+      });
+    } else {
+      tile("captcha", captcha.pending ? (captcha.solver?.solving ? "Solving the slider" : "Waiting for you") : "None pending",
+        history, captcha.pending ? "warn" : null);
+    }
+  }
+
   /** The newest requests from /ui/api/requests (newest first); only finished chat turns with a timing count. */
   function activity(list) {
+    if (!list) {
+      setText(actNote, "Could not update recent requests.");
+      return;
+    }
     const turns = list.filter((req) => req.timing && req.status).reverse();
     const totals = turns.map((req) => Number(req.timing.total_ms) || 0);
     const errors = list.filter((req) => req.endpoint === "/v1/chat/completions" && (req.error || req.status >= 400)).length;
     const chats = list.filter((req) => req.endpoint === "/v1/chat/completions" && req.status).length;
-    setText(actFigures.total, turns.length ? fmtDuration(median(totals)) : "none yet");
-    setText(actFigures.first, turns.length ? fmtDuration(median(turns.map((req) => Number(req.timing.first_byte_ms) || 0))) : "none yet");
-    setText(actFigures.errors, chats ? `${fmtInt(errors)} of ${fmtInt(chats)}` : "none yet");
+    actFiguresRow.hidden = !turns.length && !chats;
+    chart.hidden = turns.length < 2;
+    setText(actFigures.total, turns.length ? fmtDuration(median(totals)) : "n/a");
+    setText(actFigures.first, turns.length ? fmtDuration(median(turns.map((req) => Number(req.timing.first_byte_ms) || 0))) : "n/a");
+    setText(actFigures.errors, chats ? `${fmtInt(errors)} of ${fmtInt(chats)}` : "n/a");
     actFigures.errors.classList.toggle("is-bad", errors > 0);
     spark.update(totals, turns.length ? `Total time of the last ${plural(turns.length, "chat request")}, oldest on the left; the longest ${fmtDuration(Math.max(...totals))}` : "");
-    setText(actNote, turns.length > 1 ? `Last ${plural(turns.length, "turn")}, oldest on the left; the tallest took ${fmtDuration(Math.max(...totals))}` : "Agents' turns appear here as they finish.");
+    setText(actNote, turns.length > 1 ? `Last ${plural(turns.length, "turn")} · Oldest first · Peak ${fmtDuration(Math.max(...totals))}`
+      : turns.length || chats ? "The chart appears after two timed requests." : "No completed chats yet. Send a message to see timing here.");
   }
 
   function fail(error) {
@@ -302,5 +325,5 @@ export function createStatus(panel, { refresh, onChecks, hero = null, usageSecti
     });
   }
 
-  return { update, fail, activity };
+  return { update, fail, activity, showCaptcha };
 }

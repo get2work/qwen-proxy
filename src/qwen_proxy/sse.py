@@ -13,7 +13,7 @@ import math
 import re
 import secrets
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -78,16 +78,18 @@ async def iter_sse_data(chunks: AsyncIterator[str]) -> AsyncIterator[str]:
             yield data
 
 
-async def iter_sse_json(chunks: AsyncIterator[str]) -> AsyncIterator[dict]:
-    """:func:`iter_sse_data`, decoded; events that are not a JSON object are skipped."""
+async def iter_sse_json(chunks: AsyncIterator[str], *, on_skip: Callable[[], None] | None = None) -> AsyncIterator[dict]:
+    """:func:`iter_sse_data`, decoded; report skipped events to callers that need an intact stream."""
     async for data in iter_sse_data(chunks):
         try:
             value = json.loads(data)
         except ValueError:
             logger.debug("Skipped a non-JSON SSE event: %.120s", data)
-            continue
+            value = None
         if isinstance(value, dict):
             yield value
+        elif on_skip is not None:
+            on_skip()
 
 
 # ---------------------------------------------------------------------------
@@ -293,6 +295,16 @@ class ChunkDecoder:
         self._call_key: tuple[Any, Any] = (None, None)
         self.video_task: str | None = None
         self.generating = False  # an image or video phase started
+        self._answer_status: str | None = None
+        self._incomplete = False
+
+    def mark_incomplete(self) -> None:
+        self._incomplete = True
+
+    @property
+    def answer_finished(self) -> bool:
+        """The selected answer ended explicitly. EOF and [DONE] alone say nothing about its generation."""
+        return not self._incomplete and self._answer_status == "finished"
 
     @property
     def reusable(self) -> bool:
@@ -331,6 +343,7 @@ class ChunkDecoder:
                 )
             else:
                 self.response_id = self._primary
+                self._answer_status = None
                 self.usage = {}
                 self._summary = []
                 self.function_calls, self.function_results, self.video_task = [], [], None
@@ -364,6 +377,17 @@ class ChunkDecoder:
         phase = delta.get("phase")
         content = delta.get("content")
         extra = delta.get("extra") or {}
+        # Qwen finishes each phase separately, often with an empty final answer delta and no [DONE].
+        status = delta.get("status")
+        if self._answer_status == "finished" and (content or delta.get("reasoning") or status == "typing"):
+            self.mark_incomplete()  # generation resumed after the apparent end
+        if phase in (None, "answer") and delta.get("role") in (None, "assistant") and not delta.get("reasoning"):
+            if status not in (None, "typing", "finished"):
+                self.mark_incomplete()
+            elif status is not None:
+                self._answer_status = status
+            elif choice.get("finish_reason") == "stop" and self._answer_status is None:
+                self._answer_status = "finished"
         if isinstance(extra.get("update_member"), bool) and phase in (None, "answer"):
             # FE 0.3.65 makes ANY boolean update_member its quota_exhausted error (the value seems to say whether to
             # offer an upgrade); a Pro account's per-model limit came with false (live capture 2026-12-18). Also after

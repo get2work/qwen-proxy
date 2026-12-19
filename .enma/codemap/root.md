@@ -5,9 +5,9 @@ Written through codemap_write. One entry per --- block; values are JSON. Freshne
 ---
 file: "README.md"
 kind: "where"
-text: "README screenshots (.github/readme/dashboard-{status,settings,requests,mcp}.png) come from the dashboard mock with neutral data: run `.venv\\Scripts\\python.exe _scratch\\readme\\readme_mock.py --port 8239` (wraps _scratch/dashboard/frontend/mock_server.py unchanged; Settings rows from the real settings.SETTINGS + dashboard._GROUPS), then `_scratch\\readme\\capture.py [THEME [NAME...]]` (headless Chrome, own profile, DevTools 9339). `_scratch/readme/render.py` (system python, markdown-it) renders README to _scratch/readme/preview/index.html and runs mermaid.parse; `check_facts.py` diffs code spans/numbers/anchors against README.before.md. The settings table lives in per-group <details>; tests/test_docs_settings.py needs one \"| `KEY` |\" row per SETTINGS key."
-hash: "shape2:ab1def28a0066005"
-written: "2026-12-18"
-commit: "d970c62"
-by: "frontend"
+text: "README screenshots are .github/readme/dashboard-{status,settings,requests,mcp,chat}.png. _scratch/readme/capture.py [THEME [NAME...]] lists status, settings, requests and mcp, not chat; readme_mock.py on 8239, headless Chrome with its own throwaway profile and DevTools 9339. _scratch/readme/render.py and check_facts.py are preview and fact-check scripts. All settings has <details> tables; tests/test_docs_settings.py requires a | `KEY` | row for every SETTINGS key."
+hash: "shape2:f6fcd4d51d97c706"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "coder"
 ---

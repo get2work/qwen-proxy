@@ -7,7 +7,8 @@ strict CSP. The API reads what the server already keeps (``/health``, the accoun
 mcp.json, the settings) and changes only what the CLI can change, through the same functions. No GET
 starts a process, calls Qwen or changes anything, and a GET another site's page sends (``Sec-Fetch-Site``
 other than ``same-origin``/``none``) is refused. Every other route needs ``X-QP-Token`` (from
-``GET /ui/api/session``, which only the page's own origin gets) AND ``Sec-Fetch-Site: same-origin``. Settings that
+``GET /ui/api/session``, which only the page's own origin gets) AND ``Sec-Fetch-Site: same-origin`` (on
+WireGuard: an exact Origin and, if sent, same-origin Fetch Metadata). Settings that
 widen who can reach the server or choose a program or folder it uses (:data:`LOCKED`) are read-only here.
 ``QWEN_PROXY_UI=0`` (``serve --no-ui``) turns all of ``/ui`` into 404s. Everything stays behind the
 Host/Origin guard, which gives ``/ui`` no CORS.
@@ -48,6 +49,7 @@ from ..settings import (
     get_settings,
     parse_value,
 )
+from ..wireguard import trusted
 from . import eventlog
 
 __all__ = ["UI_DIR", "ASSET_TYPES", "CSP", "LOCKED", "install_dashboard", "UiHeaders"]
@@ -79,15 +81,19 @@ _KEEP = ("***", "")  # an edit form sends these for a stored env/header value it
 LOCKED = frozenset({
     "QWEN_HOST", "QWEN_PUBLIC_URL", "QWEN_PROXY_ALLOWED_HOSTS", "QWEN_PROXY_ALLOWED_ORIGINS", "QWEN_PROXY_UI",
     "QWEN_PROXY_BROWSER_PATH", "QWEN_CHROME", "QWEN_BROWSER_PROFILE", "QWEN_PROXY_MCP_CONFIG", "QWEN_PROXY_URL",
-    "QWEN_PROXY_DUMP_SSE", "QWEN_PROXY_ALLOW_API_RESET", "QWEN_PROXY_UPDATE_REPO",
+    "QWEN_PROXY_DUMP_SSE", "QWEN_PROXY_ALLOW_API_RESET", "QWEN_PROXY_UPDATE_REPO", "QWEN_PROXY_WIREGUARD",
+    "QWEN_PROXY_MLX_MODE", "QWEN_PROXY_MLX_PORT", "QWEN_PROXY_MLX_URL", "QWEN_PROXY_MLX_MODEL_ID",
+    "QWEN_PROXY_MLX_AUTO_UPDATE", "QWEN_PROXY_MLX_REVIEW",
 })
 LOCKED_NOTE = "change this with `qwen-proxy config set`"
 _LEVELS = {"DEBUG": logging.DEBUG, "INFO": logging.INFO, "WARNING": logging.WARNING, "ERROR": logging.ERROR}
-# Settings the running server reads once (at start, or when it launches the browser), and those of qwen-proxy-mcp.
+# Settings the dashboard does not apply live, including the legacy MCP settings.
 _RESTART = {
     "QWEN_HOST", "QWEN_PORT", "QWEN_DEBUG", "QWEN_BROWSER", "QWEN_BROWSER_HEADLESS", "QWEN_PROXY_BROWSER_PATH",
     "QWEN_CHROME", "QWEN_BROWSER_PROFILE", "QWEN_PROXY_UI", "QWEN_PROXY_URL", "QWEN_PROXY_MCP_MODEL",
-    "QWEN_PROXY_MCP_TIMEOUT", "QWEN_PROXY_MCP_LOG_LEVEL",
+    "QWEN_PROXY_MCP_TIMEOUT", "QWEN_PROXY_MCP_LOG_LEVEL", "QWEN_PROXY_WIREGUARD",
+    "QWEN_PROXY_MLX_MODE", "QWEN_PROXY_MLX_MODEL", "QWEN_PROXY_MLX_PORT", "QWEN_PROXY_MLX_URL",
+    "QWEN_PROXY_MLX_MODEL_ID", "QWEN_PROXY_MLX_TIMEOUT", "QWEN_PROXY_MLX_AUTO_UPDATE", "QWEN_PROXY_MLX_REVIEW",
 }
 # (name, what the group is for, its settings in display order)
 _GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -96,6 +102,10 @@ _GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("Qwen Code", "A second route to Qwen through your Qwen Code subscription, which draws on the weekly Agent limit.",
      ("QWEN_CODE_MODE", "QWEN_CODE_RESERVE", "QWEN_CODE_MODELS", "QWEN_CODE_CACHE", "QWEN_CODE_DEDUPE",
       "QWEN_CODE_USER_AGENT")),
+    ("Local assistance", "A local model can help with masked tool-call structure without seeing raw user content. "
+                         "Reviewing assistant text requires a separate opt-in.",
+     ("QWEN_PROXY_MLX_MODE", "QWEN_PROXY_MLX_MODEL", "QWEN_PROXY_MLX_PORT", "QWEN_PROXY_MLX_URL",
+      "QWEN_PROXY_MLX_MODEL_ID", "QWEN_PROXY_MLX_TIMEOUT", "QWEN_PROXY_MLX_AUTO_UPDATE", "QWEN_PROXY_MLX_REVIEW")),
     ("Captchas", "What happens when Qwen shows a captcha or blocks, and how the Qwen tab is kept looking active.",
      ("QWEN_PROXY_CAPTCHA_SOLVE", "QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS", "QWEN_PROXY_CAPTCHA_SOUND",
       "QWEN_PROXY_CAPTCHA_FOCUS", "QWEN_PROXY_BACKOFF", "QWEN_PROXY_BLOCK_BACKOFF", "QWEN_PROXY_ACTIVITY")),
@@ -119,15 +129,15 @@ _GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
      ("QWEN_BROWSER", "QWEN_BROWSER_HEADLESS", "QWEN_PROXY_BROWSER_PATH", "QWEN_CHROME", "QWEN_BROWSER_PROFILE")),
     ("Server", "Where the server listens, who may reach it, and its logging.",
      ("QWEN_PORT", "QWEN_HOST", "QWEN_PUBLIC_URL", "QWEN_PROXY_ALLOWED_HOSTS", "QWEN_PROXY_ALLOWED_ORIGINS",
-      "QWEN_PROXY_UI", "QWEN_DEBUG", "QWEN_PROXY_DUMP_SSE")),
-    ("MCP", "The qwen-proxy-mcp helper and the MCP servers file.",
+      "QWEN_PROXY_WIREGUARD", "QWEN_PROXY_UI", "QWEN_DEBUG", "QWEN_PROXY_DUMP_SSE")),
+    ("MCP", "The built-in HTTP endpoint at /mcp, the MCP servers file and legacy stdio settings.",
      ("QWEN_PROXY_MCP_CONFIG", "QWEN_PROXY_URL", "QWEN_PROXY_MCP_MODEL", "QWEN_PROXY_MCP_TIMEOUT",
       "QWEN_PROXY_MCP_LOG_LEVEL")),
     ("Updates and usage", "Whether qwen-proxy looks for a newer version on GitHub, and whether the API may spend a "
                           "reset card.",
      ("QWEN_PROXY_UPDATE_CHECK", "QWEN_PROXY_UPDATE_REPO", "QWEN_PROXY_ALLOW_API_RESET")),
 )
-_UPPER = {"API", "URL", "SSE", "MCP", "UI", "ID"}
+_UPPER = {"API", "URL", "SSE", "MCP", "MLX", "UI", "ID"}
 
 GetBackend = Callable[[], Awaitable[ChatBackend]]
 
@@ -287,7 +297,11 @@ def _pending(spec: SettingSpec, settings: Settings, stored: dict[str, str]) -> s
     """What config.env holds for SPEC when the running server uses something else (saved, not applied yet), in
     the form ``value`` takes; a secret shows ``"set"`` or ``""``. A key the file no longer holds while the running
     value came from it is pending its default."""
+    from ..settings_store import mask
+
     raw = stored.get(spec.key, "")
+    if not spec.is_secret:
+        raw = mask(spec.key, raw)
     if raw.strip():  # an empty value counts as unset, as when settings load
         try:
             wanted = format_value(spec, parse_value(spec, raw))
@@ -385,7 +399,7 @@ def _update_row(settings: Settings) -> dict[str, Any]:
 
 def _server_row(entry: ServerEntry) -> dict[str, Any]:
     """A server as the page sees it: arguments and the URL masked, env and header values never shown."""
-    from ..mcp.config import describe_target, is_self_command, mask_url, masked_args
+    from ..mcp.config import describe_target, mask_url, masked_args, self_reason
 
     return {
         "name": entry.name, "transport": entry.transport, "target": describe_target(entry),
@@ -394,7 +408,7 @@ def _server_row(entry: ServerEntry) -> dict[str, Any]:
         "url": mask_url(entry.url) if entry.url else None,
         "disabled": entry.disabled, "timeout": entry.timeout, "auto_approve": list(entry.auto_approve),
         "allowed_tools": None if entry.allowed_tools is None else list(entry.allowed_tools),
-        "is_self": entry.transport == "stdio" and is_self_command(entry.command or "", entry.args),
+        "is_self": self_reason(entry) is not None,
     }
 
 
@@ -425,7 +439,7 @@ def _secret_map(field: str, given: Any, stored: dict[str, str], problems: dict[s
 def _entry_from_form(body: dict[str, Any], old: ServerEntry | None) -> ServerEntry:
     """The server the add/edit form describes. ``old`` is the stored one (an edit): fields left out keep its
     values, masked arguments and URL sent back unchanged keep the stored ones. Raises FieldErrors."""
-    from ..mcp.config import field_problems, is_self_command, unmask_args, unmask_url
+    from ..mcp.config import field_problems, self_reason, unmask_args, unmask_url
 
     problems = {key: "not a field of an MCP server" for key in body if key not in _MCP_FIELDS}
     if old is None:
@@ -498,9 +512,9 @@ def _entry_from_form(body: dict[str, Any], old: ServerEntry | None) -> ServerEnt
         problems = field_problems(entry)
     if problems:
         raise FieldErrors(problems)
-    if stdio and is_self_command(entry.command or "", entry.args):
-        raise FieldErrors({"command": "this would start qwen-proxy-mcp itself, which would call this server again "
-                                      "(recursion guard)"}, code="mcp_self")
+    if reason := self_reason(entry):
+        field = "command" if stdio else "url"
+        raise FieldErrors({field: f"this {reason} (recursion guard)"}, code="mcp_self")
     return entry
 
 
@@ -635,8 +649,10 @@ def _map_text(mapping: dict[str, str]) -> str | None:
 # The routes
 
 
-def install_dashboard(app: FastAPI, get_backend: GetBackend) -> None:
-    """Add the ``/ui`` routes and headers to ``app``. ``get_backend`` is the app's own backend getter."""
+def install_dashboard(
+    app: FastAPI, get_backend: GetBackend, current_backend: Callable[[], ChatBackend | None] = lambda: None,
+) -> None:
+    """Add the ``/ui`` routes and headers. Only ``current_backend`` is safe for inspecting an existing tab."""
     state = _State()
     app.state.ui = state
     app.add_middleware(UiHeaders)
@@ -651,7 +667,11 @@ def install_dashboard(app: FastAPI, get_backend: GetBackend) -> None:
             raise BadUiToken("missing or wrong X-QP-Token: reload the dashboard")
 
     def same_origin(request: Request) -> None:
-        # Browsers always send it; a script or another tool holding a token does not (by accident).
+        # Private HTTP may lack Fetch Metadata. trusted checks the exact Origin if present; require it here.
+        if trusted(request.scope, get_settings()):
+            if "origin" not in request.headers:
+                raise Forbidden("a dashboard change over WireGuard requires its Origin")
+            return
         if request.headers.get("sec-fetch-site") != "same-origin":
             raise Forbidden("this change is accepted only from the dashboard page itself (Sec-Fetch-Site: same-origin)")
 
@@ -712,16 +732,19 @@ def install_dashboard(app: FastAPI, get_backend: GetBackend) -> None:
         from .app import health_body
 
         settings = get_settings()
-        base = settings.public_url.rstrip("/") if settings.public_url else str(request.base_url).rstrip("/")
-        return {
-            "health": health_body(),
-            "doctor": _doctor(settings),
-            "server": {
-                "version": __version__, "base_url": base + "/v1", "started_at": _iso(state.started),
-                "uptime_s": int(time.monotonic() - state.started_mono),
-                "transport": "browser" if settings.browser else "http",
-            },
+        health = health_body()
+        server = {
+            "version": __version__, "started_at": _iso(state.started),
+            "uptime_s": int(time.monotonic() - state.started_mono),
+            "transport": "browser" if settings.browser else "http",
         }
+        if trusted(request.scope, settings):
+            base = f"http://{request.scope['server'][0]}:{settings.port}"
+            server["mcp_url"] = health["mcp_url"] = base + "/mcp" if health.get("mcp_url") else None
+        else:
+            base = settings.public_url.rstrip("/") if settings.public_url else str(request.base_url).rstrip("/")
+        server["base_url"] = base + "/v1"
+        return {"health": health, "doctor": _doctor(settings), "server": server}
 
     @router.get("/ui/api/logs")
     async def logs(request: Request) -> dict[str, Any]:
@@ -1039,6 +1062,24 @@ def install_dashboard(app: FastAPI, get_backend: GetBackend) -> None:
             log.info("dashboard: could not bring the browser to the front: %s", classify(exc).message)
             ok = False
         return {"ok": ok}
+
+    @router.post("/ui/api/captcha/recheck", dependencies=writes)
+    async def captcha_recheck() -> dict[str, str]:
+        from ..browser import BrowserTransport
+
+        try:
+            backend = current_backend()
+            transport = backend.transport if backend is not None else None
+            if isinstance(transport, BrowserTransport):
+                def current() -> bool:
+                    return current_backend() is backend and backend.transport is transport
+
+                result = await transport.recheck_captcha(current)
+                if result in ("clear", "cooldown", "verification"):
+                    return {"state": result}
+        except Exception:  # never expose a page error or backend details
+            pass
+        return {"state": "unavailable"}
 
     @router.post("/ui/api/account/recheck", dependencies=writes)
     async def account_recheck() -> list[dict[str, Any]]:

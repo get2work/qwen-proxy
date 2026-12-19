@@ -77,6 +77,12 @@ def test_add_usage_errors(mcp_file, argv, capsys):
     assert not mcp_file.exists()
 
 
+def test_add_rejects_the_local_mcp_url(mcp_file, monkeypatch, capsys):
+    monkeypatch.setenv("QWEN_PORT", "18432")
+    assert cli.main(["mcp", "add", "me", "--url", "http://localhost:18432/mcp"]) == 1
+    assert "recursion guard" in capsys.readouterr().err and not mcp_file.exists()
+
+
 def test_add_rejects_a_bad_name(mcp_file, capsys):
     assert cli.main(["mcp", "add", "bad name", "--", "npx"]) == 1
     assert "bad server name" in capsys.readouterr().err
@@ -177,7 +183,8 @@ def test_tools_errors(mcp_file, sdk, capsys):
     assert cli.main(["mcp", "tools", "nope"]) == 1
     mcp_config.save_server(mcp_file, ServerEntry("bad", "stdio", command="broken"))
     assert cli.main(["mcp", "tools", "bad"]) == 1
-    assert "command not found: broken" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "command not found" in err and "broken" not in err
 
 
 def test_tools_of_a_self_entry_are_not_started(mcp_file, sdk, capsys):

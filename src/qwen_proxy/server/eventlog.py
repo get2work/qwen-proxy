@@ -32,6 +32,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .. import timing as timings
 from ..errors import EmptyReply, classify
+from ..mcp.manager import allow_transport_log
 from ..sse import redact
 
 __all__ = [
@@ -202,6 +203,7 @@ class _Handler(logging.Handler):
 
 
 _handler = _Handler()
+_handler.addFilter(allow_transport_log)
 _installed = 0
 _attached: list[logging.Logger] = []
 _stopping = False

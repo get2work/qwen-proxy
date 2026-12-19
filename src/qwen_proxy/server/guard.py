@@ -9,8 +9,9 @@ proxy. Browsers always send ``Host`` and, on those requests, ``Origin``; API cli
 name with the server's port, the QWEN_PUBLIC_URL host or one in
 QWEN_PROXY_ALLOWED_HOSTS, and an Origin, when present, must be loopback or in
 QWEN_PROXY_ALLOWED_ORIGINS. Those origins also get CORS: preflights are answered
-and responses carry ``Access-Control-Allow-Origin``. The dashboard (``/ui``) is a
-same-origin page, so it never gets CORS: no other page can read its answers.
+and responses carry ``Access-Control-Allow-Origin``. Neither the dashboard (``/ui``)
+nor the local MCP endpoint (``/mcp``) gets CORS. The optional WireGuard socket
+has its own stricter checks and never goes through these allowlists or CORS.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .. import wireguard
 from ..settings import Settings, get_settings
 
 __all__ = ["RequestGuard", "loopback_host"]
@@ -123,12 +125,19 @@ class RequestGuard:
         headers = Headers(scope=scope)
         settings = get_settings()
         origin = headers.get("origin")
-        problem = _host_problem(scope, headers.get("host"), settings)
         code = "forbidden_host"
+        if settings.wireguard and _tunnel_request(scope, headers, settings):
+            if wireguard.trusted(scope, settings):
+                await self.app(scope, receive, send)
+                return
+            problem = "WireGuard requests require a direct peer on the configured listener and the same origin"
+        else:
+            problem = _host_problem(scope, headers.get("host"), settings)
         if problem is None and origin is not None:
             problem = _origin_problem(origin, settings)
             code = "forbidden_origin"
-        if problem is None and origin is not None and not _is_ui(scope.get("path", "")):
+        path = scope.get("path", "")
+        if problem is None and origin is not None and not _is_ui(path) and path.rstrip("/") != "/mcp":
             if scope.get("method") == "OPTIONS" and "access-control-request-method" in headers:
                 await _preflight(origin, headers)(scope, receive, send)
                 return
@@ -139,6 +148,17 @@ class RequestGuard:
         log.warning("refused %s %s: %s", scope.get("method"), scope.get("path"), problem)
         body = {"error": {"message": problem, "type": "invalid_request_error", "code": code}}
         await JSONResponse(body, status_code=403)(scope, receive, send)
+
+
+def _tunnel_request(scope: Scope, headers: Headers, settings: Settings) -> bool:
+    # In dual-bind mode only the loopback socket may use the general Host policy.
+    server = scope.get("server")
+    if not server or not server[0] or not loopback_host(server[0]):
+        return True
+    # Reserve the tunnel Host even when the primary listener allows '*'.
+    address = settings.wireguard.partition("/")[0]
+    return any(parsed and parsed[0].rstrip(".") == address
+               for parsed in map(_host_port, headers.getlist("host")))
 
 
 def _is_ui(path: str) -> bool:

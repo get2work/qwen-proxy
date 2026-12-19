@@ -14,6 +14,7 @@ import pytest
 
 from qwen_proxy.mcp.config import ServerEntry
 from qwen_proxy.mcp.manager import McpManager, format_result, tool_name
+from qwen_proxy.settings import Settings, set_settings
 
 ECHO = str(Path(__file__).with_name("h_echo_server.py"))
 
@@ -125,11 +126,34 @@ async def test_tools_filtering_auto_approve_and_report():
     assert sorted(connect.exited) == ["a", "b"] and manager.tools() == []
 
 
+@pytest.mark.parametrize("path", ["/mcp", "/./mcp", "/old/../mcp"])
+async def test_recursion_guard_checks_the_expanded_url_before_connect(monkeypatch, caplog, path):
+    set_settings(Settings(host="::1", port=18432))
+    monkeypatch.setenv("LOCAL_MCP", f"http://localhost:18432{path}/?key=private")
+    connect = FakeConnect({"other": FakeSession(["echo"]), "files": FakeSession(["read"])})
+    manager = McpManager([
+        ServerEntry("me", "http", url="${LOCAL_MCP}", auto_approve=["qwen_agent"]),
+        ServerEntry("alias", "sse", url=f"http://127.0.0.1:18432{path}"),
+        ServerEntry("other", "http", url=f"http://localhost:18433{path}"),
+        stdio("files", args=["--url", "http://localhost:18432/mcp"]),
+    ], connect=connect)
+    await manager.start()
+    try:
+        assert sorted(connect.entered) == ["files", "other"]
+        for name in ("me", "alias"):
+            state = manager.report()[name]
+            assert state.startswith("skipped") and "recursion guard" in state
+            assert "private" not in state and "private" not in caplog.text
+        assert {t.name for t in manager.tools()} == {"other__echo", "files__read"}
+    finally:
+        await manager.close()
+
+
 async def test_one_failing_server_only_marks_itself():
     connect = FakeConnect({"ok": FakeSession(["t"])}, fail={"bad": RuntimeError("handshake failed")})
     manager = McpManager([stdio("bad"), stdio("ok")], connect=connect)
     await manager.start()
-    assert manager.report() == {"bad": "error: RuntimeError: handshake failed", "ok": "ready (1 tools)"}
+    assert manager.report() == {"bad": "error: RuntimeError", "ok": "ready (1 tools)"}
     assert [t.name for t in manager.tools()] == ["ok__t"]
     await manager.close()
 
@@ -139,8 +163,27 @@ async def test_exception_groups_are_unwrapped():
     connect = FakeConnect(fail={"g": group})
     manager = McpManager([stdio("g")], connect=connect)
     await manager.start()
-    assert manager.report()["g"] == "error: ValueError: inner"
+    assert manager.report()["g"] == "error: ValueError"
     await manager.close()
+
+
+async def test_setup_errors_never_include_config_or_nested_messages(caplog):
+    url = "http://user:TESTPASS@localhost:18433/TESTPATH?key=TESTVALUE"
+    entries = [stdio("local", command="TESTCOMMAND", args=["TESTARG"]),
+               ServerEntry("web", "http", url=url, headers={"Authorization": "Bearer TESTAUTH"})]
+    failure = RuntimeError(f"{url} Authorization: Bearer TESTAUTH")
+    failure.__cause__ = ValueError("TESTCAUSE")
+    if sys.version_info >= (3, 11):
+        failure = ExceptionGroup("TESTGROUP", [failure, ValueError("TESTOTHER")])
+    connect = FakeConnect(fail={"local": OSError("TESTCOMMAND TESTARG"), "web": failure})
+    manager = McpManager(entries, connect=connect)
+    await manager.start()
+    try:
+        assert manager.report() == {"local": "error: OSError", "web": "error: RuntimeError"}
+        assert "mcp server web: error: RuntimeError" in caplog.text
+        assert "TEST" not in caplog.text
+    finally:
+        await manager.close()
 
 
 async def test_connect_timeout_marks_error_and_closes_context():
@@ -275,7 +318,7 @@ async def test_stdio_round_trip_with_echo_server(tmp_path):
 async def test_missing_command_is_reported():
     manager = McpManager([ServerEntry("gone", "stdio", command="no-such-mcp-command-xyz")])
     await manager.start()
-    assert manager.report() == {"gone": "error: command not found: no-such-mcp-command-xyz"}
+    assert manager.report() == {"gone": "error: command not found"}
     await manager.close()
 
 

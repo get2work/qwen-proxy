@@ -2,9 +2,9 @@
 
 Public API: warmup.
 
-Starts (or finds) the DevTools Chrome the browser transport attaches to, with
-the same profile, and makes sure a chat.qwen.ai tab is open so the user can log
-in or finish a captcha before the first request needs it.
+Starts Chrome with the configured profile or attaches to an existing browser.
+Makes sure a chat.qwen.ai tab is open so the user can log in or finish a
+captcha before the first request needs it.
 """
 
 from __future__ import annotations
@@ -37,8 +37,8 @@ async def _open_qwen_tab(port: int) -> None:
 
 
 async def warmup(settings: Settings) -> int:
-    """Open Chrome on the DevTools port with the configured profile at chat.qwen.ai. Returns an exit code."""
-    from .cdp import DEFAULT_PORT, launch_chrome, probe
+    """Open chat.qwen.ai in the DevTools browser. Returns an exit code."""
+    from .cdp import DEFAULT_PORT, launch_chrome, probe, profile_path
 
     port = DEFAULT_PORT
     if not settings.browser:
@@ -46,14 +46,16 @@ async def warmup(settings: Settings) -> int:
     running = await probe(port)
     if running:
         print(f"{running.get('Browser') or 'A browser'} is already running with DevTools on port {port}.")
+        print("note: attaching to the existing browser; it may use a different profile.", file=sys.stderr)
         if settings.browser_choice:
-            print(f"note: attaching to it; QWEN_PROXY_BROWSER_PATH={settings.browser_choice} is not used", file=sys.stderr)
+            print(f"note: QWEN_PROXY_BROWSER_PATH={settings.browser_choice} is not used", file=sys.stderr)
     else:
         if settings.browser_headless:
             print("note: QWEN_BROWSER_HEADLESS is ignored here; logging in needs a window", file=sys.stderr)
         try:
+            profile = profile_path(settings.browser_profile)
             await launch_chrome(
-                port=port, profile=settings.browser_profile, headless=False, executable=settings.browser_choice,
+                port=port, profile=profile, headless=False, executable=settings.browser_choice,
             )
         except (OSError, TransportError) as exc:
             print(f"error: could not start the browser: {exc} (QWEN_PROXY_BROWSER_PATH or --browser picks it)",
@@ -65,7 +67,7 @@ async def warmup(settings: Settings) -> int:
                 print(f"error: Chrome did not open DevTools on port {port} within {_LAUNCH_WAIT:.0f}s", file=sys.stderr)
                 return 1
             await asyncio.sleep(0.25)
-        print(f"Started Chrome with profile {settings.browser_profile} (DevTools port {port}).")
+        print(f"Started Chrome with profile {profile} (DevTools port {port}).")
     try:
         await _open_qwen_tab(port)
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:

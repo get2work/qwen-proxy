@@ -154,6 +154,25 @@ def test_a_server_that_runs_qwen_proxy_mcp_is_refused(app, mcp_path, command, ar
 # MCP: edit and delete
 
 
+@pytest.mark.parametrize("path", ["/mcp/", "/./mcp", "/old/../mcp"])
+def test_local_mcp_url_is_refused_on_add_and_edit(app, mcp_path, path):
+    get_settings().port = 18432
+    url = f"http://[::1]:18432{path}?token=private"
+    before = stored(mcp_path)
+    for response in (
+        app.post("/ui/api/mcp", headers=app.safe, json={"name": "me", "transport": "http", "url": url}),
+        app.put("/ui/api/mcp/web", headers=app.safe, json={"url": url}),
+    ):
+        assert response.status_code == 400 and "private" not in response.text
+        error = response.json()["error"]
+        assert error["code"] == "mcp_self" and "url" in error["fields"]
+    assert stored(mcp_path) == before
+    before["mcpServers"]["web"]["url"] = url
+    mcp_path.write_text(json.dumps(before), encoding="utf-8")
+    web = next(s for s in app.get("/ui/api/mcp").json()["servers"] if s["name"] == "web")
+    assert web["is_self"]
+
+
 def test_edit_keeps_secrets_unknown_keys_and_approvals(app, mcp_path, caplog):
     caplog.set_level(logging.WARNING, logger="qwen_proxy.server")
     shown = next(s for s in app.get("/ui/api/mcp").json()["servers"] if s["name"] == "files")

@@ -46,16 +46,17 @@ def _report(exc: BaseException) -> ErrorInfo:
 def error_response(exc: BaseException) -> JSONResponse:
     """The OpenAI-style JSON error response for ``exc`` (status from :func:`classify`)."""
     info = _report(exc)
-    seconds = retry_after(exc)
+    # Use the same clock sample for the body and header even at a second boundary.
+    seconds = info.extra["retry_after"] if isinstance(exc, QwenBlocked) and info.extra else retry_after(exc)
     headers = {"Retry-After": str(seconds)} if seconds is not None else None
     return JSONResponse(info.body(), status_code=info.http_status, headers=headers)
 
 
 def retry_after(exc: BaseException) -> int | None:
     """Seconds for ``Retry-After``: until Qwen's chat limit or a model's limit is back (:class:`QuotaExhausted`,
-    :class:`ModelQuotaExhausted`) or its captcha block ends (:class:`QwenBlocked`), else None."""
+    :class:`ModelQuotaExhausted`) or the local verification cooldown ends (:class:`QwenBlocked`), else None."""
     if isinstance(exc, QwenBlocked):
-        return max(1, math.ceil(exc.retry_after))
+        return exc.retry_seconds()
     if isinstance(exc, ModelQuotaExhausted):
         from ..usage import MODEL_PROBE_SECONDS
 

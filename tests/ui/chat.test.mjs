@@ -14,6 +14,7 @@ let calls;
 let panel;
 let chat;
 let limits;
+let reportCaptcha;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -78,7 +79,7 @@ beforeEach(async () => {
   };
   panel = document.createElement("section");
   document.body.append(panel);
-  chat = createChat(panel, { onLimit: () => limits++ });
+  chat = createChat(panel, { onLimit: () => limits++, onCaptcha: (listener) => { reportCaptcha = listener; } });
   chat.show();
   await until(() => !panel.querySelector("#chat-model").disabled);
 });
@@ -242,6 +243,60 @@ test("the Retry-After countdown ticks each second to zero, then points at Retry"
     "Retry-After 3 s has passed: Qwen should take it now"]);
   assert.ok(retryButton(reply).classList.contains("btn-primary"), "Retry is the button to press now");
   assert.equal(clock.live.size, 0, "no timer is left once it reached zero");
+});
+
+test("a web verification block does not predict the outcome of an in-flight reply", async () => {
+  reportCaptcha({ blocked: { remaining: 15 } });
+  replies.push(answer("A reply."));
+  send("hello");
+  const status = lastReply().querySelector(".msg-status");
+  assert.match(status.textContent, /web verification/i);
+  assert.doesNotMatch(status.textContent, /will answer with an error/);
+  await settles();
+  assert.match(lastReply().textContent, /A reply/);
+  assert.equal(status.hidden, true);
+});
+
+test("a web verification 503 counts down without promising recovery or resending", async (t) => {
+  const clock = fakeClock(t);
+  replies.push(json(503, { error: { code: "qwen_blocked", message: "Qwen is blocking requests from this browser for now" } }, { "Retry-After": "2" }));
+  send("hello");
+  assert.ok(await idle(() => !chat.busy() && lastReply()?.querySelector(".msg-error")));
+  const reply = lastReply();
+  const card = reply.querySelector(".msg-error");
+  assert.match(card.querySelector("strong").textContent, /web.*cooldown/i);
+  assert.match(card.textContent, /503/);
+  assert.match(card.textContent, /proxy's Qwen tab/);
+  assert.doesNotMatch(card.textContent, /blocking requests|reload/i);
+  assert.match(panel.querySelector(".visually-hidden[role=status]").textContent, /paused web sends locally/);
+  assert.match(countdownText(reply), /0:02 left/);
+  clock.tick(2000);
+  assert.match(countdownText(reply), /next web request can check/i);
+  assert.doesNotMatch(card.textContent, /should take|unblocked/i);
+  assert.equal(clock.live.size, 0);
+  assert.equal(posted().length, 1);
+  assert.equal(limits, 0);
+});
+
+test("a streamed web block counts down from error.retry_after without resending", async (t) => {
+  const clock = fakeClock(t);
+  const s = stream();
+  replies.push(() => s.response);
+  send("hello");
+  s.send({ error: { code: "qwen_blocked", retry_after: 62 } });
+  s.send("[DONE]");
+  s.end();
+  assert.ok(await idle(() => !chat.busy() && lastReply()?.querySelector(".msg-error")));
+  const reply = lastReply();
+  assert.match(reply.textContent, /Retry-After 62 s: 1:02 left/);
+  clock.tick(1000);
+  assert.match(countdownText(reply), /1:01 left/);
+  clock.tick(61000);
+  assert.match(countdownText(reply), /next web request can check/i);
+  assert.doesNotMatch(reply.textContent, /should take|unblocked/i);
+  assert.equal(clock.live.size, 0);
+  assert.equal(posted().length, 1);
+  assert.equal(limits, 0);
 });
 
 test("a long Retry-After shows minutes and seconds", async (t) => {

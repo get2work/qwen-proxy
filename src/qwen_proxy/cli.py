@@ -10,37 +10,35 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import logging
 import re
 import socket
 import sys
 import time
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager
+from copy import copy
 from pathlib import Path
 
 from . import __version__
-from .contracts import DEFAULT_MODEL
 from .errors import ConfigError
 from .settings import (
     SPECS_BY_KEY,
     Settings,
     check_value,
     config_file_path,
-    display_url,
     load_settings,
     set_settings,
 )
+from .terminal import banner as _banner
 
 SERVER_APP = "qwen_proxy.server.app:app"
 PORT_SEARCH = 100
 _COMMANDS = ("serve", "config", "mcp", "warmup", "chats", "doctor", "usage", "update", "code")
 _LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "trace")
-_ENDPOINTS = (
-    "/v1/chat/completions", "/v1/completions", "/v1/models", "/v1/embeddings",
-    "/v1/images/generations", "/v1/images/edits", "/v1/videos/generations",
-    "/v1/audio/speech", "/v1/audio/voices", "/health",
-)
 
 
 class UsageError(Exception):
@@ -68,7 +66,10 @@ def _add_run_flags(parser: argparse.ArgumentParser) -> None:
     _add_browser_flag(parser)
     parser.add_argument("--host", help="address to bind (QWEN_HOST)")
     parser.add_argument("--port", type=int, help="port; used as is, no fallback (QWEN_PORT)")
-    parser.add_argument("--log-level", choices=_LOG_LEVELS, help="uvicorn and app log level")
+    parser.add_argument("--wireguard", metavar="IP/PREFIX",
+                        help="also listen on this WireGuard IPv4 address and trust its subnet (QWEN_PROXY_WIREGUARD)")
+    parser.add_argument("--log-level", choices=_LOG_LEVELS,
+                        help="enable uvicorn and app logs in the terminal (quiet by default; QWEN_DEBUG=1 enables debug)")
     parser.add_argument("--no-captcha-sound", action="store_true", help="no beep while a captcha waits")
     parser.add_argument("--no-captcha-focus", action="store_true", help="do not bring the browser to the front for a captcha")
     parser.add_argument("--project", help="default Qwen project name for this run (clears QWEN_PROJECT_ID)")
@@ -203,6 +204,7 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
     project, project_id = flag("project"), flag("project_id")
     flags = {
         "QWEN_HOST": flag("host"),
+        "QWEN_PROXY_WIREGUARD": flag("wireguard"),
         "QWEN_PORT": None if port is None else str(port),
         "QWEN_PROJECT": project,
         "QWEN_PROJECT_ID": project_id,
@@ -217,6 +219,8 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         "QWEN_PROXY_UI": "0" if flag("no_ui") else None,
     }
     settings = load_settings(flags)
+    if flag("wireguard") == "":  # An explicit empty flag must not re-enable a stored listener.
+        settings.set("QWEN_PROXY_WIREGUARD", "")
     if flag("fallback_models"):
         # A typo on the command line is refused now, not turned into "no backups" at start.
         check_value(SPECS_BY_KEY["QWEN_PROXY_FALLBACK_MODELS"], settings.fallback_models)
@@ -264,20 +268,122 @@ def pick_port(host: str, port: int, *, explicit: bool) -> int:
 # serve / warmup
 
 
-def _banner(settings: Settings) -> str:
-    base = display_url(settings)
-    transport = "Chrome (DevTools)" if settings.browser else "HTTP (no browser)"
-    lines = [
-        f"qwen-proxy {__version__} - {transport} transport",
-        f"  base URL   {base}/v1",
-        f"  endpoints  {'  '.join(_ENDPOINTS[:4])}",
-        f"             {'  '.join(_ENDPOINTS[4:7])}",
-        f"             {'  '.join(_ENDPOINTS[7:])}",
-        f"  model      {DEFAULT_MODEL}",
-    ]
-    if settings.project_id or settings.project:
-        lines.append(f"  project    {settings.project_id or settings.project}")
-    return "\n".join(lines)
+class _AccessHandler(logging.StreamHandler):
+    def emit(self, record: logging.LogRecord) -> None:
+        # Uvicorn builds the request line from args, not the formatted message.
+        args = record.args
+        if not isinstance(args, tuple) or len(args) != 5 or not isinstance(args[2], str):
+            return
+        client, method, target, version, status = args
+        record = copy(record)
+        record.args = (client, method, target.partition("?")[0], version, status)
+        super().emit(record)
+
+
+@contextmanager
+def _serve_logging(level: str | None) -> Iterator[None]:
+    """Filter only our console, not the dashboard's handler or an embedding application's logs."""
+    from uvicorn.config import LOG_LEVELS
+    from uvicorn.logging import AccessFormatter
+
+    from .mcp.manager import allow_transport_log
+
+    root = logging.getLogger()
+    app = logging.getLogger("qwen_proxy")
+    access = logging.getLogger("uvicorn.access")
+    loggers = (app, access, logging.getLogger("uvicorn.error"), logging.getLogger("uvicorn.asgi"))
+    levels = {logger: logger.level for logger in loggers}
+    handlers, propagate = access.handlers, access.propagate
+    console = logging.StreamHandler()
+    requests = _AccessHandler(sys.stdout)
+    requests.setFormatter(AccessFormatter('%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s'))
+    threshold = LOG_LEVELS[level] if level else logging.CRITICAL
+    failures: deque[str] = deque(maxlen=2)
+    mlx_reported = False
+
+    def show(record: logging.LogRecord) -> bool:
+        nonlocal mlx_reported
+        if record.levelno >= threshold:
+            return True
+        # Uvicorn logs both failed requests and fatal startup errors as ERROR. Only replay on a failed exit.
+        if record.name == "uvicorn.error" and record.levelno >= logging.ERROR:
+            failures.append(console.format(record))
+        if not level and record.name == "qwen_proxy.mlx" and not mlx_reported:
+            # _prepare can run again after an inference failure. Only announce the initial startup.
+            if ((record.funcName == "_prepare" and record.levelno >= logging.INFO)
+                    or (record.funcName in ("start", "_configure_external") and record.levelno >= logging.WARNING)):
+                mlx_reported = True
+                return True
+        if record.name == "qwen_proxy.mcp.http" and record.levelno >= logging.WARNING:
+            return True
+        return (record.name == "qwen_proxy.server" and record.levelno >= logging.WARNING
+                and record.funcName in ("lifespan", "_start_browser"))
+
+    if level:
+        console.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    console.addFilter(allow_transport_log)
+    console.addFilter(show)
+    app_level = logging.DEBUG if threshold <= logging.DEBUG else logging.INFO
+    if not root.handlers and level:
+        levels[root] = root.level
+        root.setLevel(app_level)
+    root.addHandler(console)
+    try:
+        app.setLevel(app_level)
+        if level:
+            access.handlers, access.propagate = [requests], False
+        yield
+    except SystemExit as exc:
+        if exc.code:
+            for message in failures:
+                _err(message)
+        raise
+    finally:
+        root.removeHandler(console)
+        access.handlers, access.propagate = handlers, propagate
+        for logger, old_level in levels.items():
+            logger.setLevel(old_level)
+        requests.close()
+        console.close()
+
+
+def _wireguard_host(settings: Settings) -> str | None:
+    from .wireguard import interface
+
+    try:
+        tunnel = interface(settings.wireguard)
+    except ValueError as exc:
+        raise ConfigError(f"QWEN_PROXY_WIREGUARD: {exc}") from None
+    if tunnel is None:
+        return None
+    try:
+        local = ipaddress.ip_address(settings.host).is_loopback and "%" not in settings.host
+    except ValueError:
+        local = False
+    if not local:
+        raise ConfigError("QWEN_PROXY_WIREGUARD requires a loopback IP for QWEN_HOST (for example 127.0.0.1)")
+    return str(tunnel.ip)
+
+
+def _reserve_sockets(stack: ExitStack, settings: Settings, tunnel: str | None) -> list[socket.socket]:
+    """Reserve the chosen port before the banner or any guard sees it."""
+    if settings.port and tunnel is None:
+        return []  # Let uvicorn bind as usual.
+    sockets = []
+    for host in (settings.host, tunnel):
+        if host is None:
+            continue
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        try:
+            sock = stack.enter_context(socket.socket(family, socket.SOCK_STREAM))
+            sock.bind((host, settings.port))
+            if settings.port == 0:
+                settings.port = sock.getsockname()[1]
+        except OSError as exc:
+            hint = "; check the WireGuard tunnel or unset QWEN_PROXY_WIREGUARD" if host == tunnel else ""
+            raise ConfigError(f"cannot bind {host} on port {settings.port}: {exc}{hint}") from exc
+        sockets.append(sock)
+    return sockets
 
 
 def _serve(args: argparse.Namespace) -> int:
@@ -289,6 +395,7 @@ def _serve(args: argparse.Namespace) -> int:
         _err(hint)
     # The server's own check comes after the socket is bound: a bad port is refused here instead.
     check_value(SPECS_BY_KEY["QWEN_PORT"], settings.port)
+    tunnel = _wireguard_host(settings)
     explicit = settings.source_of("QWEN_PORT") != "default"
     port = pick_port(settings.host, settings.port, explicit=explicit)
     if port != settings.port:
@@ -301,19 +408,25 @@ def _serve(args: argparse.Namespace) -> int:
     if not loopback_host(settings.host) and not settings.allowed_hosts:
         _err(f"note: QWEN_HOST={settings.host}: requests to a non-loopback Host are refused "
              "unless it is listed in QWEN_PROXY_ALLOWED_HOSTS")
-    set_settings(settings)
-
-    log_level = getattr(args, "log_level", None) or ("debug" if settings.debug else "info")
-    logging.basicConfig(
-        level=logging.DEBUG if log_level == "trace" else log_level.upper(),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-    print(_banner(settings), flush=True)
-
     import uvicorn
 
+    level = args.log_level or ("debug" if settings.debug else None)
     try:
-        uvicorn.run(SERVER_APP, host=settings.host, port=port, log_level=log_level)
+        with ExitStack() as stack:
+            sockets = _reserve_sockets(stack, settings, tunnel)
+            set_settings(settings)
+            stack.enter_context(_serve_logging(level))
+            print(_banner(settings), flush=True)
+            options = dict(host=settings.host, port=settings.port, log_config=None, access_log=bool(level),
+                           log_level="error" if level == "critical" else level or "info")
+            if not sockets:
+                uvicorn.run(SERVER_APP, **options)
+            else:
+                config = uvicorn.Config(SERVER_APP, workers=1, proxy_headers=tunnel is None, **options)
+                server = uvicorn.Server(config)
+                server.run(sockets=sockets)
+                if not server.started:  # Older uvicorn returns on startup failure.
+                    raise SystemExit(3)
     except KeyboardInterrupt:
         pass
     return 0
@@ -460,6 +573,8 @@ def _mcp_add(args: argparse.Namespace, command: list[str] | None, path: Path, mc
     if args.auto_approve:
         fields["auto_approve"] = list(dict.fromkeys(args.auto_approve))
     entry = mcp_config.ServerEntry(**fields)
+    if args.url and (reason := mcp_config.self_reason(entry)):
+        raise ConfigError(f"{entry.name}: {reason} (recursion guard)")
     existed = path.exists() and any(e.name == args.name for e in mcp_config.load_servers(path))
     mcp_config.save_server(path, entry)
     print(f"{'replaced' if existed else 'added'} {args.name} ({entry.transport}) in {path}")

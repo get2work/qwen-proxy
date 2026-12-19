@@ -8,7 +8,7 @@ import { el, fill, setText, copyButton, fmtInt, fmtDuration, fmtSpan, fmtBytes, 
 import { icon } from "./icons.js";
 import { render as markdown, settled } from "./markdown.js";
 import { MAX_DOCUMENTS, MAX_IMAGES, LIMITS_TEXT, attachment, filesFrom, read, cancel, part, chip, sentList, isText } from "./attachments.js";
-import { MODEL_LIMIT, baseOf, limitFor, limitName, untilText, backText, clockText, liveText } from "./limits.js";
+import { MODEL_LIMIT, WEB_CHECK, WEB_VERIFY, baseOf, limitFor, limitName, untilText, backText, clockText, liveText } from "./limits.js";
 
 const MODEL_KEY = "qwen-proxy.chat.model";
 const PREFERRED = ["qwen3-max", "qwen3-coder-plus"];
@@ -29,7 +29,7 @@ const ERROR_TITLES = {
   quota_exhausted: "Qwen's chat limit is used up",
   rate_limit_exceeded: "Qwen is rate limiting",
   captcha_required: "Qwen wants a captcha solved",
-  qwen_blocked: "Qwen is blocking requests for now",
+  qwen_blocked: "Proxy web session cooldown",
   model_not_found: "That model is not available",
   invalid_api_key: "Qwen refused the login",
   upstream_timeout: "Qwen did not answer in time",
@@ -618,8 +618,8 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
       if (message.waiting && !message.error) {
         const waited = (now - message.sent) / 1000;
         let text = message.firstByte === null ? (message.sending ? `Sending ${message.sending}` : "Sending") : "Waiting for Qwen";
-        if (captcha?.pending) text = `Qwen wants a captcha solved; this reply continues once it is (${captcha.solver?.solving ? "the proxy is solving it" : "see the banner above"}).`;
-        else if (captcha?.blocked) text = "Qwen is blocking requests for now; the proxy will answer with an error.";
+        if (captcha?.blocked) text = "The proxy reported a web verification block. See the banner above.";
+        else if (captcha?.pending) text = `Qwen wants a captcha solved; this reply continues once it is (${captcha.solver?.solving ? "the proxy is solving it" : "see the banner above"}).`;
         else if (message.quietSince && now - message.quietSince > QUIET_MS) text = `Qwen is quiet; the proxy keeps the line open (${fmtSpan(waited)})`;
         else if (waited >= 2) text = `${text} · ${fmtSpan(waited)}`;
         fill(status, el("span", { class: "typing", "aria-hidden": "true" }, el("i"), el("i"), el("i")), el("span", { text }));
@@ -698,12 +698,12 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
       el("div", { class: "msg-error-text", text }),
       el("div", { class: "msg-error-actions" }, retry, edit, key, retryAfter ? wait : null));
     body.append(card);
-    if (retryAfter) countdown(message.done + retryAfter * 1000, retryAfter, wait, retry);
+    if (retryAfter) countdown(message.done + retryAfter * 1000, retryAfter, wait, retry, code === "qwen_blocked");
   }
 
   // Counts down to the time the proxy named, then points at Retry. It stops when its card leaves the page (a repaint,
   // Retry, Edit) and when a new chat starts.
-  function countdown(until, seconds, wait, retry) {
+  function countdown(until, seconds, wait, retry, blocked) {
     let timer = 0;
     let counted = false;
     const tick = () => {
@@ -718,7 +718,7 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
         countdowns.add(timer);
         return;
       }
-      setText(wait, `Retry-After ${seconds} s has passed: Qwen should take it now`);
+      setText(wait, blocked ? `Retry-After ${seconds} s has passed. ${WEB_CHECK}` : `Retry-After ${seconds} s has passed: Qwen should take it now`);
       retry.classList.add("btn-primary");
       if (counted) setText(announcer, "The wait is over: the reply can be retried");
     };
@@ -905,6 +905,9 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
       if (reply.stopped && !reply.content && !reply.reasoning) {
         reply.error = { status: 0, code: null, text: reply.firstByte === null && files ? "Stopped while sending." : "Stopped before Qwen answered.", retryAfter: null };
       }
+      if (reply.error?.code === "qwen_blocked") {
+        reply.error.text = `The proxy paused web sends locally after a verification block. ${WEB_VERIFY} Wait for the cooldown before retrying.`;
+      }
       if (!shown) {
         // It failed before it was shown: show it now, so the failure is seen.
         messages.push(reply);
@@ -954,7 +957,8 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
         if (!chunk || typeof chunk !== "object") continue;
         if (chunk.error) {
           const err = typeof chunk.error === "object" ? chunk.error : { message: String(chunk.error) };
-          reply.error = { status: null, code: err.code ?? null, text: err.message ?? "the stream ended with an error", retryAfter: null,
+          reply.error = { status: null, code: err.code ?? null, text: err.message ?? "the stream ended with an error",
+            retryAfter: err.code === "qwen_blocked" && Number.isFinite(err.retry_after) && err.retry_after > 0 ? err.retry_after : null,
             model: typeof err.model === "string" ? err.model : null, recoversAt: typeof err.recovers_at === "string" ? err.recovers_at : null };
           continue;
         }

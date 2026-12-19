@@ -80,10 +80,7 @@ def _import_mcp(old: Path, report: ImportReport, *, dry_run: bool) -> None:
         return
     entries = mcp_config.load_servers(old)
     target = mcp_config.config_path()
-    is_self = [
-        e.transport == "stdio" and bool(e.command) and mcp_config.is_self_command(e.command, e.args)
-        for e in entries
-    ]
+    is_self = [mcp_config.self_reason(e) is not None for e in entries]
     if not target.exists() and not any(is_self):
         # Verbatim copy keeps keys the parser does not model.
         if not dry_run:

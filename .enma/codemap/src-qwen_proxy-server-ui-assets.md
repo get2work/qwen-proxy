@@ -5,12 +5,24 @@ Written through codemap_write. One entry per --- block; values are JSON. Freshne
 ---
 file: "src/qwen_proxy/server/ui/assets/app.css"
 kind: "trap"
-text: "A .visually-hidden span (position:absolute) inside a scroll box whose ancestors are all static is placed from its static position relative to the page, so it lengthens the document (measured scrollHeight 2866 on a 900 px chat page). Buttons and scroll boxes are therefore position:relative here; keep that when adding a new scroll container or icon button with a hidden label (.att-tray was added for that reason). Re-checked 2026-12-18 with the per-model limit styles added: the rule is unchanged."
+text: "A .visually-hidden span (position:absolute) inside a scroll box whose ancestors are all static is placed from its static position relative to the page, so it lengthens the document (earlier measurement: scrollHeight 2866 on a 900 px chat page). Buttons and scroll boxes are positioned here; preserve that when adding a scroll container or an icon button with a hidden label. At <=450px the endpoint copy button uses absolute positioning inside a relative .endpoint."
 evidence: "`.btn, .icon-btn, .seg-btn, .chat-scroll, .log-view, .table-wrap, .dialog-body, .palette-list, .msg, .att-tray { position: relative; }`"
-hash: "content:27a959f33c767213"
+hash: "content:0f9783b766bb0bf6"
 quote: "quote:541b64df3c163685"
-written: "2026-12-18"
-commit: "2280c41"
+written: "2026-12-19"
+commit: "afe2c42"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/app.js"
+symbol: "beat"
+ordinal: 0
+kind: "how"
+text: "One heartbeat reads /ui/api/status. It drops reads started before recheckRevision changed; dom.js poller coalesces now() calls during a run into one follow-up. updateCaptcha gets health.captcha and health.code. Banner and status tile subscribe via limits.js watchWebCooldown (shared everySecond) to health.captcha.blocked.remaining, not captcha.remaining. Only recheckTab posts /captcha/recheck. status.update feeds createConnections (public server.base_url, /models appended, and health.mcp_url only for Local MCP) and createAssistance (health.mlx). The same heartbeat calls tabs.mcp.updateEndpoint even when that tab is hidden. /ui/api/mcp is a separate downstream list; the incoming tool names displayed in mcp.js mirror mcp/server.py TOOL_SPECS. Overview opens Settings via openSettings -> settings.reveal('Local assistance'), which clears prior filters and focuses the group. Tests: tests/ui/{overview,cooldown,recheck}.test.mjs."
+hash: "span:e988625cd8f7d5af"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "frontend"
 ---
 
@@ -33,13 +45,11 @@ file: "src/qwen_proxy/server/ui/assets/chat.js"
 symbol: "createChat"
 ordinal: 0
 kind: "how"
-text: "Chat tab. Plain fetch POST /v1/chat/completions (stream: true, no X-QP-Token: /v1 is not /ui/api; Authorization: Bearer only when the in-memory API key field is filled), SSE parsed by hand in readStream (data: events; ':' comments are keep-alives -> 'Qwen is quiet'; a data {\"error\":...} frame ends as an error card). Conversation, attachments and the key live only in module memory; localStorage keeps only the model id (qwen-proxy.chat.model). history() sends user turns' `content` as the very value first sent. Attachments: add() -> attachments.js; syncAttachments() owns the tray/note/is-blocked Send. A 429 calls onLimit -> usage.refresh(). Per-model limits: createChat({usage}) (app.js passes the usage object); syncLimits() marks picker options and the #chat-limit note on usage.onChange; renderError hands code model_quota_exhausted to limitCard (no Retry-After countdown; 'Send to X' = switchTo -> retryFrom)."
-evidence: "`if (!data) continue; // a keep-alive comment: the line is open, Qwen is quiet`"
+text: "Chat tab. Plain fetch POST /v1/chat/completions (stream: true, no X-QP-Token: /v1 is not /ui/api; Authorization: Bearer only when the in-memory API key field is filled), SSE parsed in readStream/readEvents (data: events; ':' comments are keep-alives -> 'Qwen is quiet'; a data {\"error\":...} frame ends as an error card). Conversation, attachments and the key live only in module memory; localStorage keeps only the model id (qwen-proxy.chat.model). history() sends user turns' `content` as the very value first sent. Attachments: add() -> attachments.js; syncAttachments() owns the tray/note/is-blocked Send. A 429 calls onLimit -> usage.refresh(). Per-model limits: createChat({usage}) (app.js passes the usage object); syncLimits() marks picker options and the #chat-limit note on usage.onChange; renderError hands code model_quota_exhausted to limitCard (no Retry-After countdown; 'Send to X' = switchTo -> retryFrom). run() normalizes qwen_blocked for both the card and announcer before final paint; countdown uses the individual reply's Retry-After header or SSE error.retry_after (not the status heartbeat)."
 see_also: "tests/ui/chat.test.mjs, tests/ui/limits.test.mjs"
-hash: "span:9b60f67effb76cab"
-quote: "quote:05b4160712f9d0ef"
-written: "2026-12-18"
-commit: "2280c41"
+hash: "span:5e88ade732f86b96"
+written: "2026-12-19"
+commit: "afe2c42"
 by: "frontend"
 ---
 
