@@ -536,6 +536,20 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/tools.py"
+symbol: "_flat_arguments"
+ordinal: 0
+kind: "how"
+text: "Bare (keyless) value -> parameter: candidates are ALL properties of its type (required or optional); exactly one, and it must be required. Only the first member right after `\"name\": \"X\":` (fused=True from _flat_call) excludes keyed params from the candidates; any other bare value (after a comma) competes with keyed params too, so write_file `\"content\": \"x\", \"y\"` leaks. \"Unfilled\" means not keyed: earlier bare values do not shrink the set (else `pair: 5, \"x\"` would fire). Tests: test_tool_leak_tag.py FLAT_OK/FLAT_BAD; mutants _scratch/tool_leak4/mutants.py."
+evidence: "`fits = [p for p in props if (n or not fused or p not in keyed) and _fits(value, props[p])]`"
+hash: "span2:a9602a8b66d65f47"
+quote: "quote:9ec7279e78719ff3"
+written: "2026-12-19"
+commit: "e07a477"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
 symbol: "_frames"
 ordinal: 0
 kind: "how"

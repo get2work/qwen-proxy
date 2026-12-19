@@ -757,3 +757,184 @@ def test_whole_calls_around_a_broken_item_still_run(middle, caplog):
     # The sentence after it: a call that only closers follow runs anyway.
     text = THINKING + "\n\n" + '{"tool_calls": [' + ITEM_A + middle + ITEM_C + "]}\nThen I compare them."
     assert split(text, caplog)[0] == [("read_file", {"path": "a"}), ("read_file", {"path": "c"})]
+
+
+# --- flattened calls: no "arguments" object, the first argument without its key (live 2026-12-18, qwen3.8-max).
+# The log said "it is not valid JSON in a call shape" and cut the excerpt at "Sa". The arguments are rebuilt only when
+# the offered tool's schema allows one reading; anything else stays text.
+
+
+def _schema_tool(name: str, props: dict, required: list[str]) -> dict:
+    return {"type": "function", "function": {"name": name, "parameters": {
+        "type": "object", "properties": props, "required": required}}}
+
+
+S, I = {"type": "string"}, {"type": "integer"}
+FLAT_TOOLS = [
+    _schema_tool("fetch_url", {"url": S, "max_chars": I}, ["url"]),
+    _schema_tool("write_file", {"path": S, "content": S}, ["path", "content"]),
+    _schema_tool("run_shell", {"command": S, "timeout": I}, ["command"]),
+    _schema_tool("sleep", {"seconds": {"anyOf": [I, {"type": "null"}]}, "mode": {"type": "string", "enum": ["a", "b"]}},
+                 ["seconds"]),
+    _schema_tool("loose", {"url": {}}, ["url"]),
+    _schema_tool("unrequired", {"url": S}, []),
+    {"type": "function", "function": {"name": "no_required", "parameters": {"type": "object", "properties": {"url": S}}}},
+    _schema_tool("make", {"path": S, "type": S}, ["path"]),
+    _schema_tool("pair", {"p": S, "q": {"type": ["string", "integer"]}}, ["p", "q"]),
+    _schema_tool("post", {"body": {"type": "object"}}, ["body"]),
+    _schema_tool("tag", {"tags": {"type": "array"}}, ["tags"]),
+    _schema_tool("optstr", {"path": S, "encoding": S, "content": S}, ["path", "content"]),
+]
+AKEBI, SA = "https://github.com/Taiga74164/Akebi-Silver", "https://github.com/Taiga74164/Sa..."
+LIVE_FLAT = (f'{{"tool_calls": [{{"name": "fetch_url": "{AKEBI}", "max_chars": 10000}}, '
+             f'{{"name": "fetch_url": "{SA}", "max_chars": 8000}}, '
+             '{"name": "fetch_url": "https://github.com/Taiga74164/Akebi-GC", "max_chars": 6000}]]')
+LIVE_FLAT_CALLS = [("fetch_url", {"url": AKEBI, "max_chars": 10000}), ("fetch_url", {"url": SA, "max_chars": 8000}),
+                   ("fetch_url", {"url": "https://github.com/Taiga74164/Akebi-GC", "max_chars": 6000})]
+FLAT_OPENING = "Let me look at the three repositories the notes point to before deciding:"
+
+
+def flat(*calls: str, tail: str = "]]") -> str:
+    return '{"tool_calls": [' + ", ".join(calls) + tail
+
+
+@pytest.mark.parametrize("where, content", TAIL_CONTENT.values(), ids=TAIL_CONTENT.keys())
+def test_the_live_flattened_envelope_at_the_tail_runs_with_rebuilt_arguments(where, content, caplog):
+    # HEAD: [] and the warning "it is not valid JSON in a call shape" (the url has no key, so it is no call object).
+    assert split(where.replace("@", LIVE_FLAT), caplog, FLAT_TOOLS) == (LIVE_FLAT_CALLS, content, [])
+
+
+# (envelope, calls): read one way only by the schema.
+FLAT_OK = {
+    "the key kept after the colon": (flat('{"name": "fetch_url": "url": "https://a", "max_chars": 5}'),
+                                     [("fetch_url", {"url": "https://a", "max_chars": 5})]),
+    "a comma after the name": (flat('{"name": "fetch_url", "https://a"}'), [("fetch_url", {"url": "https://a"})]),
+    "the other required string keyed": (flat('{"name": "write_file": "a.md", "content": "hi"}'),
+                                        [("write_file", {"path": "a.md", "content": "hi"})]),
+    "an integer for an anyOf integer|null": (flat('{"name": "sleep": 3, "mode": "a"}'),
+                                             [("sleep", {"seconds": 3, "mode": "a"})]),
+    "beside a call with arguments": (flat('{"name": "run_shell", "arguments": {"command": "ls"}}',
+                                          '{"name": "fetch_url": "https://a"}', tail="]}"),
+                                     [("run_shell", {"command": "ls"}), ("fetch_url", {"url": "https://a"})]),
+    "the optional string keyed too": (flat('{"name": "optstr": "a.md", "encoding": "utf-8", "content": "hi"}'),
+                                      [("optstr", {"path": "a.md", "encoding": "utf-8", "content": "hi"})]),
+}
+
+
+@pytest.mark.parametrize("envelope, calls", FLAT_OK.values(), ids=FLAT_OK.keys())
+def test_a_flattened_call_the_schema_reads_one_way_runs(envelope, calls, caplog):
+    assert split(FLAT_OPENING + "\n\n" + envelope, caplog, FLAT_TOOLS) == (calls, FLAT_OPENING, [])
+
+
+# Read more than one way, or not at all: the whole envelope stays text, with the warning.
+FLAT_BAD = {
+    "two required strings, one bare value": flat('{"name": "write_file": "a.md"}'),
+    "two bare values for two required strings": flat('{"name": "write_file": "a.md", "hello"}'),
+    "a bare value of no required parameter's type": flat('{"name": "fetch_url": 10000}'),
+    "a bare value whose type only an optional parameter has": flat('{"name": "run_shell": 30, "command": "ls"}'),
+    "an unknown key": flat(f'{{"name": "fetch_url": "{AKEBI}", "depth": 2}}'),
+    "a keyed value of the wrong type": flat(f'{{"name": "fetch_url": "{AKEBI}", "max_chars": "10000"}}'),
+    "a bare value for a parameter also keyed": flat('{"name": "fetch_url": "https://a", "url": "https://b"}'),
+    "a key twice": flat('{"name": "fetch_url": "https://a", "max_chars": 1, "max_chars": 2}'),
+    "two bare values for one parameter": flat('{"name": "fetch_url": "https://a", "https://b"}'),
+    "a call key among the members": flat('{"name": "fetch_url": "https://a", "id": "call_1"}'),
+    "a call key that is also a parameter": flat('{"name": "make": "a.md", "type": "function"}'),
+    # Only one full assignment exists (5 can only be q), but "x" alone could be p or q: no choosing.
+    "a bare value with two candidates, a guess would fill all": flat('{"name": "pair": "x", 5}'),
+    "the same, the other order": flat('{"name": "pair": 5, "x"}'),
+    # Each fits its tool's one required parameter by type: the arguments with their key lost read the same.
+    "a bare object": flat('{"name": "post": {"body": {"a": 1}}}'),
+    "a bare list": flat('{"name": "tag": ["x"]}'),
+    "a bare null": flat('{"name": "sleep": null}'),
+    "a parameter's name as a bare value (its value lost)": flat('{"name": "fetch_url": "url"}'),
+    "the start of a call key as a bare value": flat('{"name": "fetch_url", "argum"}', tail="]}"),
+    "the start of a parameter's name as a bare value": flat('{"name": "write_file", "pa", "content": "x"}', tail="]}"),
+    "a key with its value lost": flat('{"name": "write_file", "path": "a.md", "content"}'),
+    "a required parameter left out": flat('{"name": "write_file", "path": "a.md"}'),
+    "a value the enum does not list": flat('{"name": "sleep": 3, "mode": "c"}'),
+    "a parameter with no declared type": flat('{"name": "loose": "https://a"}'),
+    "a bare value when nothing is required": flat('{"name": "unrequired": "https://a"}'),
+    "a schema without required": flat('{"name": "no_required", "url": "https://a"}', tail="]}}"),
+    "a colon after a later member": flat('{"name": "fetch_url", "max_chars": 1: "https://a"}'),
+    "the call's } missing": flat('{"name": "fetch_url": "https://a", "max_chars": 1'),
+    "a later call of an unknown tool": flat('{"name": "fetch_url": "https://a"}', '{"name": "fetch_page": "https://b"}'),
+    "the live envelope with the log's elision": LIVE_FLAT.replace("}]]", "}, ... ]]"),
+    "the live envelope cut after its calls": LIVE_FLAT[:-2],
+    # Review repros: each fired with the bare value in the one REQUIRED slot left.
+    "a bare value for an optional parameter, a required one left out": flat(
+        '{"name": "optstr": "utf-8", "content": "hi"}'),
+    "a stray note after the name, a required parameter left out": flat(
+        '{"name": "write_file", "Create the readme", "content": "x"}'),
+    "a string's tail split off by an unescaped quote": flat('{"name": "write_file", "content": "x", "y"}'),
+}
+
+
+@pytest.mark.parametrize("envelope", FLAT_BAD.values(), ids=FLAT_BAD.keys())
+def test_a_flattened_call_read_more_than_one_way_stays_text_and_warns(envelope, caplog):
+    text = FLAT_OPENING + "\n\n" + envelope
+    got, left, warnings = split(text, caplog, FLAT_TOOLS)
+    assert (got, left) == ([], text)
+    [warning] = warnings
+    assert "tool call left in the reply text" in warning
+
+
+@pytest.mark.parametrize("bare", ["utf-8", "a.md"])
+def test_a_bare_value_an_optional_parameter_could_take_stays_text(bare, caplog):
+    # path (required) and encoding (optional) are both open strings: the value could be either.
+    text = FLAT_OPENING + "\n\n" + flat(f'{{"name": "optstr": "{bare}", "content": "hi"}}')
+    got, left, warnings = split(text, caplog, FLAT_TOOLS)
+    assert (got, left) == ([], text)
+    [warning] = warnings
+    assert "tool call left in the reply text" in warning
+
+
+def test_a_flattened_call_of_an_unknown_tool_stays_text(caplog):
+    text = FLAT_OPENING + "\n\n" + flat('{"name": "fetch_page": "https://a", "max_chars": 1}')
+    assert split(text, caplog, FLAT_TOOLS) == ([], text, [])
+
+
+@pytest.mark.parametrize("where", SHOWN.values(), ids=SHOWN.keys())
+def test_the_live_flattened_envelope_only_shown_stays_text_with_the_warning(where, caplog):
+    text = where.replace("@", LIVE_FLAT)
+    got, left, warnings = split(text, caplog, FLAT_TOOLS)
+    assert (got, left) == ([], text)
+    [warning] = warnings
+    assert "tool call left in the reply text" in warning
+
+
+def test_the_live_flattened_envelope_followed_by_prose_or_quoted_in_a_string_does_not_run(caplog):
+    for text in (FLAT_OPENING + "\n\n" + LIVE_FLAT + "\n\n" + RESUME * 8,
+                 "```json\n" + LIVE_FLAT + "\n```\n\n" + RESUME * 8,
+                 '{"tool_calls": [{"name": "write_file", "arguments": {"path": "x.md", "content": "The "shape":\n'
+                 + LIVE_FLAT + '\nend"}}]}'):
+        got, left, warnings = split(text, caplog, FLAT_TOOLS)
+        assert (got, left) == ([], text), text[:80]
+        assert warnings, text[:80]
+
+
+def test_a_cut_flattened_envelope_gives_no_call(caplog):
+    # Every cut before the list's `]`: nothing runs (the list must close).
+    close = LIVE_FLAT.index("}]]") + 1
+    for cut in range(1, close + 1):
+        text = FLAT_OPENING + "\n\n" + LIVE_FLAT[:cut]
+        assert split(text, caplog, FLAT_TOOLS)[0] == [], cut
+
+
+async def test_client_stream_of_the_live_flattened_envelope_at_every_boundary(caplog):
+    text = FLAT_OPENING + "\n\n" + LIVE_FLAT
+    request = ChatRequest(model="qwen3.8-max", messages=[{"role": "user", "content": "Go on."}], tools=FLAT_TOOLS)
+    with caplog.at_level(logging.WARNING, logger="qwen_proxy.tools"):
+        for cut in range(len(text) + 1):
+            events = await collect(QwenClient(FakeTransport(streams={COMPLETIONS: two_chunks(text, cut)})).create_chat(request))
+            [made] = [e for e in events if isinstance(e, ToolCallsEvent)]
+            assert [(c.name, c.arguments) for c in made.calls] == LIVE_FLAT_CALLS, cut
+            assert [e.text for e in events if isinstance(e, ContentEvent)] == [FLAT_OPENING], cut
+    assert [r for r in caplog.records if r.name == "qwen_proxy.tools"] == []
+
+
+@pytest.mark.parametrize("text, calls, content", [CASES[k] for k in ("A alone", "C alone", "D alone")],
+                         ids=["A", "C", "D"])
+def test_calls_with_arguments_read_as_before_under_real_schemas(text, calls, content, caplog):
+    props = {"path": S, "offset": I, "limit": I, "pattern": S}
+    offered = [_schema_tool(n, props, []) for n in ("read_file", "glob")]
+    assert split(text, caplog, offered) == (calls, content, [])

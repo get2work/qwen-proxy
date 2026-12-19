@@ -632,15 +632,119 @@ def _salvage_call(text: str, i: int) -> tuple[dict[str, Any], int] | None:
             return None
 
 
-def _salvage(text: str, start: int, names: set[str], fenced: bool) -> tuple[int, Any] | None:
+def _kinds(value: Any) -> set[str]:
+    """The JSON Schema types ``value`` is an instance of."""
+    if isinstance(value, bool):
+        return {"boolean"}
+    if isinstance(value, int):
+        return {"integer", "number"}
+    if isinstance(value, float):
+        return {"number"}
+    if isinstance(value, str):
+        return {"string"}
+    if isinstance(value, list):
+        return {"array"}
+    return {"object"} if isinstance(value, dict) else {"null"}
+
+
+def _fits(value: Any, prop: Any) -> bool:
+    """Whether a parameter's schema declares a type ``value`` has (also in ``anyOf``/``oneOf``) and, with an
+    ``enum``, lists it. No declared type is no evidence, so it fits nothing."""
+    if not isinstance(prop, dict):
+        return False
+    declared = _types(prop)
+    for key in ("anyOf", "oneOf"):
+        if isinstance(prop.get(key), list):
+            declared |= {kind for branch in prop[key] for kind in _types(branch)}
+    enum = prop.get("enum")
+    if isinstance(enum, list) and not any(type(e) is type(value) and e == value for e in enum):
+        return False
+    return bool(declared & _kinds(value))
+
+
+def _flat_call(text: str, i: int, schemas: dict[str, dict[str, Any] | None]) -> tuple[dict[str, Any], int] | None:
+    """The call at ``i`` written without its ``arguments`` object, and where it ends:
+    ``{"name": "fetch_url": "https://...", "max_chars": 10000}`` (live 2026-12-18, qwen3.8-max). The arguments are
+    rebuilt only when the offered tool's schema leaves one reading (:func:`_flat_arguments`), else None.
+
+    ``name`` comes first, a ``:`` may stand for the ``,`` only after it, and the ``}`` must be there. A member is
+    ``"key": value``, or a bare value (one no ``:`` follows)."""
+    members: list[tuple[str | None, Any]] = []
+    fused = False
+    try:
+        key, i = _DECODER.raw_decode(text, _SPACE.match(text, i + 1).end())
+        i = _SPACE.match(text, i).end()
+        if key != "name" or not text.startswith(":", i):
+            return None
+        name, i = _DECODER.raw_decode(text, _SPACE.match(text, i + 1).end())
+        while True:
+            i = _SPACE.match(text, i).end()
+            sep = text[i:i + 1]
+            if sep == "}":
+                break
+            if sep != "," and not (sep == ":" and not members):
+                return None
+            fused = fused or sep == ":"
+            value, i = _DECODER.raw_decode(text, _SPACE.match(text, i + 1).end())
+            i = _SPACE.match(text, i).end()
+            if isinstance(value, str) and text.startswith(":", i):
+                key = value
+                value, i = _DECODER.raw_decode(text, _SPACE.match(text, i + 1).end())
+                members.append((key, value))
+            else:
+                members.append((None, value))
+    except ValueError:
+        return None
+    if not isinstance(name, str) or name not in schemas or not members:
+        return None
+    args = _flat_arguments(members, schemas[name], fused)
+    return ({"name": name, "arguments": args}, i + 1) if args is not None else None
+
+
+def _flat_arguments(members: list[tuple[str | None, Any]], schema: dict[str, Any] | None,
+                    fused: bool) -> dict[str, Any] | None:
+    """Arguments from flattened members, or None unless the schema maps every one with no choice left: each key a
+    parameter (not a call key) whose type it has; each bare scalar the ONE parameter, required or not, whose type it
+    has, and that one required; every required parameter given once.
+
+    The first member after the name's ``:`` (``fused``) is the argument whose key the name took, so only parameters
+    no key gives compete for it. Any other bare value may be a string's tail split off by a quote or a stray note:
+    every parameter competes."""
+    props = schema.get("properties") if schema else None
+    required = schema.get("required") if schema else None
+    if not isinstance(props, dict) or not isinstance(required, list):
+        return None
+    keyed = {key for key, _ in members if key is not None}
+    args: dict[str, Any] = {}
+    for n, (key, value) in enumerate(members):
+        if key is None:
+            # An object could be the arguments themselves with the key lost; a list or null says too little; (the
+            # start of) a parameter's or call key's name is a key whose value was lost (`"argum"}]}`).
+            if not isinstance(value, (str, int, float)) or isinstance(value, str) and any(
+                    known.startswith(value) for known in (*props, *_CALL_KEYS)):
+                return None
+            fits = [p for p in props if (n or not fused or p not in keyed) and _fits(value, props[p])]
+            if len(fits) != 1 or fits[0] not in required:
+                return None
+            key = fits[0]
+        elif key in _CALL_KEYS or not _fits(value, props.get(key)):
+            return None
+        if key in args:
+            return None
+        args[key] = value
+    return args if all(p in args for p in required) else None
+
+
+def _salvage(text: str, start: int, names: set[str], fenced: bool,
+             schemas: dict[str, dict[str, Any] | None]) -> tuple[int, Any] | None:
     """A ``{"tool_calls": [...]}`` envelope that does not parse, read call by call (:func:`_salvage_call`), when it
     is the tail of the reply (see :func:`_salvage_site` for where it may start).
 
     qwen3.8-max dropped every call's ``}``, wrote ``:`` for a ``,``, empty items and too many or too few closers
     (``]}}``, ``]}}]``, ``]``; live 2026-12-18), always as the last thing in the reply. Only commas may lie between
     the calls; after them the list's ``]`` must come, then only whitespace and closers to the end of the reply (or
-    of a ``fenced`` block that ends it). Every call must name an offered tool and have an ``arguments`` object;
-    otherwise None."""
+    of a ``fenced`` block that ends it). Every call must name an offered tool and have an ``arguments`` object, or
+    be a flattened call the tool's schema reads one way only (:func:`_flat_call`); otherwise None."""
     head = _ENVELOPE.match(text, start)
     i = _SPACE.match(text, head.end()).end() if head else -1
     if not text.startswith("[", i):
@@ -651,7 +755,7 @@ def _salvage(text: str, start: int, names: set[str], fenced: bool) -> tuple[int,
         i = _GAP.match(text, end).end()
         if not text.startswith("{", i):
             break
-        read = _salvage_call(text, i)
+        read = _salvage_call(text, i) or _flat_call(text, i, schemas)
         if read is None:
             return None
         call, end = read
@@ -919,7 +1023,7 @@ def _list_item(text: str, start: int, end: int, colon: bool) -> bool:
 def _json_calls(
     text: str, names: set[str], blocked: list[tuple[int, int]], rejected: list[tuple[int, int, str]],
     dropped: list[tuple[int, int, str]], scanner: _Scanner, data: list[tuple[int, int]],
-    between: list[tuple[int, int]],
+    between: list[tuple[int, int]], schemas: dict[str, dict[str, Any] | None],
 ) -> list[_Found]:
     """JSON calls; ``data`` collects the span of every JSON value read and of every call-shaped ``{`` that does not
     parse but whose brackets close, so nothing inside them is taken for a call; ``between`` the broken text between
@@ -946,7 +1050,7 @@ def _json_calls(
             fenced = _salvage_site(text, pos, fences)
             if fenced is not None:
                 salvages += 1
-                read = _salvage(text, pos, names, fenced)
+                read = _salvage(text, pos, names, fenced, schemas)
                 # Closers after it that close prose before it make it part of that code, not the reply's tail.
                 if read and not _brackets_closed(text, pos, blocked + [(f.start, f.end) for f in found]):
                     read = None
@@ -1110,7 +1214,7 @@ def _find(
     blocked = native_spans + [(f.start, f.end) for f in legacy]
     data: list[tuple[int, int]] = []
     between: list[tuple[int, int]] = []
-    json_calls = _json_calls(text, names, blocked, rejected, dropped, scanner, data, between)
+    json_calls = _json_calls(text, names, blocked, rejected, dropped, scanner, data, between, schemas)
     # Markup in a JSON string is what an argument says (a file that documents the native form), not a call.
     native_spans = [span for span in native_spans if not _inside(span[0], data)]
     calls = [c for c in native + legacy if not _inside(c.start, data)] + json_calls
