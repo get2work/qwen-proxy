@@ -62,7 +62,7 @@ class SequenceTransport(FakeTransport):
 
 @pytest.fixture
 def fake_tools(monkeypatch):
-    def split_tool_calls(text, tools):
+    def split_tool_calls(text, tools, *, allow_missing_args_open=True):
         if text.startswith("CALL "):
             return [ToolCall("lookup", {"q": text[5:].strip()}, id="call_" + "a" * 24)], ""
         return [], text

@@ -783,6 +783,7 @@ def health_body() -> dict[str, Any]:
         "status": "ok",
         "service": "qwen-proxy",
         "mcp_url": endpoint_url(settings),
+        "tool_calls": eventlog.REQUESTS.tool_calls,
         "mlx": MLX.snapshot(),
         "captcha": _health_part("captcha", _captcha_snapshot, {
             "pending": False, "since": None, "waited": 0.0, "remaining": 0.0, "count": 0, "last_outcome": None,

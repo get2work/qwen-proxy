@@ -589,6 +589,7 @@ class QwenClient:
         mlx = getattr(settings, "mlx_mode", "off") != "off" and _visible_text(request)
         review = getattr(settings, "mlx_review", "off") if mlx else "off"
         review_plain = review == "all" and not hold_content
+        text_only = True  # Track partial native calls and truncation even with MLX off.
         held: list[str] = []
         # Reasoning is held too while a refusal could still be retried: nothing may reach the caller before that.
         held_reasoning: list[StreamEvent] = []
@@ -607,8 +608,8 @@ class QwenClient:
             chunks = _teed(guarded(raw, watch), dump)
             async for chunk in iter_sse_json(chunks, on_skip=decoder.mark_incomplete):
                 events = decoder.feed(chunk)
-                if mlx and (offered or review_plain) and _skip_assist(chunk):
-                    mlx = False
+                if text_only and (offered or review_plain) and _skip_assist(chunk):
+                    text_only = False
                 watch.fed()
                 timing.chunk(events, decoder.function_calls or decoder.generating)
                 for event in events:
@@ -726,10 +727,13 @@ class QwenClient:
                 timing.end()  # polling for the video is part of its generation
         calls: list[ToolCall] = []
         answer = content = "".join(held)
+        text_only = text_only and not (native or info.output or decoder.function_calls or decoder.function_results
+                                       or decoder.generating)
+        can_repair = text_only and decoder.answer_finished and bool(offered)
         if hold_content:
             if not native:
                 _raise_model_limit(answer, decoder)
-            calls, content = split_tool_calls(answer, request.tools or [])
+            calls, content = split_tool_calls(answer, request.tools or [], allow_missing_args_open=can_repair)
             if not native and not calls and info.detect != "off":
                 thinking = "".join(reasoning)
                 if looks_like_tool_refusal(content, thinking, sorted(offered)):
@@ -737,12 +741,10 @@ class QwenClient:
                 elif info.detect == "all" and looks_like_refusal(content, reasoning=thinking, extra_patterns=info.patterns):
                     self._refused(info, "text")
         warning = None
-        if (mlx and content and not calls and not native and not info.output and not info.refused
-                and not decoder.function_calls and not decoder.function_results and not decoder.generating):
+        if mlx and text_only and content and not calls and not info.refused:
             # Leave the runtime time to record its own timeout before the caller's backstop.
             timeout = getattr(settings, "mlx_timeout", 4.0) + 0.1
-            if (decoder.answer_finished and offered and content == answer and request.tools
-                    and answer.lstrip().startswith("{")):
+            if can_repair and content == answer and request.tools and answer.lstrip().startswith("{"):
                 # Never repair a fragment left by stripping native markup or a stray tag.
                 from .mlx_repair import repair
 

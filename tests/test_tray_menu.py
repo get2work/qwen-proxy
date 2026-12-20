@@ -155,6 +155,11 @@ def settle(app):
 
 
 def test_mac_entrypoint_main_thread_and_quit(monkeypatch, desktop, no_real_tabs):
+    from qwen_proxy import mac_window, tray_links
+
+    window = Mock()
+    monkeypatch.setattr(mac_window, "MacWindow", lambda controller: window)
+    monkeypatch.setattr(tray_links, "links_for", lambda snapshot: ())
     monkeypatch.setattr(tray, "sys", SimpleNamespace(platform="darwin", stderr=None))
     mac = Mock()
     monkeypatch.setitem(sys.modules, "AppKit", mac)
@@ -171,8 +176,11 @@ def test_mac_entrypoint_main_thread_and_quit(monkeypatch, desktop, no_real_tabs)
         callback = schedule.call_args.args[-1]
         pump(lambda: callback(None), lambda: icon.icon == "running")
         assert icon.visible and "8134" in icon.title
-        assert icon.labels() == [icon.title, "Open Dashboard", "Start", "Stop", "Restart", "Check for Updates",
-                                 "Launch at Login", "Quit Qwen Proxy"]
+        assert icon.labels() == [icon.title, "Show Window", "Open Dashboard", "Start", "Stop", "Restart",
+                                 "Check for Updates", "Launch at Login", "Quit Qwen Proxy"]
+        window.show.assert_called_once()
+        icon.click("Show Window")
+        assert window.show.call_count == 2
         icon.click("Quit Qwen Proxy")
         pump(lambda: callback(None), lambda: icon.stopped)
 
@@ -207,6 +215,7 @@ def test_windows_menu_tracking_and_loop_exit(monkeypatch, desktop):
         user32.GetGUIThreadInfo.side_effect = None
         user32.GetGUIThreadInfo.return_value = False
         pump(callback, lambda: icon.icon == "running")
+        assert "Show Window" not in icon.labels()
         # An unexpected event-loop exit must also close the owned process.
 
     monkeypatch.setattr(Icon, "run", run, raising=False)

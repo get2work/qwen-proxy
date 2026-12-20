@@ -174,10 +174,12 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   For trusted WireGuard peers, `server.base_url` uses the tunnel address and port with `/v1`. The response
   replaces `health.mcp_url` with the tunnel's `/mcp` URL and adds `server.mcp_url` with the same value.
   Both MCP fields are `null` if MCP is unavailable.
-  `health.mlx` reports the local
-  assistant's `mode`, `state`, managed MLX-VLM `version`, `model` and `auto_update`, the repair counts `attempts`,
-  `repaired` and `rejected`, the last attempt's duration in milliseconds (`last_ms`) and `error`.
+  `health.tool_calls` is the number of tool calls returned in completed chat replies across the web and Qwen Code
+  routes since server start. It includes calls read by the normal parser and does not count downstream tool executions.
+  `health.mlx` reports the local assistant's `mode`, `state`, managed MLX-VLM `version`, `model`, `auto_update` and `error`.
+  `health.mlx.attempts`, `repaired` and `rejected` count only local repair attempts and their outcomes.
   Answer review has its own mode (`review`), counts (`reviews`, `flagged`) and `last_verdict`.
+  `last_ms` is the duration in milliseconds of the most recent repair attempt or review.
 - `GET /ui/api/logs?after=&limit=(1-500)&level=` → `{"lines": [{"seq","t","level","logger","message"}], "next", "dropped"}`.
   An `after` beyond the newest line (the server restarted) starts again from the oldest.
 - `GET /ui/api/logs/stream?after=` → SSE, one line object per `data:` event, `: keep-alive` after 15 s of
@@ -203,7 +205,7 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   | `answer_ms` | first content, tool call (Qwen's own `function_call` included), or image/video generation chunk to the end of the stream; for a video, the task polling too |
   | `captcha_ms` | time spent in `captcha.wait_for_human` during this request; it is inside the phase it interrupted, not added to the others |
   | `reasoning_chars`, `answer_chars` | characters decoded (counts only, never text) |
-  | `tool_calls` | tool calls in the answering attempt's reply (on the Qwen Code route told apart by `index`, else `id`) |
+  | `tool_calls` | tool calls in the answering attempt's reply (Qwen Code: all choices of the assembled answer, or distinct calls per choice in a stream, not argument fragments) |
   | `finish_reason` | the upstream's own `finish_reason` of the answering attempt (`stop`, `tool_calls`, `length`, ...); only the Qwen Code route gives one, else null |
   | `thinking_mode` | the thinking mode sent (`Auto`, `Thinking`, `Fast`, `off`; on the Qwen Code route `code off` or `code budget N`) |
   | `bytes` | bytes Qwen sent on the web route's completion streams, summed over the request's attempts (0 for a turn Qwen Code answered from the start) |

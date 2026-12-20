@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from . import settings
+from .wireguard import interface
 
 _START_TIMEOUT = 30.0
 _STOP_TIMEOUT = 15.0
@@ -55,6 +56,8 @@ class ProxyStatus:
     state: str
     message: str
     url: str | None = None
+    origin: str | None = None
+    wireguard: str = ""
 
 
 _STOPPED = ProxyStatus("stopped", "Stopped")
@@ -110,31 +113,40 @@ async def _health(origin: str) -> ProxyStatus | None:
                 async with http.get(origin + "/ui", allow_redirects=False) as response:
                     if response.status == 200:
                         url = origin + "/ui"
-            return ProxyStatus("external", "Running outside the tray", url)
+            return ProxyStatus("external", "Running outside the tray", url, origin)
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, RecursionError):
         return None
 
 
 class _External:
-    def __init__(self, origin: str) -> None:
-        self.origin = origin
+    def __init__(self, host: str, port: int, status: ProxyStatus) -> None:
+        self.host = host
+        self.port = port
+        self.status = status
         self.done = threading.Event()
-        self.status = _STOPPED
+        self._lock = threading.Lock()
 
     def check(self) -> bool:
-        status = asyncio.run(_health(self.origin))
-        if status is None:
-            return False
-        self.status = status
-        return True
+        # Start can recheck while the watcher is polling. Never publish an older result last.
+        with self._lock:
+            if self.done.is_set():
+                return False
+            try:
+                status = asyncio.run(_health(_origin(self.host, self.port)))
+            except Exception:
+                status = None
+            if status is None:
+                if _available(self.host, self.port):
+                    self.done.set()
+                    return False
+                status = ProxyStatus("unconfirmed", f"Port {self.port} is busy. Retrying the external proxy check.")
+            self.status = status
+            return True
 
     def watch(self) -> None:
-        try:
-            while not self.done.wait(_CHECK_INTERVAL):
-                if not self.check():
-                    break
-        finally:
-            self.done.set()
+        while not self.done.wait(_CHECK_INTERVAL):
+            if not self.check():
+                return
 
 
 def _read_ready(pipe: BinaryIO, result: queue.Queue[bytes]) -> None:
@@ -146,20 +158,26 @@ def _read_ready(pipe: BinaryIO, result: queue.Queue[bytes]) -> None:
             result.put(b"")
 
 
-def _ready(pipe: BinaryIO, expected: int) -> int:
+def _ready(pipe: BinaryIO, expected: int) -> tuple[int, bool, str]:
     result: queue.Queue[bytes] = queue.Queue()
     threading.Thread(target=_read_ready, args=(pipe, result), daemon=True).start()
     line = result.get(timeout=_START_TIMEOUT)
     if len(line) > 1024 or not line.endswith(b"\n"):
         raise ValueError
-    # A duplicate port is ambiguous. Don't forward arbitrary worker output to the menu.
+    # Require each field exactly once. Never accept URLs or diagnostics from the worker.
     pairs = json.loads(line, object_pairs_hook=tuple)
-    if not isinstance(pairs, tuple) or len(pairs) != 1:
+    if not isinstance(pairs, tuple) or len(pairs) != 3:
         raise ValueError
-    key, port = pairs[0]
-    if key != "port" or type(port) is not int or not 1 <= port <= 65535 or (expected and expected != port):
+    reply = dict(pairs)
+    if reply.keys() != {"port", "ui", "wireguard"}:
         raise ValueError
-    return port
+    port, ui, wireguard = reply["port"], reply["ui"], reply["wireguard"]
+    if type(port) is not int or not 1 <= port <= 65535 or (expected and expected != port):
+        raise ValueError
+    if type(ui) is not bool or not isinstance(wireguard, str):
+        raise ValueError
+    interface(wireguard)
+    return port, ui, wireguard
 
 
 def _shutdown(proc: subprocess.Popen[bytes]) -> bool:
@@ -211,7 +229,6 @@ class ProxyProcess:
         if self._external is not None:
             if self._external.check():
                 return
-            self._external.done.set()
             self._external = None
 
         self._status = ProxyStatus("starting", "Starting")
@@ -234,10 +251,11 @@ class ProxyProcess:
             self._status = ProxyStatus("error", "Set QWEN_PORT to 0–65535")
             return
         if port and not _available(host, port):
-            external = _External(_origin(host, port))
-            if not external.check():
+            status = asyncio.run(_health(_origin(host, port)))
+            if status is None:
                 self._status = ProxyStatus("error", f"Port {port} is unavailable. Check QWEN_PORT.")
                 return
+            external = _External(host, port, status)
             threading.Thread(target=external.watch, daemon=True).start()
             self._external = external
             return
@@ -251,19 +269,18 @@ class ProxyProcess:
                 start_new_session=os.name == "posix", env=env,
             )
             assert self._proc.stdout is not None
-            actual = _ready(self._proc.stdout, port)
+            actual, ui, wireguard = _ready(self._proc.stdout, port)
         except queue.Empty:
             message = "Server startup timed out"
         except Exception:
             if self._proc is None:
                 message = "Cannot launch the proxy. Check the Python installation."
-            elif config.wireguard:
-                message = "Server failed to start. Check the WireGuard tunnel and port."
             else:
-                message = "Server failed to start. Check the settings and port."
+                message = "Server failed to start. Check settings, port and any WireGuard tunnel."
         else:
-            url = _origin(host, actual) + "/ui" if config.ui else None
-            self._status = ProxyStatus("running", f"Running on port {actual}", url)
+            origin = _origin(host, actual)
+            url = origin + "/ui" if ui else None
+            self._status = ProxyStatus("running", f"Running on port {actual}", url, origin, wireguard)
             return
         self.stop()
         if self._proc is None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import queue
 import sys
 import threading
@@ -13,16 +14,18 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import tray_install, tray_process
+from . import __version__, tray_install, tray_process
 from .tray_icon import image
 
 __all__ = ["main"]
 
 _NAME = "Qwen Proxy"
 _POLL = 2.0
+_LINK_RETRY = 30.0
 _PROGRESS = {
     "start": "Starting…", "stop": "Stopping…", "restart": "Restarting…", "quit": "Quitting…",
     "open": "Opening dashboard…", "check": "Checking for updates…", "login": "Changing login setting…",
+    "install": "Installing update… Keep Qwen Proxy open until it relaunches.",
 }
 
 
@@ -35,7 +38,10 @@ def _check() -> str:
     from .settings import load_settings
     from .updates import UPDATES
 
-    result = asyncio.run(UPDATES.check(settings=load_settings(), force=True))
+    return _check_message(asyncio.run(UPDATES.check(settings=load_settings(), force=True)))
+
+
+def _check_message(result: dict) -> str:
     if not result["enabled"]:
         return "Update checks are disabled in Settings"
     if result["error"]:  # behind can still refer to the last successful check.
@@ -48,13 +54,67 @@ def _check() -> str:
     return "Qwen Proxy is up to date"
 
 
+def _offer() -> tuple[str, str | None]:
+    from .settings import load_settings
+    from .tray_update import candidate
+    from .updates import UPDATES
+
+    sha = candidate()
+    result = UPDATES.status(settings=load_settings())
+    message = _check_message(result)
+    if not result["enabled"] or result["error"] or not result["behind"]:
+        return message, None
+    if not sha or sha != (result["latest"] or {}).get("sha"):
+        return message + ". Update this installation manually.", None
+    return message, sha
+
+
+def _current(target: str) -> bool:
+    from .tray_update import _CONFIRM_SECONDS
+    from .updates import UPDATES
+
+    return (not UPDATES.error and (UPDATES.latest or {}).get("sha") == target
+            and not UPDATES.stale_for(_CONFIRM_SECONDS))
+
+
+def _version() -> str:
+    from .updates import installed
+
+    try:
+        current = installed()
+        return current.version + (f" · {current.commit[:7]}" if current.commit else "")
+    except Exception:
+        return __version__
+
+
 @dataclass(frozen=True)
 class _View:
-    state: str = "starting"
-    url: str | None = None
-    message: str = ""
+    snapshot: tray_process.ProxyStatus = tray_process.ProxyStatus("starting", "")
     login: bool | None = None
     notice: str = ""
+    version: str = __version__
+    links: tuple[tuple[str, str], ...] = ()
+    target: str | None = None
+
+    @property
+    def state(self) -> str:
+        return self.snapshot.state
+
+    @property
+    def url(self) -> str | None:
+        return self.snapshot.url
+
+    @property
+    def message(self) -> str:
+        return self.snapshot.message
+
+    def browser_url(self, action: str) -> str | None:
+        if action == "open":
+            return self.url
+        label = action.removeprefix("open:")
+        if label.removeprefix("WireGuard ") in ("Dashboard", "Models", "Verification"):
+            return dict(self.links).get(label)
+        return None
 
     def allows(self, action: str) -> bool:
         if action == "start":
@@ -63,20 +123,24 @@ class _View:
             return self.state in ("running", "stop_failed")
         if action == "restart":
             return self.state == "running"
-        if action == "open":
-            return self.state in ("running", "external") and bool(self.url)
+        if action == "open" or action.startswith("open:"):
+            return self.state in ("running", "external") and bool(self.browser_url(action))
+        if action == "install":
+            return self.state in ("running", "stopped") and bool(self.target)
         if action == "login":
             return self.login is not None
         return action in ("check", "quit")
 
-    def title(self, busy: str) -> str:
+    def description(self, busy: str) -> str:
+        if busy == "install":
+            return "Installing update…"
         if busy in ("start", "stop", "restart", "quit"):
-            return f"{_NAME} · {_PROGRESS[busy]}"
+            return _PROGRESS[busy]
         state = "Running externally" if self.state == "external" else self.state.replace("_", " ").capitalize()
         port = urlsplit(self.url).port if self.url else None
         if not port and self.state == "running" and self.message.startswith("Running on port "):
             state = _line(self.message)
-        return f"{_NAME} · {state}" + (f" · Port {port}" if port else "")
+        return state + (f" · Port {port}" if port else "")
 
 
 def _perform(process: Any, action: str, view: _View) -> str:
@@ -91,11 +155,13 @@ def _perform(process: Any, action: str, view: _View) -> str:
     # A menu can have been open through a crash, or a change of server.
     now = process.status()
     retry = action == "start" and now.state in ("stopped", "error")
-    if not view.allows(action) or (not retry and (now.state, now.url) != (view.state, view.url)):
+    changed = (now.state, now.url) != (view.state, view.url)
+    if not view.allows(action) or (not retry and changed) or (action.startswith("open:") and now != view.snapshot):
         return "Proxy status changed. Try again."
-    if action == "open":
-        if not webbrowser.open(now.url):
-            return "Could not open the dashboard in your browser"
+    if action == "open" or action.startswith("open:"):
+        if not webbrowser.open(view.browser_url(action)):
+            name = "the dashboard" if action == "open" else action[5:]
+            return f"Could not open {name} in your browser"
     elif action == "start":
         process.start()
     elif action == "restart":
@@ -105,7 +171,22 @@ def _perform(process: Any, action: str, view: _View) -> str:
     return ""
 
 
-def _worker(commands: queue.Queue, results: queue.Queue) -> None:
+def _install(process: Any, view: _View, target: str | None) -> None:
+    from .tray_update import install
+
+    if not view.allows("install") or not target or view.target != target or not _current(target):
+        raise RuntimeError("The update changed. Check for updates again.")
+    if process.status() != view.snapshot:
+        raise RuntimeError("Proxy status changed. Check for updates again.")
+    install(process, target)
+    process.close()
+
+
+def _worker(commands: queue.Queue, results: queue.Queue, mac: bool = False) -> None:
+    version = _version() if mac else __version__
+    links = ()
+    linked = target = None
+    retry_links_at = None
     process = None
     login = None
     notice = ""
@@ -128,11 +209,26 @@ def _worker(commands: queue.Queue, results: queue.Queue) -> None:
             else:
                 results.put((action, None))
                 return
+        elif mac and action == "install":
+            try:
+                _install(process, view, target)
+            except RuntimeError as exc:
+                notice = f"Update failed: {exc}"
+            except Exception:
+                notice = "Update failed. Check for updates again or reinstall Qwen Proxy manually."
+            else:
+                results.put((action, None))
+                return
+            target = None
         elif action:
             try:
                 if process is None and action in ("auto", "start"):
                     process = tray_process.ProxyProcess()
-                notice = _perform(process, action, view)
+                if mac and action == "check":
+                    target = None  # A failed check must revoke even a previously valid offer.
+                    notice, target = _offer()
+                else:
+                    notice = _perform(process, action, view)
             except Exception as exc:
                 name = {"auto": "Start", "login": "Launch at Login", "check": "Update check"}.get(action)
                 notice = f"{name or action.capitalize()} failed: {str(exc) or type(exc).__name__}"
@@ -146,34 +242,52 @@ def _worker(commands: queue.Queue, results: queue.Queue) -> None:
                 login_error = f"Cannot read Launch at Login: {exc}"
                 if action == "login":
                     notice = ""
-        state, url, message = "error", None, ""
+        snapshot = tray_process.ProxyStatus("error", "")
         if process is not None:
             try:
                 snapshot = process.status()
-                state, url, message = snapshot.state, snapshot.url, snapshot.message
             except Exception as exc:
-                message = f"Cannot read proxy status: {exc}"
-        results.put((action, _View(state, url, message, login, notice or login_error)))
+                snapshot = tray_process.ProxyStatus("error", f"Cannot read proxy status: {exc}")
+        if mac and (snapshot != linked or action in ("start", "stop", "restart", "install")):
+            links = ()
+            linked = snapshot
+            retry_links_at = time.monotonic() if snapshot.state in ("running", "external") else None
+        if retry_links_at is not None and time.monotonic() >= retry_links_at:
+            try:
+                from .tray_links import links_for
+
+                links = links_for(snapshot)
+            except Exception:
+                pass  # Keep the other links for this snapshot.
+            # A timeout looks like disabled MCP. Retry slowly until confirmed.
+            retry_links_at = None if "MCP" in dict(links) else time.monotonic() + _LINK_RETRY
+        if target and not _current(target):
+            target = None
+            notice = "Update offer expired or changed. Check for updates again."
+        results.put((action, _View(snapshot, login, notice or login_error, version, links, target)))
 
 
 class _Tray:
     """All menu state belongs to the GUI thread. The worker exchanges snapshots only."""
 
-    def __init__(self, pystray: Any):
+    def __init__(self, pystray: Any, window_factory=None):
         self.view = _View()
         self.busy = "auto"
         self.closing = False
         self.last = ("", 0.0)
         self.commands = queue.Queue()
         self.results = queue.Queue()
-        self.worker = threading.Thread(target=_worker, args=(self.commands, self.results), name="tray-proxy")
+        self.relaunch = False
+        self.window = window_factory(self) if window_factory else None
+        self.worker = threading.Thread(target=_worker, args=(self.commands, self.results, self.window is not None),
+                                       name="tray-proxy")
         self.ready = threading.Event()
         self.failure = None
         self.mark = "starting"
         self.icon = pystray.Icon(_NAME, image(self.mark), self.title(), self.menu(pystray))
 
     def title(self) -> str:
-        return self.view.title(self.busy)
+        return f"{_NAME} · {self.view.description(self.busy)}"
 
     def message(self) -> str:
         if self.busy in ("start", "stop", "restart", "quit"):
@@ -191,15 +305,19 @@ class _Tray:
 
     def notice(self) -> str:
         if self.busy:
-            return _PROGRESS[self.busy] if self.busy in ("open", "login", "check") else ""
+            if self.busy.startswith("open:"):
+                return "Opening link…"
+            return _PROGRESS[self.busy] if self.busy in ("open", "login", "check", "install") else ""
         return _line(self.view.notice)
 
     def enabled(self, action: str) -> bool:
         if action == "quit":
-            return self.busy != "quit"
+            return self.busy not in ("quit", "install")
         return not self.closing and not self.busy and self.view.allows(action)
 
-    def submit(self, action: str) -> None:
+    def submit(self, action: str, *, confirmed: _View | None = None) -> None:
+        if action == "install" and (not self.window or confirmed is not self.view):
+            return
         now = time.monotonic()
         previous, when = self.last
         retry = action == "quit" or (action == "stop" and self.view.state == "stop_failed")
@@ -209,6 +327,9 @@ class _Tray:
         self.closing = action == "quit"
         self.busy = action
         self.commands.put((action, self.view))
+        if self.window:
+            self.window.refresh()
+            self.icon.update_menu()
 
     def menu(self, pystray: Any):
         item, menu = pystray.MenuItem, pystray.Menu
@@ -216,11 +337,13 @@ class _Tray:
         def button(label, action, **kwargs):
             return item(label, lambda: self.submit(action), enabled=lambda _: self.enabled(action), **kwargs)
 
+        window = [item("Show Window", lambda: self.window.show())] if self.window else []
         return menu(
             item(lambda _: self.title(), None, enabled=False),
             item(lambda _: self.message(), None, enabled=False, visible=lambda _: bool(self.message())),
             item(lambda _: self.notice(), None, enabled=False, visible=lambda _: bool(self.notice())),
             menu.SEPARATOR,
+            *window,
             button("Open Dashboard", "open"),
             menu.SEPARATOR,
             button("Start", "start"),
@@ -241,9 +364,12 @@ class _Tray:
                 self.icon.visible = True
                 self.commands.put(("auto", self.view))
                 self.worker.start()
+                if self.window:
+                    self.window.show()
             while not self.results.empty():
                 action, view = self.results.get_nowait()
                 if view is None:
+                    self.relaunch = action == self.busy == "install"
                     self.icon.stop()
                     return
                 if self.busy and action != self.busy:
@@ -252,9 +378,11 @@ class _Tray:
                     continue
                 self.busy, self.view = "", view
                 self.icon.update_menu()
+                if self.window:
+                    self.window.refresh()
             self.icon.title = self.title()
-            mark = {"start": "starting", "restart": "starting", "quit": "stopping", "stop": "stopping"}.get(
-                self.busy, self.view.state)
+            mark = {"start": "starting", "restart": "starting", "quit": "stopping", "stop": "stopping",
+                    "install": "stopping"}.get(self.busy, self.view.state)
             if mark == "stop_failed":
                 mark = "error"
             if mark != self.mark:
@@ -336,12 +464,23 @@ def main() -> int:
                 return 0
             import pystray
 
+            window_factory = None
             if sys.platform == "darwin":
                 import AppKit
 
+                from .mac_window import MacWindow
+
                 app = AppKit.NSApplication.sharedApplication()
                 app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
-            _Tray(pystray).run()
+                window_factory = MacWindow
+            controller = _Tray(pystray, window_factory)
+            controller.run()
+        if controller.relaunch and sys.platform == "darwin":
+            try:
+                os.execv(sys.executable, [sys.executable, "-I", "-m", "qwen_proxy.tray"])
+            except OSError:
+                controller.window.relaunch_failed()
+                return _error("update installed, but relaunch failed. Open Qwen Proxy again.")
     except ImportError as exc:
         return _error(f'install the [tray] extra with pystray and Pillow ("qwen-proxy[tray]"): {exc}')
     except Exception as exc:

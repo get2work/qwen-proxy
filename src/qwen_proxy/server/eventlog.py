@@ -298,15 +298,23 @@ class RequestSummary:
 
 
 class RequestLog:
-    """The last ``size`` request summaries."""
+    """The last ``size`` request summaries and the number of tool calls returned since startup."""
 
     def __init__(self, size: int = MAX_REQUESTS) -> None:
         self._items: deque[RequestSummary] = deque(maxlen=size)
         self._lock = threading.Lock()
+        self._tool_calls = 0
+
+    @property
+    def tool_calls(self) -> int:
+        with self._lock:
+            return self._tool_calls
 
     def add(self, summary: RequestSummary) -> None:
         with self._lock:
             self._items.append(summary)
+            if summary.endpoint == "/v1/chat/completions" and 200 <= summary.status < 300 and summary.error is None:
+                self._tool_calls += summary.timing.tool_calls
 
     def recent(self, limit: int = MAX_REQUESTS) -> list[RequestSummary]:
         """Newest first."""
@@ -317,6 +325,7 @@ class RequestLog:
     def clear(self) -> None:
         with self._lock:
             self._items.clear()
+            self._tool_calls = 0
 
 
 REQUESTS = RequestLog()
@@ -406,11 +415,14 @@ class RequestRecorder:
         summary = RequestSummary(uuid.uuid4().hex[:12], _iso(time.time()), scope["path"])
         kept = False
 
-        def keep() -> None:
+        def keep(*, complete: bool) -> None:
             nonlocal kept
             if kept:
                 return
             kept = True
+            # A disconnected stream can return normally after sending HTTP 200 but no final body.
+            if not complete and summary.error is None:
+                summary.error = "the response ended early"
             summary.duration_ms = int((time.monotonic() - summary.started) * 1000)
             if summary.chat is None:
                 summary.chat = "new" if summary.chat_id else "none"
@@ -424,7 +436,7 @@ class RequestRecorder:
                 summary.status = int(message["status"])
             await send(message)
             if message["type"] == "http.response.body" and not message.get("more_body", False):
-                keep()
+                keep(complete=True)
 
         token = _CURRENT.set(summary)
         timed = timings.CURRENT.set(summary.timing)
@@ -441,4 +453,4 @@ class RequestRecorder:
         finally:
             timings.CURRENT.reset(timed)
             _CURRENT.reset(token)
-            keep()
+            keep(complete=False)

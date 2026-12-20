@@ -198,7 +198,7 @@ export function createStatus(panel, { refresh, onChecks, openSettings, hero = nu
     renderChecks(doctor);
 
     connections.update(info.base_url, health.mcp_url);
-    assistance.update(health.mlx);
+    assistance.update(health.mlx, health.tool_calls);
     setText(server, [info.version ? `Server v${info.version}` : null, info.started_at ? `Started ${fmtFull(info.started_at)}` : null].filter(Boolean).join(" · "));
 
     setText(updated, `Updated ${fmtTime(new Date())}`);

@@ -69,6 +69,8 @@ _OPENER_LINE = re.compile(r"[ \t]*<tool_call>[ \t]*(?:\r?\n|\Z)")
 _ENVELOPE = re.compile(r'\{[\s,]*"tool_calls"\s*:')
 # A marker for keeping a broken batch together, not a parser for its arguments.
 _DIRECT = re.compile(r'\{\s*"name"\s*:\s*"(?:[^"\\]|\\.)*"\s*:\s*\{')
+_MISSING_ARGS_OPEN = re.compile(r'"(?:arguments|parameters)"\s*:\s*(?="(?:[^"\\]|\\.)*(?:"\s*:|\\?\Z))')
+_MISSING_ITEM = re.compile(r'\{\s*"name"\s*:\s*"[^"\\\x00-\x1f]+"\s*,\s*"arguments"\s*:\s*')
 # A blank line doesn't distinguish an action from a displayed example. Accept only a plain action lead-in.
 _ACTION = re.compile(
     r"(?:ready|(?:checking|reading|reviewing|inspecting|looking up|searching|fetching|"
@@ -125,14 +127,18 @@ def tool_names(tools: list[OpenAITool]) -> list[str]:
     return names
 
 
-def _schemas(tools: list[OpenAITool]) -> dict[str, dict[str, Any] | None]:
+def _schemas(tools: list[OpenAITool], *, unique: bool = False) -> dict[str, dict[str, Any] | None]:
     out: dict[str, dict[str, Any] | None] = {}
     for tool in tools or []:
         if not isinstance(tool, dict):
             continue
         fn = _function(tool)
         name = fn.get("name")
-        if isinstance(name, str) and name and name not in out:
+        if not isinstance(name, str) or not name:
+            continue
+        if unique and (name in out or tool.get("type", "function") != "function"):
+            out[name] = None
+        elif name not in out:
             params = fn.get("parameters")
             out[name] = params if isinstance(params, dict) else None
     return out
@@ -1062,6 +1068,45 @@ def _checked_call(item: Any, schemas: dict[str, dict[str, Any] | None]) -> dict[
     return {"name": name, "arguments": args}
 
 
+def _missing_args_batch(text: str, tools: list[OpenAITool], at: int) -> list[ToolCall]:
+    """Insert one `{` at a call's arguments, then read the original items strictly, never a subset."""
+    head = re.match(r'(?:[ \t]*\r?\n)*\{[ \t\r\n]*"tool_calls"[ \t\r\n]*:[ \t\r\n]*\[[ \t\r\n]*', text)
+    if not head:
+        return []
+    schemas = _schemas(tools, unique=True)
+    i = head.end()
+    calls = []
+    seen: set[tuple[str, str]] = set()
+    repaired = False
+    while text.startswith("{", i):
+        missing = not repaired and (prefix := _MISSING_ITEM.match(text, i)) and prefix.end() == at
+        if missing:
+            text = text[:at] + "{" + text[at:]
+            repaired = True
+        item, end = _DIRECT_DECODER.raw_decode(text, i)
+        if item.keys() != {"name", "arguments"} or not isinstance(args := item["arguments"], dict):
+            return []
+        if missing and args.keys() & (_CALL_KEYS | {"tool_calls"}):
+            return []
+        if any(_holds_object(v) for v in args.values()) or not _checked_call(item, schemas):
+            return []
+        # Ordinary calls are deduplicated. Here that would return only part of a repaired batch.
+        key = (item["name"], json.dumps(args, sort_keys=True, ensure_ascii=False))
+        if key in seen:
+            return []
+        seen.add(key)
+        calls.append(ToolCall(item["name"], args))
+        i = _GAP.match(text, end).end()
+        if text.startswith("]", i):
+            # Only the original single-item form can end in empty slots (`}}, , ]`).
+            if not repaired or (len(calls) > 1 and "," in text[end:i]):
+                return []
+            return calls if re.fullmatch(r"[ \t\r\n]*(?:\}[ \t\r\n]*)?", text[i + 1:]) else []
+        if text[end:i].strip(" \t\r\n") != ",":
+            return []
+    return []
+
+
 def _name_args(obj: Any, *, bare: bool) -> tuple[str, dict[str, Any]] | None:
     """``(name, arguments)`` of a call-shaped object, whatever the name.
 
@@ -1340,6 +1385,10 @@ def _json_calls(
             scanned_end = scanner.object_end(pos)
             direct_end = max(direct_end, scanned_end[0] if scanned_end else len(text))
         if read is None and direct_end:
+            # If the first argument key was damaged too, `}}` can still close a guarded
+            # envelope early. A comma there means we cannot safely split off the rest.
+            if (keyed or pos in scanner.guarded) and text.startswith(",", _SPACE.match(text, direct_end).end()):
+                direct_end = len(text)
             # Never rescan a rejected batch for a valid sibling or a call inside its arguments.
             data.append((pos, direct_end))
             pos = text.find("{", direct_end)
@@ -1594,14 +1643,36 @@ def parse_tool_calls(text: str, tools: list[OpenAITool]) -> list[ToolCall]:
     return split_tool_calls(text, tools)[0]
 
 
-def split_tool_calls(text: str, tools: list[OpenAITool]) -> tuple[list[ToolCall], str]:
+def split_tool_calls(text: str, tools: list[OpenAITool], *,
+                     allow_missing_args_open: bool = True) -> tuple[list[ToolCall], str]:
     """Calls in a full reply plus the reply text with the call markup removed.
 
     Native markup is always removed (even for unknown tools). JSON calls that were
     judged examples stay in the text, and anything there that still looks like a call
     to an offered tool is logged (WARNING); so is a wrapper call that reaches no offered
     tool. When no call is found the text is returned as is, less any ``<tool_call>`` line left unclosed.
+    A batch missing an arguments opener stays intact unless ``allow_missing_args_open`` and every item checks out.
     """
+    # Native markup inside a quoted batch is data, too.
+    if tools and r'\"tool_calls\"' in text and text.lstrip().startswith('"'):
+        try:
+            if _MISSING_ARGS_OPEN.search(_DIRECT_DECODER.decode(text)):
+                return [], text
+        except ValueError:
+            pass
+    # With `"arguments":"key":` the item's `}}` looks like the end of the envelope. Even when
+    # recovery is disabled, never let the ordinary readers pick out later siblings or nested markup.
+    if tools and (missing := _MISSING_ARGS_OPEN.search(text)) and _CALL_START.search(text):
+        if allow_missing_args_open:
+            try:
+                batch = _missing_args_batch(text, tools, missing.end())
+            except (ValueError, RecursionError):
+                batch = []
+            if batch:
+                return batch, ""
+        if names := tool_names(tools):
+            _warn_leftovers(text, names, [], [])
+        return [], text
     calls, markup, rejected, dropped = _find(text, tools)
     native_spans = [s for s in markup if _NATIVE.fullmatch(text, *s)]
     # Every kept call and every duplicate of one; a call the guards dropped stays as text.

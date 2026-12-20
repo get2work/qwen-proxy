@@ -18,7 +18,7 @@ from test_dashboard_api import fresh_state, serve, token_of  # noqa: F401  (auto
 MINE = "a" * 40
 LATEST = "b" * 40
 COMMITS = "https://api.github.com/repos/get2work/qwen-proxy/commits/main"
-COMPARE = f"https://api.github.com/repos/get2work/qwen-proxy/compare/{MINE}...main"
+COMPARE = f"https://api.github.com/repos/get2work/qwen-proxy/compare/{MINE}...{LATEST}"
 
 
 class GitHub:
@@ -132,6 +132,31 @@ async def test_behind_reports_the_count_and_the_latest_commit():
     assert "3 commits behind" in checker.summary()
 
 
+async def test_compare_uses_the_checked_commit_even_if_main_moves():
+    # The checked commit is older than ours, but main has since moved ahead.
+    repo = "https://api.github.com/repos/me/fork"
+    older = "c" * 40
+    pinned = f"{repo}/compare/{MINE}...{older}"
+    github = GitHub({
+        f"{repo}/commits/main": (200, {"sha": older}),
+        pinned: (200, {"ahead_by": 0, "behind_by": 1}),
+        f"{repo}/compare/{MINE}...main": (200, {"ahead_by": 2, "behind_by": 0}),
+    })
+    status = await state(github).check(Settings(update_repo="me/fork"))
+    assert status["error"] is None and status["latest"]["sha"] == older
+    assert (status["behind"], status["ahead"]) == (0, 1)
+    assert github.asked == [f"{repo}/commits/main", pinned]
+
+
+@pytest.mark.parametrize("sha", [None, 123, "main", LATEST[:7], "g" * 40, LATEST.upper(), MINE + "0", LATEST + "\n"])
+async def test_invalid_latest_sha_is_never_published_or_compared(sha):
+    github = GitHub({COMMITS: (200, {"sha": sha})})
+    status = await state(github).check(Settings())
+    assert github.asked == [COMMITS]
+    assert status["error"] and status["latest"] is None
+    assert status["behind"] is None and status["ahead"] is None
+
+
 async def test_up_to_date_needs_no_compare():
     github = GitHub()
     checker = state(github, commit=LATEST)
@@ -149,6 +174,7 @@ async def test_an_unknown_install_shows_the_latest_only():
     ((403, {"message": "API rate limit exceeded"}), "rate limit"),
     ((429, None), "rate limit"),
     ((500, {"message": "boom"}), "HTTP 500: boom"),
+    ((200, {"sha": "main"}), "invalid commit SHA"),
     (asyncio.TimeoutError(), "could not reach GitHub"),
     (OSError("offline"), "could not reach GitHub: OSError: offline"),
 ])

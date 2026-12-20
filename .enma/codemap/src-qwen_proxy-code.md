@@ -101,10 +101,10 @@ file: "src/qwen_proxy/code/router.py"
 symbol: "CodeRoute"
 ordinal: 0
 kind: "how"
-text: "app._code_turn calls CODE.serve before the web route. decide checks code/ prefix, mode, login, _off_route, configured models, exhaustion and cooldown. Fallback requires web_down() or stalled; unknown weekly quota sends prefer to web, fallback to Code with one warning per stale period. serve returns None on web or UseWeb (counts fallbacks); stalled=True records why a web stall stands if Code cannot take it. continues=(head, role) continues in the web response via _stream."
-hash: "span2:dfb3c4335e690ec6"
-written: "2026-12-19"
-commit: "afe2c42"
+text: "app._code_turn calls CODE.serve before the web route. decide checks code/ prefix, mode, login, _off_route, configured models, exhaustion and cooldown. Fallback requires web_down() or stalled; unknown weekly quota sends prefer to web, fallback to Code with one warning per stale period. serve returns None on web or UseWeb (counts fallbacks); stalled=True records why a web stall stands if Code cannot take it. continues=(head, role) continues in the web response via _stream. _attempt marks a relayed stream error on the request summary before sending it."
+hash: "span2:60bf98ba14d147c6"
+written: "2026-12-20"
+commit: "0156b3d"
 by: "coder"
 ---
 
@@ -113,10 +113,10 @@ file: "src/qwen_proxy/code/router.py"
 symbol: "run"
 ordinal: 0
 kind: "how"
-text: "CodeRoute.run inlines text files before carrying project instructions, building the gateway payload and deduping. Streamed: open first relay then _stream via _attempt, retry/move to web on _empty, continuations rewrite attempts to the same _Sent head and role. Non-streamed: stream_options include_usage, history=False, _drain under _while_connected, close in finally, retry empty once or raise UseWeb, drop_reasoning when disabled. Tests: test_code_empty.py, test_stall_guard.py, test_file_parts.py."
-hash: "span2:75068f69f779ae4e"
-written: "2026-12-19"
-commit: "afe2c42"
+text: "CodeRoute.run inlines text files before carrying project instructions, building the gateway payload and deduping. Streamed: first relay then _stream via _attempt, retry/move to web on _empty, continuations rewrite to the same _Sent head and role. _Watch counts calls per choice and attempt. Non-streamed: include_usage, history=False, _drain under _while_connected, close in finally, retry empty once or raise UseWeb, drop_reasoning when disabled. Just before _json_response overwrite timing.tool_calls from all CodeAnswer.result() messages: it assembles only deltas and creates a new slot for each unindexed id. Tests: test_tool_counts.py, test_code_empty.py, test_stall_guard.py, test_file_parts.py."
+hash: "span2:9de77def551e86b9"
+written: "2026-12-20"
+commit: "0156b3d"
 by: "coder"
 ---
 

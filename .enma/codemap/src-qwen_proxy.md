@@ -313,15 +313,27 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/client.py"
+symbol: "_turn"
+ordinal: 0
+kind: "how"
+text: "One split_tool_calls for the buffered answer. _skip_assist watches raw choices even with MLX off (including nameless deltas and truncation); can_repair also needs decoder.answer_finished and no output, native activity or media. Only the new missing arguments opener and MLX repair need that gate. Native calls are merged with ordinary text calls afterwards. Tests: test_brace_delivery.py, test_cross_channel_calls.py, test_mlx_repair.py."
+hash: "span2:7c095c8389348402"
+written: "2026-12-20"
+commit: "0156b3d"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/client.py"
 symbol: "create_chat"
 ordinal: 0
 kind: "trap"
 text: "A remembered model limit (known = _model_limit(model), raised without a send) must NOT go through _undo: _undo would make the backup an edit-style branch of a message never sent (reused chat) or return None (client-chosen chat with QWEN_PROXY_REFUSAL_UNDO=0), i.e. no forward and a 429. It uses undo \"again\" (same target). A stall uses \"new_chat\" (Qwen may still write in the stalled chat) or nothing. The live 17:09:56 'remembered limit -> 429 in 50 ms, no switch' was NOT this loop but the rollover summary turn (chat_cache._roll_over ask had fallback=False; rollover._PASS_ON re-raises RateLimited); repro _scratch/forwarding/test_repro.py. Tests: tests/test_forwarding.py; mutants _scratch/forwarding/mutants.py (22/22)."
 evidence: "`undo = \"again\"  # nothing was sent: the next model goes where this one would have`"
-hash: "span2:fd6737b0f2d7fa5d"
+hash: "span2:f8b1b9dde11edfd5"
 quote: "quote:401dfe37ade3de1c"
-written: "2026-12-18"
-commit: "adeca54"
+written: "2026-12-20"
+commit: "0156b3d"
 by: "coder"
 ---
 
@@ -556,10 +568,10 @@ file: "src/qwen_proxy/sse.py"
 symbol: "_decode"
 ordinal: 0
 kind: "how"
-text: "ChunkDecoder tracks answer_finished only for the selected response and choice 0. Qwen may finish thinking_summary before answer, and the final answer delta can be empty with status finished, without [DONE] (tests/fixtures/live/native_function_call_zero_params.sse). client._turn passes mark_incomplete to iter_sse_json for skipped data. Only MLX repair requires answer_finished, not native or deterministic calls, review or normal streaming. Tests: test_mlx_repair.py."
+text: "ChunkDecoder tracks answer_finished only for the selected response and choice 0. A finished thinking_summary does not finish the answer. An empty answer delta with status finished suffices without [DONE], as does finish_reason stop without a prior typing status. client._turn passes mark_incomplete to iter_sse_json for skipped data. MLX repair and the missing arguments opener repair require answer_finished, not native or other deterministic calls, review or normal streaming. Tests: test_mlx_repair.py, test_brace_delivery.py."
 hash: "span2:9b3ed7d483b72d45"
-written: "2026-12-19"
-commit: "afe2c42"
+written: "2026-12-20"
+commit: "0156b3d"
 by: "coder"
 ---
 
@@ -570,10 +582,10 @@ ordinal: 0
 kind: "trap"
 text: "The limit marker is ANY boolean extra.update_member on an answer delta (FE 0.3.65 main.js WF @1209886: typeof === \"boolean\"); a Pro account's per-model limit came with update_member FALSE (live capture 2026-12-18, tests/fixtures/model_limit/qwen4_max_limit.sse). Checking `is True` (7781ded..2280c41) let the sentence through as a 200 answer. Since the 2026-12-18 fix round it raises WHEREVER the chunk arrives (the old `not self.events` guard let a limit after reasoning/text through with literal {time}); the client decides the outcome: nothing sent yet -> raise (429 / backup), answer already streamed -> client._turn notes the model and yields ErrorEvent (SSE error frame). quota_error picks ModelQuotaExhausted (whole text matches MODEL_LIMIT) or QuotaExhausted. recovery_epoch makes bad/far (> RECOVERY_MAX_SECONDS, 10 days) times None. Mutants: _scratch/model_limit/mutants.py (39/39)."
 evidence: "`if isinstance(extra.get(\"update_member\"), bool) and phase in (None, \"answer\"):`"
-hash: "span2:682e5cc5c94a1564"
+hash: "span2:9b3ed7d483b72d45"
 quote: "quote:7f3c285555b97fae"
-written: "2026-12-18"
-commit: "2280c41"
+written: "2026-12-20"
+commit: "0156b3d"
 by: "coder"
 ---
 
@@ -631,13 +643,13 @@ file: "src/qwen_proxy/timing.py"
 symbol: "Timing"
 ordinal: 0
 kind: "trap"
-text: "Web route: first_byte is Qwen's `response.created` (~0.8 s after the send); the first DECODED reasoning is a `thinking_summary` after a silent stretch, often in the same drain as the first answer chunk. That silence is `waiting_ms` (first_byte -> min(thought, answered), derived in as_dict), so thinking_ms can be 0 while reasoning_chars > 0 by design. failed() books the open attempt as retry AND clears its time stamps (not the counts/finish_reason: router._empty_reason reads finish_reason after failed()); attempt() calls failed() first. Without the clearing a failed attempt followed by no new attempt (re-upload / 401 re-run / web leg failing before its attempt) was counted twice. `upload` is request-wide and must never overlap an open attempt (client.create_chat calls failed() BEFORE _chat_mode/_prepare, _whole before re-uploading). bytes/empty_chunks/alternative_chunks/stalls (2026-12-18, stall.StallWatch) are request-wide too and are NOT reset by attempt(). total_ms is wall time (RequestRecorder), the phases use timing.clock: compare phase sums with fake-clock elapsed in tests."
+text: "failed() charges an open attempt to retry and clears its stamps (preventing double counting if a re-upload or fallback fails before another attempt), NOT counts or finish_reason: router._empty_reason reads finish_reason after failed(). attempt() resets per-attempt counts including tool_calls. Upload, not_attached, bytes/empty_chunks/alternative_chunks/stalls span attempts. waiting_ms goes from first_byte to the first thought or answer (else end): a late thinking summary can give thinking_ms 0 with reasoning_chars > 0. total_ms is wall time (RequestRecorder), phases use timing.clock: compare phase sums with fake-clock elapsed."
 evidence: "`self.sent = self.first_byte = self.thought = self.answered = self.ended = None`"
-see_also: "tests/test_request_timing.py test_random_call_orders_never_count_time_twice; tests/test_timing_code_route.py; tests/test_stall_guard.py test_the_phases_add_up_with_the_stalled_attempt_as_retry_time; _scratch/timing_waiting/mutants.py"
-hash: "span2:ca6b34dad98eb171"
+see_also: "tests/test_request_timing.py test_random_call_orders_never_count_time_twice; tests/test_timing_code_route.py; tests/test_stall_guard.py; tests/test_tool_counts.py"
+hash: "span2:0ec710b0dac1d1c6"
 quote: "quote:8b9353d34664561c"
-written: "2026-12-18"
-commit: "8258931"
+written: "2026-12-20"
+commit: "0156b3d"
 by: "coder"
 ---
 
@@ -674,12 +686,10 @@ file: "src/qwen_proxy/tools.py"
 symbol: "_balanced"
 ordinal: 0
 kind: "how"
-text: "Repairs up to _REPAIRS brackets. With a closed list, even a name-only call can lack the outer brace; with a cut inside the list, the last call needs arguments/parameters on itself or in its function (propagated in pop). Independently, tracks shallow call and function keys; misplaced or duplicate keys mark the envelope start in scanner.guarded even if decoding fails or the cut hides a value. The strict keyed reader checks the ORIGINAL text, not these repairs. Tests: test_tool_envelopes.py cut cases and test_agent_envelopes.py."
-evidence: "`fields = item[\"function\"] if inner else item`"
+text: "Repairs up to _REPAIRS brackets. With a closed list even a name-only call can lack the outer brace; with a cut inside the list the last call needs arguments/parameters on itself or in its function (propagated in pop). Separately tracks shallow call and function keys: misplaced/duplicate keys mark the batch guarded even if decoding fails. Strict salvage reads original text. Tests: test_tool_envelopes.py cut cases, test_agent_envelopes.py."
 hash: "span2:8d3f6467b0652a90"
-quote: "quote:5e934aaabb844338"
-written: "2026-12-19"
-commit: "afe2c42"
+written: "2026-12-20"
+commit: "0156b3d"
 by: "coder"
 ---
 
@@ -748,12 +758,10 @@ file: "src/qwen_proxy/tools.py"
 symbol: "_json_calls"
 ordinal: 0
 kind: "how"
-text: "A _DIRECT marker inside scanner.object_end bypasses _read_object for direct salvage. Otherwise parsed wrappers with guarded or misplaced keys use keyed salvage. Only a failed ordinary salvage with a guarded start, no earlier calls/markup and remaining salvage budget retries in mixed mode. After _brackets_closed checks the prefix, rejected direct/keyed or guarded spans are skipped as a unit. Tests: test_agent_envelopes.py, test_tool_leak_tag.py."
-evidence: "`if not read and not mode and pos in scanner.guarded and not earlier and salvages < _SALVAGES:`"
-hash: "span2:0d6f13139afb1415"
-quote: "quote:3e41afcc3614311a"
-written: "2026-12-19"
-commit: "afe2c42"
+text: "A _DIRECT marker inside scanner.object_end bypasses _read_object for direct salvage. Parsed wrappers with guarded or misplaced keys use keyed salvage. Only a failed ordinary salvage with a guarded start, no earlier calls/markup and remaining budget retries mixed mode. Rejected guarded batches are data. If a rejected keyed/guarded span is followed by a comma, the rejection extends to EOF: `}}` could have closed the envelope early. Tests: test_missing_args_open.py, test_agent_envelopes.py, test_tool_leak_tag.py."
+hash: "span2:051efbf1ee959549"
+written: "2026-12-20"
+commit: "0156b3d"
 by: "coder"
 ---
 
@@ -762,12 +770,22 @@ file: "src/qwen_proxy/tools.py"
 symbol: "_salvage"
 ordinal: 0
 kind: "how"
-text: "Keyed mode re-decodes the complete original wrapper. Direct and mixed modes check intact siblings with _checked_call, accumulate saw_keyed from _misplaced(item), and read malformed siblings with _flat_call. Mixed requires saw_keyed. Both require the outer brace if saw_keyed; a direct batch without keyed items needs the closing list only. Tests: test_agent_envelopes.py (FakeTransport), test_tool_leak_tag.py."
-evidence: "`if saw_keyed and not gap.rstrip().endswith(\"}\"):`"
+text: "Keyed mode re-decodes the complete original wrapper. Direct and mixed modes check intact siblings with _checked_call and malformed ones with _flat_call. Mixed requires saw_keyed. Both require the outer brace if saw_keyed. Ordinary salvage uses _salvage_call or _flat_call. Missing arguments opener batches are handled before _find by split_tool_calls, not in salvage. Tests: test_agent_envelopes.py, test_tool_leak_tag.py."
 hash: "span2:860b7c36ad304cf0"
-quote: "quote:a6e521d78f6fac66"
-written: "2026-12-19"
-commit: "afe2c42"
+written: "2026-12-20"
+commit: "0156b3d"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "split_tool_calls"
+ordinal: 0
+kind: "how"
+text: "_MISSING_ARGS_OPEN (`\"arguments\":\"key\":`) plus a call start takes a separate path before _find, even with allow_missing_args_open=False. Ordinary object_end would consume `}}` as the envelope end, exposing later siblings to separate extraction. _missing_args_batch inserts `{` once at an exact item prefix and checks every item with _DIRECT_DECODER and _checked_call. A rejected or disabled batch returns the untouched reply, including any native markup. Tests: test_missing_args_open.py and test_brace_delivery.py."
+hash: "span2:a7f9dee80ee923b8"
+written: "2026-12-20"
+commit: "0156b3d"
 by: "coder"
 ---
 
@@ -776,10 +794,23 @@ file: "src/qwen_proxy/tray.py"
 symbol: "_Tray"
 ordinal: 0
 kind: "how"
-text: "pystray.run(setup=...) calls setup on a helper thread, even on macOS. setup only sets ready; a native timer calls tick on main for visibility, icon/menu updates and stopping. The worker serializes ProxyProcess, updates, browser and login commands. Polls are ignored during an action. Quit supersedes other results; only Quit is allowed after close fails. message() distinguishes absent external dashboard URLs (probe) and owned ones (config.ui). tests/test_tray_menu.py drives both timers with mocks."
-hash: "span2:607c1bd0aa23bd19"
+text: "pystray setup on a helper thread sets ready. Main-thread timer tick starts the worker, ignores polls during actions and skips equal idle views. Window and menu share the controller. Install requires identity with the confirmed _View at submit; _install checks the full ProxyStatus again on the worker, including wireguard. tests/test_mac_window.py and tests/test_tray_menu.py drive fake native callbacks."
+hash: "span2:ebbd1d062741f50b"
 written: "2026-12-20"
-commit: "29392b1"
+commit: "0156b3d"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/tray.py"
+symbol: "_worker"
+ordinal: 0
+kind: "how"
+text: "With a Mac window, full snapshot changes and server actions reset links. Worker probes running/external snapshots immediately and schedules another attempt after _LINK_RETRY only while MCP is absent. _has_mcp returns False on both timeout and unavailable endpoint. No main-thread probes."
+see_also: "tests/test_mac_window.py test_missing_mcp_retries_on_worker_until_confirmed; src/qwen_proxy/tray_links.py"
+hash: "span2:a1c230db980096cd"
+written: "2026-12-20"
+commit: "0156b3d"
 by: "frontend"
 ---
 
@@ -796,15 +827,41 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/tray_links.py"
+symbol: "links_for"
+ordinal: 0
+kind: "how"
+text: "Sync worker call, not part of ProxyProcess.status(). Builds fixed paths on the numeric loopback status.origin, gates dashboard and verification on status.url, and checks the actual /mcp middleware via a single HEAD (405, Allow: POST). Only owned running snapshots can mirror paths to a validated WireGuard address; that address is never probed."
+see_also: "src/qwen_proxy/mcp/http.py McpEndpoint.middleware; tests/test_tray_links.py"
+hash: "span2:fe17c552bc1dc066"
+written: "2026-12-20"
+commit: "0156b3d"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/tray_process.py"
 symbol: "ProxyProcess"
 ordinal: 0
 kind: "how"
-text: "The tray worker serializes controller calls. Pins numeric loopback QWEN_HOST and QWEN_PORT so CLI port search cannot move the child. Only self._proc can receive EOF/terminate/kill; stop_failed keeps it for a Stop retry. For an occupied loopback port _External.check runs _health (service identity then direct GET /ui, not saved UI settings). Its daemon publishes frozen ProxyStatus snapshots and sets done on health loss; status() never waits on HTTP."
-see_also: "tests/test_tray_process.py; tests/test_tray_lifecycle.py; src/qwen_proxy/tray_worker.py"
-hash: "span2:0abc735d8f850606"
+text: "Pins numeric loopback QWEN_HOST and QWEN_PORT. _ready accepts only port, ui and wireguard from the child after all binds; builds fixed paths on the loopback origin. Only self._proc gets EOF/terminate/kill; stop_failed retains it. Initial _health identifies external servers; _External.check serializes subsequent Start and daemon probes and withholds URLs on failed health. It sets done on loss only if _available succeeds on the original host and port. status() reads snapshots without waiting on HTTP."
+see_also: "tests/test_tray_process.py; tests/test_tray_lifecycle.py; tests/test_tray_links.py; src/qwen_proxy/tray_worker.py"
+hash: "span2:f8517279917c19ed"
 written: "2026-12-20"
-commit: "29392b1"
+commit: "0156b3d"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tray_update.py"
+symbol: "install"
+ordinal: 0
+kind: "how"
+text: "Consumes _pending once. Compares the full frozen ProxyStatus around preflight _verify before stopping an owned child. Reloads settings after confirmed stop for both _offer and _port_available. Even for a stopped snapshot, an occupied port blocks both pip and _restore. The updater test supplies stale stopped status directly; _External.check reports unconfirmed while the port remains busy after a failed health probe."
+see_also: "tests/test_tray_update.py; src/qwen_proxy/tray_process.py _External.check"
+hash: "span2:1678cb282c123e38"
+written: "2026-12-20"
+commit: "0156b3d"
 by: "coder"
 ---
 
@@ -825,10 +882,10 @@ file: "src/qwen_proxy/tray_worker.py"
 symbol: "_serve"
 ordinal: 0
 kind: "how"
-text: "Run Uvicorn on the main thread so eventlog.install finds server.should_exit through SIGINT. TrayServer.main_loop starts the stdin watcher and reports readiness after lifespan and all binds (older Uvicorn may skip shutdown if should_exit is set before main_loop). _report closes the duplicate stdout reply; main checks reply.closed to prevent a second reply. test_tray_worker exercises EOF during startup and with an open log stream."
-hash: "span2:bdaa5a954ed5af4d"
+text: "Run Uvicorn on the main thread so eventlog.install finds server.should_exit through SIGINT. After lifespan and all binds TrayServer.main_loop starts the stdin watcher, reports self.config.port and only ui/wireguard from the settings installed by cli._serve (get_settings, not load_settings), then waits for shutdown. _report closes the duplicate stdout reply; main checks reply.closed to prevent a second reply. test_tray_worker exercises EOF during startup and with an open log stream."
+hash: "span2:5d606634712ddd1f"
 written: "2026-12-20"
-commit: "29392b1"
+commit: "0156b3d"
 by: "coder"
 ---
 
@@ -837,11 +894,11 @@ file: "src/qwen_proxy/updates.py"
 symbol: "UpdateState"
 ordinal: 0
 kind: "how"
-text: "UPDATES: installed() = pip direct_url.json vcs_info.commit_id (git install), else file:// URL + git_head, else package checkout, else unknown. check(): off -> no request; cached CHECK_EVERY 12 h unless force; GET /repos/{repo}/commits/main then /compare/{installed}...main, behind = compare's ahead_by. A failed fetch can retain previous behind: inspect status['error'] before behind. conftest replaces UPDATES._fetch with an offline fake."
-hash: "span2:87fa71fcc6a1ef92"
+text: "UPDATES: installed() = pip direct_url.json vcs_info.commit_id (git install), else file:// URL + git_head, else package checkout, else unknown. check(): off -> no request; cached CHECK_EVERY 12 h unless force. GET /repos/{repo}/commits/main; validate the full lowercase 40-hex SHA before storing latest. For a known, differing install use /compare/{installed}...{latest_sha} (not the branch), behind = compare's ahead_by. A failed fetch or invalid SHA can retain previous behind: inspect status['error'] before behind. conftest replaces UPDATES._fetch with an offline fake."
+hash: "span2:01d431f2a58339c6"
 written: "2026-12-20"
-commit: "29392b1"
-by: "frontend"
+commit: "0156b3d"
+by: "coder"
 ---
 
 ---

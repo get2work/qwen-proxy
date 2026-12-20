@@ -505,6 +505,8 @@ class CodeRoute:
         value = answer.result()
         if not reasoning:
             drop_reasoning(value)
+        # The assembled reply can join fragments or omit message-only events seen by the watch.
+        clock.tool_calls = sum(len(c["message"].get("tool_calls", ())) for c in value["choices"])
         return _json_response(value, headers)
 
     def _dedupe(self, payload: dict[str, Any]) -> dict[str, int] | None:
@@ -633,6 +635,7 @@ class CodeRoute:
         it (a finish_reason, usage, [DONE]) is held: ``outcome["empty"]`` gets what was held when none came. A
         ``later`` attempt is rewritten to continue the first one (:meth:`_Sent.continued`)."""
         from ..server.errors import sse_error_frame
+        from ..server.eventlog import note
 
         held: list[bytes] = []
         live = noted = False
@@ -655,6 +658,7 @@ class CodeRoute:
                 if relay.error is not None and not noted:  # the gateway's own error event: relayed, and marked
                     noted = True
                     self.state.note_failure(relay.error)
+                    note(error="Qwen Code returned an error in the stream")
                 if out:
                     yield b"".join(out)
                 beat, keepalive = _heartbeat()
@@ -805,7 +809,8 @@ class _Watch:
         self.clock = clock
         self.answer = answer
         self.state = state
-        self.calls: set[tuple[int, Any]] = set()
+        self.calls: dict[int, dict[int, str | None]] = {}  # per choice: provisional id or None for a confirmed index
+        self.ids: dict[tuple[int, str], int] = {}
         self.completion: int | None = None
         self._answering = False
 
@@ -855,16 +860,39 @@ class _Watch:
             note(tokens=tokens)
 
     def _count(self, choice: Any, calls: list[Any]) -> None:
-        """Calls are told apart by ``index`` (by ``id`` without one), as :class:`CodeAnswer` joins them."""
+        """A stream can give the id only on the first fragment and the index only on later ones."""
+        choice = choice if isinstance(choice, int) else 0
+        slots = self.calls.setdefault(choice, {})
+        before = len(slots)
         for call in calls:
             if not isinstance(call, dict):
                 continue
-            key = call["index"] if isinstance(call.get("index"), int) else call.get("id") or None
-            if key is None and not self.calls:
-                key = 0
-            if key is not None:
-                self.calls.add((choice, key))
-        self.clock.tool_calls = len(self.calls)
+            index, ident = call.get("index"), call.get("id")
+            if not isinstance(ident, str) or not ident:
+                if isinstance(index, int):
+                    slots[index] = None
+                elif not slots:  # otherwise more of the last call
+                    slots[0] = None
+                continue
+            prior = self.ids.get((choice, ident))
+            if isinstance(index, int):
+                if prior is not None and slots.get(prior) == ident:
+                    del slots[prior]
+                # Explicit indices can arrive in a different order than the ids.
+                displaced = slots.get(index)
+                slots[index] = None
+                self.ids[choice, ident] = index
+                if displaced is None:
+                    continue
+                ident = displaced
+            elif prior is not None:
+                continue
+            slot = len(slots)
+            if slot in slots:  # sparse indices
+                slot = next(i for i in range(slot) if i not in slots)
+            slots[slot] = ident
+            self.ids[choice, ident] = slot
+        self.clock.tool_calls += len(slots) - before
 
 
 class _Sent:

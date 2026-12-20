@@ -81,10 +81,11 @@ file: "src/qwen_proxy/server/eventlog.py"
 symbol: "RequestRecorder"
 ordinal: 0
 kind: "how"
-text: "Dashboard request summaries: RequestRecorder (middleware, /v1/* only) sets a ContextVar summary AND timing.CURRENT = summary.timing; lanes fill it via eventlog.note()/note_switch()/note_error(): app.py (_resolve_project, _turn_events Usage/Done, _Answering), chat_cache._note_chat (new/reused), client._note_chat/_note_switch/_note_queued, server/errors._report (error); QwenClient fills summary.timing directly (qwen_proxy/timing.py). Kept when the final body is sent; keep() then logs timing_line() at INFO for chat requests. timing_health() (/health.timing) takes medians over the latest 50 summaries with a timing, from REQUESTS. Never put prompt/reply text in a note; EmptyReply messages are cut at the first ': '."
-hash: "span2:028006d9806b5cd4"
-written: "2026-12-17"
-commit: "7781ded"
+text: "Middleware always installed for /v1/*, even without UI. _CURRENT and timing.CURRENT point to one request summary and its Timing. keep runs once after final body send, or from finally (unfinished response marked errored). RequestLog.add adds timing.tool_calls to a separate running total only for 2xx /v1/chat/completions with no error. CodeRoute._attempt marks relayed gateway errors; server.errors._report marks generated error frames. RequestLog.clear resets both summaries and total. health_body uses REQUESTS.tool_calls for /health and /ui/api/status; timing_health medians still use the latest 50 timed rows. Never note prompt or reply text."
+see_also: "tests/test_tool_counts.py, tests/test_request_timing.py"
+hash: "span2:13a658886fd1ba7e"
+written: "2026-12-20"
+commit: "0156b3d"
 by: "coder"
 ---
 

@@ -22,13 +22,15 @@ def _serve(reply: BinaryIO) -> int:
     import uvicorn
 
     from . import cli
+    from .settings import get_settings
 
     class TrayServer(uvicorn.Server):
         async def main_loop(self) -> None:
             # Uvicorn enters this only after lifespan startup and *all* listeners are ready.
             threading.Thread(target=self._watch_parent, daemon=True).start()
             try:
-                _report(reply, port=self.config.port)
+                settings = get_settings()  # Installed by cli._serve after reserving the sockets.
+                _report(reply, port=self.config.port, ui=settings.ui, wireguard=settings.wireguard)
             except OSError:  # Parent disappeared during startup. Still run lifespan shutdown.
                 self.should_exit = True
             await super().main_loop()

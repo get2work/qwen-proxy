@@ -63,13 +63,13 @@ test("MLX reports counts, zero latency and state changes, and clears stale error
   assert.match(section.textContent, /Ready/);
   assert.ok(section.textContent.includes(mlx.model));
   assert.equal(section.querySelector(".mlx-runtime").textContent, "External · OpenAI compatible");
-  assert.match(section.textContent, /Repaired5 of 7/);
-  assert.match(section.textContent, /Rejected1/);
-  assert.match(section.textContent, /123 ms/);
+  assert.match(section.textContent, /Local repair attempts7/);
+  assert.match(section.textContent, /5 repaired · 1 suggestion rejected/);
+  assert.match(section.textContent, /Last local inference \(repair or review\)123 ms/);
   update({ mlx: { ...mlx, mode: "managed", state: "starting", version: "1.3", auto_update: true, attempts: 0, repaired: 0, rejected: 0, last_ms: null } });
   assert.match(section.textContent, /Starting/);
   assert.equal(section.querySelector(".mlx-runtime").textContent, "Managed · MLX-VLM · 1.3 · Weekly updates");
-  assert.doesNotMatch(section.textContent, /123 ms|0 ms|5 of 7/);
+  assert.doesNotMatch(section.textContent, /123 ms|0 ms|5 repaired|suggestion rejected/);
   update({ mlx: { ...mlx, state: "unavailable", error: "<img> offline" } });
   assert.equal(section.querySelector("img"), null);
   assert.match(section.textContent, /Unavailable/);
@@ -81,6 +81,44 @@ test("MLX reports counts, zero latency and state changes, and clears stale error
   update({});
   assert.ok(!section.textContent.includes(mlx.model));
   assert.ok(section.hidden || /not reported/i.test(section.textContent));
+});
+
+test("a flagged review can take 512 ms with normal calls returned and no repair attempts", () => {
+  const { panel, update } = overview();
+  update({ tool_calls: 23, mlx: { ...mlx, attempts: 0, repaired: 0, rejected: 0, last_ms: 512,
+    review: "suspicious", reviews: 1, flagged: 1, last_verdict: "tool_leak" } });
+  const section = panel.querySelector(".assistance");
+  assert.match(section.textContent, /Tool calls returned23/);
+  assert.match(section.textContent, /Web \+ Code since startup.*not executions/);
+  assert.match(section.textContent, /Normal calls skip local repair/);
+  assert.match(section.textContent, /Local repair attemptsNone yet/);
+  assert.match(section.textContent, /Last local inference \(repair or review\)512 ms/);
+  assert.match(section.textContent, /Suspicious replies · 1 review · 1 flagged · last: tool leak/);
+  assert.match(section.textContent, /Flags don’t confirm repairs/);
+  assert.doesNotMatch(section.textContent, /0 of 0|[Rr]ejected|Last call/);
+});
+
+test("returned calls stay visible with assistance off and disappear on legacy status, not at zero", () => {
+  const { panel, update } = overview();
+  const section = panel.querySelector(".assistance");
+  const calls = section.querySelector(".assistance-calls");
+  const off = { state: "off", mode: "off" };
+  update({ mlx: off, tool_calls: 14 });
+  assert.equal(calls.hidden, false);
+  assert.match(calls.textContent, /Tool calls returned14/);
+  assert.equal(section.querySelector(".mlx-metrics").hidden, true);
+  update({ mlx: off, tool_calls: 0 });
+  assert.equal(calls.hidden, false);
+  assert.match(calls.textContent, /Tool calls returned0/);
+  update({ mlx });
+  assert.equal(calls.hidden, true);
+  assert.equal(calls.querySelector("dd").textContent, "");
+  assert.equal(section.querySelector(".mlx-metrics").hidden, false);
+  assert.match(section.textContent, /Local repair attempts7/);
+  update({ tool_calls: 21 });
+  assert.equal(calls.hidden, false);
+  assert.match(calls.textContent, /Tool calls returned21/);
+  assert.match(section.textContent, /Not reported/);
 });
 
 test("review is separate from repairs, and missing review data removes prior counts", () => {
@@ -149,12 +187,13 @@ test("page heartbeat feeds both tabs; Settings opens at the locked mode even wit
     { key: "QWEN_PROXY_MLX_MODEL_ID", label: "Model ID", locked: true, value: "", default: "", restart: true },
   ] }];
   const responses = {
-    session: { token: "stub" }, status: { server, health: { mlx, mcp_url: mcp } }, usage: { updated_at: new Date().toISOString() },
+    session: { token: "stub" }, status: { server, health: { mlx, mcp_url: mcp, tool_calls: 36 } }, usage: { updated_at: new Date().toISOString() },
     settings: { groups }, mcp: { servers: [] },
   };
   const calls = await loadDashboard(t, responses);
   const $ = (id) => document.getElementById(id);
   assert.equal(calls.filter(([, path]) => path === "/ui/api/status").length, 1);
+  assert.match($("panel-status").querySelector(".assistance").textContent, /Tool calls returned36/);
   const incoming = $("panel-mcp").querySelector(".mcp-incoming");
   assert.ok(incoming.textContent.includes(mcp));
   assert.match(incoming.textContent, /ask_qwen/);

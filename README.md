@@ -202,7 +202,7 @@ print(reply.choices[0].message.content)
 
 ## Menu bar and notification area
 
-After [signing in](#first-run), stop any server running in a terminal with `Ctrl+C`. If the tray controller is running, choose **Quit Qwen Proxy** before installing or updating.
+After [signing in](#first-run), stop any server running in a terminal with `Ctrl+C`. If the tray controller is running, choose **Quit Qwen Proxy** before running the install commands below.
 
 Activate a per-user virtual environment you can keep in place. The launcher runs Python in isolated mode (`-I`), so it can't see packages installed with `--user` or supplied through `PYTHONPATH`. Reinstall with dependencies to pick up the latest Git revision even when the version number hasn't changed:
 
@@ -213,10 +213,10 @@ qwen-proxy tray install
 
 This creates a launcher for your user account. Open it normally:
 
-- **macOS:** In Finder, open `~/Applications/Qwen Proxy.app`. Click its icon in the menu bar.
+- **macOS:** In Finder, open `~/Applications/Qwen Proxy.app`. The [control window](docs/desktop.md) opens alongside the menu bar icon. Closing the window leaves the proxy running. Choose **Show Window** from the menu bar to bring it back.
 - **Windows:** Open **Qwen Proxy** from the Start menu. Right-click its icon in the notification area by the clock.
 
-Opening the app starts the server without a terminal. Only one tray controller runs at a time. Use its menu to **Start**, **Stop** or **Restart** the server, **Open Dashboard**, or **Quit Qwen Proxy**. **Check for Updates** checks for a newer version without downloading or installing it. **Launch at Login** is off by default and applies only to your account. These controls are in the native menu, not the web dashboard.
+Opening the app starts the server without a terminal. Only one tray controller runs at a time. Use its menu to **Start**, **Stop** or **Restart** the server, **Open Dashboard**, or **Quit Qwen Proxy**. **Launch at Login** is off by default and applies only to your account. **Check for Updates** installs nothing. On macOS, eligible installations let you [install the update](#updates) from the control window.
 
 Keep the virtual environment in place: the launcher uses its Python. The server reads your usual [saved settings](#configuration) (`~/.qwen-proxy/config.env` by default), including [WireGuard](#wireguard). The app doesn't change your shell configuration. Use `qwen-proxy config set` for settings you need outside the terminal rather than relying on shell variables or one-off flags.
 
@@ -300,7 +300,11 @@ The default Chrome profile (`~/.qwen/browser-profile`) and DevTools port (9222) 
 
 ## Updates
 
-qwen-proxy tells you when a newer version is on GitHub; it never updates itself. If you use the [menu bar or notification area app](#menu-bar-and-notification-area), choose **Quit Qwen Proxy** and repeat the install steps above in the same environment. Otherwise, stop qwen-proxy and run:
+qwen-proxy never installs updates automatically. The Windows notification area app, dashboard and CLI only check for updates.
+
+**macOS:** If you installed from the official Git URL with pip in a writable, isolated virtual environment, choose **Check for Updates** in the app. If an update is available, choose **Install Update…** in the [control window](docs/desktop.md#subsequent-updates), review the commit and confirm. The app stops the proxy and relaunches after installation.
+
+**Manual update:** If you use the [menu bar or notification area app](#menu-bar-and-notification-area), choose **Quit Qwen Proxy** and repeat its install steps in the same virtual environment. Otherwise, stop qwen-proxy and run:
 
 ```powershell
 python -m pip install --force-reinstall --no-deps "qwen-proxy[mcp] @ git+https://github.com/get2work/qwen-proxy.git"
@@ -311,7 +315,7 @@ python -m pip install --force-reinstall --no-deps "qwen-proxy[mcp] @ git+https:/
 <details>
 <summary><b>Details:</b> how the update check works, and how to turn it off</summary>
 
-qwen-proxy looks for a newer commit on `main` of [get2work/qwen-proxy](https://github.com/get2work/qwen-proxy) once at start (in the background) and every 12 hours, through GitHub's API without a login, and compares it with what is installed: the commit pip recorded for a `git+https` install, or the checkout's `HEAD` for an editable or source install. It never updates itself. When it is behind, qwen-proxy logs one INFO line, the dashboard shows "Update available (N commits behind)", and `/health` has `update: {installed, latest, behind, checked_at, command}`.
+qwen-proxy looks for a newer commit on `main` of [get2work/qwen-proxy](https://github.com/get2work/qwen-proxy) once at start (in the background) and every 12 hours, through GitHub's API without a login, and compares it with what is installed: the commit pip recorded for a `git+https` install, or the checkout's `HEAD` for an editable or source install. These background checks only report the result. When it is behind, qwen-proxy logs one INFO line, the dashboard shows "Update available (N commits behind)", and `/health` has `update: {installed, latest, behind, checked_at, command}`.
 
 GitHub's rate limit (60 requests an hour without a login) and network errors are only noted in the status. `QWEN_PROXY_UPDATE_CHECK=off` turns it off completely: no request is made.
 
@@ -885,7 +889,9 @@ On the [Qwen Code route](#qwen-code-route), tool calls are native and this parse
 
 ### Local assistance
 
-**Punctuation repair is off by default.** On the web route, if the normal parser cannot read a complete reply consisting only of malformed tool-call JSON, a local model can suggest punctuation fixes. It gets the structure with argument values masked, not images. It cannot add or change names or values. Prose, fenced examples and truncated replies are not candidates. If the suggestion fails validation, the server is unavailable or the request times out, repair leaves the text alone.
+**Local model repair is off by default.** On the web route, the deterministic parser runs first. It can fix unambiguous errors, such as a missing opening `{` in the `arguments` object of a standalone tool call at the end of a reply. It won't guess at ambiguous arguments.
+
+If the parser cannot read a complete reply consisting only of malformed tool-call JSON, a local model can suggest punctuation fixes. It gets the structure with argument values masked, not images. It cannot add or change names or values. Prose, fenced examples and truncated replies are not candidates. If the suggestion fails validation, the server is unavailable or the request times out, repair leaves the text alone.
 
 The local model helps with repair and optional [answer review](#optional-answer-review). It does not replace Qwen for chat. In **Settings → Local assistance** you can change the MLX model preset and timeout. Set the other options from your local terminal. **Restart qwen-proxy after any change.**
 
@@ -916,7 +922,11 @@ qwen-proxy config set QWEN_PROXY_MLX_MODE managed
 
 On an M5 Pro with 64 GB, start with `auto` (the speed-first `4b` choice). To try the larger model, run `qwen-proxy config set QWEN_PROXY_MLX_MODEL 9b` and restart. Managed upgrades are off unless you run `qwen-proxy config set QWEN_PROXY_MLX_AUTO_UPDATE true`; the weekly check runs at startup.
 
-**Check your setup.** Look at `mlx.state` and `mlx.error` in `GET /health`, then compare `attempts`, `repaired`, `rejected` and `last_ms` on your own tool calls. To disable assistance, run `qwen-proxy config set QWEN_PROXY_MLX_MODE off` and restart.
+**Check your setup.** Look at `mlx.state` and `mlx.error` in `GET /health`. The top-level `tool_calls` counts calls returned in completed web and Qwen Code chat replies since server start, including those read by the normal parser. It doesn't count how often your client ran a tool.
+
+`mlx.attempts`, `mlx.repaired` and `mlx.rejected` track local model repair attempts and their outcomes, not answer reviews. For example, **Repaired: 0 of 0** and **1 flagged** mean the reviewer flagged an answer but the local model attempted no repairs. `mlx.last_ms` shows how long the last review or repair attempt took.
+
+To disable assistance, run `qwen-proxy config set QWEN_PROXY_MLX_MODE off` and restart.
 
 #### Optional answer review
 

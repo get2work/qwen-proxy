@@ -43,8 +43,8 @@ def worker(*, port=0, script=None, early_eof=False):
 
 def test_ready_stop_rebind_and_eof_with_dashboard_stream():
     with worker() as (child, ready):
-        assert list(ready) == ["port"]
         port = ready["port"]
+        assert ready == {"port": port, "ui": True, "wireguard": ""}
         assert type(port) is int and 0 < port <= 65535
         root = f"http://127.0.0.1:{port}"
         with httpx.Client(base_url=root, trust_env=False) as client:
@@ -58,7 +58,7 @@ def test_ready_stop_rebind_and_eof_with_dashboard_stream():
         assert child.wait(timeout=10) == 0
 
     with worker(port=port) as (child, ready):
-        assert ready == {"port": port}
+        assert ready == {"port": port, "ui": True, "wireguard": ""}
         with httpx.stream("GET", root + "/ui/api/logs/stream", trust_env=False) as response:
             assert response.status_code == 200
             lines = response.iter_lines()
@@ -67,6 +67,28 @@ def test_ready_stop_rebind_and_eof_with_dashboard_stream():
             # A stream left waiting for lifespan shutdown would deadlock Uvicorn here.
             assert child.wait(timeout=10) == 0
             assert all(not line or line.startswith(("data:", ":")) for line in lines)
+
+
+def test_ready_reports_bound_settings_not_a_reread():
+    script = """
+import os
+from qwen_proxy import cli, tray_worker
+
+reserve = cli._reserve_sockets
+
+def loopback_only(stack, settings, tunnel):
+    assert tunnel == '10.77.0.5'
+    os.environ.update(QWEN_PROXY_WIREGUARD='10.77.0.9/24', QWEN_PROXY_UI='1')
+    return reserve(stack, settings, None)
+
+cli._reserve_sockets = loopback_only
+os.environ.update(QWEN_PROXY_WIREGUARD='10.77.0.5/24', QWEN_PROXY_UI='0')
+raise SystemExit(tray_worker.main())
+"""
+    with worker(script=script) as (child, reply):
+        assert reply == {"port": reply["port"], "ui": False, "wireguard": "10.77.0.5/24"}
+        child.stdin.close()
+        assert child.wait(timeout=10) == 0
 
 
 def test_parent_exit_during_startup_still_runs_lifespan_cleanup():

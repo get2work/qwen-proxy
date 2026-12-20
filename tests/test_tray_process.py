@@ -19,6 +19,7 @@ from qwen_proxy import settings, tray_process as tray
 
 @pytest.fixture(autouse=True)
 def local(monkeypatch):
+    Path(".env").touch()
     monkeypatch.setenv("QWEN_HOST", "127.0.0.1")
     monkeypatch.setenv("QWEN_PORT", "0")
     monkeypatch.setenv("QWEN_PROXY_UI", "1")
@@ -109,7 +110,9 @@ else:
     sock.listen()
     port = sock.getsockname()[1]
     Path("actual").write_text(str(port))
-    print(json.dumps({"port": port}))
+    from qwen_proxy.settings import load_settings
+    config = load_settings()
+    print(json.dumps({"port": port, "ui": config.ui, "wireguard": config.wireguard}))
 if mode == "crash":
     while not Path("crash").exists():
         time.sleep(0.01)
@@ -195,8 +198,13 @@ def test_dead_or_stuck_worker_is_reaped(controller, monkeypatch, mode):
     if mode == "stuck":
         assert controller.status().state == "running"
         port = int(Path("actual").read_text())
+        child = controller._proc
         controller.stop()
-        assert controller.status().state == "stopped"
+        assert child.poll() is not None and controller.status().state == "stopped"
+        if sys.platform == "win32":  # Socket release can lag TerminateProcess (WinError 10048).
+            deadline = time.monotonic() + 1
+            while not tray._available("127.0.0.1", port) and time.monotonic() < deadline:
+                time.sleep(0.02)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", port))
     else:
@@ -211,9 +219,16 @@ def test_dead_or_stuck_worker_is_reaped(controller, monkeypatch, mode):
 
 
 @pytest.mark.parametrize("reply", [
-    "SECRET", '{"error":"SECRET"}', '{"port":true}', '{"port":-1}', '{"port":0}', '{"port":65536}',
-    '{"port":"12345"}', '{"port":12345,"error":"SECRET"}', '{"port":12345,"host":"SECRET"}',
-    ' ' * 1024 + '{"port":12345}', '{"port":0,"port":12345}',
+    "SECRET", '{"error":"SECRET"}', '{"port":12345}',
+    *(f'{{"port":{port},"ui":true,"wireguard":""}}' for port in ('true', '-1', '0', '65536', '"12345"')),
+    '{"port":12345,"ui":1,"wireguard":""}', '{"port":12345,"ui":false,"wireguard":null}',
+    '{"port":12345,"ui":true,"wireguard":"https://SECRET.invalid"}',
+    '{"port":12345,"ui":true,"wireguard":"8.8.8.8/24"}',
+    '{"port":12345,"ui":true,"wireguard":"","url":"http://SECRET.invalid"}',
+    '{"port":12345,"ui":true,"wireguard":"","host":"SECRET"}',
+    ' ' * 1024 + '{"port":12345,"ui":true,"wireguard":""}',
+    '{"port":0,"port":12345,"ui":true,"wireguard":""}',
+    '{"port":12345,"ui":true,"ui":false,"wireguard":""}',
 ])
 def test_bad_handshake_is_safe_and_stops_child(controller, monkeypatch, reply):
     monkeypatch.setenv("MODE", "reply")
@@ -241,7 +256,7 @@ def test_fixed_port_cannot_move(controller, monkeypatch):
     port = free_port()
     monkeypatch.setenv("QWEN_PORT", str(port))
     monkeypatch.setenv("MODE", "reply")
-    monkeypatch.setenv("REPLY", '{"port":%d}' % (port - 1))
+    monkeypatch.setenv("REPLY", '{"port":%d,"ui":true,"wireguard":""}' % (port - 1))
     controller.start()
     assert controller.status().state == "error" and controller.status().url is None
     assert events() == ["start", "stop"]
@@ -328,6 +343,47 @@ def test_external_uses_direct_health_never_owns_and_recovers(controller, monkeyp
     controller.start()
     assert controller.status().state == "running"
     assert controller.status().url == f"http://127.0.0.1:{port}/ui"
+
+
+@pytest.mark.parametrize("recheck", ["watch", "restart"])
+def test_external_health_loss_waits_for_original_port(controller, monkeypatch, recheck):
+    if recheck == "restart":
+        monkeypatch.setattr(tray, "_CHECK_INTERVAL", 30)
+    with listener() as (port, _):
+        monkeypatch.setenv("QWEN_PORT", str(port))
+        controller.start()
+        confirmed = controller.status()
+        assert confirmed.state == "external" and confirmed.url
+        monkeypatch.setenv("QWEN_PORT", "0")  # A settings edit must not let us launch a second server.
+        failed = threading.Event()
+
+        async def unavailable(origin):
+            failed.set()
+            return None
+
+        with monkeypatch.context() as patch:
+            patch.setattr(tray, "_health", unavailable)
+            if recheck == "restart":
+                controller.restart()
+            assert failed.wait(2)
+            assert not Path("events").exists()
+            wait_for(controller, "unconfirmed")
+            status = controller.status()
+            assert status.url is status.origin is None and not status.wireguard
+            controller.stop()
+            controller.start()
+            controller.restart()
+            assert controller.status() == status and controller._proc is None
+            assert not Path("events").exists()
+        if recheck == "restart":
+            controller.start()
+        wait_for(controller, "external")
+        assert controller.status() == confirmed
+    if recheck == "restart":
+        controller.start()
+        assert controller.status().state == "running" and events() == ["start"]
+    else:
+        wait_for(controller, "stopped")
 
 
 def test_status_does_not_block_on_external_probe(controller, monkeypatch):

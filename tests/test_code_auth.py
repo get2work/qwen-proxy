@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import json
 import logging
 import os
@@ -474,6 +475,7 @@ async def test_a_held_file_never_blocks_the_loop(fake, auth, monkeypatch, what):
                 await auth.access_token()
     hold_file(monkeypatch, auth)
     monkeypatch.setattr(auth_module, "_REPLACE_WAITS", (0.1, 0.1, 0.1))  # each save or delete retries for 0.3 s
+    gc.collect()  # Don't count collecting cycles left by earlier tests as a loop stall.
     started = time.monotonic()
     stall = await longest_stall(action)
     assert time.monotonic() - started >= 0.3  # the retries did run

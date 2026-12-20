@@ -7,11 +7,11 @@ file: "src/qwen_proxy/server/ui/assets/app.css"
 kind: "trap"
 text: "A .visually-hidden span (position:absolute) inside a scroll box whose ancestors are all static can lengthen the document (earlier measurement: scrollHeight 2866 on a 900 px chat page). Buttons, including #verify's Jump Desktop link, and scroll boxes are positioned here; preserve that when adding a scroll container or an icon button with a hidden label. At <=450px the endpoint copy button uses absolute positioning inside a relative .endpoint."
 evidence: "`.btn, .icon-btn, .seg-btn, .chat-scroll, .log-view, .table-wrap, .dialog-body, .palette-list, .msg, .att-tray { position: relative; }`"
-hash: "content:18b4a0b6cee0f4de"
+hash: "content:f1691712b42ec431"
 quote: "quote:541b64df3c163685"
 written: "2026-12-20"
-commit: "29392b1"
-by: "frontend"
+commit: "0156b3d"
+by: "coder"
 ---
 
 ---
@@ -19,11 +19,11 @@ file: "src/qwen_proxy/server/ui/assets/app.js"
 symbol: "beat"
 ordinal: 0
 kind: "how"
-text: "One heartbeat reads /ui/api/status. Discards stale snapshots on statusRevision changes (recheck, entering #verify, document hidden). updateCaptcha gets health.captcha and health.code. #verify polls every 5 s while visible, returns before overview/MCP updates and shares the banner's Show the browser and Recheck proxy tab buttons and watchWebCooldown(blocked.remaining) clock with verify.js. Only recheckTab posts /captcha/recheck. Outside #verify, status.update feeds createConnections (server.base_url, /models appended, health.mcp_url for Local MCP) and createAssistance (health.mlx); tabs.mcp.updateEndpoint also runs when that tab is hidden. /ui/api/mcp is a separate downstream list; incoming tool names in mcp.js mirror mcp/server.py TOOL_SPECS. Overview opens Settings via openSettings -> settings.reveal('Local assistance'). Tests: tests/ui/{overview,cooldown,recheck}.test.mjs."
+text: "One heartbeat reads /ui/api/status. Discards stale snapshots on statusRevision changes (recheck, entering #verify, document hidden). updateCaptcha gets health.captcha and health.code. #verify polls every 5 s while visible, returns before overview/MCP updates and shares the banner's Show the browser and Recheck proxy tab buttons and watchWebCooldown(blocked.remaining) clock with verify.js. Only recheckTab posts /captcha/recheck. Outside #verify, status.update feeds createConnections (server.base_url, /models appended, health.mcp_url for Local MCP) and createAssistance (health.mlx, health.tool_calls). The returned count is independent of MLX state and the recent requests ring. mlx_support.suggest times both repairs and reviews in last_ms but only increments attempts for repairs. tabs.mcp.updateEndpoint also runs when that tab is hidden. /ui/api/mcp is a separate downstream list; incoming tool names in mcp.js mirror mcp/server.py TOOL_SPECS. Overview opens Settings via openSettings -> settings.reveal('Local assistance'). Tests: tests/ui/{overview,cooldown,recheck}.test.mjs."
 hash: "span:464f4d60a32a841f"
 written: "2026-12-20"
-commit: "29392b1"
-by: "coder"
+commit: "0156b3d"
+by: "frontend"
 ---
 
 ---

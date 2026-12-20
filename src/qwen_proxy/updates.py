@@ -5,7 +5,7 @@ Public API: CHECK_EVERY, TIMEOUT, Installed, installed, parse_repo, update_comma
 What is installed: the package version, and the commit it came from: pip's ``direct_url.json`` (``vcs_info.commit_id``)
 for a ``git+https`` install, else the git HEAD of the folder for an editable install or a source checkout. That is
 compared with the newest commit on ``main`` of ``QWEN_PROXY_UPDATE_REPO`` through GitHub's API, unauthenticated
-(``/repos/{repo}/commits/main`` and ``/compare/{installed}...main``). Checked once at start (in the background) and
+(``/repos/{repo}/commits/main`` and ``/compare/{installed}...{latest_sha}``). Checked once at start (in the background) and
 every :data:`CHECK_EVERY` s; a 403/429 (GitHub's rate limit) or any failure keeps the last answer and is logged at
 DEBUG. ``QWEN_PROXY_UPDATE_CHECK=off`` makes no request at all.
 """
@@ -260,20 +260,24 @@ class UpdateState:
                 raise _Quiet(f"invalid QWEN_PROXY_UPDATE_REPO: {exc}") from None
             mine = self._installed()
             status, body = await self._get(f"{API}/repos/{repo}/commits/main")
-            if status != 200 or not isinstance(body, dict) or not isinstance(body.get("sha"), str):
+            if status != 200 or not isinstance(body, dict):
                 raise _Quiet(_github_said(status, body))
+            sha = body.get("sha")
+            if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                raise _Quiet("GitHub returned an invalid commit SHA for main")
             commit = body.get("commit") if isinstance(body.get("commit"), dict) else {}
             who = commit.get("committer") if isinstance(commit.get("committer"), dict) else {}
             message = commit.get("message") if isinstance(commit.get("message"), str) else ""
-            self.latest = {"sha": body["sha"], "short": body["sha"][:7], "date": who.get("date"),
+            self.latest = {"sha": sha, "short": sha[:7], "date": who.get("date"),
                            "message": message.strip().splitlines()[0] if message.strip() else ""}
             self.behind = self.ahead = None
-            if mine.commit and body["sha"].startswith(mine.commit):
+            if mine.commit and sha.startswith(mine.commit):
                 self.behind, self.ahead = 0, 0
             elif mine.commit:
-                status, body = await self._get(f"{API}/repos/{repo}/compare/{mine.commit}...main")
+                # main can move between requests; compare the commit we just reported.
+                status, body = await self._get(f"{API}/repos/{repo}/compare/{mine.commit}...{sha}")
                 if status == 200 and isinstance(body, dict) and isinstance(body.get("ahead_by"), int):
-                    # main compared with what is installed: main's lead is how far behind this copy is.
+                    # The checked commit's lead is how far behind this copy is.
                     self.behind, self.ahead = body["ahead_by"], body.get("behind_by")
                 else:
                     raise _Quiet(_github_said(status, body, compare=True))
