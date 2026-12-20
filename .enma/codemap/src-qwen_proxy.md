@@ -152,6 +152,18 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/captcha.py"
+symbol: "hand_to_human"
+ordinal: 0
+kind: "how"
+text: "begin resets _handed only at zero waiters; hand_to_human returns True and increments handed_to_human once per episode. wait_for_human uses the return to schedule the phone alert, not the first waiter's arrival or the repeated beep loop. The block kind still reaches handoff when block_backoff is 0 but the phone alert is skipped. See tests/test_phone_alert.py."
+hash: "span2:247b9201801b4468"
+written: "2026-12-20"
+commit: "29392b1"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/cdp.py"
 symbol: "profile_path"
 ordinal: 0
@@ -252,10 +264,10 @@ file: "src/qwen_proxy/cli.py"
 symbol: "_serve"
 ordinal: 0
 kind: "how"
-text: "Port 0 or WireGuard uses _reserve_sockets (ExitStack) before set_settings/banner. The first bind supplies the actual port to the tunnel bind and to guards and MCP. Both sockets go to one uvicorn.Server, proxy_headers disabled only with a tunnel. Other ports without a tunnel keep pick_port and uvicorn.run. Test: test_wireguard_serve.py (mock sockets), test_quiet_serve.py (real port 0)."
-hash: "span2:ebffe2c457511375"
-written: "2026-12-19"
-commit: "afe2c42"
+text: "Port 0 or WireGuard pre-binds with _reserve_sockets in ExitStack; set_settings gets the actual port before MCP/guards. One uvicorn.Server for both sockets, proxy_headers=False with a tunnel. Plain CLI nonzero single-host uses uvicorn.run. Passing server_type (tray_worker) replaces the banner and uses a single Server instance even on that path, sockets=None for uvicorn to bind. Tests: test_wireguard_serve (mock sockets), test_quiet_serve and test_tray_worker (real loopback)."
+hash: "span2:4f403fa46a3b03d9"
+written: "2026-12-20"
+commit: "29392b1"
 by: "coder"
 ---
 
@@ -366,6 +378,19 @@ hash: "span2:4bb29314c6eedbf9"
 quote: "quote:2c272b9d990fb999"
 written: "2026-12-18"
 commit: "adeca54"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/keep.py"
+symbol: "KeepFilter"
+ordinal: 0
+kind: "how"
+text: "One filter per visible answer (client.py after tool parsing; code/backend.py per choice before CodeAnswer). _pending holds at most a close, _MAX_GAP spaces/tabs and a possible opener for mention lookahead. In indented code only a possible outer close followed by up to _MAX_GAP whitespace (including CR/LF) waits for finish(), which returns the whitespace at EOF. Longer ambiguous gaps stay literal. _delimiter counts already emitted ticks/tildes; _closing stays tentative through horizontal whitespace until newline or outer </keep>. _can_indent distinguishes code from paragraph continuations. _PLAIN skips ordinary runs only after handling their first character."
+see_also: "tests/test_keep.py (test_every_split, test_split_wrapper_whitespace_in_chat, test_ambiguous_close_has_bounded_whitespace_lookahead), tests/test_code_keep.py"
+hash: "span2:dc4c006249087688"
+written: "2026-12-20"
+commit: "29392b1"
 by: "coder"
 ---
 
@@ -507,10 +532,22 @@ file: "src/qwen_proxy/settings.py"
 symbol: "load_settings"
 ordinal: 0
 kind: "how"
-text: "Only winning values are parsed. Only soft=True specs call check_value on load; invalid ones warn and take the default with source 'default'. load_settings and the startup check_settings both pass rejected attributes to _disable_invalid_mlx: external URL and model ID override port and preset independently, managed uses only the preset. CLI and dashboard writes go through settings_store._stored_form -> parse_value + check_value. Tests: test_mlx_settings.py, test_dashboard_settings_meta.py."
-hash: "span2:9222f95905700d39"
-written: "2026-12-19"
-commit: "afe2c42"
+text: "Only winning values are parsed. Only soft=True specs call check_value on load; invalid ones warn and take the default with source 'default', except ntfy uses spec.off (URL disabled, target none not verify). layer_has_value keeps explicit blank overrides for both ntfy keys. load_settings and startup check_settings both pass rejected attributes to _disable_invalid_mlx: external URL and model ID override port and preset independently, managed uses only the preset. CLI and dashboard writes go through settings_store._stored_form -> parse_value + check_value. Tests: test_ntfy_settings.py, test_mlx_settings.py, test_dashboard_settings_meta.py."
+hash: "span2:1a2a31395ef82913"
+written: "2026-12-20"
+commit: "29392b1"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/settings_store.py"
+symbol: "mask"
+ordinal: 0
+kind: "how"
+text: "CLI config set/list use mask, which fully hides QWEN_PROXY_NTFY_URL, including its last four characters. Dashboard._pending calls mask only for non-secrets (e.g. a URL pasted into NTFY_TARGET); secret values instead show only set/empty. eventlog.secret_values gets the running URL from the registry's secret kind. Tests: test_ntfy_settings.py."
+hash: "span2:b0870073da009418"
+written: "2026-12-20"
+commit: "29392b1"
 by: "coder"
 ---
 
@@ -735,15 +772,76 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/tray.py"
+symbol: "_Tray"
+ordinal: 0
+kind: "how"
+text: "pystray.run(setup=...) calls setup on a helper thread, even on macOS. setup only sets ready; a native timer calls tick on main for visibility, icon/menu updates and stopping. The worker serializes ProxyProcess, updates, browser and login commands. Polls are ignored during an action. Quit supersedes other results; only Quit is allowed after close fails. message() distinguishes absent external dashboard URLs (probe) and owned ones (config.ui). tests/test_tray_menu.py drives both timers with mocks."
+hash: "span2:607c1bd0aa23bd19"
+written: "2026-12-20"
+commit: "29392b1"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/tray_install.py"
+symbol: "_check_launcher"
+ordinal: 0
+kind: "how"
+text: "install() probes the launcher target using -I -B before calling the backend. The executable is the unresolved venv Python (sibling pythonw.exe on Windows). find_spec on pystray avoids GUI initialization; dotted specs import only the parent packages. Uninstall and login state do not probe. tests/test_tray_install.py uses pip-free scratch venvs and mocks the desktop backends."
+hash: "span2:985932b68bb11b46"
+written: "2026-12-20"
+commit: "29392b1"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tray_process.py"
+symbol: "ProxyProcess"
+ordinal: 0
+kind: "how"
+text: "The tray worker serializes controller calls. Pins numeric loopback QWEN_HOST and QWEN_PORT so CLI port search cannot move the child. Only self._proc can receive EOF/terminate/kill; stop_failed keeps it for a Stop retry. For an occupied loopback port _External.check runs _health (service identity then direct GET /ui, not saved UI settings). Its daemon publishes frozen ProxyStatus snapshots and sets done on health loss; status() never waits on HTTP."
+see_also: "tests/test_tray_process.py; tests/test_tray_lifecycle.py; src/qwen_proxy/tray_worker.py"
+hash: "span2:0abc735d8f850606"
+written: "2026-12-20"
+commit: "29392b1"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tray_windows.py"
+symbol: "_create"
+ordinal: 0
+kind: "how"
+text: "Programs and opt-in Startup use native IShellLinkW links to pythonw.exe beside sys.executable with the System known folder as cwd. _create returns the launcher metadata so install can pass it to _publish with the owned Startup snapshot. _publish checks temporary IPersistFile readback and rechecks ownership before replacing. Windows Script Host can transliterate non-ANSI paths. Redirect _folder for all four known folders in tests; HOME/APPDATA alone do not sandbox the Start menu."
+hash: "span2:575631b442555343"
+written: "2026-12-20"
+commit: "29392b1"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tray_worker.py"
+symbol: "_serve"
+ordinal: 0
+kind: "how"
+text: "Run Uvicorn on the main thread so eventlog.install finds server.should_exit through SIGINT. TrayServer.main_loop starts the stdin watcher and reports readiness after lifespan and all binds (older Uvicorn may skip shutdown if should_exit is set before main_loop). _report closes the duplicate stdout reply; main checks reply.closed to prevent a second reply. test_tray_worker exercises EOF during startup and with an open log stream."
+hash: "span2:bdaa5a954ed5af4d"
+written: "2026-12-20"
+commit: "29392b1"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/updates.py"
 symbol: "UpdateState"
 ordinal: 0
 kind: "how"
-text: "UPDATES: installed() = pip direct_url.json vcs_info.commit_id (git install), else file:// url + git_head (editable/source; HEAD read from .git files incl. packed-refs/worktrees), else package dir's checkout, else unknown. check(): off -> no request; cached CHECK_EVERY 12 h unless force; GET /repos/{repo}/commits/main then /compare/{installed}...main, behind = compare's ahead_by. 403/429/other failures keep the last answer, set error, log DEBUG. watch() runs from app.lifespan only when create_app has no backend_factory; tests' conftest replaces UPDATES._fetch with an offline fake."
-hash: "span2:01af5550581e4ef4"
-written: "2026-12-17"
-commit: "4bd6e9b"
-by: "coder"
+text: "UPDATES: installed() = pip direct_url.json vcs_info.commit_id (git install), else file:// URL + git_head, else package checkout, else unknown. check(): off -> no request; cached CHECK_EVERY 12 h unless force; GET /repos/{repo}/commits/main then /compare/{installed}...main, behind = compare's ahead_by. A failed fetch can retain previous behind: inspect status['error'] before behind. conftest replaces UPDATES._fetch with an offline fake."
+hash: "span2:87fa71fcc6a1ef92"
+written: "2026-12-20"
+commit: "29392b1"
+by: "frontend"
 ---
 
 ---

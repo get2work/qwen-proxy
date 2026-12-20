@@ -51,7 +51,7 @@ export function openDialog(title, build, { wide = false } = {}) {
   });
   dialog.addEventListener("close", () => {
     dialog.remove();
-    if (opener && opener.isConnected && typeof opener.focus === "function") opener.focus();
+    if (opener?.isConnected && document.activeElement === document.body) opener.focus();
   });
 
   document.body.append(dialog);

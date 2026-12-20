@@ -12,7 +12,7 @@ export function load(name) {
 }
 
 /** Start the real entry point once per test file. Change responses in place for later polls. */
-export async function loadDashboard(t, responses) {
+export async function loadDashboard(t, responses, hash = "#status") {
   const { el } = await load("dom.js");
   const calls = [];
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -20,13 +20,15 @@ export async function loadDashboard(t, responses) {
     const result = responses[url.split("/").at(-1)] ?? {};
     return result instanceof Response ? result : Response.json(result);
   });
+  const dashboard = el("div", { id: "dashboard" });
+  document.body.append(el("main", { id: "verify", hidden: true }), dashboard);
   const tabs = ["status", "chat", "requests", "logs", "projects", "chats", "mcp", "models", "settings"];
-  for (const id of tabs) document.body.append(el("button", { id: `tab-${id}` }, el("span", { class: "tab-text", text: id })), el("section", { id: `panel-${id}` }));
+  for (const id of tabs) dashboard.append(el("button", { id: `tab-${id}` }, el("span", { class: "tab-text", text: id })), el("section", { id: `panel-${id}` }));
   for (const id of ["nav", "version", "conn", "conn-text", "topbar", "palette-button", "banner-captcha", "banner-offline", "status-count", "status-count-n", "status-count-text"]) {
-    document.body.append(el("div", { id }));
+    dashboard.append(el("div", { id }));
   }
   globalThis.window = Object.assign(el("div"), { matchMedia });
-  globalThis.location = { hash: "#status" };
+  globalThis.location = { hash };
   t.after(() => {
     document.hidden = true;
     document.dispatchEvent(new Event("visibilitychange"));

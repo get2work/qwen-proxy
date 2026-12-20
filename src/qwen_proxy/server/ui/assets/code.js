@@ -3,7 +3,7 @@
 // has no /code route (404): the card stays hidden.
 
 import { get, post } from "./api.js";
-import { el, fill, setText, setBadge, badge, none, fmtInt, fmtFull, fmtAge, plural } from "./dom.js";
+import { el, fill, setText, setBadge, badge, none, fmtInt, fmtFull, fmtAge, plural, dashboardVisible, watchDashboard } from "./dom.js";
 import { openDialog } from "./dialog.js";
 
 const PENDING_MS = 2000;
@@ -76,7 +76,7 @@ export function createCode({ openSettings = null } = {}) {
       const left = el("span", { class: "code-left" });
       const tick = () => setText(left, `expires in ${countdown(login.expires_at)}`);
       tick();
-      if (!document.hidden) ticker = setInterval(tick, 1000);
+      if (dashboardVisible()) ticker = setInterval(tick, 1000);
       const link = url
         ? el("a", { class: `btn ${where ? "btn-small" : "btn-primary"}`, href: url, target: "_blank", rel: "noopener noreferrer",
           text: where ? "Open the page again" : "Open the approval page" })
@@ -196,7 +196,7 @@ export function createCode({ openSettings = null } = {}) {
   function schedule() {
     clearTimeout(timer);
     timer = null;
-    if (document.hidden || gone) return;
+    if (!dashboardVisible() || gone) return;
     timer = setTimeout(async () => {
       await load();
       schedule();
@@ -291,8 +291,8 @@ export function createCode({ openSettings = null } = {}) {
     }
   }
 
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
+  watchDashboard((visible) => {
+    if (!visible) {
       clearTimeout(timer);
       timer = null;
       clearInterval(ticker);
@@ -302,7 +302,6 @@ export function createCode({ openSettings = null } = {}) {
       refresh();
     }
   });
-  if (!document.hidden) load().then(schedule);
 
   return { section, reveal, refresh, available: () => !gone && data !== null };
 }

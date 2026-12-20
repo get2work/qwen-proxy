@@ -38,6 +38,7 @@ from dotenv import dotenv_values
 
 from .contracts import DEFAULT_MODEL
 from .errors import ConfigError
+from .ntfy_config import validate_topic
 
 __all__ = [
     "Kind",
@@ -56,6 +57,7 @@ __all__ = [
     "find_dotenv_file",
     "parse_value",
     "format_value",
+    "layer_has_value",
     "read_layers",
     "load_settings",
     "get_settings",
@@ -113,8 +115,8 @@ class SettingSpec:
     off: Any = None
     """What the server uses instead of a value ``check`` refuses at start: the feature turned off."""
     soft: bool = False
-    """A value that does not parse, or that ``check`` refuses, is logged and replaced by the default when
-    settings load, instead of stopping the program (``config set`` still refuses it)."""
+    """Bad values warn and fall back to the default (``off`` for ntfy) when settings load, instead of
+    stopping the program. ``config set`` still refuses them."""
     choices: tuple[Choice, ...] = ()
     """The only values allowed (compared case-insensitively, in their stored form: a bool as 1/0)."""
     minimum: float | None = None
@@ -485,6 +487,16 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROXY_CAPTCHA_SOUND", "bool", "captcha_sound", True, "Beep while a captcha waits for you."),
     SettingSpec("QWEN_PROXY_CAPTCHA_FOCUS", "bool", "captcha_focus", True,
                 "Bring the browser window to the front when a captcha needs you."),
+    SettingSpec("QWEN_PROXY_NTFY_URL", "secret", "ntfy_url", "",
+                "Send alerts to ntfy web notifications or the mobile app when verification needs you. "
+                "Set the full HTTPS topic URL or leave empty to disable alerts.",
+                check=validate_topic, off="", soft=True),
+    SettingSpec("QWEN_PROXY_NTFY_TARGET", "str", "ntfy_target", "verify",
+                "Which link to include in ntfy alerts.", off="none", soft=True, choices=(
+                    Choice("verify", "Verify", "Open the verification dashboard over WireGuard."),
+                    Choice("jump", "Jump Desktop", "Open Jump Desktop on the web over HTTPS without WireGuard."),
+                    Choice("none", "No link", "Send the alert without a link."),
+                )),
     SettingSpec("QWEN_PROXY_CAPTCHA_SOLVE", "bool", "captcha_solve", False,
                 "Try dragging Qwen's slider captcha by itself before calling you; off always waits for you."),
     SettingSpec("QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS", "int", "captcha_solve_attempts", 1,
@@ -603,6 +615,8 @@ class Settings:
     mlx_review: str = "off"
     captcha_sound: bool = True
     captcha_focus: bool = True
+    ntfy_url: str = field(default="", repr=False)
+    ntfy_target: str = "verify"
     captcha_solve: bool = False
     captcha_solve_attempts: int = 1
     mcp_config: Path = field(default_factory=lambda: config_dir() / "mcp.json")
@@ -664,7 +678,7 @@ def parse_value(spec: SettingSpec, raw: str) -> Any:
 
     if not isinstance(raw, str):
         raise ConfigError(f"{spec.key}: expected a string")
-    value = raw if spec.attr in ("mlx_url", "mlx_model_id") else raw.strip()
+    value = raw if spec.attr in ("mlx_url", "mlx_model_id", "ntfy_url") else raw.strip()
     if "\n" in value or "\r" in value:
         raise ConfigError(f"{spec.key}: value must be one line")
     if spec.kind == "bool":
@@ -701,8 +715,8 @@ def parse_value(spec: SettingSpec, raw: str) -> Any:
         return result
     if spec.kind == "path":
         return Path(os.path.expanduser(value))
-    if spec.attr in ("mlx_mode", "mlx_model", "mlx_review"):
-        # The MLX runtime compares these choices literally.
+    if spec.attr in ("mlx_mode", "mlx_model", "mlx_review", "ntfy_target"):
+        # These choices are compared literally at run time.
         if not value:
             raise ConfigError(f"{spec.key}: expected a non-empty choice")
         return value.lower()
@@ -764,6 +778,11 @@ class Layers:
         return None, "default"
 
 
+def layer_has_value(key: str, value: str | None) -> bool:
+    """An explicit blank must not enable delivery or a private link from a lower layer."""
+    return value is not None and (value != "" or key in ("QWEN_PROXY_NTFY_URL", "QWEN_PROXY_NTFY_TARGET"))
+
+
 def read_layers(
     flags: Mapping[str, str | None] | None = None,
     *,
@@ -773,7 +792,7 @@ def read_layers(
 ) -> Layers:
     """Collect raw values for known keys from every source.
 
-    Empty strings count as unset (Windows cannot hold an empty env var anyway).
+    Empty strings count as unset except for ntfy.
     Unknown keys in a flag mapping raise ConfigError; unknown keys in files are ignored.
     The config file is read without ``${VAR}`` interpolation; ``.env`` with it.
     """
@@ -782,11 +801,11 @@ def read_layers(
     for key, value in (flags or {}).items():
         if key not in SPECS_BY_KEY:
             raise ConfigError(f"unknown setting {key}")
-        if value is not None and value != "":
+        if layer_has_value(key, value):
             flag_values[key] = str(value)
 
     def known(src: Mapping[str, str]) -> dict[str, str]:
-        return {k: v for k, v in src.items() if k in SPECS_BY_KEY and v != ""}
+        return {k: v for k, v in src.items() if k in SPECS_BY_KEY and layer_has_value(k, v)}
 
     dotenv_path = find_dotenv_file(cwd)
     path = config_path if config_path is not None else config_file_path(env)
@@ -830,7 +849,7 @@ def load_settings(
     ``flags`` maps setting KEYs to raw strings (None = flag not given); the CLI
     converts its options to keys. ``environ``/``cwd``/``config_path`` default to the
     real process values and exist for tests. Raises ConfigError naming the key and
-    source of a bad value. Invalid ``soft`` settings warn and revert to defaults;
+    source of a bad value. Invalid ``soft`` settings warn and revert to defaults (off for ntfy);
     a rejected assistant destination or model also turns assistance off.
     """
     layers = read_layers(flags, environ=environ, cwd=cwd, config_path=config_path)
@@ -850,9 +869,14 @@ def load_settings(
                 if not spec.soft:
                     raise ConfigError(f"{exc} (from {source})") from None
                 invalid.add(spec.attr)
-                logger.warning("%s (from %s); using the default %s", exc, source,
-                               format_value(spec, spec.default_value()))
-                values[spec.attr] = spec.default_value()
+                if spec.attr.startswith("ntfy_"):
+                    # A typo must never select a link containing the private WireGuard address.
+                    values[spec.attr] = spec.off
+                    logger.warning("%s (from %s); using %s", exc, source, spec.off or "nothing")
+                else:
+                    values[spec.attr] = spec.default_value()
+                    logger.warning("%s (from %s); using the default %s", exc, source,
+                                   format_value(spec, values[spec.attr]))
                 source = "default"
         sources[spec.key] = source
     settings = Settings(**values, sources=sources, config_path=layers.config_path)
@@ -920,8 +944,8 @@ def check_settings(settings: Settings) -> list[str]:
     invalid: set[str] = set()
     for spec in SETTINGS:
         try:
-            if spec.attr == "mlx_model":
-                settings.mlx_model = parse_value(spec, settings.mlx_model)
+            if spec.attr in ("mlx_model", "ntfy_target"):
+                setattr(settings, spec.attr, parse_value(spec, getattr(settings, spec.attr)))
             check_value(spec, getattr(settings, spec.attr))
         except ConfigError as exc:
             setattr(settings, spec.attr, spec.off)

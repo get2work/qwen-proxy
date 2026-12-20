@@ -428,6 +428,8 @@ OpenAI clients resend the whole history each turn. When a request continues a co
 | QWEN_CODE_DEDUPE (as built) | bool, soft | 0; `on` sends a `tool` message whose text (a string, or a list of plain text parts) is identical to an earlier tool result's in the same request and at least `DEDUPE_MIN` (2000) characters long as `[Same output as the earlier result of tool call ID (NAME), N characters, unchanged.]`, naming the first copy, only when the messages before it name that copy unambiguously (`_pointer`): its `tool_call_id` is on no other message before the repeat, exactly one assistant tool call before the first copy has that id (NAME is that call's), and ID and NAME are 1-120 characters of `[A-Za-z0-9_.:-]`; otherwise the repeat goes up whole (counted in `duplicate_chars`, not `deduped_chars`). `code/backend.py dedupe_tool_results`, run once per turn in `CodeRoute._dedupe` before the cache markers; the retry after an empty reply sends the same body. Only later copies change, and only from the messages before them, so every turn extends the last turn's messages exactly. `off` sends everything as before; both count `/health.code` `history_chars`, `duplicate_chars`, `deduped_chars` and the request record's `history`, for turns the gateway answered and that did not then go to the web route. A scan that fails (a bug) sends the turn as it came, uncounted, with one WARNING per process naming the exception type |
 | QWEN_CODE_USER_AGENT (as built) | str | empty = `qwen-proxy/<version> (QwenCode-compatible; <platform>; <arch>)` |
 | QWEN_PROXY_CAPTCHA_SOUND / _FOCUS | bool | 1 |
+| QWEN_PROXY_NTFY_URL | secret | empty (disabled); full HTTPS topic URL for [ntfy alerts](../README.md#mobile-alerts-with-ntfy) when manual web verification is pending. CLI only, restart required |
+| QWEN_PROXY_NTFY_TARGET | str | `verify` (link to `/ui#verify` only with WireGuard, UI enabled and known port), `jump` (Jump Desktop web) or `none` (text only). CLI only, restart required |
 | QWEN_PROXY_BLOCK_BACKOFF | int, soft | 300; local web cooldown in seconds after a verification block (§2.8) |
 | QWEN_PROXY_CAPTCHA_SOLVE (as built) | bool | 0; drag the slider captcha once before calling a person |
 | QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS (as built) | int | 1; 1-2 drags per slider captcha |
@@ -478,6 +480,7 @@ qwen-proxy mcp [--mcp-config PATH] list | add NAME [--env K=V]... [--timeout S] 
               | remove NAME | enable NAME | disable NAME | tools NAME [--timeout 20] | path
               | import claude [NAMES...] [--all] [--project DIR]... [--dry-run]
 qwen-proxy warmup [--browser PATH]  # attach on 9222 or launch a visible browser; open chat.qwen.ai
+qwen-proxy notify-test             # send one test alert to the configured ntfy topic
 qwen-proxy chats list | prune | retitle [--older-than AGE] [--dry-run] [--yes] | forget ID... | path
 ```
 - Headless is the only mode: run uvicorn on the main thread; Ctrl+C stops it. Lifespan shutdown closes the browser transport (and a Chrome we launched).

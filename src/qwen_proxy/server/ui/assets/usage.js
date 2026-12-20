@@ -2,7 +2,7 @@
 // GET /usage is what the server read last; POST /usage/refresh reads Qwen when that is over 3 min old.
 
 import { get, post } from "./api.js";
-import { el, fill, setText, setTitle, badge, none, fmtInt, fmtFull, plural, copyButton } from "./dom.js";
+import { el, fill, setText, setTitle, badge, none, fmtInt, fmtFull, plural, copyButton, dashboardVisible, watchDashboard } from "./dom.js";
 import { openDialog } from "./dialog.js";
 import { ring } from "./charts.js";
 import { icon } from "./icons.js";
@@ -248,7 +248,7 @@ export function createUsage(slot) {
   everySecond(() => {
     // the countdown's width changes as it ticks
     if (limits.length && !strip.classList.contains("is-tight") && strip.scrollWidth > strip.clientWidth) fit();
-    if (dueAsked || !anyDue(limits)) return;
+    if (!dashboardVisible() || dueAsked || !anyDue(limits)) return;
     dueAsked = true;
     load();
   });
@@ -256,9 +256,15 @@ export function createUsage(slot) {
   // ---- loading ----
 
   async function load({ force = false } = {}) {
+    if (!dashboardVisible()) return;
     try {
       let next = await get("/usage");
-      if (force || stale(next)) next = await post("/usage/refresh", force ? { refresh: true } : {});
+      // The user may have switched away while we were reading the cache.
+      if (!dashboardVisible()) return;
+      if (force || stale(next)) {
+        next = await post("/usage/refresh", force ? { refresh: true } : {}, { shouldSend: dashboardVisible });
+        if (next === undefined) return;
+      }
       data = next;
       limits = modelLimits(data);
       dueAsked = false;
@@ -272,14 +278,14 @@ export function createUsage(slot) {
   let timer = null;
   function schedule() {
     clearTimeout(timer);
-    timer = document.hidden ? null : setTimeout(async () => {
+    timer = !dashboardVisible() ? null : setTimeout(async () => {
       await load();
       schedule();
     }, POLL_MS);
   }
 
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
+  watchDashboard((visible) => {
+    if (!visible) {
       clearTimeout(timer);
       timer = null;
     } else {
@@ -446,7 +452,6 @@ export function createUsage(slot) {
   section.append(el("div", { class: "section-head" }, el("h3", { text: "Reset cards and credits" })), sectionView.node);
 
   renderStrip();
-  if (!document.hidden) load().then(schedule);
 
   return {
     section, hero, open: openPanel, reload: () => load({ force: true }), refresh: () => load(),

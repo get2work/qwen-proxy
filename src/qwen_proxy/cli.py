@@ -1,4 +1,4 @@
-"""The qwen-proxy command: serve (default), config, mcp, warmup, chats, doctor, usage, update, code (spec §8).
+"""The qwen-proxy command: serve (default), config, mcp, warmup, chats, doctor, usage, update, code, tray, notify-test.
 
 Public API: main, pick_port, settings_from_args.
 
@@ -22,6 +22,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from copy import copy
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import __version__
 from .errors import ConfigError
@@ -35,9 +36,12 @@ from .settings import (
 )
 from .terminal import banner as _banner
 
+if TYPE_CHECKING:
+    import uvicorn
+
 SERVER_APP = "qwen_proxy.server.app:app"
 PORT_SEARCH = 100
-_COMMANDS = ("serve", "config", "mcp", "warmup", "chats", "doctor", "usage", "update", "code")
+_COMMANDS = ("serve", "config", "mcp", "warmup", "chats", "doctor", "usage", "update", "code", "tray", "notify-test")
 _LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "trace")
 
 
@@ -88,7 +92,7 @@ def _add_run_flags(parser: argparse.ArgumentParser) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="qwen-proxy", description="Headless, OpenAI-compatible local proxy to chat.qwen.ai.")
     parser.add_argument("--version", action="version", version=f"qwen-proxy {__version__}")
-    sub = parser.add_subparsers(dest="command", metavar="{serve,config,mcp,warmup,chats,doctor,usage,update,code}")
+    sub = parser.add_subparsers(dest="command", metavar="{" + ",".join(_COMMANDS) + "}")
 
     _add_run_flags(sub.add_parser("serve", help="run the server (the default)"))
     warmup_help = "open the browser at chat.qwen.ai to log in or finish a captcha"
@@ -186,6 +190,13 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="only print the link; do not open it in the proxy's Chrome or your browser")
     cosub.add_parser("status", help="logged in or not, the plan and the token's expiry (no request)")
     cosub.add_parser("logout", help="revoke the login at auth.qwen.ai and delete it here")
+
+    sub.add_parser("notify-test", help="send one test alert to the configured ntfy topic")
+    tray = sub.add_parser("tray", help="macOS menu bar or Windows notification area controller",
+                          description="Run the controller in the foreground (requires the [tray] extra).")
+    tsub = tray.add_subparsers(dest="action", metavar="{install,uninstall}")
+    tsub.add_parser("install", help="create a launcher without starting it or enabling launch at login")
+    tsub.add_parser("uninstall", help="remove the launcher, keeping your settings")
     return parser
 
 
@@ -386,7 +397,7 @@ def _reserve_sockets(stack: ExitStack, settings: Settings, tunnel: str | None) -
     return sockets
 
 
-def _serve(args: argparse.Namespace) -> int:
+def _serve(args: argparse.Namespace, *, server_type: type[uvicorn.Server] | None = None) -> int:
     settings = settings_from_args(args)
     from .migrate import portal_hint
 
@@ -416,15 +427,16 @@ def _serve(args: argparse.Namespace) -> int:
             sockets = _reserve_sockets(stack, settings, tunnel)
             set_settings(settings)
             stack.enter_context(_serve_logging(level))
-            print(_banner(settings), flush=True)
+            if server_type is None:
+                print(_banner(settings), flush=True)
             options = dict(host=settings.host, port=settings.port, log_config=None, access_log=bool(level),
                            log_level="error" if level == "critical" else level or "info")
-            if not sockets:
+            if not sockets and server_type is None:
                 uvicorn.run(SERVER_APP, **options)
             else:
                 config = uvicorn.Config(SERVER_APP, workers=1, proxy_headers=tunnel is None, **options)
-                server = uvicorn.Server(config)
-                server.run(sockets=sockets)
+                server = (server_type or uvicorn.Server)(config)
+                server.run(sockets=sockets or None)
                 if not server.started:  # Older uvicorn returns on startup failure.
                     raise SystemExit(3)
     except KeyboardInterrupt:
@@ -1165,6 +1177,43 @@ async def _code_run(args: argparse.Namespace, auth=None) -> int:
         await auth.close()
 
 
+def _notify_test() -> int:
+    from . import phone_alert
+
+    try:
+        sent = asyncio.run(phone_alert.send(load_settings(), test=True))
+    except Exception:
+        # Transport exceptions may include the secret topic URL.
+        sent = False
+    if not sent:
+        _err("Test notification failed. Check QWEN_PROXY_NTFY_URL and your connection.")
+        return 1
+    print("Test notification sent.")
+    return 0
+
+
+def _tray(args: argparse.Namespace) -> int:
+    try:
+        if args.action == "install":
+            from .tray_install import install
+
+            print(f"Created launcher: {install()}")
+            print("Open the launcher to start the controller. Installation does not enable launch at login.")
+        elif args.action == "uninstall":
+            from .tray_install import uninstall
+
+            print(f"Removed launcher: {uninstall()}")
+            print("Your settings are unchanged. Quit the controller if it is still running.")
+        else:
+            from .tray import main
+
+            return main()
+    except (RuntimeError, OSError) as exc:
+        _err(f"error: {exc}")
+        return 1
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # entry point
 
@@ -1209,6 +1258,10 @@ def main(argv: list[str] | None = None) -> int:
             return _update(args)
         if args.command == "code":
             return _code(args)
+        if args.command == "notify-test":
+            return _notify_test()
+        if args.command == "tray":
+            return _tray(args)
         parser.print_help()
         return 2
     except UsageError as exc:

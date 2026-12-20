@@ -245,6 +245,30 @@ export function plural(n, word, many = `${word}s`) {
 
 // ---- polling ----
 
+/** Only the status heartbeat belongs on the standalone verification page. */
+export function dashboardVisible() {
+  return !document.hidden && location.hash !== "#verify";
+}
+
+const dashboardWatchers = new Set();
+
+export function syncDashboard() {
+  for (const sync of dashboardWatchers) sync();
+}
+
+export function watchDashboard(render) {
+  let shown;
+  function sync() {
+    const visible = dashboardVisible();
+    if (visible === shown) return;
+    shown = visible;
+    render(visible);
+  }
+  document.addEventListener("visibilitychange", sync);
+  dashboardWatchers.add(sync);
+  sync();
+}
+
 /** Runs fn every `interval` ms without overlapping runs. `interval` may be a function. */
 export function poller(fn, interval) {
   let timer = null;

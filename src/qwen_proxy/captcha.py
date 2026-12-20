@@ -218,10 +218,13 @@ class CaptchaState:
             self._since = None
             self._timeout = 0.0
 
-    def hand_to_human(self) -> None:
-        if not self._handed:
-            self._handed = True
-            self.handed_to_human += 1
+    def hand_to_human(self) -> bool:
+        """True only for the first manual handoff among all current waiters."""
+        if self._handed:
+            return False
+        self._handed = True
+        self.handed_to_human += 1
+        return True
 
     def note_tab(self, tab: dict[str, Any] | None) -> None:
         hidden = tab_state.is_hidden(tab)
@@ -385,7 +388,7 @@ async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: f
 
     Raises CaptchaRequired when none appears or time runs out, QwenBlocked at once during a hard block.
     """
-    from . import notify, timing
+    from . import notify, phone_alert, timing
 
     blocked = block_error()
     if blocked is not None:
@@ -417,7 +420,8 @@ async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: f
                 return
             if await _hard_block(page, kind):
                 raise _blocked()
-        CAPTCHA.hand_to_human()
+        if CAPTCHA.hand_to_human() and kind != "block" and not CAPTCHA.blocked:
+            phone_alert.schedule(get_settings())
         if notify.focus_enabled():
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(notify.focus_chrome(page), _FOCUS_TIMEOUT)

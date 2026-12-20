@@ -1,9 +1,10 @@
 // Entry point: the navigation and the URL hash, the status heartbeat, the two banners, shortcuts and the palette.
 
 import { get, post, session, getVersion, onConnection, lastAnswerAt } from "./api.js";
-import { el, setText, poller, fmtTime, fmtSpan } from "./dom.js";
+import { el, setText, poller, fmtTime, fmtSpan, syncDashboard } from "./dom.js";
 import { icon } from "./icons.js";
 import { createStatus } from "./status.js";
+import { createVerify } from "./verify.js";
 import { createChat } from "./chat.js";
 import { createRequests } from "./requests.js";
 import { createLogs } from "./logs.js";
@@ -45,7 +46,7 @@ const BLOCK_HEADLINE = "Verification blocked the proxy's web session.";
 const STILL_PAUSED = "The local cooldown is still active.";
 let stopCooldown = null;
 let cooldownGeneration = 0;
-let recheckRevision = 0;
+let statusRevision = 0;
 
 const captchaHeadline = el("strong", { text: HUMAN_HEADLINE });
 const captchaWait = el("span", { class: "banner-sub" });
@@ -58,10 +59,13 @@ const recheckButton = el("button", { class: "btn btn-sm", type: "button", text: 
 const clearNotice = el("div", { class: "banner" },
   el("span", { class: "banner-text", text: `No local cooldown. ${WEB_CHECK}` }),
   el("button", { class: "btn btn-sm", type: "button", text: "Dismiss", onclick: () => clearNotice.remove() }));
+const bannerText = el("div", { class: "banner-text" }, captchaHeadline, " ", captchaWait, retryTime, webHelp, captchaNote);
+const bannerActions = el("div", { class: "banner-actions" }, focusButton, recheckButton);
 const captchaBanner = el("div", { class: "banner banner-warn" },
-  el("span", { class: "banner-icon" }, icon("alert", { size: 18 })),
-  el("div", { class: "banner-text" }, captchaHeadline, " ", captchaWait, retryTime, webHelp, captchaNote),
-  el("div", { class: "banner-actions" }, focusButton, recheckButton));
+  el("span", { class: "banner-icon" }, icon("alert", { size: 18 })), bannerText, bannerActions,
+  el("a", { class: "btn-link verify-link", href: "#verify", text: "Verification page" }));
+const verifyPanel = $("verify");
+const verify = createVerify(verifyPanel, { focusButton, recheckButton, note: captchaNote, refresh: () => heartbeat.now() });
 
 const offlineSince = el("span", { class: "banner-sub" });
 const offlineBanner = el("div", { class: "banner banner-bad" },
@@ -69,20 +73,21 @@ const offlineBanner = el("div", { class: "banner banner-bad" },
   el("div", { class: "banner-text" }, el("strong", { text: "qwen-proxy is not responding." }), " ", offlineSince));
 
 async function showBrowser() {
+  if (focusButton.disabled || focusButton.hidden || (!captchaNow?.pending && !captchaNow?.blocked)) return;
+  const generation = cooldownGeneration;
   focusButton.disabled = recheckButton.disabled = true;
-  setText(captchaNote, "");
+  setText(captchaNote, "Bringing Chrome to the front…");
   try {
-    const result = await post("/captcha/focus");
-    setText(captchaNote, result.ok ? "The browser window should be in front now." : "Could not bring the browser window to the front.");
-  } catch (error) {
-    setText(captchaNote, error.message);
+    const result = await post("/captcha/focus").catch(() => null);
+    if (generation !== cooldownGeneration) return;
+    setText(captchaNote, result?.ok ? "The browser window should be in front now." : "Could not bring the browser window to the front.");
   } finally {
     focusButton.disabled = recheckButton.disabled = false;
   }
 }
 
 async function recheckTab() {
-  if (!captchaNow?.blocked || recheckButton.disabled) return;
+  if (!captchaNow?.blocked || recheckButton.disabled || recheckButton.hidden) return;
   focusButton.disabled = recheckButton.disabled = true;
   setText(captchaNote, "Checking the proxy tab…");
   const checked = captchaNow;
@@ -106,7 +111,7 @@ async function recheckTab() {
     }
   } finally {
     focusButton.disabled = recheckButton.disabled = false;
-    recheckRevision++;
+    statusRevision++;
     heartbeat.now();
   }
 }
@@ -114,7 +119,8 @@ async function recheckTab() {
 function updateCaptcha(captcha, code) {
   const previous = captchaNow?.blocked;
   const blocked = captcha?.blocked ?? null;
-  if (Boolean(previous) !== Boolean(blocked) || captchaNow?.blocks !== captcha?.blocks
+  if (captchaNow?.pending !== captcha?.pending || captchaNow?.since !== captcha?.since
+      || Boolean(previous) !== Boolean(blocked) || captchaNow?.blocks !== captcha?.blocks
       || previous?.since !== blocked?.since || previous?.until !== blocked?.until) {
     cooldownGeneration++;
     setText(captchaNote, "");
@@ -125,6 +131,7 @@ function updateCaptcha(captcha, code) {
   for (const listener of captchaListeners) listener(captchaNow);
   const pending = Boolean(captcha?.pending);
   recheckButton.hidden = !blocked;
+  if (current === "verify") verify.update(captcha);
   if (blocked || pending) clearNotice.remove();
   const className = blocked ? "banner banner-bad" : "banner banner-warn";
   if (captchaBanner.className !== className) captchaBanner.className = className;
@@ -132,6 +139,7 @@ function updateCaptcha(captcha, code) {
     setText(captchaHeadline, BLOCK_HEADLINE);
     const exhausted = typeof code?.exhausted_until === "string" ? Date.parse(code.exhausted_until) : null;
     stopCooldown = watchWebCooldown(blocked.remaining, (left) => {
+      if (current === "verify") verify.countdown(left);
       const elapsed = left === "now";
       if (elapsed && captchaNote.textContent === STILL_PAUSED) setText(captchaNote, "");
       setText(captchaWait, elapsed ? `Local cooldown elapsed. ${WEB_CHECK}` : "Web sends are paused locally.");
@@ -219,6 +227,7 @@ const chat = createChat(panels.chat, {
 });
 
 const tabs = {
+  verify: { show() {}, hide() {} },
   status: { show() {}, hide() {} },
   chat,
   requests: createRequests(panels.requests),
@@ -231,10 +240,30 @@ const tabs = {
 };
 
 function select(id, { focus = false } = {}) {
-  if (!TABS.includes(id)) id = "status";
+  const verifying = id === "verify";
+  if (!verifying && !TABS.includes(id)) id = "status";
   if (id === current) return;
+  const leaving = current === "verify";
   if (current) tabs[current].hide();
   current = id;
+  $("dashboard").hidden = verifying;
+  verifyPanel.hidden = !verifying;
+  if (verifying || leaving) statusRevision++;
+  if (verifying) {
+    // Native modals sit outside the dashboard and keep the rest of the page inert.
+    for (const dialog of [...document.querySelectorAll("dialog")].reverse()) {
+      if (dialog.open) dialog.close();
+    }
+    verify.enter();
+    verifyPanel.focus();
+    verifyPanel.scrollIntoView({ block: "start" });
+  } else if (leaving) {
+    focusButton.classList.add("btn-primary");
+    bannerText.append(captchaNote);
+    bannerActions.append(focusButton, recheckButton);
+    focusButton.hidden = false;
+    recheckButton.hidden = !captchaNow?.blocked;
+  }
   TABS.forEach((name, index) => {
     const active = name === id;
     tabButtons[index].setAttribute("aria-selected", String(active));
@@ -243,10 +272,12 @@ function select(id, { focus = false } = {}) {
   });
   document.body.dataset.tab = id;
   // In the narrow top bar the tabs scroll sideways: keep the chosen one in view.
-  if (narrow.matches) $(`tab-${id}`).scrollIntoView({ block: "nearest", inline: "nearest" });
-  if (focus) $(`tab-${id}`).focus();
+  if (!verifying && narrow.matches) $(`tab-${id}`).scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (focus || leaving) $(`tab-${id}`).focus();
   if (location.hash.slice(1) !== id) history.replaceState(null, "", `#${id}`);
-  document.title = `${$(`tab-${id}`).dataset.label} · qwen-proxy`;
+  // replaceState, unlike back/forward, does not fire hashchange.
+  if (verifying || leaving) syncDashboard();
+  document.title = `${verifying ? "Verification" : $(`tab-${id}`).dataset.label} · qwen-proxy`;
   if (!document.hidden) tabs[id].show();
   heartbeat.now();
 }
@@ -308,24 +339,26 @@ initPalette();
 // ---- heartbeat ----
 
 async function beat() {
-  const revision = recheckRevision;
+  const revision = statusRevision;
   let data;
   try {
     data = await get("/status");
   } catch (error) {
-    if (revision !== recheckRevision) return;
-    status.fail(error);
+    if (revision !== statusRevision) return;
+    if (current === "verify") verify.fail();
+    else status.fail(error);
     if (online === false) updateOffline();
     return;
   }
-  // A completed recheck queued a fresh read. Don't paint the earlier snapshot, even briefly.
-  if (revision !== recheckRevision) return;
+  // Rechecks and returning from another app require a fresh read, never a pre-switch snapshot.
+  if (revision !== statusRevision) return;
   // The captcha state first and on its own: a reply in the chat waits on it, whatever the overview makes of the rest.
   try {
     updateCaptcha(data.health?.captcha, data.health?.code);
   } catch (error) {
     console.error("could not show the captcha state", error);
   }
+  if (current === "verify") return;
   try {
     status.update(data);
     tabs.mcp.updateEndpoint(data.health?.mcp_url);
@@ -345,14 +378,16 @@ async function beat() {
   }
 }
 
-// Status every 5 s on its tab and while a chat reply streams (captcha news); elsewhere every 10 s. Nothing while hidden.
-const heartbeat = poller(beat, () => (current === "status" || online === false || chat.busy() ? 5000 : 10000));
+// Status every 5 s on Overview, verification and while a chat streams; elsewhere every 10 s.
+const heartbeat = poller(beat, () => (current === "status" || current === "verify" || online === false || chat.busy() ? 5000 : 10000));
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    statusRevision++;
     heartbeat.stop();
     if (current) tabs[current].hide();
   } else {
+    if (current === "verify") verify.connecting();
     heartbeat.start();
     if (current) tabs[current].show();
   }

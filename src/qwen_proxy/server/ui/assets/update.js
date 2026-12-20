@@ -2,7 +2,7 @@
 // pip command. GET /update is the last check; POST /update/check asks GitHub (at most every 30 s).
 
 import { get, post } from "./api.js";
-import { el, fill, setText, none, fmtFull, plural, copyText } from "./dom.js";
+import { el, fill, setText, none, fmtFull, plural, copyText, dashboardVisible, watchDashboard } from "./dom.js";
 import { openDialog } from "./dialog.js";
 
 const POLL_MS = 300000;
@@ -105,20 +105,19 @@ export function createUpdate(slot) {
   let timer = null;
   function schedule() {
     clearTimeout(timer);
-    timer = document.hidden ? null : setTimeout(async () => {
+    timer = !dashboardVisible() ? null : setTimeout(async () => {
       await load();
       schedule();
     }, POLL_MS);
   }
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
+  watchDashboard((visible) => {
+    if (!visible) {
       clearTimeout(timer);
       timer = null;
     } else {
       load().then(schedule);
     }
   });
-  if (!document.hidden) load().then(schedule);
 
   return { section };
 }

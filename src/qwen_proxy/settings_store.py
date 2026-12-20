@@ -26,6 +26,7 @@ from .settings import (
     config_file_path,
     find_dotenv_file,
     format_value,
+    layer_has_value,
     parse_value,
     read_layers,
 )
@@ -65,9 +66,11 @@ def is_secret(key: str) -> bool:
 
 def mask(key: str, value: str) -> str:
     """``value`` as shown to the user: secrets become ``***`` (+ last 4 chars when longer than 12; never of a
-    password)."""
-    # Hand-edited assistant settings can contain credentials that config set would refuse.
-    if value and key.startswith("QWEN_PROXY_MLX_") and key in SPECS_BY_KEY:
+    password or ntfy topic)."""
+    if value and key.upper() == "QWEN_PROXY_NTFY_URL":
+        return "***"
+    # Hand-edited settings can contain credentials that config set would refuse.
+    if value and key.startswith(("QWEN_PROXY_MLX_", "QWEN_PROXY_NTFY_")) and key in SPECS_BY_KEY:
         spec = SPECS_BY_KEY[key]
         try:
             check_value(spec, parse_value(spec, value))
@@ -145,11 +148,11 @@ def _rewrite(path: Path, updates: Mapping[str, str | None]) -> set[str]:
 
 def _override_note(key: str, path: Path) -> str | None:
     """A note when a source above the config file (env, .env) also sets KEY."""
-    if os.environ.get(key):
+    if layer_has_value(key, os.environ.get(key)):
         return f"note: {key} is also set in the environment, which wins over {path}"
     dotenv_path = find_dotenv_file()
     if dotenv_path is not None and dotenv_path.resolve() != path.resolve():
-        if dotenv_values(dotenv_path).get(key):
+        if layer_has_value(key, dotenv_values(dotenv_path).get(key)):
             return f"note: {key} is also set in {dotenv_path}, which wins over {path}"
     return None
 

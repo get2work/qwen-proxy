@@ -47,11 +47,13 @@ Model      qwen4-max
 
 For a [local MCP client](#use-qwen-from-other-agents), choose **Streamable HTTP** and use the MCP URL printed at startup (normally `http://127.0.0.1:8090/mcp`) instead of `/v1`.
 
+To run without keeping a terminal open, use the optional [macOS menu bar or Windows notification area app](#menu-bar-and-notification-area) instead of starting the server in step 2.
+
 For more ways to install, a first request with curl or Python, and what each step does, see [Install](#install) and [First run](#first-run).
 
 ## Contents
 
-- **Start here:** [How it works](#how-it-works) · [Common tasks](#common-tasks) · [Disclaimer](#disclaimer) · [Install](#install) · [First run](#first-run) · [Use with Enma Studio](#use-with-enma-studio) · [Coming from qwen-portal](#coming-from-qwen-portal) · [Updates](#updates)
+- **Start here:** [How it works](#how-it-works) · [Common tasks](#common-tasks) · [Disclaimer](#disclaimer) · [Install](#install) · [First run](#first-run) · [Menu bar and notification area](#menu-bar-and-notification-area) · [Use with Enma Studio](#use-with-enma-studio) · [Coming from qwen-portal](#coming-from-qwen-portal) · [Updates](#updates)
 - **Features:** [Dashboard](#dashboard) · [Qwen Code route](#qwen-code-route) · [Usage and limits](#usage-and-limits) · [Login and tokens](#login-and-tokens) · [Captchas](#captchas) · [Running unattended](#running-unattended) · [When Qwen stalls](#when-qwen-stalls) · [Qwen Projects](#qwen-projects) · [Chat reuse](#chat-reuse) · [Chat titles and cleanup](#chat-titles-and-cleanup) · [Prompt style](#prompt-style) · [Tool calling](#tool-calling) · [Local assistance (llama.cpp and MLX-VLM)](#local-assistance) · [Backup models and refusals](#backup-models-and-refusals) · [Running several agents at once](#running-several-agents-at-once) · [File attachments](#file-attachments) · [Images, video and speech](#images-video-and-speech) · [MCP](#mcp): [Connect an agent over HTTP](#use-qwen-from-other-agents) / [Let Qwen use tools](#let-qwen-use-tools) · [Security](#security) · [Recommended Qwen account settings](#recommended-qwen-account-settings)
 - **Reference:** [Configuration](#configuration) · [CLI](#cli) · [Endpoints](#endpoints) · [Models](#models) · [Errors](#errors) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Credits](#credits) · [License](#license)
 
@@ -131,7 +133,7 @@ pip install ".[mcp]"      # or: pip install .   (without MCP)
 
 This installs the `qwen-proxy` command. `python -m qwen_proxy` does the same thing.
 
-On Windows, a `pip install --user` puts `qwen-proxy.exe` in `%APPDATA%\Python\Python3XX\Scripts`. Add that folder to `PATH`, or use `python -m qwen_proxy`.
+For terminal-only use on Windows, `pip install --user` puts `qwen-proxy.exe` in `%APPDATA%\Python\Python3XX\Scripts`. Add that folder to `PATH`, or use `python -m qwen_proxy`.
 
 ## First run
 
@@ -197,6 +199,28 @@ print(reply.choices[0].message.content)
 ```
 
 </details>
+
+## Menu bar and notification area
+
+After [signing in](#first-run), stop any server running in a terminal with `Ctrl+C`. If the tray controller is running, choose **Quit Qwen Proxy** before installing or updating.
+
+Activate a per-user virtual environment you can keep in place. The launcher runs Python in isolated mode (`-I`), so it can't see packages installed with `--user` or supplied through `PYTHONPATH`. Reinstall with dependencies to pick up the latest Git revision even when the version number hasn't changed:
+
+```powershell
+python -m pip install --force-reinstall "qwen-proxy[mcp,tray] @ git+https://github.com/get2work/qwen-proxy.git"
+qwen-proxy tray install
+```
+
+This creates a launcher for your user account. Open it normally:
+
+- **macOS:** In Finder, open `~/Applications/Qwen Proxy.app`. Click its icon in the menu bar.
+- **Windows:** Open **Qwen Proxy** from the Start menu. Right-click its icon in the notification area by the clock.
+
+Opening the app starts the server without a terminal. Only one tray controller runs at a time. Use its menu to **Start**, **Stop** or **Restart** the server, **Open Dashboard**, or **Quit Qwen Proxy**. **Check for Updates** checks for a newer version without downloading or installing it. **Launch at Login** is off by default and applies only to your account. These controls are in the native menu, not the web dashboard.
+
+Keep the virtual environment in place: the launcher uses its Python. The server reads your usual [saved settings](#configuration) (`~/.qwen-proxy/config.env` by default), including [WireGuard](#wireguard). The app doesn't change your shell configuration. Use `qwen-proxy config set` for settings you need outside the terminal rather than relying on shell variables or one-off flags.
+
+To remove just the launcher and login registration, choose **Quit Qwen Proxy**, then run `qwen-proxy tray uninstall`. This keeps the Python package and your configuration.
 
 ## Use with Enma Studio
 
@@ -276,7 +300,7 @@ The default Chrome profile (`~/.qwen/browser-profile`) and DevTools port (9222) 
 
 ## Updates
 
-qwen-proxy tells you when a newer version is on GitHub; it never updates itself. To update, stop qwen-proxy and run:
+qwen-proxy tells you when a newer version is on GitHub; it never updates itself. If you use the [menu bar or notification area app](#menu-bar-and-notification-area), choose **Quit Qwen Proxy** and repeat the install steps above in the same environment. Otherwise, stop qwen-proxy and run:
 
 ```powershell
 python -m pip install --force-reinstall --no-deps "qwen-proxy[mcp] @ git+https://github.com/get2work/qwen-proxy.git"
@@ -350,7 +374,7 @@ timing qwen4-max@my-app: total 35.2s = wait 0.0 + first byte 0.8 + waiting 3.3 +
 
 **What it can change:**
 
-- Settings, saved to `~/.qwen-proxy/config.env` with the same checks as `config set`. Most apply at once; the page says when one needs a restart or is overridden by the environment, a `.env` file or a flag. Settings that decide who can reach the server or which program, profile, folder or config it uses are shown read-only ("change this with `qwen-proxy config set`"): `QWEN_HOST`, `QWEN_PUBLIC_URL`, `QWEN_PROXY_ALLOWED_HOSTS`, `QWEN_PROXY_ALLOWED_ORIGINS`, `QWEN_PROXY_UI`, `QWEN_PROXY_BROWSER_PATH`, `QWEN_CHROME`, `QWEN_BROWSER_PROFILE`, `QWEN_PROXY_MCP_CONFIG`, `QWEN_PROXY_URL`, `QWEN_PROXY_DUMP_SSE`, `QWEN_PROXY_ALLOW_API_RESET` and `QWEN_PROXY_UPDATE_REPO`. For [local assistance](#local-assistance), the mode, port, URL, custom model ID, automatic updates and answer review are also read-only here.
+- Settings, saved to `~/.qwen-proxy/config.env` with the same checks as `config set`. Most apply at once; the page says when one needs a restart or is overridden by the environment, a `.env` file or a flag. Settings that decide who can reach the server or which program, profile, folder or config it uses are shown read-only ("change this with `qwen-proxy config set`"): `QWEN_HOST`, `QWEN_PROXY_WIREGUARD`, `QWEN_PUBLIC_URL`, `QWEN_PROXY_ALLOWED_HOSTS`, `QWEN_PROXY_ALLOWED_ORIGINS`, `QWEN_PROXY_UI`, `QWEN_PROXY_BROWSER_PATH`, `QWEN_CHROME`, `QWEN_BROWSER_PROFILE`, `QWEN_PROXY_MCP_CONFIG`, `QWEN_PROXY_URL`, `QWEN_PROXY_DUMP_SSE`, `QWEN_PROXY_ALLOW_API_RESET` and `QWEN_PROXY_UPDATE_REPO`. Set the [ntfy topic and tap action](#mobile-alerts-with-ntfy) from the CLI. For [local assistance](#local-assistance), the mode, port, URL, custom model ID, automatic updates and answer review are also read-only here.
 - Reset cards: "Use reset card" in the usage details, after you type `USE <id>`. It restores the weekly Agent limit only.
 - Projects: add a name (with an optional folder for `QWEN_PROJECT_MAP` and "make default"), or remove one. This only edits `QWEN_PROJECTS_ALLOWED`, `QWEN_PROJECT_MAP` and `QWEN_PROJECT`; the Qwen project is created on first use and is never deleted from here. With `QWEN_PROJECT_HEADER=1` the page lists the `model@project` ids to paste into a client.
 - MCP servers: add, edit and delete them (delete asks you to type the name), import them from Claude Code, switch them or their tools on and off, and auto-approve tools. New and imported servers start with no auto-approved tools. The dashboard refuses entries that point back to the proxy's own `/mcp` URL or launch a legacy Qwen MCP command. Values of `env` and `headers` are never shown again; leave them as `***` to keep them. Secret-looking arguments and URL parts (query values, token-like path segments, the fragment, a password) are shown masked, as `***` plus at most their last 4 characters. A masked value you leave in the form keeps the stored secret, also when you add or move lines around it. A masked value that matches no stored secret is refused ("re-enter the secret value"), so a mask is never saved in place of a secret.
@@ -390,7 +414,7 @@ qwen-proxy config set QWEN_CODE_MODE prefer    # then restart qwen-proxy
 
 The weekly Agent limit is shared with Agent, Coder and Deep Research, and resets every week whether used or not. Ordinary chat through the browser tab does not touch that limit.
 
-- **No browser, no captcha.** Tool calls, thinking (`reasoning_content`) and streaming are native. The answer is passed through byte for byte, so the [tool-call parser](#tool-calling) never runs on it. The route is chosen before anything waits on the Chrome tab (its login, a captcha, a block).
+- **No browser, no captcha.** Tool calls, thinking (`reasoning_content`) and streaming are native. The [tool-call parser](#tool-calling) never runs on this route. The proxy strips raw `<keep>…</keep>` wrappers from visible answer prose. The route is chosen before anything waits on the Chrome tab (its login, a captcha, a block).
 - **What goes there** (`QWEN_CODE_MODE=prefer`): plain text turns of a model in `QWEN_CODE_MODELS`, while the weekly Agent limit (the dashboard's "Agent limit … % left", read at most every 5 minutes) is above `QWEN_CODE_RESERVE` %. That % is read through the web route, so while the web route is logged out or blocked the reads fail. A % last read more than 30 minutes ago counts as unknown, and `prefer` then keeps turns on the web route (reason "usage unknown"). Turns with a chat-type suffix (`-search`, `-deep-research`, `-web-dev`, `-artifacts`, `-slides`, `-image`, `-video`, …), images, [attached files](#file-attachments) other than text files, a `files` field or a `conversation_id` stay on the web route. Text files go along inline (below).
 - **`QWEN_CODE_MODE=fallback`** uses Qwen Code only while the web route has a captcha waiting or a hard block. As the web route cannot serve the turn then, it also uses Qwen Code when the % is unknown, without the reserve, and logs one WARNING ("Qwen Code used without a fresh weekly %") until a fresh % is read. `/health`'s `code.remaining_pct_age_s` says how old the % is.
 - **Fallback.** A Qwen Code turn that fails before the gateway's first event (weekly limit used up, 429, a gateway error, no login) runs on the web route instead. After a 402 (`insufficient_quota`) the route is skipped until Qwen's `reset_at` (for an hour when `reset_at` is missing or already past). After a 429 it is skipped for its `Retry-After` (60 s by default). After the first event the turn is metered and never runs again on the web route: a stream ends with an error event, as on the web route, and a 402 or 429 the gateway sends as a later event is passed on and marks the route the same way.
@@ -501,6 +525,8 @@ By default qwen-proxy leaves every captcha to you. When Qwen shows one in the ta
 |---|---|---|
 | `QWEN_PROXY_CAPTCHA_FOCUS` | `1` | Bring the browser window to the front (`--no-captcha-focus` turns it off for one run) |
 | `QWEN_PROXY_CAPTCHA_SOUND` | `1` | Beep, and repeat the beep every 30 s (`--no-captcha-sound` turns it off for one run) |
+| `QWEN_PROXY_NTFY_URL` | empty (off) | Send a [mobile alert with ntfy](#mobile-alerts-with-ntfy) when web verification needs you |
+| `QWEN_PROXY_NTFY_TARGET` | `verify` | Where a tap takes you: verification page (`verify`), Jump Desktop web (`jump`) or no link (`none`) |
 | `QWEN_PROXY_CAPTCHA_SOLVE` | `0` | `1`: drag Qwen's slider captcha once by itself before calling you |
 | `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS` | `1` | `2`: allow a second drag after the slider snapped back or said it failed |
 | `QWEN_PROXY_BLOCK_BACKOFF` | `300` | Local web cooldown in seconds after a verification block |
@@ -509,6 +535,31 @@ By default qwen-proxy leaves every captcha to you. When Qwen shows one in the ta
 While a captcha waits, `GET /health` shows `captcha.pending: true`. If it is not solved in time, the request fails with 503 `captcha_required`: solve the captcha in the window and retry. To make captchas rarer, see [Running unattended](#running-unattended).
 
 **503 `qwen_blocked`** means the proxy paused web requests locally after a verification block. On the [dashboard](#dashboard), choose **Show the browser**, complete any verification in the attached Qwen tab, refresh that tab, then choose **Recheck proxy tab**. Your usual Chrome window may use a different profile. The [authenticated recheck](docs/DASHBOARD.md#routes-that-start-something-and-write-routes) (`POST /ui/api/captcha/recheck`) sends no chat. Neither a clear result nor the end of the countdown guarantees Qwen will accept the next request.
+
+#### Verification from a phone
+
+Open `/ui#verify` on your Mac's proxy address over a **trusted VPN only** (for example, `http://10.77.0.5:8090/ui#verify` with [WireGuard](#wireguard)). This status-only view has the same access as the full dashboard. It doesn't collect credentials or embed, extract or relay the CAPTCHA or desktop.
+
+1. Tap **Show the browser** to bring the proxy's Qwen tab to the front on the Mac.
+2. Tap **Open Jump Desktop**. [Jump Desktop web](https://app.jumpdesktop.com/) opens in a separate tab. Sign in there and choose **My Computers → your Mac**. The Mac needs [Jump Desktop Connect 7 or later](https://docs.jumpdesktop.com/viewer/browser/).
+3. In Chrome on the Mac, complete any verification manually in the proxy's Qwen tab. During a local cooldown, refresh that tab before returning to `/ui#verify`.
+
+Status refreshes automatically. Only during a local cooldown can you tap **Recheck proxy tab**. Neither action retries a failed request.
+
+#### Mobile alerts with ntfy
+
+Get a **CAPTCHA needed** alert when the web route is waiting for manual verification. Alerts are off by default. The ntfy provider receives the alert and its metadata, including the private destination URL if present, but no login credentials, session data or screenshots.
+
+1. Generate an unguessable topic name locally: `python -c "import secrets; print(secrets.token_hex(24))"`. **Keep it secret.** Public ntfy topics have no access control: anyone who knows the name can read or publish alerts.
+2. Subscribe to that same topic on your phone using `ntfy.sh` or your own HTTPS ntfy server:
+   - **[Web push](https://ntfy.sh/app) (no app install):** On Android, use Chrome or Firefox. On iPhone (iOS 16.4+), open the site in Safari, choose **Share → Add to Home Screen**, then open it from that icon. A regular iOS tab can't receive background push. Subscribe, allow notifications and enable background notifications. [Reopen the web app at least weekly](https://docs.ntfy.sh/subscribe/web/).
+   - **Mobile app:** Install ntfy, allow notifications and subscribe using the same server and topic name.
+3. Save the full HTTPS topic URL with the CLI, replacing `<server>` and `<topic>`: `qwen-proxy config set QWEN_PROXY_NTFY_URL "https://<server>/<topic>"`.
+4. Choose what a tap opens (`QWEN_PROXY_NTFY_TARGET`), then restart qwen-proxy. Run `qwen-proxy notify-test` to send one test alert.
+
+- **`verify` (default):** Opens [the verification page](#verification-from-a-phone) at `http://<WG_IP>:<port>/ui#verify` over your VPN only when `QWEN_PROXY_WIREGUARD` is configured, the dashboard is enabled and the port is known. Otherwise the alert is text-only. If a cross-site link is blocked, open the address directly or use a bookmark. Keep the dashboard's origin checks enabled.
+- **`jump` (no WireGuard on the phone):** Run `qwen-proxy config set QWEN_PROXY_NTFY_TARGET jump` to link directly to [Jump Desktop web](https://app.jumpdesktop.com/) without sharing a private address. Sign in and select your Mac running Jump Desktop Connect 7 or later. No mobile app is needed.
+- **`none`:** Text only, no link.
 
 <details>
 <summary><b>Details:</b> the slider solver, hard blocks, backoff, and the <code>captcha</code> fields of <code>/health</code></summary>
@@ -1262,7 +1313,7 @@ Grouped as on the dashboard's Settings tab. Click a group to open it.
 </details>
 
 <details>
-<summary><b>Captchas</b>: solver, beep, focus, backoff, tab activity</summary>
+<summary><b>Captchas</b>: solver, beep, focus, mobile alerts, backoff, tab activity</summary>
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -1270,6 +1321,8 @@ Grouped as on the dashboard's Settings tab. Click a group to open it.
 | `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS` | `1` | Drags per slider captcha with `QWEN_PROXY_CAPTCHA_SOLVE` on: `1` or `2` (a second only after the slider snapped back or said it failed) |
 | `QWEN_PROXY_CAPTCHA_SOUND` | `1` | Beep while a [captcha](#captchas) waits |
 | `QWEN_PROXY_CAPTCHA_FOCUS` | `1` | Bring the browser window to the front for a captcha |
+| `QWEN_PROXY_NTFY_URL` | empty (off) | Full HTTPS topic URL for [mobile alerts with ntfy](#mobile-alerts-with-ntfy). Secret; CLI only; restart required |
+| `QWEN_PROXY_NTFY_TARGET` | `verify` | Alert link: `verify` (WireGuard dashboard if available), `jump` (Jump Desktop web) or `none` (text only). CLI only; restart required |
 | `QWEN_PROXY_BACKOFF` | `5` | After a [captcha](#captchas), or when the tab reloaded under two requests within 5 minutes: seconds between Qwen requests for the next 5 minutes (`0` = off) |
 | `QWEN_PROXY_BLOCK_BACKOFF` | `300` | Local web cooldown in seconds after a [verification block](#captchas) (503 `qwen_blocked`) |
 | `QWEN_PROXY_ACTIVITY` | `4` | Mouse movements a minute over the chat.qwen.ai tab, plus a focus event about once a minute, that keep its anti-bot check fed while the proxy runs; never a click or a key (`0` = off, at most `60`). See [Running unattended](#running-unattended) |
@@ -1420,6 +1473,8 @@ qwen-proxy [serve] [--browser PATH] [--host HOST] [--wireguard IP/PREFIX] [--por
                    [--project NAME] [--project-id ID] [--[no-]project-from-prompt] [--[no-]project-header]
                    [--projects-allowed A,B] [--project-map 'DIR=NAME;...'] [--fallback-models 'A,B'] [--no-ui]
 qwen-proxy warmup [--browser PATH]
+qwen-proxy tray [install | uninstall]
+qwen-proxy notify-test
 qwen-proxy config {set KEY VALUE [--force] | unset KEY | list [--all] | path | import-portal [--dry-run] [--overwrite]}
 qwen-proxy mcp [--mcp-config PATH] {list | add NAME [options] [--auto-approve TOOL]... (-- CMD ARGS... | --url URL)
                                     | remove NAME | enable NAME | disable NAME
@@ -1554,6 +1609,15 @@ Errors use the OpenAI shape:
 ## Troubleshooting
 
 Click a problem to see the fix.
+
+<details>
+<summary><b>No menu bar or notification area icon, or the app can't start or stop the server</b></summary>
+
+- **No icon:** Check the menu bar on macOS or the hidden icons by the clock on Windows. With the app closed, run `qwen-proxy tray` in the original virtual environment to try it interactively in the foreground. If you moved or replaced the environment, [install the launcher again](#menu-bar-and-notification-area) from the new one.
+- **Server already running:** The app can only stop or restart a server it started. Stop a separate `qwen-proxy` with `Ctrl+C` in its own terminal first, then choose **Start**.
+- **Startup fails at login:** If you saved a [WireGuard](#wireguard) listener, connect the tunnel so its address is available, then choose **Start**.
+
+</details>
 
 <details>
 <summary><b>404 <code>model_not_found</code> for <code>qwen4-max</code>, or <code>/v1/models</code> without it</b></summary>

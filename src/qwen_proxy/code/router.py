@@ -19,9 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -35,7 +33,8 @@ from ..errors import InvalidRequest, ProjectError, QwenError, classify
 from ..models import parse_model_id
 from .auth import CodeAuth
 from .backend import (CodeAnswer, CodeBackend, CodeQuotaExhausted, CodeRateLimited, CodeUnavailable,
-                      dedupe_tool_results, deduping, drop_reasoning, gateway_body)
+                      _DONE_EVENT, _events, _payload, _replace_data, dedupe_tool_results, deduping, drop_reasoning,
+                      gateway_body)
 
 __all__ = [
     "MODES", "PREFIX", "DEFAULT_MODELS", "DEFAULT_RESERVE", "USAGE_MAX_AGE", "PCT_MAX_AGE", "parse_mode",
@@ -56,7 +55,6 @@ UNKNOWN_RESET = 3600.0
 SSE_HEADERS = {"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
 _DONE = b"data: [DONE]\n\n"
 _TEXT_PARTS = ("text", "input_text")
-_EVENT_END = re.compile(rb"\r?\n\r?\n")
 
 # The server's project lookup on the web route: None when the request names no project, else (project id, token).
 ProjectLookup = Callable[[], Awaitable["tuple[str | None, str | None] | None"]]
@@ -888,37 +886,16 @@ class _Sent:
     def continued(self, event: bytes, value: Any) -> bytes:
         if not isinstance(value, dict) or "choices" not in value or (self.head is None and not self.role):
             return self.see(event, value)  # an error event (or anything but a chunk) goes as it came
-        value = {**value, **(self.head or {})}
+        head = self.head or {}
+        changed = any(value.get(k) != v for k, v in head.items())
         for choice in value.get("choices") or []:
-            if self.role and isinstance(choice, dict) and isinstance(choice.get("delta"), dict):
+            if (self.role and isinstance(choice, dict) and isinstance(choice.get("delta"), dict)
+                    and "role" in choice["delta"]):
                 choice["delta"] = {k: v for k, v in choice["delta"].items() if k != "role"}
-        return b"data: " + json.dumps(value, ensure_ascii=False).encode() + b"\n\n"
-
-
-def _events(chunk: bytes) -> list[bytes]:
-    """Whole SSE events, each with its blank line."""
-    out, start = [], 0
-    for end in _EVENT_END.finditer(chunk):
-        out.append(chunk[start:end.end()])
-        start = end.end()
-    if start < len(chunk):
-        out.append(chunk[start:])
-    return out
-
-
-_DONE_EVENT = object()
-
-
-def _payload(event: bytes) -> Any:
-    data = [line[5:].strip() for line in event.splitlines() if line.startswith(b"data:")]
-    if not data:
-        return None
-    if data == [b"[DONE]"]:
-        return _DONE_EVENT
-    try:
-        return json.loads(b"\n".join(data))
-    except ValueError:
-        return None
+                changed = True
+        if not changed:
+            return event
+        return _replace_data(event, {**value, **head})
 
 
 def _kind(value: Any) -> str:

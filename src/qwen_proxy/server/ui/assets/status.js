@@ -101,7 +101,8 @@ export function createStatus(panel, { refresh, onChecks, openSettings, hero = nu
 
   panel.append(
     el("div", { class: "panel-head" },
-      el("h2", { text: "Overview" }), el("span", { class: "spacer" }), updated, refreshButton),
+      el("h2", { text: "Overview" }), el("span", { class: "spacer" }), updated,
+      el("a", { class: "btn-link verify-link", href: "#verify", text: "Verification" }), refreshButton),
     state.node,
     warning,
     access,

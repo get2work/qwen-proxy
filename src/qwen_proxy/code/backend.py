@@ -6,8 +6,8 @@ drop_reasoning, CodeStream, CodeAnswer, CodeBackend.
 
 The body goes up almost as the client sent it (``tools``, ``tool_choice``, images, sampling), minus the proxy's own
 fields, with the bare model id and Qwen Code's thinking switch (``enable_thinking`` + ``thinking_budget``, never
-``reasoning_effort``: pipeline.ts of 2026-12-17). The answer comes back byte for byte: native ``tool_calls`` and
-``reasoning_content``, so ``tools.py``'s text parser never runs on this route. A stream is relayed in whole SSE
+``reasoning_effort``: pipeline.ts of 2026-12-17). Only visible text loses Qwen's <keep> wrappers; ``tool_calls``
+are native, so ``tools.py``'s text parser never runs on this route. A stream is relayed in whole SSE
 events; nothing reaches the client before the first one, so every failure up to then can still go elsewhere.
 A client that asked for no stream gets the stream put back together (:class:`CodeAnswer`): the gateway sends a
 non-streamed answer only when it is finished, which a long thinking turn would not survive.
@@ -27,11 +27,13 @@ import logging
 import re
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
+from copy import copy
 from typing import Any
 
 import aiohttp
 
 from ..errors import InvalidRequest, ModelUnavailable, QuotaExhausted, QwenError, RateLimited
+from ..keep import KeepFilter
 from .auth import LOGIN_HINT, CodeAuth, CodeAuthError, user_agent
 
 __all__ = [
@@ -344,6 +346,103 @@ def _loads(payload: bytes) -> Any:
         return None
 
 
+_DONE_EVENT = object()
+
+
+def _events(chunk: bytes, *, final: bool = True) -> list[bytes]:
+    """Whole SSE events, each with its blank line."""
+    out, start = [], 0
+    for end in _EVENT_END.finditer(chunk):
+        out.append(chunk[start:end.end()])
+        start = end.end()
+    if final and start < len(chunk):
+        out.append(chunk[start:])
+    return out
+
+
+def _payload(event: bytes) -> Any:
+    data = [line[5:].strip() for line in event.splitlines() if line.startswith(b"data:")]
+    if data == [b"[DONE]"]:
+        return _DONE_EVENT
+    return _loads(b"\n".join(data)) if data else None
+
+
+def _replace_data(raw: bytes, event: dict) -> bytes:
+    """Keep the gateway's other SSE fields and line endings, even on a multiline event."""
+    data = b"data: " + json.dumps(event, ensure_ascii=False).encode()
+    lines = []
+    for line in raw.split(b"\n"):
+        if not line.startswith(b"data:"):
+            lines.append(line)
+        elif data:
+            lines.append(data + (b"\r" if line.endswith(b"\r") else b""))
+            data = b""
+    return b"\n".join(lines)
+
+
+class _Frame:
+    def __init__(self, raw: bytes, event: Any) -> None:
+        self.raw, self.event = raw, event
+        self.changed = False
+        self.pending: dict[int, tuple[dict, str]] = {}
+
+
+def _resolve(held: list[_Frame], index: int, visible: str, *, pending: str = "", text: str = "") -> str | None:
+    """Return a false prefix to its original frames. None means the prefix is still growing."""
+    frames = [frame for frame in held if index in frame.pending]
+    prefix = "".join(frame.pending[index][1] for frame in frames)
+    if pending and not visible and pending == prefix + text:
+        return None
+    literal = visible.startswith(prefix)
+    for frame in frames:
+        part, suffix = frame.pending.pop(index)
+        if not literal:
+            part["content"] = part["content"][:-len(suffix)]
+            frame.changed = True
+    return visible.removeprefix(prefix)
+
+
+def _clean_content(frame: _Frame, filters: dict[int, KeepFilter], held: list[_Frame]) -> None:
+    """Filter only assistant text, before both the empty-reply check and CodeAnswer see it."""
+    choices = frame.event.get("choices")
+    if not isinstance(choices, list):
+        return
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        index = choice["index"] if isinstance(choice.get("index"), int) else 0
+        message = not isinstance(choice.get("delta"), dict) and isinstance(choice.get("message"), dict)
+        key = "message" if message else "delta"
+        part = choice.get(key)
+        if part is None:
+            part = {}
+        if not isinstance(part, dict) or part.get("role") not in (None, "", "assistant"):
+            continue
+        text = part.get("content")
+        if text is not None and not isinstance(text, str):
+            continue
+        final = message or choice.get("finish_reason")
+        if not text and not final:
+            continue
+        if index not in filters:
+            filters[index] = KeepFilter()
+        visible = filters[index].feed(text) if text else ""
+        if final:
+            visible += filters.pop(index).finish()
+        if not held and visible == (text or ""):
+            continue
+        # Peek without consuming the prefix or depending on the filter's private state.
+        pending = "" if final else copy(filters[index]).finish()
+        visible = _resolve(held, index, visible, pending=pending, text=text or "")
+        if visible is None:
+            frame.pending[index] = part, text
+        elif pending and visible + pending == text:
+            frame.pending[index] = part, pending
+        elif visible != (text or ""):
+            choice[key] = {**part, "content": visible}
+            frame.changed = True
+
+
 class CodeStream:
     """An open gateway stream, relayed in whole SSE events. :meth:`prime` reads up to the first one."""
 
@@ -356,86 +455,117 @@ class CodeStream:
         self._source = response.content.iter_any()
         self._observe = observe
         self._strip = strip_reasoning
+        self._filters: dict[int, KeepFilter] = {}
+        self._held: list[_Frame] = []
+        self._broken: CodeUnavailable | None = None
+        self._head: dict[str, Any] = {}
+        self._newline = b"\n"
         self.done = False  # saw data: [DONE]
         self.error: QwenError | None = None  # the first {"error": ...} event; it is relayed like any other
         self.ended = False  # the gateway's stream is read to its end
 
-    async def _read(self) -> bytes | None:
-        try:
-            return await self._source.__anext__()
-        except StopAsyncIteration:
-            return None
-        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as exc:
-            raise CodeUnavailable(f"the Qwen Code stream broke ({type(exc).__name__})") from None
+    def _release(self) -> bytes:
+        out = []
+        while self._held and not self._held[0].pending:
+            frame = self._held.pop(0)
+            if isinstance(frame.event, dict):
+                if self._observe is not None:
+                    self._observe(frame.event)
+                if self._strip and drop_reasoning(frame.event):
+                    frame.changed = True
+            out.append(_replace_data(frame.raw, frame.event) if frame.changed else frame.raw)
+        return b"".join(out)
 
-    def _take(self, *, final: bool = False) -> bytes:
-        """The complete events in the buffer (everything when ``final``), processed."""
-        if final:
-            ready, self._buffer = self._buffer, b""
-        else:
-            ends = list(_EVENT_END.finditer(self._buffer))
-            if not ends:
-                return b""
-            cut = ends[-1].end()
-            ready, self._buffer = self._buffer[:cut], self._buffer[cut:]
-        return self._process(ready)
+    def _flush(self) -> bytes:
+        """A gateway can end without a finish_reason delta to carry an unfinished literal prefix."""
+        choices = [{"index": i, "delta": {"content": tail}, "finish_reason": None}
+                   for i, keep in self._filters.items() if (tail := _resolve(self._held, i, keep.finish()))]
+        self._filters.clear()
+        ready = self._release()
+        if not choices:
+            return ready
+        event = {**self._head, "choices": choices}
+        if self._observe is not None:
+            self._observe(event)
+        return ready + b"data: " + json.dumps(event).encode() + self._newline * 2
 
-    def _process(self, chunk: bytes) -> bytes:
-        lines = chunk.split(b"\n")
-        changed = False
-        for index, line in enumerate(lines):
-            if not line.startswith(b"data:"):
-                continue
-            payload = line[5:].strip()
-            if payload == b"[DONE]":
-                self.done = True
-                continue
-            event = _loads(payload)
-            if not isinstance(event, dict):
-                continue
-            if isinstance(event.get("error"), dict) and self.error is None:
-                self.error = _event_error(event)
-            if self._observe is not None:
-                self._observe(event)
-            if self._strip and drop_reasoning(event):
-                lines[index] = b"data: " + json.dumps(event, ensure_ascii=False).encode() + (b"\r" if line.endswith(b"\r") else b"")
-                changed = True
-        return b"\n".join(lines) if changed else chunk
+    def _process(self, raw: bytes) -> bytes:
+        event = _payload(raw)
+        self._newline = b"\r\n" if raw.endswith(b"\r\n") else b"\n"
+        if event is _DONE_EVENT:
+            self.done = True
+            return self._flush() + raw
+        frame = _Frame(raw, event)
+        ready = b""
+        if isinstance(event, dict):
+            error = isinstance(event.get("error"), dict)
+            if error or (event.get("usage") is not None and not event.get("choices")):
+                ready = self._flush()
+            if error:
+                if self.error is None:
+                    self.error = _event_error(event)
+            else:
+                for key in ("id", "object", "created", "model", "system_fingerprint"):
+                    if key not in self._head and event.get(key) is not None:
+                        self._head[key] = event[key]
+                _clean_content(frame, self._filters, self._held)
+        self._held.append(frame)
+        # A silent choice must not hold an unbounded run of other choices or reasoning.
+        if len(self._held) > 16:
+            for index in list(self._held[0].pending):
+                _resolve(self._held, index, "")
+        return ready + self._release()
 
     async def prime(self) -> None:
         """Read until the first whole event. Raises before any byte is out: an empty stream, a broken one, or a
         first event that is the gateway's ``{"error": ...}``."""
-        while not self.first:
-            piece = await self._read()
-            if piece is None:
-                self.first = self._take(final=True)
-                self.ended = True
-                if not self.first.strip():
-                    raise CodeUnavailable("Qwen Code ended the stream before any output")
-                break
-            self._buffer += piece
-            self.first = self._take()
+        self.first = await self.read() or b""
+        if not self.first.strip() and not self._held:
+            raise CodeUnavailable("Qwen Code ended the stream before any output")
         if self.error is not None:
-            raise self.error
+            # A later error can arrive in the very same socket read as the first delta.
+            for raw in _events(self.first):
+                event = _payload(raw)
+                if isinstance(event, dict):
+                    if isinstance(event.get("error"), dict):
+                        raise self.error
+                    break
 
     async def read(self) -> bytes | None:
         """The next whole events after :attr:`first`, processed; None once the stream has ended. A break raises."""
+        if self._broken is not None:
+            raise self._broken
         while not self.ended:
-            piece = await self._read()
-            if piece is None:
+            try:
+                piece = await self._source.__anext__()
+            except StopAsyncIteration:
                 self.ended = True
-                return self._take(final=True) or None
+                ready = b""
+                if self._buffer:
+                    raw, self._buffer = self._buffer, b""
+                    if _payload(raw) is not _DONE_EVENT:
+                        raw += self._newline if raw.endswith(b"\n") else self._newline * 2
+                    ready = self._process(raw)
+                return ready + self._flush() or None
+            except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as exc:
+                self._broken = CodeUnavailable(f"the Qwen Code stream broke ({type(exc).__name__})")
+                if ready := self._flush():
+                    return ready  # the next read reports the break, after the last whole event
+                raise self._broken from None
             self._buffer += piece
-            ready = self._take()
-            if ready:
-                return ready
+            events = _events(self._buffer, final=False)
+            if events:
+                self._buffer = self._buffer[sum(map(len, events)):]
+                # An ambiguous first event still starts the route's heartbeat.
+                return b"".join(self._process(raw) for raw in events)
         return None
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         if self.first:
             yield self.first
         while (ready := await self.read()) is not None:
-            yield ready
+            if ready:
+                yield ready
         if not self.done and self.error is None:
             raise CodeUnavailable("the Qwen Code stream ended before [DONE]")
 
@@ -639,4 +769,5 @@ class CodeBackend:
             raise CodeUnavailable("Qwen Code answered without a JSON object")
         if isinstance(value.get("error"), dict):
             raise _error_of(502, value)
+        _clean_content(_Frame(b"", value), {}, [])
         return value, response.headers

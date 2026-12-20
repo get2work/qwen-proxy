@@ -49,12 +49,10 @@ file: "src/qwen_proxy/code/backend.py"
 symbol: "CodeStream"
 ordinal: 0
 kind: "how"
-text: "Gateway SSE relayed in WHOLE events (split at the last \\r?\\n\\r?\\n); bytes unchanged unless QWEN_PROXY_REASONING=0 strips reasoning_content. _process parses every event, calls observe(event), records the first {\"error\":...} in self.error (insufficient_quota->402, rate_limit_exceeded->429, else 502). CodeBackend.stream() returns after prime() read the first whole event (raises on an empty stream or a first error event: nothing is out yet). read() returns the next whole events or None at the end (a break raises CodeUnavailable); __aiter__ = first + read() loop, raising 'ended before [DONE]' when neither [DONE] nor an error event came. No hold() any more: router._attempt decides what goes out. Gateway HTTP errors: 402 CodeQuotaExhausted, 429 CodeRateLimited, 401/403 CodeAuthError (401 refreshes once), 404 CodeModelUnknown, other 4xx JSON CodeBadRequest, else CodeUnavailable."
-evidence: "`while (ready := await self.read()) is not None:`"
-hash: "span2:393bf2ee6a00dd83"
-quote: "quote:3eacfa496c57bed7"
-written: "2026-12-18"
-commit: "d970c62"
+text: "One CodeStream per gateway attempt. _events / _payload / _replace_data are shared with router; each SSE event's data fields form one payload. _process filters per choice before _release observes (_Watch, CodeAnswer), drops reasoning if requested, and emits original bytes unless changed. _held keeps undecided prefix frames in order (16-frame bound if another choice keeps streaming). prime can yield an empty first when held so _attempt starts beats. _flush resolves literals before terminal events or EOF. On a transport break read returns any flush first and raises _broken next read. Tests: test_code_keep.py, test_code_backend.py, test_code_empty.py."
+hash: "span2:099a9a14ac009998"
+written: "2026-12-20"
+commit: "29392b1"
 by: "coder"
 ---
 

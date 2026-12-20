@@ -34,6 +34,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import UploadFile
 
+from .. import phone_alert
 from ..attachments import check_messages
 from ..contracts import (
     ASPECT_RATIOS,
@@ -1005,6 +1006,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             starting.cancel()
             with contextlib.suppress(BaseException):
                 await starting
+        await phone_alert.close()
         try:
             if backend_factory is None:
                 from ..client import close_backend

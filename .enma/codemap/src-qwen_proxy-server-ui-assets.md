@@ -5,12 +5,12 @@ Written through codemap_write. One entry per --- block; values are JSON. Freshne
 ---
 file: "src/qwen_proxy/server/ui/assets/app.css"
 kind: "trap"
-text: "A .visually-hidden span (position:absolute) inside a scroll box whose ancestors are all static is placed from its static position relative to the page, so it lengthens the document (earlier measurement: scrollHeight 2866 on a 900 px chat page). Buttons and scroll boxes are positioned here; preserve that when adding a scroll container or an icon button with a hidden label. At <=450px the endpoint copy button uses absolute positioning inside a relative .endpoint."
+text: "A .visually-hidden span (position:absolute) inside a scroll box whose ancestors are all static can lengthen the document (earlier measurement: scrollHeight 2866 on a 900 px chat page). Buttons, including #verify's Jump Desktop link, and scroll boxes are positioned here; preserve that when adding a scroll container or an icon button with a hidden label. At <=450px the endpoint copy button uses absolute positioning inside a relative .endpoint."
 evidence: "`.btn, .icon-btn, .seg-btn, .chat-scroll, .log-view, .table-wrap, .dialog-body, .palette-list, .msg, .att-tray { position: relative; }`"
-hash: "content:0f9783b766bb0bf6"
+hash: "content:18b4a0b6cee0f4de"
 quote: "quote:541b64df3c163685"
-written: "2026-12-19"
-commit: "afe2c42"
+written: "2026-12-20"
+commit: "29392b1"
 by: "frontend"
 ---
 
@@ -19,10 +19,22 @@ file: "src/qwen_proxy/server/ui/assets/app.js"
 symbol: "beat"
 ordinal: 0
 kind: "how"
-text: "One heartbeat reads /ui/api/status. It drops reads started before recheckRevision changed; dom.js poller coalesces now() calls during a run into one follow-up. updateCaptcha gets health.captcha and health.code. Banner and status tile subscribe via limits.js watchWebCooldown (shared everySecond) to health.captcha.blocked.remaining, not captcha.remaining. Only recheckTab posts /captcha/recheck. status.update feeds createConnections (public server.base_url, /models appended, and health.mcp_url only for Local MCP) and createAssistance (health.mlx). The same heartbeat calls tabs.mcp.updateEndpoint even when that tab is hidden. /ui/api/mcp is a separate downstream list; the incoming tool names displayed in mcp.js mirror mcp/server.py TOOL_SPECS. Overview opens Settings via openSettings -> settings.reveal('Local assistance'), which clears prior filters and focuses the group. Tests: tests/ui/{overview,cooldown,recheck}.test.mjs."
-hash: "span:e988625cd8f7d5af"
-written: "2026-12-19"
-commit: "afe2c42"
+text: "One heartbeat reads /ui/api/status. Discards stale snapshots on statusRevision changes (recheck, entering #verify, document hidden). updateCaptcha gets health.captcha and health.code. #verify polls every 5 s while visible, returns before overview/MCP updates and shares the banner's Show the browser and Recheck proxy tab buttons and watchWebCooldown(blocked.remaining) clock with verify.js. Only recheckTab posts /captcha/recheck. Outside #verify, status.update feeds createConnections (server.base_url, /models appended, health.mcp_url for Local MCP) and createAssistance (health.mlx); tabs.mcp.updateEndpoint also runs when that tab is hidden. /ui/api/mcp is a separate downstream list; incoming tool names in mcp.js mirror mcp/server.py TOOL_SPECS. Overview opens Settings via openSettings -> settings.reveal('Local assistance'). Tests: tests/ui/{overview,cooldown,recheck}.test.mjs."
+hash: "span:464f4d60a32a841f"
+written: "2026-12-20"
+commit: "29392b1"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/app.js"
+symbol: "select"
+ordinal: 0
+kind: "how"
+text: "Entering #verify closes native dialogs topmost first before verifyPanel.focus(). On either boundary select calls syncDashboard() after the URL is set (history.replaceState does not emit hashchange). dom.js watchDashboard deduplicates transitions and also handles document visibility. Usage refresh passes dashboardVisible as shouldSend to api.js send so the guard runs after awaiting session(), including token retry. tests/ui/verify_navigation.test.mjs simulates delayed session, Enter, hash and replaceState exit, delayed dialog close."
+hash: "span:553a6d1f5f135de3"
+written: "2026-12-20"
+commit: "29392b1"
 by: "frontend"
 ---
 
@@ -58,13 +70,11 @@ file: "src/qwen_proxy/server/ui/assets/code.js"
 symbol: "createCode"
 ordinal: 0
 kind: "how"
-text: "Overview tab's Qwen Code card (app.js passes code.section to createStatus's `sections`). GET /ui/api/code, POST /code/login, /code/login/cancel, /code/logout. Hidden until the first GET answers; a 404 (older server) hides it for good (goneNow) and available() turns false, which settings.js (given {code} by app.js) uses to hide its 'Qwen Code' group link. Polls every 2 s (PENDING_MS) while login.state is pending, else 60 s (POLL_MS), nothing while the page is hidden. The login callout is rebuilt only when the login object changes (flowKey) so polling does not steal focus. The approval link is offered only for URLs starting https://chat.qwen.ai/ (APPROVE_PREFIX). Rows \"Cached input\" (hidden while prompt_tokens is 0), \"Repeated tool results\" (duplicate_chars/history_chars; \", removed: N\" when deduped_chars > 0; else a hint whose btn-link calls openSettings(\"Qwen Code\") = settings.reveal(name), wired in app.js createCode({openSettings})) and \"Empty replies\" (only when > 0)."
-evidence: "`}, pending() ? PENDING_MS : POLL_MS);`"
-hash: "span:619724db7ddae64a"
-quote: "quote:a354b8d627f02974"
-written: "2026-12-18"
-commit: "b84227a"
-by: "frontend"
+text: "Overview tab's Qwen Code card (app.js passes code.section to createStatus's `sections`). GET /ui/api/code, POST /code/login, /code/login/cancel, /code/logout. Hidden until the first GET answers; a 404 (older server) hides it for good (goneNow) and available() turns false, which settings.js uses to hide its 'Qwen Code' group link. Polls every 2 s (PENDING_MS) while login.state is pending, else 60 s (POLL_MS); watchDashboard stops polling and the countdown when the document is hidden or #verify is open. The login callout is rebuilt only when the login object changes (flowKey) so polling does not steal focus. The approval link is offered only for URLs starting https://chat.qwen.ai/ (APPROVE_PREFIX). Rows 'Cached input' (hidden while prompt_tokens is 0), 'Repeated tool results' (duplicate_chars/history_chars; removed when deduped_chars > 0; else a hint links to Qwen Code settings) and 'Empty replies' (only when > 0)."
+hash: "span:8492743a5ffbb266"
+written: "2026-12-20"
+commit: "29392b1"
+by: "coder"
 ---
 
 ---
@@ -177,4 +187,16 @@ retired: true
 reason: "themes.css was removed by the dashboard redesign (2026-12-18): palettes and the six accent names now live in src/qwen_proxy/server/ui/assets/tokens.css, written by hand; _scratch/dashboard/frontend/gen_themes.py no longer has an output in src."
 retired_by: "frontend"
 retired_at: "2026-12-18"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/verify.js"
+symbol: "createVerify"
+ordinal: 0
+kind: "how"
+text: "Standalone /ui#verify in a sibling main. app.js select moves the two actual banner buttons and note into createVerify.enter(), restores on exit; it never creates a second action path. Only pending or blocked shows the fixed Jump Desktop link. Static phoneAlerts() details sit outside the status updates with a fixed ntfy web link, no configuration lookup. app.js beat feeds update and watchWebCooldown feeds countdown. dom.js watchDashboard gates code, usage and update pollers; usage.js also checks dashboardVisible after GET /usage to stop a stale response posting /usage/refresh after navigation. tests/ui/verify.test.mjs loads app.js via loadDashboard(t,responses,'#verify') with mocked fetch."
+hash: "span:b1695388a3b92d4e"
+written: "2026-12-20"
+commit: "29392b1"
+by: "frontend"
 ---

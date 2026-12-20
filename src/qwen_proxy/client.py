@@ -57,6 +57,7 @@ from .errors import (
     UpstreamStalled,
     UpstreamTimeout,
 )
+from .keep import KeepFilter
 from .payload import MEDIA_CHAT_TYPES, build_prompt, completion_payload, thinking_mode_of
 from .refusals import decide_early, looks_like_refusal, parse_detect, parse_patterns
 from .settings import Settings, get_settings
@@ -188,6 +189,12 @@ class _Attachment:
     name: str                      # how logs and the prompt name it
     places: list[tuple[int, int]]
     upload_name: str | None = None  # an image URL's upload name (_image_name)
+
+
+def _visible_text(request: ChatRequest) -> bool:
+    # Internal TTS repeats and rollover summaries aren't answers for the caller.
+    return (request.chat_type not in MEDIA_CHAT_TYPES and request.fallback
+            and not (request.followup and request.history is None))
 
 
 def _media_kind(chat_type: str) -> Any:
@@ -329,6 +336,8 @@ class QwenClient:
                     # The last send allowed returns even a refusal: there is nothing to send it to.
                     info.may_retry = detect != "off" and undo is not None and plan.has_next("refusal") and budget.left > 0
                     streamed = True
+                    # After _turn parses tools and decides retries, before chat reuse keys the visible reply.
+                    keep = KeepFilter() if _visible_text(attempt) else None
                     turn = self._turn(attempt, chat_id=target.chat_id, prompt=build_prompt(attempt), chat_mode=chat_mode,
                                       info=info)
                     try:
@@ -348,6 +357,17 @@ class QwenClient:
                                     REFUSALS.recovered += 1
                             shown = True
                             reasoned = reasoned or isinstance(event, ReasoningEvent)
+                            if keep is not None:
+                                if isinstance(event, ContentEvent):
+                                    text = keep.feed(event.text)
+                                    if attempt.tools and attempt.emit_tool_calls:
+                                        text += keep.finish()  # the entire text in one event
+                                    if not text:
+                                        continue
+                                    event = ContentEvent(text)
+                                elif isinstance(event, (UsageEvent, ToolCallsEvent, DoneEvent, ErrorEvent)):
+                                    if tail := keep.finish():
+                                        yield ContentEvent(tail)
                             yield event
                     finally:
                         # Closing this generator early must abort the upstream request now, not at GC.
@@ -566,9 +586,7 @@ class QwenClient:
         hold_content = bool(request.tools) and request.emit_tool_calls
         offered = set(tool_names(request.tools or [])) if hold_content else set()
         settings = self.settings
-        # Internal TTS repeats and rollover summaries aren't answers for the caller.
-        mlx = (getattr(settings, "mlx_mode", "off") != "off" and request.chat_type not in MEDIA_CHAT_TYPES
-               and request.fallback and not (request.followup and request.history is None))
+        mlx = getattr(settings, "mlx_mode", "off") != "off" and _visible_text(request)
         review = getattr(settings, "mlx_review", "off") if mlx else "off"
         review_plain = review == "all" and not hold_content
         held: list[str] = []

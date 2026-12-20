@@ -39,7 +39,7 @@ export function getVersion() {
   return version;
 }
 
-async function send(path, { method = "GET", body, timeout = 15000, signal } = {}) {
+async function send(path, { method = "GET", body, timeout = 15000, signal, shouldSend } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   const forward = () => controller.abort();
@@ -52,6 +52,8 @@ async function send(path, { method = "GET", body, timeout = 15000, signal } = {}
   let response;
   let text;
   try {
+    // Recheck after waiting for the session, including a token retry.
+    if (shouldSend && !shouldSend()) return;
     response = await fetch(BASE + path, {
       method,
       headers,

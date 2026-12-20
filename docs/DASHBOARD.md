@@ -16,6 +16,9 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   bookmark comes back to it. Below 900 px the rail becomes a bar across the top whose tabs scroll sideways (below 820 px
   only the open tab keeps its name beside its icon). The top bar shows the usage strip (Agent limit, chat limit, reset cards) and the
   update notice on every tab; the captcha and "not responding" banners sit under it.
+- **[Verification from a phone](../README.md#verification-from-a-phone).** The banner's **Verification page** link
+  opens `/ui#verify`. This status-only view shares the dashboard's access, status polling and browser controls.
+  It shows **Recheck proxy tab** only during a local cooldown. Refreshing status never resends a request.
 - **Per-model limits.** Qwen can stop one model (say Qwen4-Max) while the account's chat limit and the other models
   are fine; the usage object lists those in `models` (see `GET /ui/api/usage`). While one is listed the strip says so in
   the warning colour beside "Chat available" ("Qwen4-Max limit reached · back in 11h 10m", "reset time unknown", or
@@ -328,11 +331,12 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   setting's `choices` (compared case-insensitively) or its `min`/`max` is 400 `invalid_request`, e.g.
   `QWEN_CODE_MODE: must be one of off, explicit, prefer, fallback` or `QWEN_CODE_RESERVE: must be from 0 to 100%`,
   and nothing is stored.
-  The settings that widen who can reach the server or choose a program, profile, folder or config it uses are
+  Settings that widen access or choose a program, profile, folder, config or [ntfy alert destination](../README.md#mobile-alerts-with-ntfy) are
   refused with 403 `setting_locked` ("… change this with `qwen-proxy config set`"), set or unset:
   `QWEN_HOST`, `QWEN_PROXY_WIREGUARD`, `QWEN_PUBLIC_URL`, `QWEN_PROXY_ALLOWED_HOSTS`, `QWEN_PROXY_ALLOWED_ORIGINS`,
   `QWEN_PROXY_UI`, `QWEN_PROXY_BROWSER_PATH`, `QWEN_CHROME`, `QWEN_BROWSER_PROFILE`, `QWEN_PROXY_MCP_CONFIG`,
   `QWEN_PROXY_URL`, `QWEN_PROXY_DUMP_SSE`, `QWEN_PROXY_ALLOW_API_RESET`, `QWEN_PROXY_UPDATE_REPO`,
+  `QWEN_PROXY_NTFY_URL`, `QWEN_PROXY_NTFY_TARGET`,
   `QWEN_PROXY_MLX_MODE`, `QWEN_PROXY_MLX_PORT`, `QWEN_PROXY_MLX_URL`, `QWEN_PROXY_MLX_MODEL_ID`,
   `QWEN_PROXY_MLX_AUTO_UPDATE`, `QWEN_PROXY_MLX_REVIEW` (`dashboard.LOCKED`).
   `applied` is true only when the running server now uses the value. When a flag, the environment or a `.env`

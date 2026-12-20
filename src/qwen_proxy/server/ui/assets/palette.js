@@ -4,7 +4,7 @@ import { el } from "./dom.js";
 import { icon } from "./icons.js";
 
 const actions = [];
-let dialog = null;
+let activeDialog = null;
 
 /** `{ id, label, group, keywords?, iconName?, run }`; a later action with the same id replaces the earlier one. */
 export function register(action) {
@@ -25,14 +25,14 @@ function score(action, words) {
 }
 
 export function openPalette() {
-  if (dialog?.open) return;
+  if (activeDialog?.open || location.hash === "#verify") return;
   const opener = document.activeElement;
   const input = el("input", { class: "palette-input", type: "text", placeholder: "Go to a tab or run an action", autocomplete: "off",
     spellcheck: "false", role: "combobox", "aria-expanded": "true", "aria-controls": "palette-list", "aria-autocomplete": "list",
     "aria-label": "Command" });
   const list = el("ul", { class: "palette-list", id: "palette-list", role: "listbox", "aria-label": "Results" });
   const empty = el("div", { class: "palette-empty", hidden: true, text: "Nothing matches" });
-  dialog = el("dialog", { class: "palette", "aria-label": "Command palette" },
+  const dialog = el("dialog", { class: "palette", "aria-label": "Command palette" },
     el("div", { class: "palette-head" }, icon("search", { size: 18 }), input, el("kbd", { text: "Esc" })),
     list, empty,
     el("div", { class: "palette-foot" },
@@ -85,7 +85,7 @@ export function openPalette() {
 
   function run(index) {
     const action = shown[index];
-    if (!action) return;
+    if (!action || !dialog.open || location.hash === "#verify") return;
     dialog.close();
     action.run();
   }
@@ -108,9 +108,10 @@ export function openPalette() {
   });
   dialog.addEventListener("close", () => {
     dialog.remove();
-    dialog = null;
+    if (activeDialog === dialog) activeDialog = null;
     if (opener?.isConnected && document.activeElement === document.body) opener.focus();
   });
+  activeDialog = dialog;
   document.body.append(dialog);
   render();
   dialog.showModal();
@@ -125,9 +126,10 @@ export function initPalette() {
   button.setAttribute("aria-label", "Open the command palette");
   button.addEventListener("click", openPalette);
   document.addEventListener("keydown", (event) => {
+    if (document.body.dataset.tab === "verify") return;
     if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
       event.preventDefault();
-      if (dialog?.open) dialog.close();
+      if (activeDialog?.open) activeDialog.close();
       else if (!document.querySelector("dialog[open]")) openPalette();
     }
   });
