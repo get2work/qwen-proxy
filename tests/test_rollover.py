@@ -20,6 +20,7 @@ from qwen_proxy.rollover import (
     SUMMARY_LABEL, SummaryFailed, decide, parse_mode, reduce, roll_over, summary_problem, tail_budget,
 )
 from qwen_proxy.settings import Settings, get_settings, set_settings
+from qwen_proxy.tools import split_tool_calls
 from qwen_proxy.user_style import ANSWERED, FRAMING
 
 MODEL = "qwen4-max"
@@ -167,6 +168,9 @@ def test_system_messages_of_the_summarized_part_go_first_and_those_in_the_tail_s
      "the reply contains a tool call"),
     (SUMMARY + '\n\n{"tool_calls": [{"name": "read_file", "arguments": {"path": "a.py"}}]}',
      "the reply contains a tool call"),
+    # Not an action lead-in for tagged recovery, but the ordinary reader still sees the call.
+    (SUMMARY + '\n{"tool_calls": [{"name": "read_file", "arguments": {"path": "a.py"}}]} </tool>',
+     "the reply contains a tool call"),
     ("I can't help with that.", "the reply has only 23 characters"),
     (SUMMARY, None),
     # The tool format quoted inside the summary's prose is not a call.
@@ -175,6 +179,15 @@ def test_system_messages_of_the_summarized_part_go_first_and_those_in_the_tail_s
 ])
 def test_a_summary_reply_is_checked(text, problem):
     assert summary_problem(text, TOOLS) == problem
+
+
+def test_a_tagged_example_in_a_summary_is_not_logged(caplog):
+    example = '{"tool_calls": [{"name": "read_file", "arguments": {"path": "private.py"}}] </tool>'
+    assert summary_problem("Example:\n" + example + "\n" + SUMMARY, TOOLS) is None
+    # An ambiguous raw path raises in the tagged reader, not in summary validation.
+    broken = example.replace("private.py", r"C:\Users\new\private.py")
+    assert summary_problem("Checking:\n" + broken, TOOLS).startswith("the reply has only")
+    assert not caplog.records
 
 
 def test_a_summary_over_a_tenth_of_the_cap_or_40000_characters_is_refused():
@@ -302,6 +315,26 @@ async def test_a_failed_summary_sends_the_whole_history_with_one_warning(reply, 
     assert (decision.mode, decision.messages, decision.chars, decision.reason) == ("full", messages, None, why)
     [warning] = warnings(caplog)
     assert "chat chat-old" in warning and why in warning and "whole history" in warning
+
+
+async def test_a_recovered_tagged_image_call_cannot_replace_the_history(caplog):
+    tools = [{"name": "analyze_image", "parameters": {
+        "type": "object", "required": ["path", "question"],
+        "properties": {"path": {"type": "string"}, "question": {"type": "string"}},
+    }}]
+    path = r"C:\Users\Demo\images\dots.png"
+    head = ('Checking:\n{"tool_calls": [{"name":"UseTool","arguments":{"name":"analyze_image",'
+            '"arguments":{"path":"' + path + '","question":"')
+    end = '"}}] </tool>'
+    reply = head + "x" * (714 - len(head) - len(end)) + end
+    [image], content = split_tool_calls(reply, tools)
+    assert (image.name, image.arguments["path"], content) == ("analyze_image", path, "Checking:")
+
+    messages = big_history()
+    decision = await decide(messages, 1, limit=1_500_000, ask=Ask(reply), tools=tools)
+    assert decision.mode == "full" and decision.reason == "the reply contains a tool call"
+    assert decision.messages == messages and decision.dropped == 0 and decision.summary is None
+    assert len(warnings(caplog)) == 1 and path not in caplog.text
 
 
 async def test_the_summary_asked_for_fits_the_cap():

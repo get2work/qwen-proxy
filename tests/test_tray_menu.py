@@ -196,6 +196,8 @@ def test_windows_menu_tracking_and_loop_exit(monkeypatch, desktop):
     import ctypes
 
     monkeypatch.setattr(tray, "sys", SimpleNamespace(platform="win32", stderr=None))
+    # Missing Tk must not prevent the tray from running, even under pythonw without stderr.
+    monkeypatch.setitem(sys.modules, "qwen_proxy.windows_window", None)
     user32 = Mock()
     user32.SetTimer.return_value = 37
     monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: user32, raising=False)
@@ -216,6 +218,8 @@ def test_windows_menu_tracking_and_loop_exit(monkeypatch, desktop):
         user32.GetGUIThreadInfo.return_value = False
         pump(callback, lambda: icon.icon == "running")
         assert "Show Window" not in icon.labels()
+        assert any("Tcl/Tk" in label for label in icon.labels())
+        assert icon["Stop"].enabled and icon["Quit Qwen Proxy"].enabled
         # An unexpected event-loop exit must also close the owned process.
 
     monkeypatch.setattr(Icon, "run", run, raising=False)

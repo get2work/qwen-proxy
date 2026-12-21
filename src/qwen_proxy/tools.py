@@ -70,7 +70,21 @@ _ENVELOPE = re.compile(r'\{[\s,]*"tool_calls"\s*:')
 # A marker for keeping a broken batch together, not a parser for its arguments.
 _DIRECT = re.compile(r'\{\s*"name"\s*:\s*"(?:[^"\\]|\\.)*"\s*:\s*\{')
 _MISSING_ARGS_OPEN = re.compile(r'"(?:arguments|parameters)"\s*:\s*(?="(?:[^"\\]|\\.)*(?:"\s*:|\\?\Z))')
-_MISSING_ITEM = re.compile(r'\{\s*"name"\s*:\s*"[^"\\\x00-\x1f]+"\s*,\s*"arguments"\s*:\s*')
+_MISSING_ITEM = re.compile(r'\{\s*"name"\s*:\s*"([^"\\\x00-\x1f]+)"\s*,\s*"arguments"\s*:\s*')
+_RAW_PATH = re.compile(r'"path"\s*:\s*"([A-Za-z]:(?:\\(?![bfnrtu])[^"\\/:*?<>|\x00-\x1f]+)+)"')
+_TOOL_END = re.compile(r"</tool>|(?:</tool|</too|</to|</t|</|<)\s*\Z")
+_ENCODED_BATCH = re.compile(r'\{(?:[\s,]|\\[rnt])*\\"tool_calls\\"(?:\s|\\[rnt])*:[^"\\]*(?:\\.[^"\\]*)*')
+_TAG_INTENT = re.compile(r"(?:^|[.,] +)(?:i'll|i will|let me) ")
+_TAG_VERB = re.compile(r"(?:check|read|review|inspect|look (?:at|up)|search|fetch|analy[sz]e|compare|trace|investigate)"
+                       r"(?=[ ,.:])")
+_TAG_STATUS = re.compile(r"(?:ready|(?:checking|reading|reviewing|inspecting|looking (?:at|up)|searching|"
+                         r"fetching|analy[sz]ing)\b[^.,]*)[.:]")
+_TAG_EXAMPLE = re.compile(
+    r"^if |\b(?:no|not|never|without|cannot|avoid|skip|refrain|(?:do|wo|ca|should|must|would|could)n't|"
+    r"examples?|samples?|demo\w*|illustrat\w*|quot\w*|hypothetical\w*|pretend\w*|simulat\w*|"
+    r"mock\w*|dry run|syntax|show|explain\w*|would|said|wrote|reported|replied|responded|verbatim|"
+    r"for reference|json|payloads?|schemas?|(?:tool|function|failed) calls?|transcrib\w*|print\w*|paste\w*|display\w*)\b"
+)
 # A blank line doesn't distinguish an action from a displayed example. Accept only a plain action lead-in.
 _ACTION = re.compile(
     r"(?:ready|(?:checking|reading|reviewing|inspecting|looking up|searching|fetching|"
@@ -828,7 +842,7 @@ def _flat_call(text: str, i: int, schemas: dict[str, dict[str, Any] | None],
     return ({"name": name, "arguments": args}, i + 1) if args is not None else None
 
 
-def _checked_value(value: Any, prop: Any) -> bool:
+def _checked_value(value: Any, prop: Any, *, open_arguments: bool = False) -> bool:
     """Check declared array items and nested object fields too, without coercing their values."""
     if not _fits(value, prop):
         return False
@@ -848,7 +862,8 @@ def _checked_value(value: Any, prop: Any) -> bool:
         props, required = prop.get("properties"), prop.get("required", [])
         return (isinstance(props, dict) and isinstance(required, list)
                 and all(isinstance(k, str) and k in value for k in required)
-                and all(_checked_value(v, props.get(k)) for k, v in value.items()))
+                and all((open_arguments and k == "arguments" and isinstance(v, dict) and props.get(k) == {"type": "object"})
+                        or _checked_value(v, props.get(k)) for k, v in value.items()))
     return True
 
 
@@ -1107,6 +1122,147 @@ def _missing_args_batch(text: str, tools: list[OpenAITool], at: int) -> list[Too
     return []
 
 
+def _tagged_head(text: str) -> re.Match[str] | None:
+    """Find a possible batch terminator, ignoring literal tags inside argument strings."""
+    if "<" not in text or not (head := _ENVELOPE.search(text)):
+        return None
+    scanner = _Scanner(text)
+    start, quoted = head.end(), False
+    for tag in _TOOL_END.finditer(text, start):
+        quoted, _ = _raw_state(text, start, tag.start(), quoted, 0)
+        start = tag.end()
+        if quoted and _SPACE.match(text, start).end() < len(text):
+            stop = scanner.object_end(head.start())
+            if not stop or stop[1] or tag.start() < stop[0]:
+                continue
+        return head
+    return None
+
+
+def _tag_in_prose(text: str, head: re.Match[str], tools: list[OpenAITool]) -> bool:
+    """Only an intact, independent envelope may return to the ordinary reader before a tag mention."""
+    try:
+        value, end = _DIRECT_DECODER.raw_decode(text, head.start())
+        if not _is_wrapper(value) or value.keys() != {"tool_calls"} or not value["tool_calls"]:
+            return False
+        tag = _TOOL_END.search(text, end)
+        if not tag or tag.group() != "</tool>" or _GAP.fullmatch(text, end, tag.start()):
+            return False
+        # A continuation or another batch must not expose individual siblings to _find.
+        tail = text[end:]
+        if "{" in tail or not _brackets_closed(tail, len(tail), []) or _NATIVE.search(tail) or _LEGACY.search(tail):
+            return False
+        prefix = text[:head.start()].rstrip()
+        if prefix and not _tagged_action(prefix):
+            return False
+        schemas = _schemas(tools, unique=True)
+        seen = set()
+        for item in value["tool_calls"]:
+            call = _checked_call(item, schemas)
+            if not call:
+                return False
+            seen.add(json.dumps(call, sort_keys=True))
+        return len(seen) == len(value["tool_calls"])
+    except (ValueError, RecursionError):
+        return False
+
+
+def _tagged_arguments(text: str, start: int, scanner: _Scanner) -> tuple[dict[str, Any], int]:
+    try:
+        args, end = _DIRECT_DECODER.raw_decode(text, start)
+    except json.JSONDecodeError as exc:
+        # Only a literal drive path whose EVERY slash is an invalid JSON escape. Never reinterpret e.g. \t.
+        key = text.rfind('"path"', start, exc.pos)
+        path = _RAW_PATH.match(text, key) if key >= 0 else None
+        stop = scanner.object_end(start)
+        if not path or path.start(1) + 2 != exc.pos or not stop or stop[1]:
+            raise
+        end = stop[0]
+        raw = path.group(1)
+        args = _DIRECT_DECODER.decode(text[start:path.start(1)] + raw.replace("\\", "\\\\") + text[path.end(1):end])
+        if args.get("path") != raw or any(_holds_object(v) for v in args.values()):
+            raise
+    path_value = args.get("path")
+    if isinstance(path_value, str) and re.search(r"[\x00-\x1f]", path_value):
+        raise ValueError("control character in path")
+    return args, _SPACE.match(text, end).end()
+
+
+def _tagged_action(prefix: str) -> bool:
+    """One plain paragraph announcing an action, not a quotation, instruction or demonstration."""
+    if len(prefix) > PROSE_LIMIT:
+        return False
+    line = prefix.lower().replace("’", "'")
+    if not re.fullmatch(r"[a-z](?:[a-z0-9 ,.\-]|(?<=[a-z])'(?=[a-z]))*[.:]", line) or _TAG_EXAMPLE.search(line):
+        return False
+    # A preceding observation may describe something that isn't working. Don't take it for the intent.
+    intents = list(_TAG_INTENT.finditer(line))
+    if intents:
+        return "n't" not in line[intents[0].start():] and all(_TAG_VERB.match(line, m.end()) for m in intents)
+    return "n't" not in line and bool(_TAG_STATUS.fullmatch(line))
+
+
+def _tagged_batch(text: str, tools: list[OpenAITool], head: re.Match[str]) -> tuple[list[ToolCall], str]:
+    """A final `] </tool>` batch. Only UseTool may lack its own brace, never its inner call's arguments."""
+    site = re.fullmatch(r"(?:(?!<tool>)(\S[^\r\n]*)\r?\n)?(?:[ \t]*\r?\n)*(?:<tool>[ \t]*(?:\r?\n)?)?",
+                        text[:head.start()])
+    if not site or "," in head.group():
+        return [], text
+    prefix = (site[1] or "").rstrip()
+    if prefix and not _tagged_action(prefix):
+        return [], text
+    i = _SPACE.match(text, head.end()).end()
+    if not text.startswith("[", i):
+        return [], text
+    i = _SPACE.match(text, i + 1).end()
+    schemas = _schemas(tools, unique=True)
+    scanner = _Scanner(text)
+    calls = []
+    seen = set()
+    while item := _MISSING_ITEM.match(text, i):
+        wrapped = item[1] == "UseTool"
+        if wrapped:
+            item = _MISSING_ITEM.match(text, item.end())
+            if not item:
+                return [], text
+        if not text.startswith("{", item.end()):
+            return [], text
+        args, end = _tagged_arguments(text, item.end(), scanner)
+        if not text.startswith("}", end):
+            return [], text
+        end = _SPACE.match(text, end + 1).end()
+        name = item[1]
+        inner = {"name": name, "arguments": args}
+        if wrapped:
+            if text.startswith("}", end):
+                end = _SPACE.match(text, end + 1).end()
+            elif any(_holds_object(v) for v in args.values()):
+                return [], text  # The missing brace could belong to a nested argument.
+        if name in schemas and not _checked_call(inner, schemas):
+            return [], text
+        if wrapped and "UseTool" in schemas:
+            schema = schemas["UseTool"]
+            if (not schema or schema.get("type") != "object" or not _valid_strings(inner)
+                    or not _checked_value(inner, schema, open_arguments=True)):
+                return [], text
+            name, args = "UseTool", inner
+        elif name not in schemas:
+            return [], text
+        key = name, json.dumps(args, sort_keys=True, ensure_ascii=False)
+        if key in seen:
+            return [], text
+        seen.add(key)
+        calls.append(ToolCall(name, args))
+        i = _GAP.match(text, end).end()
+        if text.startswith("]", i):
+            if re.fullmatch(r"\s*(?:\}\s*)?</tool>\s*", text[i + 1:]):
+                return calls, prefix
+            break
+        if text[end:i].strip() != ",":
+            break
+    return [], text
+
+
 def _name_args(obj: Any, *, bare: bool) -> tuple[str, dict[str, Any]] | None:
     """``(name, arguments)`` of a call-shaped object, whatever the name.
 
@@ -1244,10 +1400,24 @@ def _typed(raw: str, schema: Any) -> Any:
         return text if not kinds or "string" in kinds else text.strip()
 
 
+def _markup_matches(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """An encoded envelope can sit in a list or in prose, with no outer object for _json_calls to consume."""
+    if r'\"tool_calls\"' not in text:
+        yield from pattern.finditer(text)
+        return
+    batches = _ENCODED_BATCH.finditer(text)
+    batch = next(batches, None)
+    for match in pattern.finditer(text):
+        while batch and batch.end() <= match.start():
+            batch = next(batches, None)
+        if not batch or match.start() < batch.start():
+            yield match
+
+
 def _native_calls(text: str, names: set[str], schemas: dict[str, Any]) -> tuple[list[_Found], list[tuple[int, int]]]:
     found: list[_Found] = []
     spans: list[tuple[int, int]] = []
-    for match in _NATIVE.finditer(text):
+    for match in _markup_matches(_NATIVE, text):
         spans.append(match.span())
         name = _resolve(match.group(1), names)
         if name is None:
@@ -1268,7 +1438,7 @@ def _inside(pos: int, spans: list[tuple[int, int]]) -> tuple[int, int] | None:
 
 def _legacy_calls(text: str, names: set[str], blocked: list[tuple[int, int]], scanner: _Scanner) -> list[_Found]:
     found = []
-    for match in _LEGACY.finditer(text):
+    for match in _markup_matches(_LEGACY, text):
         if _inside(match.start(), blocked):
             continue
         read = _read_object(text, match.end(), scanner)
@@ -1336,8 +1506,13 @@ def _json_calls(
     listed = -1  # the depth of that list's items
     scanned, quoted, depth = 0, False, 0  # at ``scanned``, counted raw from the broken span's start
     called = -1  # end of the last call of that list
+    encoded = r'\"tool_calls\"' in text
     pos = text.find("{")
     while pos != -1:
+        # Escaped quotes can make every brace inside this string look open through EOF.
+        if encoded and (literal := _ENCODED_BATCH.match(text, pos)):
+            pos = text.find("{", literal.end())
+            continue
         span = _inside(pos, blocked)
         if span:
             pos = text.find("{", span[1])
@@ -1651,12 +1826,27 @@ def split_tool_calls(text: str, tools: list[OpenAITool], *,
     judged examples stay in the text, and anything there that still looks like a call
     to an offered tool is logged (WARNING); so is a wrapper call that reaches no offered
     tool. When no call is found the text is returned as is, less any ``<tool_call>`` line left unclosed.
-    A batch missing an arguments opener stays intact unless ``allow_missing_args_open`` and every item checks out.
+    Batches ending in ``</tool>`` or missing an arguments opener stay intact unless
+    ``allow_missing_args_open`` and every item checks out.
     """
+    # Otherwise _balanced appends the missing brace AFTER the tag, and the fallback
+    # extracts just the intact siblings. A literal tag in an argument is not a terminator.
+    if tools and (head := _tagged_head(text)) and not _tag_in_prose(text, head, tools):
+        if allow_missing_args_open and text.rstrip().endswith("</tool>"):
+            try:
+                calls, content = _tagged_batch(text, tools, head)
+            except (ValueError, RecursionError):
+                calls = []
+            if calls:
+                return calls, content
+        if names := tool_names(tools):
+            _warn_leftovers(text, names, [], [])
+        return [], text
     # Native markup inside a quoted batch is data, too.
     if tools and r'\"tool_calls\"' in text and text.lstrip().startswith('"'):
         try:
-            if _MISSING_ARGS_OPEN.search(_DIRECT_DECODER.decode(text)):
+            quoted = _DIRECT_DECODER.decode(text)
+            if _MISSING_ARGS_OPEN.search(quoted) or _tagged_head(quoted):
                 return [], text
         except ValueError:
             pass

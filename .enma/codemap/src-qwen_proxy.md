@@ -512,6 +512,20 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/rollover.py"
+symbol: "_has_tool_call"
+ordinal: 0
+kind: "how"
+text: "summary_problem already rejects leading _ENVELOPE (includes missing arguments opener batches) and native markup. For offered tools, use tools._tagged_head/_tagged_batch for prefixed tagged recoveries and keep _find even when strict tagged recovery fails. split_tool_calls instead skips _find for those and may log reply excerpts via _warn_leftovers. tests/test_rollover.py covers the 714-character raw path via decide, fallback and excerpt suppression."
+evidence: "`if _tagged_batch(body, tools, head)[0]:`"
+hash: "span2:bbe59d61bb0fe607"
+quote: "quote:5e83669d0f229a39"
+written: "2026-12-20"
+commit: "7071170"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/rollover.py"
 symbol: "decide"
 ordinal: 0
 kind: "how"
@@ -529,13 +543,13 @@ file: "src/qwen_proxy/rollover.py"
 symbol: "reduce"
 ordinal: 0
 kind: "how"
-text: "Wired into chat_cache._roll_over (2026-12-18). reduce() builds the new chat's messages = system messages before the tail + summary_messages() (a user ask + ASSISTANT reply; assistant text renders verbatim in both prompt styles, user/system text goes through context_blocks.split_text in the user style) + messages[tail:]. Groups (group_starts): every non-system message but a tool result starts one; the group holding the first new message is always kept; tail = whole groups from the end within tail_budget = min(limit*TAIL_SHARE, limit - summary pair - new); an orphan first result is skipped. Reduced.dropped = the tail's index among non-system messages, which rebuild() uses to recreate the chat for a move. chars counts like chat_cache._chars (imported lazily: chat_cache imports this module)."
-evidence: "`out = _assemble(messages, tail, pair)`"
-see_also: "tests/test_rollover.py; _scratch/rollover/mutants.py (38/38 killed 2026-12-18)"
-hash: "span2:e33b2c41c3ede277"
-quote: "quote:3a4aded4011e50ee"
-written: "2026-12-18"
-commit: "d970c62"
+text: "ChatCache._roll_over -> roll_over -> decide calls reduce for the reserve and again for a usable summary. The group containing the first new non-system message (core) and everything later stay even if over cap. tail_budget reserves _size(messages[core:]) plus the summary pair naming ALL attachments before core; it adds whole earlier groups from the end up to the share and remaining cap, skipping an orphan result before core. _assemble keeps system/developer messages before tail, the user/assistant summary pair naming only the files actually summarized, then messages[tail:]. _size uses chat_cache._chars on non-system messages. Reduced.dropped counts non-system messages before tail; rebuild uses it to restore the same cut and file list on a move."
+evidence: "`out = _assemble(messages, tail, summary_messages(summary, _summarized_files(messages, tail)))`"
+see_also: "tests/test_rollover.py, tests/test_file_parts.py, tests/test_rollover_wiring.py"
+hash: "span2:fd8f981c99f41893"
+quote: "quote:22290a36d444e57e"
+written: "2026-12-20"
+commit: "7071170"
 by: "coder"
 ---
 
@@ -758,10 +772,10 @@ file: "src/qwen_proxy/tools.py"
 symbol: "_json_calls"
 ordinal: 0
 kind: "how"
-text: "A _DIRECT marker inside scanner.object_end bypasses _read_object for direct salvage. Parsed wrappers with guarded or misplaced keys use keyed salvage. Only a failed ordinary salvage with a guarded start, no earlier calls/markup and remaining budget retries mixed mode. Rejected guarded batches are data. If a rejected keyed/guarded span is followed by a comma, the rejection extends to EOF: `}}` could have closed the envelope early. Tests: test_missing_args_open.py, test_agent_envelopes.py, test_tool_leak_tag.py."
-hash: "span2:051efbf1ee959549"
+text: "_ENCODED_BATCH at a brace is skipped before _read_object. A _DIRECT marker inside scanner.object_end selects direct salvage; parsed wrappers with guarded or misplaced keys try keyed salvage. Only failed ordinary salvage with a guarded start, no earlier calls/markup and remaining budget retries mixed mode. A comma after a rejected keyed or guarded span extends the rejection to EOF: `}}` could close the envelope early. Tests: test_tool_close_tag.py, test_missing_args_open.py, test_agent_envelopes.py, test_tool_leak_tag.py."
+hash: "span2:7549d5fa4b8ec6af"
 written: "2026-12-20"
-commit: "0156b3d"
+commit: "7071170"
 by: "coder"
 ---
 
@@ -782,10 +796,10 @@ file: "src/qwen_proxy/tools.py"
 symbol: "split_tool_calls"
 ordinal: 0
 kind: "how"
-text: "_MISSING_ARGS_OPEN (`\"arguments\":\"key\":`) plus a call start takes a separate path before _find, even with allow_missing_args_open=False. Ordinary object_end would consume `}}` as the envelope end, exposing later siblings to separate extraction. _missing_args_batch inserts `{` once at an exact item prefix and checks every item with _DIRECT_DECODER and _checked_call. A rejected or disabled batch returns the untouched reply, including any native markup. Tests: test_missing_args_open.py and test_brace_delivery.py."
-hash: "span2:a7f9dee80ee923b8"
+text: "Before _find, _tagged_head detects candidate </tool> ends (including cut tags); only _tag_in_prose sends an intact, schema-checked, unique batch with intervening text and no further call syntax back to ordinary parsing. _tagged_batch and _missing_args_batch handle the two all-or-none repairs only when allow_missing_args_open is true. On rejection the entire reply stays text, even native markup. Tests: test_tool_close_tag.py, test_tool_close_delivery.py, test_missing_args_open.py and test_brace_delivery.py."
+hash: "span2:7bb97e6746e75a40"
 written: "2026-12-20"
-commit: "0156b3d"
+commit: "7071170"
 by: "coder"
 ---
 
@@ -794,10 +808,23 @@ file: "src/qwen_proxy/tray.py"
 symbol: "_Tray"
 ordinal: 0
 kind: "how"
-text: "pystray setup on a helper thread sets ready. Main-thread timer tick starts the worker, ignores polls during actions and skips equal idle views. Window and menu share the controller. Install requires identity with the confirmed _View at submit; _install checks the full ProxyStatus again on the worker, including wireguard. tests/test_mac_window.py and tests/test_tray_menu.py drive fake native callbacks."
-hash: "span2:ebbd1d062741f50b"
+text: "pystray setup only signals ready. The GUI thread starts the worker, ignores stale polls and skips equal idle views. Pystray rebuilds the menu after callbacks, so submit refreshes that menu only for window actions. Windows tick clears ready before icon.stop() so Tk never pumps after pystray posts WM_STOP. Install requires the confirmed _View by identity; _install rechecks the complete ProxyStatus, including wireguard."
+see_also: "tests/test_windows_tray.py, tests/test_mac_window.py, tests/test_tray_menu.py"
+hash: "span2:6ade06e1a51ce0f1"
 written: "2026-12-20"
-commit: "0156b3d"
+commit: "7071170"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/tray.py"
+symbol: "_timer"
+ordinal: 0
+kind: "how"
+text: "Windows SetTimer runs the controller and Tk on the pystray thread. GetGUIThreadInfo skips menu tracking (pystray replaces the HMENU on updates); PeekMessageW leaves WM_QUIT for pystray; active blocks reentry from Tk update. tests/test_windows_tray.py uses a fake user32/pystray/Tk loop, not a desktop."
+hash: "span2:1c0ffa2a8210dbf2"
+written: "2026-12-20"
+commit: "7071170"
 by: "frontend"
 ---
 
@@ -806,11 +833,11 @@ file: "src/qwen_proxy/tray.py"
 symbol: "_worker"
 ordinal: 0
 kind: "how"
-text: "With a Mac window, full snapshot changes and server actions reset links. Worker probes running/external snapshots immediately and schedules another attempt after _LINK_RETRY only while MCP is absent. _has_mcp returns False on both timeout and unavailable endpoint. No main-thread probes."
+text: "With either native window, full snapshot changes and server actions reset links. Worker probes running/external snapshots immediately and schedules another attempt after _LINK_RETRY only while MCP is absent. _has_mcp returns False on both timeout and unavailable endpoint. No main-thread probes. Without a window the worker uses _check instead of _offer and does not install."
 see_also: "tests/test_mac_window.py test_missing_mcp_retries_on_worker_until_confirmed; src/qwen_proxy/tray_links.py"
-hash: "span2:a1c230db980096cd"
+hash: "span2:09b823f15ea37eb9"
 written: "2026-12-20"
-commit: "0156b3d"
+commit: "7071170"
 by: "frontend"
 ---
 
@@ -857,11 +884,11 @@ file: "src/qwen_proxy/tray_update.py"
 symbol: "install"
 ordinal: 0
 kind: "how"
-text: "Consumes _pending once. Compares the full frozen ProxyStatus around preflight _verify before stopping an owned child. Reloads settings after confirmed stop for both _offer and _port_available. Even for a stopped snapshot, an occupied port blocks both pip and _restore. The updater test supplies stale stopped status directly; _External.check reports unconfirmed while the port remains busy after a failed health probe."
-see_also: "tests/test_tray_update.py; src/qwen_proxy/tray_process.py _External.check"
-hash: "span2:1678cb282c123e38"
+text: "Consumes _pending once. Compares the full frozen ProxyStatus around preflight _verify before stopping an owned child. Windows checks _windows_git_dir in _offer and again after _verify; _restore uses _local rather than _offer so losing Git during stop doesn't block a verified restart. After confirmed stop, reloads settings for both _offer and _port_available. An occupied port blocks both pip and _restore, even for a stopped snapshot."
+see_also: "tests/test_windows_update.py and tests/test_tray_update.py"
+hash: "span2:708d47cc3a96f948"
 written: "2026-12-20"
-commit: "0156b3d"
+commit: "7071170"
 by: "coder"
 ---
 

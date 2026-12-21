@@ -57,6 +57,7 @@ def kit(monkeypatch, desktop):
     monkeypatch.setattr(tray, "sys", SimpleNamespace(platform="darwin", stderr=sys.stderr, executable="/venv/bin/python"))
     monkeypatch.setattr(tray, "os", Mock())
     monkeypatch.setattr(updates, "installed", lambda: LOCAL)
+    monkeypatch.setattr(tray_update, "sys", tray.sys)
     monkeypatch.setattr(tray_update, "_pending", None)
     monkeypatch.setattr(tray_update, "_local", lambda: LOCAL)
     monkeypatch.setattr(tray_update, "_run", Mock(side_effect=AssertionError("no subprocess")))

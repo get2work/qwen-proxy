@@ -87,7 +87,7 @@ flowchart LR
 | Try a model myself, with files | The dashboard's Chat tab, `http://127.0.0.1:8090/ui#chat` | [The Chat tab](#the-chat-tab) |
 | Send a PDF or other file with a request | A `file` content part | [File attachments](#file-attachments) |
 | Change a setting | `qwen-proxy config set KEY VALUE`, or the dashboard's Settings tab | [Configuration](#configuration) |
-| Update qwen-proxy | `qwen-proxy update` prints the command | [Updates](#updates) |
+| Update qwen-proxy | **Check for Updates** in the control window, or `qwen-proxy update` for the manual command | [Updates](#updates) |
 | Delete old chats it created | `qwen-proxy chats prune` | [Chat titles and cleanup](#chat-titles-and-cleanup) |
 | Let Claude Code or another local agent ask Qwen | Choose Streamable HTTP and paste the **MCP (HTTP)** URL printed by `qwen-proxy` | [Use Qwen from other agents](#use-qwen-from-other-agents) |
 | Understand an error | Look up its `code` | [Errors](#errors), [Troubleshooting](#troubleshooting) |
@@ -213,10 +213,12 @@ qwen-proxy tray install
 
 This creates a launcher for your user account. Open it normally:
 
-- **macOS:** In Finder, open `~/Applications/Qwen Proxy.app`. The [control window](docs/desktop.md) opens alongside the menu bar icon. Closing the window leaves the proxy running. Choose **Show Window** from the menu bar to bring it back.
-- **Windows:** Open **Qwen Proxy** from the Start menu. Right-click its icon in the notification area by the clock.
+- **macOS:** In Finder, open `~/Applications/Qwen Proxy.app`. Click the menu bar icon for the menu.
+- **Windows:** Open **Qwen Proxy** from the Start menu. Right-click the icon by the clock for the menu. The launcher uses the virtual environment's `pythonw.exe`. The window needs `tkinter` (select **Tcl/Tk and IDLE** in the Python.org installer).
 
-Opening the app starts the server without a terminal. Only one tray controller runs at a time. Use its menu to **Start**, **Stop** or **Restart** the server, **Open Dashboard**, or **Quit Qwen Proxy**. **Launch at Login** is off by default and applies only to your account. **Check for Updates** installs nothing. On macOS, eligible installations let you [install the update](#updates) from the control window.
+The launcher starts the server without a terminal. The [control window](docs/desktop.md) shows server status and connection links. Closing it only hides the window. Choose **Show Window** from the menu to bring it back. Windows versions without **Show Window** are tray-only. Use the [manual upgrade steps](docs/desktop.md#update-an-existing-installation-once) to move to a version with the window.
+
+Use **Start**, **Stop** or **Restart** in the window or menu. **Stop** leaves the controller open. The menu also has **Open Dashboard**, **Launch at Login** (off by default, just for your account) and **Quit Qwen Proxy**. Only one controller runs at a time.
 
 Keep the virtual environment in place: the launcher uses its Python. The server reads your usual [saved settings](#configuration) (`~/.qwen-proxy/config.env` by default), including [WireGuard](#wireguard). The app doesn't change your shell configuration. Use `qwen-proxy config set` for settings you need outside the terminal rather than relying on shell variables or one-off flags.
 
@@ -300,9 +302,9 @@ The default Chrome profile (`~/.qwen/browser-profile`) and DevTools port (9222) 
 
 ## Updates
 
-qwen-proxy never installs updates automatically. The Windows notification area app, dashboard and CLI only check for updates.
+qwen-proxy never installs updates automatically. The dashboard and CLI only check for updates.
 
-**macOS:** If you installed from the official Git URL with pip in a writable, isolated virtual environment, choose **Check for Updates** in the app. If an update is available, choose **Install Update…** in the [control window](docs/desktop.md#subsequent-updates), review the commit and confirm. The app stops the proxy and relaunches after installation.
+**macOS and Windows:** Choose **Check for Updates**. If **Install Update…** is enabled in the [control window](docs/desktop.md#subsequent-updates), review the commit and confirm. The controller stops its server, installs that commit in the same virtual environment and relaunches without a terminal. Only pip installs from the official Git URL in a writable, isolated virtual environment qualify.
 
 **Manual update:** If you use the [menu bar or notification area app](#menu-bar-and-notification-area), choose **Quit Qwen Proxy** and repeat its install steps in the same virtual environment. Otherwise, stop qwen-proxy and run:
 

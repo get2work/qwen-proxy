@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
 import webbrowser
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -64,6 +66,9 @@ def _offer() -> tuple[str, str | None]:
     message = _check_message(result)
     if not result["enabled"] or result["error"] or not result["behind"]:
         return message, None
+    # The foreground CLI can keep qwen-proxy.exe locked across pip's reinstall.
+    if sys.platform == "win32" and Path(sys.executable).name.lower() != "pythonw.exe":
+        return "Update available. Quit, then open Qwen Proxy from the Start menu.", None
     if not sha or sha != (result["latest"] or {}).get("sha"):
         return message + ". Update this installation manually.", None
     return message, sha
@@ -182,8 +187,8 @@ def _install(process: Any, view: _View, target: str | None) -> None:
     process.close()
 
 
-def _worker(commands: queue.Queue, results: queue.Queue, mac: bool = False) -> None:
-    version = _version() if mac else __version__
+def _worker(commands: queue.Queue, results: queue.Queue, windowed: bool = False) -> None:
+    version = _version() if windowed else __version__
     links = ()
     linked = target = None
     retry_links_at = None
@@ -209,7 +214,7 @@ def _worker(commands: queue.Queue, results: queue.Queue, mac: bool = False) -> N
             else:
                 results.put((action, None))
                 return
-        elif mac and action == "install":
+        elif windowed and action == "install":
             try:
                 _install(process, view, target)
             except RuntimeError as exc:
@@ -224,7 +229,7 @@ def _worker(commands: queue.Queue, results: queue.Queue, mac: bool = False) -> N
             try:
                 if process is None and action in ("auto", "start"):
                     process = tray_process.ProxyProcess()
-                if mac and action == "check":
+                if windowed and action == "check":
                     target = None  # A failed check must revoke even a previously valid offer.
                     notice, target = _offer()
                 else:
@@ -248,7 +253,7 @@ def _worker(commands: queue.Queue, results: queue.Queue, mac: bool = False) -> N
                 snapshot = process.status()
             except Exception as exc:
                 snapshot = tray_process.ProxyStatus("error", f"Cannot read proxy status: {exc}")
-        if mac and (snapshot != linked or action in ("start", "stop", "restart", "install")):
+        if windowed and (snapshot != linked or action in ("start", "stop", "restart", "install")):
             links = ()
             linked = snapshot
             retry_links_at = time.monotonic() if snapshot.state in ("running", "external") else None
@@ -278,6 +283,7 @@ class _Tray:
         self.commands = queue.Queue()
         self.results = queue.Queue()
         self.relaunch = False
+        self.window_warning = ""
         self.window = window_factory(self) if window_factory else None
         self.worker = threading.Thread(target=_worker, args=(self.commands, self.results, self.window is not None),
                                        name="tray-proxy")
@@ -315,7 +321,7 @@ class _Tray:
             return self.busy not in ("quit", "install")
         return not self.closing and not self.busy and self.view.allows(action)
 
-    def submit(self, action: str, *, confirmed: _View | None = None) -> None:
+    def submit(self, action: str, *, confirmed: _View | None = None, from_menu: bool = False) -> None:
         if action == "install" and (not self.window or confirmed is not self.view):
             return
         now = time.monotonic()
@@ -329,15 +335,22 @@ class _Tray:
         self.commands.put((action, self.view))
         if self.window:
             self.window.refresh()
-            self.icon.update_menu()
+            # pystray rebuilds the menu itself after a menu action.
+            if not from_menu:
+                self.icon.update_menu()
 
     def menu(self, pystray: Any):
         item, menu = pystray.MenuItem, pystray.Menu
 
         def button(label, action, **kwargs):
-            return item(label, lambda: self.submit(action), enabled=lambda _: self.enabled(action), **kwargs)
+            return item(label, lambda: self.submit(action, from_menu=True),
+                        enabled=lambda _: self.enabled(action), **kwargs)
 
-        window = [item("Show Window", lambda: self.window.show())] if self.window else []
+        window = []
+        if self.window:
+            window.append(item("Show Window", lambda: self.window.show(), default=sys.platform == "win32"))
+        elif self.window_warning:
+            window.append(item(self.window_warning, None, enabled=False))
         return menu(
             item(lambda _: self.title(), None, enabled=False),
             item(lambda _: self.message(), None, enabled=False, visible=lambda _: bool(self.message())),
@@ -370,6 +383,7 @@ class _Tray:
                 action, view = self.results.get_nowait()
                 if view is None:
                     self.relaunch = action == self.busy == "install"
+                    self.ready.clear()  # Don't let another Tk update consume pystray's posted stop.
                     self.icon.stop()
                     return
                 if self.busy and action != self.busy:
@@ -383,31 +397,35 @@ class _Tray:
             self.icon.title = self.title()
             mark = {"start": "starting", "restart": "starting", "quit": "stopping", "stop": "stopping",
                     "install": "stopping"}.get(self.busy, self.view.state)
-            if mark == "stop_failed":
+            if mark in ("stop_failed", "unconfirmed"):
                 mark = "error"
             if mark != self.mark:
                 self.icon.icon = image(mark)
                 self.mark = mark
+            if self.window and sys.platform == "win32":
+                self.window.pump()
         except Exception as exc:
             # Never let Python exceptions escape a native timer callback.
             self.failure = exc
+            self.ready.clear()
             self.icon.stop()
 
     def run(self) -> None:
         try:
-            with _timer(self.tick):
+            with _timer(self.tick, windowed=self.window is not None):
                 # pystray calls setup on a helper thread, even on macOS.
                 self.icon.run(setup=lambda _: self.ready.set())
             if self.failure:
                 raise self.failure
         finally:
+            self.ready.clear()
             if self.worker.is_alive():
                 self.commands.put(("shutdown", None))
                 self.worker.join()
 
 
 @contextmanager
-def _timer(tick):
+def _timer(tick, *, windowed=False):
     """Drain worker results on the native loop, not while a menu is being tracked."""
     if sys.platform == "darwin":
         from Foundation import NSTimer
@@ -429,15 +447,28 @@ def _timer(tick):
         info = GuiThreadInfo(ctypes.sizeof(GuiThreadInfo))
         menu_mode = 0x04 | 0x10  # GUI_INMENUMODE | GUI_POPUPMENUMODE
 
+        msg = wintypes.MSG()
+        active = False
+
         @ctypes.WINFUNCTYPE(None, wintypes.HWND, wintypes.UINT, ctypes.c_size_t, wintypes.DWORD)
         def pump(*_):
-            # pystray destroys the old HMENU on every update.
-            if user32.GetGUIThreadInfo(threading.get_native_id(), ctypes.byref(info)) and info.flags & menu_mode:
+            nonlocal active
+            if active:  # Tcl's update and modal dialogs can dispatch WM_TIMER recursively.
                 return
-            tick()
+            active = True
+            try:
+                # pystray destroys the old HMENU on every update.
+                if user32.GetGUIThreadInfo(threading.get_native_id(), ctypes.byref(info)) and info.flags & menu_mode:
+                    return
+                # Leave WM_QUIT for pystray's GetMessage, not Tk's nested event loop.
+                if windowed and user32.PeekMessageW(ctypes.byref(msg), None, 0x12, 0x12, 0):
+                    return
+                tick()
+            finally:
+                active = False
 
         user32.SetTimer.restype = ctypes.c_size_t
-        token = user32.SetTimer(None, 0, 200, pump)
+        token = user32.SetTimer(None, 0, 25 if windowed else 200, pump)
         if not token:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
@@ -458,13 +489,27 @@ def main() -> int:
         return _error("the [tray] extra supports macOS and Windows only")
     if threading.current_thread() is not threading.main_thread():
         return _error("start the tray on the main thread")
+
+    windows_window = None
+
+    def create_windows_window(controller):
+        nonlocal windows_window
+        try:
+            from .windows_window import WindowsWindow
+
+            windows_window = WindowsWindow(controller)
+        except Exception as exc:
+            controller.window_warning = "Tray only. Add Tcl/Tk in the Python installer to enable the window."
+            if sys.stderr is not None:
+                print(f"{_NAME}: {controller.window_warning} ({exc})", file=sys.stderr)
+        return windows_window
+
     try:
         with tray_process.single_instance() as acquired:
             if not acquired:
                 return 0
             import pystray
 
-            window_factory = None
             if sys.platform == "darwin":
                 import AppKit
 
@@ -473,11 +518,18 @@ def main() -> int:
                 app = AppKit.NSApplication.sharedApplication()
                 app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
                 window_factory = MacWindow
+            else:
+                window_factory = create_windows_window
             controller = _Tray(pystray, window_factory)
             controller.run()
-        if controller.relaunch and sys.platform == "darwin":
+        if controller.relaunch:
             try:
-                os.execv(sys.executable, [sys.executable, "-I", "-m", "qwen_proxy.tray"])
+                if sys.platform == "darwin":
+                    os.execv(sys.executable, [sys.executable, "-I", "-m", "qwen_proxy.tray"])
+                else:
+                    python = str(Path(sys.executable).with_name("pythonw.exe"))
+                    subprocess.Popen([python, "-I", "-m", "qwen_proxy.tray"], creationflags=subprocess.CREATE_NO_WINDOW,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except OSError:
                 controller.window.relaunch_failed()
                 return _error("update installed, but relaunch failed. Open Qwen Proxy again.")
@@ -485,6 +537,10 @@ def main() -> int:
         return _error(f'install the [tray] extra with pystray and Pillow ("qwen-proxy[tray]"): {exc}')
     except Exception as exc:
         return _error(f"could not run the tray: {exc}")
+    finally:
+        if windows_window is not None:
+            with suppress(Exception):
+                windows_window.destroy()
     return 0
 
 

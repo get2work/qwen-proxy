@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 
 from .attachments import part_names
 from .errors import AuthError, CaptchaRequired, RateLimited
-from .tools import _ENVELOPE, _NATIVE, _find
+from .tools import _ENVELOPE, _NATIVE, _find, _tagged_batch, _tagged_head
 
 if TYPE_CHECKING:
     from .contracts import Message, OpenAITool, StreamEvent
@@ -118,12 +118,23 @@ def summary_prompt(max_chars: int = SUMMARY_MAX_CHARS) -> str:
     )
 
 
+def _has_tool_call(body: str, tools: list[OpenAITool]) -> bool:
+    # split_tool_calls would log excerpts and skip _find when a tagged batch fails validation.
+    if head := _tagged_head(body):
+        try:
+            if _tagged_batch(body, tools, head)[0]:
+                return True
+        except (ValueError, RecursionError):
+            pass
+    return bool(_find(body, tools)[0])
+
+
 def summary_problem(text: str | None, tools: list[OpenAITool] | None = None, *, limit: int | None = None) -> str | None:
     """Why ``text`` is not a usable summary, or None."""
     body = (text or "").strip()
     if not body:
         return "the reply was empty"
-    if _ENVELOPE.match(body) or _NATIVE.search(body) or (tools and _find(body, tools)[0]):
+    if _ENVELOPE.match(body) or _NATIVE.search(body) or (tools and _has_tool_call(body, tools)):
         return "the reply contains a tool call"
     if len(body) < SUMMARY_MIN_CHARS:
         return f"the reply has only {len(body)} characters"
