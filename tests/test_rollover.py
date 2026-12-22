@@ -337,6 +337,20 @@ async def test_a_recovered_tagged_image_call_cannot_replace_the_history(caplog):
     assert len(warnings(caplog)) == 1 and path not in caplog.text
 
 
+async def test_a_recovered_batch_with_repeated_pairs_cannot_replace_the_history(caplog):
+    pair = '"name": "read_file", "arguments": {"path": "private.py"}'
+    prose = "The parser is fixed and its tests pass. " * 12 + "\n\nLet me read the next file."
+    reply = prose + '\n\n{"tool_calls": [{' + pair + ", " + pair.replace("private", "other") + "}]"
+    calls, content = split_tool_calls(reply, TOOLS)
+    assert ([c.arguments["path"] for c in calls], content) == (["private.py", "other.py"], prose)
+
+    messages = big_history()
+    decision = await decide(messages, 1, limit=1_500_000, ask=Ask(reply), tools=TOOLS)
+    assert decision.mode == "full" and decision.reason == "the reply contains a tool call"
+    assert decision.messages == messages and decision.summary is None
+    assert len(warnings(caplog)) == 1 and "private.py" not in caplog.text
+
+
 async def test_the_summary_asked_for_fits_the_cap():
     ask = Ask(SUMMARY)
     await decide(big_history(), 1, limit=200_000, ask=ask, chat_id="chat-old")

@@ -27,6 +27,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from typing import Any
 
 from .contracts import Message, OpenAITool, ToolCall
@@ -71,6 +72,11 @@ _ENVELOPE = re.compile(r'\{[\s,]*"tool_calls"\s*:')
 _DIRECT = re.compile(r'\{\s*"name"\s*:\s*"(?:[^"\\]|\\.)*"\s*:\s*\{')
 _MISSING_ARGS_OPEN = re.compile(r'"(?:arguments|parameters)"\s*:\s*(?="(?:[^"\\]|\\.)*(?:"\s*:|\\?\Z))')
 _MISSING_ITEM = re.compile(r'\{\s*"name"\s*:\s*"([^"\\\x00-\x1f]+)"\s*,\s*"arguments"\s*:\s*')
+_PAIR = re.compile(r'"name"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*"arguments"\s*:\s*(?=\{)')
+# After a _PAIR's arguments: another pair, or the text cut inside one or inside a repeated key.
+_PAIR_AGAIN = re.compile(
+    r'\s*,\s*"(?:name"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*"arguments"|name"[^{}\[\]]*\Z|(?:'
+    + "|".join(key[:n] for key in ("name", "arguments") for n in range(1, len(key) + 1)) + r')(?:\\[^{}\[\]]*|"\s*)?\Z)')
 _RAW_PATH = re.compile(r'"path"\s*:\s*"([A-Za-z]:(?:\\(?![bfnrtu])[^"\\/:*?<>|\x00-\x1f]+)+)"')
 _TOOL_END = re.compile(r"</tool>|(?:</tool|</too|</to|</t|</|<)\s*\Z")
 _ENCODED_BATCH = re.compile(r'\{(?:[\s,]|\\[rnt])*\\"tool_calls\\"(?:\s|\\[rnt])*:[^"\\]*(?:\\.[^"\\]*)*')
@@ -85,6 +91,9 @@ _TAG_EXAMPLE = re.compile(
     r"mock\w*|dry run|syntax|show|explain\w*|would|said|wrote|reported|replied|responded|verbatim|"
     r"for reference|json|payloads?|schemas?|(?:tool|function|failed) calls?|transcrib\w*|print\w*|paste\w*|display\w*)\b"
 )
+_INLINE = re.compile(r"`[^`\n]+`|\"[^\"\n]+\"|“[^”\n]+”")
+# A colon, tag, quote or fence that introduces something, once each _INLINE quote is out.
+_INTRODUCES = re.compile(r":[^\w:]*$|</?[a-z!]|^\s*>|~~~|[`\"“„«]|(?<!\w)'", re.MULTILINE)
 # A blank line doesn't distinguish an action from a displayed example. Accept only a plain action lead-in.
 _ACTION = re.compile(
     r"(?:ready|(?:checking|reading|reviewing|inspecting|looking up|searching|fetching|"
@@ -398,11 +407,26 @@ class _Scanner:
         self.guarded: set[int] = set()  # broken batches that must not be rescanned item by item
         self._first_start: int | None = None
         self._pos: list[int] | None = None
+        self._pairs: list[int] | None = None
 
     def envelope(self, start: int) -> tuple[int, str] | None:
         if start in self.failed:
             return None
         return _balanced(self.text, start, self.failed, self.guarded)
+
+    def repeats(self, start: int) -> bool:
+        """Whether an object in the ``{...}`` at ``start`` gives a name and arguments and then another pair (the text
+        may end inside it). One inside a pair's arguments is data."""
+        if self._pairs is None:
+            self._pairs, i = [], 0
+            while pair := _PAIR.search(self.text, i):
+                end = self.object_end(pair.end())
+                i = pair.end() if end is None or end[1] else end[0]
+                if _PAIR_AGAIN.match(self.text, i):
+                    self._pairs.append(pair.start())
+        k = bisect.bisect_left(self._pairs, start)
+        stop = self.object_end(start)
+        return k < len(self._pairs) and (not stop or self._pairs[k] < stop[0])
 
     def object_end(self, start: int) -> tuple[int, int] | None:
         """End (exclusive) of the ``{...}`` at ``start`` and how many ``}`` are missing at the end of text.
@@ -685,6 +709,18 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _call_run(runs: list[tuple[dict[str, Any], ...]], pairs: list[tuple[str, Any]]) -> Any:
+    """As :func:`_unique_object`, but ``"name": X, "arguments": {...}`` given over and over is a tuple of calls
+    (no JSON value reads as one), also added to ``runs``: the ``}, {`` between them is missing (live 2026-12-21)."""
+    if len(pairs) < 4 or len(pairs) % 2 or not all(
+            key == ("name", "arguments")[n % 2] and isinstance(value, (str, dict)[n % 2])
+            for n, (key, value) in enumerate(pairs)):
+        return _unique_object(pairs)
+    run = tuple(dict(pairs[n:n + 2]) for n in range(0, len(pairs), 2))
+    runs.append(run)
+    return run
+
+
 def _finite_number(raw: str) -> float:
     value = float(raw)
     # Compare decimal values as written and as JSON will send them, not the binary approximation of e.g. 0.1.
@@ -914,7 +950,10 @@ def _salvage(text: str, start: int, names: set[str], fenced: bool,
 
     Direct argument dictionaries need their own unfenced paragraph and an intact list. Only the outer ``}`` may
     be absent; every sibling must pass the same schema checks. Keyed calls require the outer brace too, even
-    when mixed with a bare scalar or colon-for-comma sibling. Inline and fenced forms stay text."""
+    when mixed with a bare scalar or colon-for-comma sibling. Inline and fenced forms stay text.
+
+    ``pairs`` reads a keyed batch in which at least one object holds several calls (:func:`_call_run`). It may follow
+    prose that announces an action (:func:`_shown`), and the outer ``}`` may be absent."""
     head = _ENVELOPE.match(text, start)
     i = _SPACE.match(text, head.end()).end() if head else -1
     if not text.startswith("[", i):
@@ -922,9 +961,29 @@ def _salvage(text: str, start: int, names: set[str], fenced: bool,
     if mode:
         previous = text[text.rfind("\n", 0, start - 1) + 1:start] if start else ""
         prefix = text[:start].strip()
-        if previous.strip() or fenced or (prefix and not _ACTION.fullmatch(prefix)) or "," in text[start:i]:
+        shown = _shown(prefix) if mode == "pairs" else (
+            previous.strip() or prefix and not _ACTION.fullmatch(prefix))
+        if fenced or shown or "," in text[start:i]:
             return None
     calls = []
+    if mode == "pairs":
+        runs: list[tuple[dict[str, Any], ...]] = []
+        decoder = json.JSONDecoder(object_pairs_hook=partial(_call_run, runs), parse_constant=_no_constant,
+                                   parse_float=_finite_number)
+        try:
+            items, end = decoder.raw_decode(text, i)
+        except ValueError:
+            return None
+        # A run that is not an item of the list itself sits in some call's arguments.
+        if not runs or sum(isinstance(item, tuple) for item in items) != len(runs) or text[end:].strip() not in ("", "}"):
+            return None
+        for item in items:
+            for member in item if isinstance(item, tuple) else (item,):
+                call = _checked_call(member, schemas)
+                if call is None:
+                    return None
+                calls.append(call)
+        return len(text.rstrip()), {"tool_calls": calls}
     if mode == "keyed":
         # Re-read the original, not the comma/bracket-repaired or last-key-wins version.
         try:
@@ -1007,6 +1066,16 @@ def _salvage_site(text: str, pos: int, fences: list[tuple[int, int]]) -> bool | 
     if end + 1 != pos or not _JSON_FENCE.fullmatch(text[start:end].rstrip("\r")):
         return None
     return True
+
+
+def _shown(prefix: str) -> bool:
+    """Whether the prose before a batch may be showing it: its last paragraph does not announce an action, or an
+    earlier one introduces quoted material."""
+    if not prefix:
+        return False
+    *earlier, last = re.split(r"\n\s*\n", prefix)
+    said = [_INLINE.sub("x", part.lower().replace("’", "'")) for part in earlier]
+    return not _tagged_action(last.strip()) or any(_INTRODUCES.search(part) or _TAG_EXAMPLE.search(part) for part in said)
 
 
 def _brackets_closed(text: str, end: int, skip: list[tuple[int, int]]) -> bool:
@@ -1491,7 +1560,7 @@ def _list_item(text: str, start: int, end: int, colon: bool) -> bool:
 def _json_calls(
     text: str, names: set[str], blocked: list[tuple[int, int]], rejected: list[tuple[int, int, str]],
     dropped: list[tuple[int, int, str]], scanner: _Scanner, data: list[tuple[int, int]],
-    between: list[tuple[int, int]], schemas: dict[str, dict[str, Any] | None],
+    between: list[tuple[int, int]], schemas: dict[str, dict[str, Any] | None], pairs: bool,
 ) -> list[_Found]:
     """JSON calls; ``data`` collects the span of every JSON value read and of every call-shaped ``{`` that does not
     parse but whose brackets close, so nothing inside them is taken for a call; ``between`` the broken text between
@@ -1532,10 +1601,13 @@ def _json_calls(
         read = None if direct_end else _read_object(text, pos, scanner)
         keyed = False
         if read and _is_wrapper(read[1]):
-            keyed = pos in scanner.guarded or any(_misplaced(c, schemas) for c in read[1]["tool_calls"])
+            keyed = (pos in scanner.guarded or any(_misplaced(c, schemas) for c in read[1]["tool_calls"])
+                     or not envelope and scanner.repeats(pos))
             if keyed:
                 direct_end = read[0]
                 read = None
+        elif envelope and read is None and scanner.repeats(pos):
+            scanner.guarded.add(pos)
         if read is None and salvages < _SALVAGES and envelope:
             if fences is None:
                 fences = [m.span() for m in _FENCE.finditer(text)]
@@ -1548,9 +1620,12 @@ def _json_calls(
                 try:
                     read = _salvage(text, pos, names, fenced, schemas, mode)
                     # A malformed sibling can hide an intact keyed call from the whole-object reader.
-                    if not read and not mode and pos in scanner.guarded and not earlier and salvages < _SALVAGES:
+                    # After a rejected batch the reply shows them, or damaged both.
+                    whole = keyed and pairs and scanner.repeats(pos) and pos == min(scanner.guarded, default=pos)
+                    retry = "pairs" if whole else "mixed" if not mode and pos in scanner.guarded else ""
+                    if not read and retry and not earlier and salvages < _SALVAGES:
                         salvages += 1
-                        read = _salvage(text, pos, names, fenced, schemas, "mixed")
+                        read = _salvage(text, pos, names, fenced, schemas, retry)
                 except RecursionError:
                     read = None
                 # Closers after it that close prose before it make it part of that code, not the reply's tail.
@@ -1711,11 +1786,12 @@ def _prose_after(text: str, pos: int, markup: list[tuple[int, int]]) -> int:
 
 
 def _find(
-    text: str, tools: list[OpenAITool],
+    text: str, tools: list[OpenAITool], *, pairs: bool = True,
 ) -> tuple[list[_Found], list[tuple[int, int]], list[tuple[int, int, str]], list[tuple[int, int, str]]]:
     """Kept calls in text order, every span of call markup (for content stripping),
     ``(start, end, reason)`` of each call that was found but not kept, and ``(start, end, chain)``
-    of each wrapper call that reached no offered tool."""
+    of each wrapper call that reached no offered tool. ``pairs`` lets a batch with calls run together in one object
+    be recovered."""
     names = set(tool_names(tools))
     if not names or not text:
         return [], [], [], []
@@ -1728,7 +1804,7 @@ def _find(
     blocked = native_spans + [(f.start, f.end) for f in legacy]
     data: list[tuple[int, int]] = []
     between: list[tuple[int, int]] = []
-    json_calls = _json_calls(text, names, blocked, rejected, dropped, scanner, data, between, schemas)
+    json_calls = _json_calls(text, names, blocked, rejected, dropped, scanner, data, between, schemas, pairs)
     # Markup in a JSON string is what an argument says (a file that documents the native form), not a call.
     native_spans = [span for span in native_spans if not _inside(span[0], data)]
     calls = [c for c in native + legacy if not _inside(c.start, data)] + json_calls
@@ -1826,8 +1902,8 @@ def split_tool_calls(text: str, tools: list[OpenAITool], *,
     judged examples stay in the text, and anything there that still looks like a call
     to an offered tool is logged (WARNING); so is a wrapper call that reaches no offered
     tool. When no call is found the text is returned as is, less any ``<tool_call>`` line left unclosed.
-    Batches ending in ``</tool>`` or missing an arguments opener stay intact unless
-    ``allow_missing_args_open`` and every item checks out.
+    Batches ending in ``</tool>``, missing an arguments opener or with calls run together in
+    one object stay intact unless ``allow_missing_args_open`` and every item checks out.
     """
     # Otherwise _balanced appends the missing brace AFTER the tag, and the fallback
     # extracts just the intact siblings. A literal tag in an argument is not a terminator.
@@ -1863,7 +1939,7 @@ def split_tool_calls(text: str, tools: list[OpenAITool], *,
         if names := tool_names(tools):
             _warn_leftovers(text, names, [], [])
         return [], text
-    calls, markup, rejected, dropped = _find(text, tools)
+    calls, markup, rejected, dropped = _find(text, tools, pairs=allow_missing_args_open)
     native_spans = [s for s in markup if _NATIVE.fullmatch(text, *s)]
     # Every kept call and every duplicate of one; a call the guards dropped stays as text.
     kept_out = {(start, end) for start, end, _ in rejected}
