@@ -22,7 +22,16 @@ Use these steps for a tray-only version or a manual upgrade. On Windows, the lau
 
 - Use **Start**, **Stop** or **Restart** in the window or menu. **Stop** leaves the app open. **Restart** reloads saved settings.
 - Choose **Open Dashboard** from the menu to open the local web UI in your browser.
-- **Closing the window only hides it.** Choose **Show Window** from the icon's menu to bring it back. **Quit** in the window or **Quit Qwen Proxy** in the menu exits the app and stops only the server it started.
+- **Closing the window only hides it.** Open Qwen Proxy again from Finder or the Start menu, or choose **Show Window** from the icon's menu, to bring it back. Opening it again also restarts a server that failed, but not one you stopped. **Quit** in the window or **Quit Qwen Proxy** in the menu exits the app and stops only the server it started.
+
+**If the server doesn't start,** the window shows the full reason under the status. The menu shows a shortened version. When the problem can clear by itself, such as a busy port or a WireGuard tunnel that isn't connected yet, the status says **Retrying** and the app tries again about every 5 seconds for up to 2 minutes. Choose **Start** to try immediately or **Stop** to cancel.
+
+**If the app itself can't start,** a dialog says what failed and what to do, such as the command that repairs a missing package. If you started it from a terminal, the reason appears there instead.
+
+**If Qwen Proxy is not responding,** the app never closes the running copy for you:
+
+- **Windows:** Open it again from the Start menu. After a few seconds, a message explains how to quit the running copy.
+- **macOS:** The same message can appear, but macOS may pass the request to the running copy instead, and then nothing happens. If **Qwen Proxy** is listed under **Force Quit** in the Apple menu, quit it there. Menu bar apps may not be listed. Otherwise, run `pkill -f 'qwen_proxy\.tray'` in Terminal. Then open the app again.
 
 **Already running in a terminal?** If the app detects that proxy on the configured port, it shows the local links but can't stop, restart or update it. Press `Ctrl+C` in the original terminal, wait for the app to show **Stopped**, then choose **Start**.
 
@@ -55,4 +64,4 @@ If the app started the proxy with a [WireGuard listener](../README.md#wireguard)
 
 The app reads your [saved settings](../README.md#configuration) (`~/.qwen-proxy/config.env` by default). Use `qwen-proxy config set KEY VALUE` and restart the server rather than relying on shell variables or one-off flags.
 
-If the app starts before the WireGuard tunnel is ready at login, connect the tunnel and choose **Start**.
+If the app starts before the WireGuard tunnel is ready at login, connect the tunnel. The app keeps retrying for up to 2 minutes; after that, choose **Start**.

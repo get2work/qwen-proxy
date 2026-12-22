@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from qwen_proxy import tray, tray_icon, tray_install, tray_process, updates
+from qwen_proxy import tray, tray_icon, tray_install, tray_process, tray_show, updates
 from qwen_proxy.tray_process import ProxyStatus
 
 URL = "http://127.0.0.1:8134/ui"
@@ -20,6 +20,16 @@ RUNNING = ProxyStatus("running", "Running on port 8134", URL)
 STOPPED = ProxyStatus("stopped", "Stopped")
 STOP_FAILED = ProxyStatus("stop_failed", "Server did not stop")
 EXTERNAL = ProxyStatus("external", "Running outside the tray", URL)
+
+
+def failed(message, retry):
+    status = ProxyStatus("error", message)
+    object.__setattr__(status, "retry", retry)
+    return status
+
+
+BUSY = failed("Port 8134 is still held by the previous server. Details: ~/.qwen-proxy/logs/tray-server.log", True)
+BROKEN = failed("Cannot read server settings", False)
 
 
 class Item:
@@ -123,6 +133,10 @@ def desktop(monkeypatch):
     monkeypatch.setattr(tray_install, "set_login", process.set_login)
     monkeypatch.setattr(tray, "image", lambda state: state)
     monkeypatch.setattr(tray, "_POLL", 0.02)
+    process.terminal = False
+    process.alert = Mock()  # Never a real dialog, whatever main() runs into.
+    monkeypatch.setattr(tray_show, "_terminal", lambda: process.terminal)
+    monkeypatch.setattr(tray_show, "_alert", process.alert)
     return process
 
 
@@ -233,14 +247,16 @@ def test_duplicate_missing_extra_no_console_and_unsupported(monkeypatch, desktop
     platform = SimpleNamespace(platform="win32", stderr=sys.stderr)
     monkeypatch.setattr(tray, "sys", platform)
     monkeypatch.setattr(tray_process, "single_instance", lambda: nullcontext(False))
+    monkeypatch.setattr(tray_show, "ask", lambda: True)
     assert tray.main() == 0
     monkeypatch.setattr(tray_process, "single_instance", lambda: nullcontext(True))
     assert tray.main() == 1 and "[tray]" in capsys.readouterr().err
     platform.stderr = None
     assert tray.main() == 1
+    assert desktop.alert.call_count == 2
     platform.platform = "linux"
     assert tray.main() == 1
-    assert not desktop.calls
+    assert not desktop.calls and desktop.alert.call_count == 2
 
 
 def test_actions_and_debounce(app, desktop, no_real_tabs, monkeypatch):
@@ -425,6 +441,295 @@ def test_close_reporting_failure_in_status_can_retry(app, desktop, monkeypatch, 
     pump(app.tick, lambda: app.icon.stopped)
     assert desktop.calls == ["start", "close", "stop", "close", "stop"]
     assert desktop.snapshot == STOPPED
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = SimpleNamespace(value=100.0)
+    monkeypatch.setattr(tray, "time", SimpleNamespace(monotonic=lambda: now.value))
+    return now
+
+
+def refuse(desktop, monkeypatch, *replies):
+    """Each start reports the next status. The last one repeats."""
+    replies = list(replies)
+
+    def start():
+        desktop.record("start")
+        desktop.snapshot = replies.pop(0) if len(replies) > 1 else replies[0]
+
+    monkeypatch.setattr(desktop, "start", start)
+
+
+def idle(app, seconds=0.15):
+    """Several worker polls (fake _POLL), so a wrong retry would have happened."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        app.tick()
+        time.sleep(0.005)
+
+
+def test_failed_start_retries_until_it_works(app, desktop, monkeypatch, clock):
+    refuse(desktop, monkeypatch, BUSY, BUSY, RUNNING)
+    settle(app)
+    labels = app.icon.labels()
+    assert "Error" in labels[0] and "Retrying" in labels[0] and labels[1].startswith("Port 8134 is still held")
+    assert len(labels[1]) <= 72 and app.message() == BUSY.message
+    clock.value += 4.9
+    idle(app)
+    assert desktop.calls == ["start"]
+    clock.value += 0.1
+    pump(app.tick, lambda: desktop.calls == ["start"] * 2)
+    idle(app)
+    assert desktop.calls == ["start"] * 2 and app.view.retrying
+    clock.value += 5
+    pump(app.tick, lambda: app.icon.icon == "running")
+    clock.value += 60
+    idle(app)
+    assert desktop.calls == ["start"] * 3 and not app.view.retrying and not app.message()
+
+
+def test_retry_gives_up_and_start_begins_again(app, desktop, monkeypatch, clock):
+    refuse(desktop, monkeypatch, BUSY)
+    settle(app)
+    for _ in range(40):
+        clock.value += 5
+        idle(app, 0.05)
+    assert 20 <= len(desktop.calls) <= 25 and not app.view.retrying
+    assert app.message() == BUSY.message and "Retrying" not in app.icon.title
+    assert any("Stopped retrying" in label for label in app.icon.labels())
+    before = len(desktop.calls)
+    app.icon.click("Start")
+    settle(app)
+    assert app.view.retrying and len(desktop.calls) == before + 1
+    clock.value += 5
+    pump(app.tick, lambda: len(desktop.calls) == before + 2)
+
+
+def test_retry_ends_when_the_failure_cannot_clear(app, desktop, monkeypatch, clock):
+    refuse(desktop, monkeypatch, BUSY, BROKEN)
+    settle(app)
+    clock.value += 5
+    pump(app.tick, lambda: app.message() == BROKEN.message)
+    clock.value += 60
+    idle(app)
+    assert desktop.calls == ["start"] * 2 and not app.view.retrying and not app.icon["Stop"].enabled
+
+
+def test_crash_after_a_good_start_is_not_retried(app, desktop, clock):
+    settle(app)
+    desktop.snapshot = BUSY
+    pump(app.tick, lambda: app.icon.icon == "error")
+    clock.value += 60
+    idle(app)
+    assert desktop.calls == ["start"] and not app.view.retrying
+
+
+def test_restart_retries_and_stop_cancels(app, desktop, monkeypatch, clock):
+    settle(app)
+
+    def restart():
+        desktop.record("restart")
+        desktop.snapshot = BUSY
+
+    monkeypatch.setattr(desktop, "restart", restart)
+    app.icon.click("Restart")
+    settle(app)
+    assert app.view.retrying and app.icon["Stop"].enabled and app.icon["Start"].enabled
+    app.icon.click("Stop")
+    settle(app)
+    clock.value += 60
+    idle(app)
+    assert desktop.calls == ["start", "restart", "stop"] and app.icon.icon == "stopped"
+
+
+@pytest.mark.parametrize("action", ["Start", "Stop", "Quit Qwen Proxy"])
+def test_action_during_a_retry_that_succeeds(app, desktop, monkeypatch, clock, action):
+    """The menu still shows the failure while the worker is inside start()."""
+    refuse(desktop, monkeypatch, BUSY)
+    settle(app)
+    entered, resume = threading.Event(), threading.Event()
+
+    def start():
+        desktop.record("start")
+        entered.set()
+        assert resume.wait(3)
+        desktop.snapshot = RUNNING
+
+    monkeypatch.setattr(desktop, "start", start)
+    clock.value += 5
+    assert entered.wait(1)
+    app.icon.click(action)
+    assert app.busy
+    resume.set()
+    if action.startswith("Quit"):
+        pump(app.tick, lambda: app.icon.stopped)
+        assert desktop.calls == ["start", "start", "close", "stop"]
+        return
+    settle(app)
+    assert desktop.calls == ["start", "start"] + (["stop"] if action == "Stop" else [])
+    assert app.icon.icon == ("stopped" if action == "Stop" else "running") and not app.notice()
+
+
+@pytest.fixture
+def hung(desktop, monkeypatch):
+    """start() hangs until cancel(), which only affects a start in progress."""
+    state = SimpleNamespace(entered=threading.Event(), cancelled=threading.Event(), cancels=0)
+
+    def start():
+        desktop.record("start")
+        state.cancelled.clear()
+        state.entered.set()
+        state.cancelled.wait(1)  # Check cancels in the test: the worker catches any error here.
+        state.entered.clear()
+        desktop.snapshot = STOPPED
+
+    def cancel():
+        if state.entered.is_set():
+            state.cancels += 1
+            state.cancelled.set()
+
+    state.start = start
+    monkeypatch.setattr(desktop, "cancel", cancel, raising=False)
+    return state
+
+
+@pytest.mark.parametrize("action", ["Start", "Stop", "Quit Qwen Proxy"])
+def test_action_interrupts_a_hung_retry(app, desktop, monkeypatch, clock, hung, action):
+    refuse(desktop, monkeypatch, BUSY)
+    settle(app)
+    monkeypatch.setattr(desktop, "start", hung.start)
+    clock.value += 5
+    assert hung.entered.wait(1)
+    queued = []
+    if action == "Start":
+        put = app.commands.put
+
+        def queue_start(command):
+            queued.append(hung.cancels)
+            refuse(desktop, monkeypatch, RUNNING)
+            put(command)
+
+        monkeypatch.setattr(app.commands, "put", queue_start)
+    app.icon.click(action)
+    if action.startswith("Quit"):
+        pump(app.tick, lambda: app.icon.stopped)
+        assert desktop.calls == ["start", "start", "close"] and hung.cancels
+        return
+    settle(app)
+    # A cancel after queueing Start would stop the start that the user asked for.
+    assert hung.cancels == 1 and queued == ([1] if action == "Start" else [])
+    assert app.icon.icon == ("running" if action == "Start" else "stopped") and not app.notice()
+    assert desktop.calls == ["start", "start", action.lower()] and not app.view.retrying
+
+
+def test_quit_interrupts_a_hung_launch(app, desktop, monkeypatch, hung):
+    monkeypatch.setattr(desktop, "start", hung.start)
+    app.tick()
+    assert hung.entered.wait(1)
+    app.icon.click("Quit Qwen Proxy")
+    pump(app.tick, lambda: app.icon.stopped)
+    assert desktop.calls == ["start", "close"] and hung.cancels
+
+
+def test_unexpected_loop_exit_interrupts_a_hung_launch(app, desktop, monkeypatch, hung):
+    monkeypatch.setattr(desktop, "start", hung.start)
+    monkeypatch.setattr(tray, "_timer", lambda tick, windowed: nullcontext())
+
+    def run(icon, setup):
+        setup(icon)
+        app.tick()
+        assert hung.entered.wait(1)
+
+    monkeypatch.setattr(Icon, "run", run, raising=False)
+    app.run()
+    assert desktop.calls == ["start", "close"] and hung.cancels and not app.worker.is_alive()
+
+
+def test_checking_for_updates_keeps_retrying(app, desktop, monkeypatch, clock):
+    refuse(desktop, monkeypatch, BUSY)
+    monkeypatch.setattr(tray, "_check", lambda: "Qwen Proxy is up to date")
+    settle(app)
+    app.icon.click("Check for Updates")
+    settle(app)
+    assert app.view.retrying
+    clock.value += 5
+    pump(app.tick, lambda: desktop.calls == ["start"] * 2)
+    idle(app)
+    assert "Qwen Proxy is up to date" in app.icon.labels()
+
+
+def test_opening_again_restarts_only_a_failed_server(app, desktop, monkeypatch, clock):
+    app.window = Mock()
+    settle(app)
+    shown = app.window.show.call_count
+    app.reopen()
+    idle(app)
+    assert app.window.show.call_count == shown + 1 and desktop.calls == ["start"]
+
+    # The last snapshot still says running: ask the worker, not the menu.
+    desktop.snapshot = BROKEN
+    app.reopen()
+    pump(app.tick, lambda: desktop.calls == ["start"] * 2 and app.icon.icon == "running")
+    app.icon.click("Stop")
+    settle(app)
+    app.reopen()
+    idle(app)
+    assert desktop.calls == ["start", "start", "stop"] and app.icon.icon == "stopped"
+
+    # A server that ignored Stop can die later. It was still stopped on purpose.
+    desktop.snapshot = BROKEN
+    pump(app.tick, lambda: app.icon.icon == "error")
+    app.reopen()
+    idle(app)
+    assert desktop.calls == ["start", "start", "stop"]
+    clock.value += 1
+    app.icon.click("Start")
+    settle(app)
+    assert app.icon.icon == "running" and app.window.show.call_count == shown + 4
+
+
+def test_opening_again_without_a_window(app, desktop):
+    settle(app)
+    app.icon.notify = Mock()
+    app.reopen()
+    app.tick()
+    assert "notification area" in app.icon.notify.call_args.args[0]
+
+
+@pytest.mark.parametrize("quit_works", [True, False])
+def test_opening_again_while_quitting(app, desktop, monkeypatch, quit_works):
+    settle(app)
+    app.window = Mock()
+    gate = threading.Event()
+    close = desktop.close
+
+    def slow_close():
+        assert gate.wait(3)
+        if not quit_works and "close" not in desktop.calls:
+            desktop.record("close")
+            raise OSError("shutdown failed")
+        close()
+
+    monkeypatch.setattr(desktop, "close", slow_close)
+    app.icon.click("Quit Qwen Proxy")
+    app.reopen()
+    app.tick()
+    gate.set()
+    if not quit_works:
+        settle(app)
+        app.icon.click("Quit Qwen Proxy")  # Quit again: the earlier request no longer applies.
+    pump(app.tick, lambda: app.icon.stopped)
+    assert app.relaunch == quit_works and desktop.calls[0] == "start" and desktop.calls.count("start") == 1
+
+
+def test_dead_worker_does_not_leave_a_tray_that_cannot_quit(app, desktop, monkeypatch):
+    settle(app)
+    monkeypatch.setattr(threading, "excepthook", lambda args: None)
+    monkeypatch.setattr(tray_install, "login_enabled", Mock(side_effect=SystemExit))
+    app.icon.click("Launch at Login")
+    pump(app.tick, lambda: app.icon.stopped)
+    assert app.failure and not app.worker.is_alive()
 
 
 @pytest.mark.parametrize("enabled,behind,expected", [

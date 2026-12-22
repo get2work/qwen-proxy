@@ -56,6 +56,7 @@ __all__ = [
     "ProjectLimitReached",
     "ProjectRoutingDisabled",
     "ConfigError",
+    "BindError",
     "ErrorInfo",
     "classify",
 ]
@@ -250,6 +251,16 @@ class ProjectRoutingDisabled(ProjectError):
 
 class ConfigError(Exception):
     """Bad configuration (settings value, mcp.json). Not an HTTP error; the CLI reports it."""
+
+
+class BindError(ConfigError):
+    """A listen address could not be bound; ``__cause__`` is the OSError. ``wireguard``: it is the second listener's."""
+
+    def __init__(self, message: str, *, host: str, port: int, wireguard: bool = False):
+        super().__init__(message)
+        self.host = host
+        self.port = port
+        self.wireguard = wireguard
 
 
 @dataclass(frozen=True)

@@ -255,7 +255,8 @@ def test_normal_call_before_tag_prose_or_inside_existing_tags():
     "I will inspect the image.", "I’ll compare the revised typography with the original design:",
     "After reviewing both revisions, let me trace the cache invalidation path. Something seems stale:",
     "The widgets aren't updating. I'll investigate why the preview is lagging:",
-    "I’ll check if the new glyphs are showing up:",
+    "I’ll check if the new glyphs are showing up:", "I'll check `code`:",
+    "Now let me look at `a.png` and the tray_show module.",
 ])
 def test_plain_action_is_not_tied_to_the_subject_or_verb(prefix):
     for gap in ("\n", "\r\n\r\n<tool>"):
@@ -269,7 +270,7 @@ def test_plain_action_is_not_tied_to_the_subject_or_verb(prefix):
     "For example, I'll inspect the image:", "I will show a sample response:",
     "Let me illustrate how this works:", "Let me show what the call would look like:",
     "I'll inspect the image for illustration only:", "The previous assistant wrote, I'll inspect the image:",
-    'He said "Let me inspect the image":', "‘I’ll inspect the image’:", "I'll check `code`:",
+    'He said "Let me inspect the image":', "‘I’ll inspect the image’:", "I'll check `{}`:",
     "# I'll inspect the image:", "Example:\n\nI'll inspect the image:",
     "I'll explain how to make the call:", "Let me give you a mock response:",
     "Instead of executing the call, I'll just print its JSON:",

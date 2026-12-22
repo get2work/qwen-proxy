@@ -7,17 +7,20 @@ import ipaddress
 import json
 import os
 import queue
+import re
 import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 
 from . import settings
+from .tray_worker import setting_key
 from .wireguard import interface
 
 _START_TIMEOUT = 30.0
@@ -25,6 +28,20 @@ _STOP_TIMEOUT = 15.0
 _KILL_TIMEOUT = 2.0
 _HEALTH_TIMEOUT = 1.5
 _CHECK_INTERVAL = 3.0
+
+# tray._line cuts a message at 72 characters.
+_TERMINAL = "Run qwen-proxy serve in a terminal."
+_FALLBACK = "Server failed to start. " + _TERMINAL
+_FAILURES = {  # The worker's error: its fields, our sentence, and whether it can clear by itself.
+    "port": (("port",), "Port {port} is in use. Quit the other app or change QWEN_PORT.", True),
+    "wireguard_port": (("port",), "Port {port} is in use on the WireGuard address. Change QWEN_PORT.", True),
+    "tunnel": (("address",), "WireGuard address {address} is not available. Connect the tunnel.", True),
+    "permission": (("port",), "Permission denied for port {port}. Choose another QWEN_PORT.", False),
+    "setting": (("key",), "{key} is invalid. Fix it, then choose Start.", False),
+    "package": (("name",), "Python package {name} is missing. Reinstall Qwen Proxy.", False),
+    "crash": (("type",), "Startup failed ({type}). " + _TERMINAL, False),
+    "crash_logged": (("type",), "Startup failed ({type}). See ~/.qwen-proxy/tray-error.log", False),
+}
 
 
 @contextmanager
@@ -58,6 +75,11 @@ class ProxyStatus:
     url: str | None = None
     origin: str | None = None
     wireguard: str = ""
+    retry: bool = False  # The failure can clear by itself.
+
+
+class _StartFailed(Exception):
+    """A failure the worker reported: args are our sentence for it and ``retry``."""
 
 
 _STOPPED = ProxyStatus("stopped", "Stopped")
@@ -149,6 +171,14 @@ class _External:
                 return
 
 
+@dataclass(frozen=True)
+class _Attempt:
+    """One start(), so that a late cancel() cannot reach the next."""
+
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    result: queue.Queue[bytes] = field(default_factory=queue.Queue)
+
+
 def _read_ready(pipe: BinaryIO, result: queue.Queue[bytes]) -> None:
     # The reader owns the pipe: closing it from the waiting thread can itself block on readline.
     with pipe:
@@ -158,33 +188,61 @@ def _read_ready(pipe: BinaryIO, result: queue.Queue[bytes]) -> None:
             result.put(b"")
 
 
-def _ready(pipe: BinaryIO, expected: int) -> tuple[int, bool, str]:
-    result: queue.Queue[bytes] = queue.Queue()
+def _port(value: object, expected: int) -> bool:
+    return type(value) is int and 1 <= value <= 65535 and expected in (0, value)
+
+
+def _field(name: str, value: object, expected: int) -> bool:
+    if name == "port":
+        return _port(value, expected)
+    if not isinstance(value, str):
+        return False
+    if name == "address":
+        return interface(value + "/32") is not None
+    if name == "key":
+        return value in settings.SPECS_BY_KEY
+    return re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", value) is not None
+
+
+def _ready(pipe: BinaryIO, expected: int, result: queue.Queue[bytes]) -> tuple[int, bool, str]:
     threading.Thread(target=_read_ready, args=(pipe, result), daemon=True).start()
     line = result.get(timeout=_START_TIMEOUT)
+    if not line:
+        raise EOFError
     if len(line) > 1024 or not line.endswith(b"\n"):
         raise ValueError
     # Require each field exactly once. Never accept URLs or diagnostics from the worker.
     pairs = json.loads(line, object_pairs_hook=tuple)
-    if not isinstance(pairs, tuple) or len(pairs) != 3:
+    if not isinstance(pairs, tuple):
         raise ValueError
     reply = dict(pairs)
+    if len(pairs) != len(reply):
+        raise ValueError
+    if "error" in reply:
+        names, sentence, retry = _FAILURES[reply.pop("error")]
+        if reply.keys() != set(names) or not all(_field(name, reply[name], expected) for name in names):
+            raise ValueError
+        raise _StartFailed(sentence.format(**reply), retry)
     if reply.keys() != {"port", "ui", "wireguard"}:
         raise ValueError
     port, ui, wireguard = reply["port"], reply["ui"], reply["wireguard"]
-    if type(port) is not int or not 1 <= port <= 65535 or (expected and expected != port):
-        raise ValueError
-    if type(ui) is not bool or not isinstance(wireguard, str):
+    if not _port(port, expected) or type(ui) is not bool or not isinstance(wireguard, str):
         raise ValueError
     interface(wireguard)
     return port, ui, wireguard
 
 
-def _shutdown(proc: subprocess.Popen[bytes]) -> bool:
+def _shutdown(proc: subprocess.Popen[bytes], cancelled: threading.Event | None = None) -> bool:
     assert proc.stdin is not None
     with suppress(OSError):
         proc.stdin.close()  # EOF requests a graceful shutdown, even during startup.
-    for action, timeout in ((None, _STOP_TIMEOUT), (proc.terminate, _KILL_TIMEOUT), (proc.kill, _KILL_TIMEOUT)):
+    patience = _STOP_TIMEOUT
+    if cancelled is not None:  # cancel() can arrive during this wait too.
+        deadline = time.monotonic() + _STOP_TIMEOUT
+        while proc.poll() is None and time.monotonic() < deadline and not cancelled.wait(0.05):
+            pass
+        patience = _KILL_TIMEOUT if cancelled.is_set() else 0
+    for action, timeout in ((None, patience), (proc.terminate, _KILL_TIMEOUT), (proc.kill, _KILL_TIMEOUT)):
         if action is not None and proc.poll() is None:
             with suppress(OSError):
                 action()
@@ -197,7 +255,7 @@ def _shutdown(proc: subprocess.Popen[bytes]) -> bool:
 
 
 class ProxyProcess:
-    """Synchronous controller. One background worker serializes all calls, including status."""
+    """Synchronous controller. One background worker serializes all calls, including status, except cancel."""
 
     def __init__(self, *, command: Sequence[str] | None = None) -> None:
         self._command = list(command) if command is not None else _command()
@@ -205,6 +263,8 @@ class ProxyProcess:
         self._external: _External | None = None
         self._status = _STOPPED
         self._closed = False
+        self._lock = threading.Lock()  # Only for _attempt, and the status that ends it.
+        self._attempt: _Attempt | None = None
 
     def status(self) -> ProxyStatus:
         if self._external is not None:
@@ -223,6 +283,25 @@ class ProxyProcess:
     def start(self) -> None:
         if self._closed:
             return
+        attempt = _Attempt()
+        with self._lock:
+            self._attempt = attempt
+        try:
+            self._start(attempt)
+        finally:
+            with self._lock:
+                self._attempt = None
+                if attempt.cancelled.is_set() and self._status.state in ("starting", "error"):
+                    self._status = _STOPPED
+
+    def cancel(self) -> None:
+        """End a start() in progress on another thread, without waiting for it. Otherwise do nothing."""
+        with self._lock:
+            if self._attempt is not None:
+                self._attempt.cancelled.set()
+                self._attempt.result.put(b"")  # Wake _ready.
+
+    def _start(self, attempt: _Attempt) -> None:
         self.status()
         if self._proc is not None:
             return
@@ -234,8 +313,11 @@ class ProxyProcess:
         self._status = ProxyStatus("starting", "Starting")
         try:
             config = settings.load_settings()
-        except Exception:
-            self._status = ProxyStatus("error", "Cannot read server settings")
+        except Exception as exc:
+            key = setting_key(exc)
+            message = (_FAILURES["setting"][1].format(key=key) if key else
+                       f"Cannot read server settings ({type(exc).__name__}). Check config.env.")
+            self._status = ProxyStatus("error", message)
             return
         try:
             host = "127.0.0.1" if config.host.lower() == "localhost" else config.host
@@ -251,15 +333,20 @@ class ProxyProcess:
             self._status = ProxyStatus("error", "Set QWEN_PORT to 0–65535")
             return
         if port and not _available(host, port):
-            status = asyncio.run(_health(_origin(host, port)))
+            status = None
+            with suppress(Exception):
+                status = asyncio.run(_health(_origin(host, port)))
             if status is None:
-                self._status = ProxyStatus("error", f"Port {port} is unavailable. Check QWEN_PORT.")
+                self._status = ProxyStatus("error", f"Port {port} is unavailable. Check QWEN_PORT.", retry=True)
                 return
             external = _External(host, port, status)
             threading.Thread(target=external.watch, daemon=True).start()
             self._external = external
             return
 
+        if attempt.cancelled.is_set():
+            return
+        message, retry = _FALLBACK, False
         try:
             # Pin the preflight address. In particular, the CLI mustn't search nearby ports.
             env = dict(os.environ, QWEN_HOST=host, QWEN_PORT=str(port))
@@ -269,29 +356,39 @@ class ProxyProcess:
                 start_new_session=os.name == "posix", env=env,
             )
             assert self._proc.stdout is not None
-            actual, ui, wireguard = _ready(self._proc.stdout, port)
+            actual, ui, wireguard = _ready(self._proc.stdout, port, attempt.result)
+        except _StartFailed as exc:
+            message, retry = exc.args
         except queue.Empty:
-            message = "Server startup timed out"
-        except Exception:
+            message, retry = "Server startup timed out. Choose Start to try again.", True
+        except EOFError:
+            if not attempt.cancelled.is_set():
+                with suppress(subprocess.TimeoutExpired):  # Read the code before stopping can cause one.
+                    message = f"Server exited with code {self._proc.wait(timeout=_KILL_TIMEOUT)}. {_TERMINAL}"
+        except Exception as exc:
             if self._proc is None:
-                message = "Cannot launch the proxy. Check the Python installation."
-            else:
-                message = "Server failed to start. Check settings, port and any WireGuard tunnel."
+                message = f"Cannot launch Python ({type(exc).__name__}). Reinstall Qwen Proxy."
         else:
             origin = _origin(host, actual)
             url = origin + "/ui" if ui else None
-            self._status = ProxyStatus("running", f"Running on port {actual}", url, origin, wireguard)
-            return
-        self.stop()
+            with self._lock:
+                if not attempt.cancelled.is_set():
+                    self._attempt = None  # From here on, cancel() must leave the server alone.
+                    self._status = ProxyStatus("running", f"Running on port {actual}", url, origin, wireguard)
+                    return
+        self._stop(attempt.cancelled)
         if self._proc is None:
-            self._status = ProxyStatus("error", message)
+            self._status = ProxyStatus("error", message, retry=retry)
 
     def stop(self) -> None:
+        self._stop()
+
+    def _stop(self, cancelled: threading.Event | None = None) -> None:
         if self._external is not None:
             return
         if self._proc is not None:
             self._status = ProxyStatus("stopping", "Stopping")
-            if not _shutdown(self._proc):
+            if not _shutdown(self._proc, cancelled):
                 self._status = ProxyStatus("stop_failed", "Server did not stop")
                 return  # Keep the handle; a later start must not launch a second copy.
             self._proc = None

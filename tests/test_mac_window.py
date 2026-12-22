@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 
 from qwen_proxy import mac_window, tray, tray_links, tray_process, tray_update, updates
-from test_tray_menu import EXTERNAL, RUNNING, STOPPED, URL, Icon, desktop, pump, settle
+from test_tray_menu import EXTERNAL, RUNNING, STOPPED, URL, Icon, desktop, failed, pump, settle
 
 SHA = "abcdef01" * 5
 LOCAL = updates.Installed("1.2.3", "a" * 40, "git")
@@ -53,7 +53,8 @@ def kit(monkeypatch, desktop):
     timer = Mock()
     monkeypatch.setitem(sys.modules, "AppKit", native)
     monkeypatch.setitem(sys.modules, "Foundation", SimpleNamespace(NSTimer=timer, NSObject=Object))
-    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(IBAction=lambda f: f))
+    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(
+        IBAction=lambda f: f, namedSelector=lambda name, signature: lambda f: f))
     monkeypatch.setattr(tray, "sys", SimpleNamespace(platform="darwin", stderr=sys.stderr, executable="/venv/bin/python"))
     monkeypatch.setattr(tray, "os", Mock())
     monkeypatch.setattr(updates, "installed", lambda: LOCAL)
@@ -142,6 +143,36 @@ def test_window_links_copy_and_ownership(app, desktop, kit, no_real_tabs):
     ui.buttons["quit"].click()
     pump(app.tick, lambda: app.icon.stopped)
     assert desktop.snapshot == EXTERNAL and "stop" not in desktop.calls
+
+
+def test_reopen_event_shows_window_and_restarts_failed_server(app, desktop, kit):
+    ui = app.window
+    delegate = kit.NSApplication.sharedApplication().setDelegate_.call_args.args[0]
+    assert delegate is ui.target  # NSApplication does not retain it.
+    desktop.snapshot = failed("Server exited unexpectedly", False)
+    pump(app.tick, lambda: app.view.state == "error")
+    assert delegate.applicationShouldHandleReopen_hasVisibleWindows_(None, False) is False
+    pump(app.tick, lambda: app.view.state == "running")
+    assert ui.window.makeKeyAndOrderFront_.call_count == 2
+    assert [call for call in desktop.calls if isinstance(call, str)] == ["start", "start"]
+
+
+def test_full_failure_reason_and_retry(app, desktop, monkeypatch):
+    ui = app.window
+    reason = ("Port 8134 is still held by the previous server, or by another program. Set QWEN_PORT to a free port. "
+              "Details: /Users/someone/.qwen-proxy/logs/tray-server.log")
+    monkeypatch.setattr(desktop, "start", lambda: setattr(desktop, "snapshot", failed(reason, True)))
+    ui.buttons["stop"].click()
+    settle(app)
+    ui.buttons["start"].click()
+    settle(app)
+    assert text(ui.message) == reason and "Retrying" in text(ui.state)
+    assert enabled(ui.buttons["stop"]) and enabled(ui.buttons["start"])
+    label = app.icon.labels()[1]
+    assert len(label) == 72 and reason.startswith(label[:-1])
+    ui.buttons["stop"].click()
+    settle(app)
+    assert "Stopped" in text(ui.state) and not text(ui.message)
 
 
 def test_missing_mcp_retries_on_worker_until_confirmed(app, desktop, monkeypatch):
@@ -345,6 +376,7 @@ def test_success_runs_exclusively_and_execs_only_after_cleanup(kit, monkeypatch,
     tray.os.execv.side_effect = execute
     assert tray.main() == int(exec_fails)
     assert kit.NSAlert.alloc().init().runModal.call_count == int(exec_fails)
+    desktop.alert.assert_not_called()
     assert events == ["loop ended", "unlocked", "exec"]
     assert desktop.threads == {windows[0].controller.worker}
     tray.os.execv.assert_called_once_with("/venv/bin/python", ["/venv/bin/python", "-I", "-m", "qwen_proxy.tray"])

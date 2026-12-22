@@ -351,6 +351,24 @@ async def test_a_recovered_batch_with_repeated_pairs_cannot_replace_the_history(
     assert len(warnings(caplog)) == 1 and "private.py" not in caplog.text
 
 
+PAIR = '"name": "read_file", "arguments": {"path": "private.py"}'
+
+
+@pytest.mark.parametrize("run", [
+    "{%s, %s}", "[{%s, %s}]", "<tool_call>\n{%s, %s}\n</tool_call>", '{%s, %s, "why": 1}', "{%s, %s",
+    '{"tool_calls": [{"name": "UseTool", "arguments": {%s, %s}}]}',
+])
+@pytest.mark.parametrize("lead", ["", "Let me read the next file.\n\n"], ids=["not-recovered", "announced"])
+def test_repeated_pairs_are_no_summary_and_not_logged(run, lead, caplog):
+    reply = SUMMARY + "\n\n" + lead + run % (PAIR, PAIR.replace("private", "other"))
+    with caplog.at_level(logging.DEBUG):
+        assert summary_problem(reply, TOOLS) == "the reply contains a tool call"
+        if not run.endswith("%s"):  # one that never closes takes the rest with it
+            # Quoted early in a long summary it is an example, as any call is.
+            assert summary_problem(reply + "\n\n" + "- more\n" * 200, TOOLS) is None
+    assert not caplog.records
+
+
 async def test_the_summary_asked_for_fits_the_cap():
     ask = Ask(SUMMARY)
     await decide(big_history(), 1, limit=200_000, ask=ask, chat_id="chat-old")

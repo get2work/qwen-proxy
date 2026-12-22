@@ -160,6 +160,35 @@ def test_server_controls_and_busy(ui):
     assert app.submit.call_args_list[3:] == [call("start"), call("quit")]
 
 
+@pytest.mark.parametrize("reason", [
+    "Port 8134 is still held by the previous server, or by another program. Set QWEN_PORT to a free port or wait. "
+    r"Details: C:\Users\someone\.qwen-proxy\logs\tray-server.log",
+    "Cannot write C:\\" + "W" * 180,  # One word, wider than the window.
+])
+def test_full_failure_reason_wraps_and_retry_can_be_stopped(ui, reason):
+    root, app = ui.root, ui.controller
+    app.view = tray._View(ProxyStatus("error", "Cannot read server settings"))
+    ui.refresh()
+    width, height = root.winfo_reqwidth(), root.winfo_reqheight()
+    app.view = tray._View(ProxyStatus("error", reason), retrying=True)
+    ui.refresh()
+    assert ui.message["text"] == reason and "Retrying" in ui.state["text"]
+    assert root.winfo_reqheight() > height and root.minsize()[1] >= root.winfo_reqheight()
+    assert root.winfo_reqwidth() <= max(width, ui.px(620))
+    assert enabled(ui.buttons["stop"]) and enabled(ui.buttons["start"]) and not enabled(ui.buttons["restart"])
+    app.view = tray._View(ProxyStatus("error", "Cannot read server settings"))
+    ui.refresh()
+    assert root.winfo_reqheight() == height and not enabled(ui.buttons["stop"])
+
+
+def test_show_comes_forward_from_the_background(ui, monkeypatch):
+    # Windows denies focus to a background process, but not a change of z-order.
+    attributes = Mock()
+    monkeypatch.setattr(ui.root, "attributes", attributes)
+    ui.show()
+    assert attributes.call_args_list == [call("-topmost", True), call("-topmost", False)]
+
+
 def test_confirm_cancel_changed_snapshot_and_install(ui):
     app = ui.controller
     app.view = replace(app.view, target=_SHA, notice="Update available")

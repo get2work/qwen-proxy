@@ -1,8 +1,10 @@
 """Calls run together in one object, ``"name": X, "arguments": {...}, "name": Y, "arguments": {...}``: the ``}, {``
-between them is missing (qwen3.8-max, 2026-12-21). All of the batch is recovered or none of it."""
+between them is missing (qwen3.8-max, 2026-12-21), with or without the ``tool_calls`` wrapper. All of the batch is
+recovered or none of it."""
 
 import json
 import logging
+import math
 import time
 from unittest.mock import AsyncMock
 
@@ -201,15 +203,103 @@ def test_an_announced_action_before_the_batch(prose):
 
 
 @pytest.mark.parametrize("prose", [
-    COLON_LINE, THINKING, PRESS, BALANCED, "The two reads:\n\n- `a.em`\n- \"b.em\"",
+    COLON_LINE, THINKING, BALANCED, "The two reads:\n\n- `a.em`\n- \"b.em\"",
     "The last read did not reach the failure. " + PROSE, "Here are the reads.\n" + PROSE,
 ])
 def test_other_prose_before_the_batch_keeps_it_as_text(prose):
     stays(prose + "\n\n" + RUN)
 
 
+VERBS = ["read", "check", "look at", "look for", "look into", "search", "find", "grep", "open", "view", "inspect", "examine",
+         "review", "trace", "verify", "list", "run", "fetch", "get", "gather", "compare", "investigate", "analyze", "update",
+         "edit", "fix", "write", "create", "add"]
+ANNOUNCED = [
+    "Let me read `a.em` and `b.em`.", "Now let me check both files.", "Let me look at the tray_show module.", PRESS,
+    *(f"Now I need to {verb} the parser's tests." for verb in VERBS),
+    "Next, let me search for the callers.", "First, I'll grep for _shown() in src/qwen_proxy/tools.py.",
+    "Then I will run the tests (3 files).", "OK, let me verify it:", "Okay. Now, I’ll open the log.", "So let me investigate.",
+    "Good, now let me trace the call path.", "The port is taken, so I need to find the owner.",
+    "I need to understand the parser. Let me read tools.py:120-180.", "Let me read the file, then I'll fix it.",
+    "Let me fetch package.json and docs/example.md.", "Let me view `src\\demo\\app.json`.", "Let me inspect D:\\code\\app\\main.py.",
+    "Let me run `pytest -q tests/test_a.py` and check the output:", "Checking `a.em` and `b.em`:", "Let me read both files (a.em, b.em).",
+    "`a.em` is done. Next I'll update the parser's README.md.", "Let me fix the call sites in `tray.py`.",
+    "Let me add an error message.", "The fix is in `a.em`.\n\nNow let me read `b.em`.",
+    # An adverb before the verb.
+    *(f"Let me {adverb} check the config." for adverb in ("also", "first", "quickly", "now", "just", "next", "then", "also quickly")),
+    "Let me first read a.em.", "I need to also check `a.em`.", "Let me take a look at the config.", "Let me take a quick look at a.em:",
+    "Now let me take a closer look.",
+    # Only the last action has to be one.
+    "Now let me think. Let me read the file.", "Let me think about this. The build doesn't pass. Now let me read `a.em`.",
+    "Let me figure this out. Reading the file now.", "The fix is in. Running the tests now.", "Running the tests now.",
+    "Let me read the file — it holds the parser.", "The file is long – let me read it in parts.", "Good — now let me check `a.em`:",
+    "Let me check `rows[-1]` in a.em.", "Let me see. `dict[str, int]` is wrong, so let me fix `rows[i][0]`.",
+    # Damage or output alone is ordinary work.
+    "Let me fix the broken test.", "Let me read the failed test's output file.", "Let me check the raw socket code.",
+    "Let me look at the output handler.", "Let me check the raw response handler.", "Let me check the output of the broken test.",
+    "Let me check why the call failed.", "The reply was malformed. Let me read the parser.", "Let me fix the broken call to `run`.",
+    "The test failed because output was empty. Let me read `a.em`.", "Let me read the failed test output.",
+]
+
+
+@pytest.mark.parametrize("run, calls", [(RUN, [A, B, D]), (item(A, B), [A, B])], ids=["wrapped", "bare"])
+@pytest.mark.parametrize("prose", ANNOUNCED)
+def test_an_ordinary_lead_in_runs_the_batch(prose, run, calls):
+    assert split(prose + "\n\n" + run) == (calls, prose)
+    assert split(prose + "\n" + run, allow_missing_args_open=False) == ([], prose + "\n" + run)
+
+
+INTRODUCED = [
+    "The broken output was:", "Raw reply:", "Log line 42:", "Here is the reply that leaked:", "Let me show the format:",
+    "Instead of executing the call, I'll just print its JSON:", "Let me paste the failed call from the log for reference only:",
+    # Code that is a call or JSON, or doesn't close.
+    'Let me read `{"name": "read_file"}`:', f"Let me read `{item(A)}`:", f"Let me read `{batch(item(A))}`:", "Let me read `[1, 2]`:",
+    'Let me read `"name"`:', "Let me read `<function=read_file>`:", "Let me check `[Tool call: read_file]`:",
+    "Let me check `tool_calls`:", "Let me check the tool_calls output:", "Let me check the function_call:", "Let me read `a.em:",
+    "Let me read ``a.em``:", "```json Let me read a.em.",
+    # A connective or a file name changes nothing about the rest.
+    "Now let me show the format:", "Now let me paste the failed call:", "Next, I'll print its JSON:", "First, I'll explain the call:",
+    "So let me recap:", "Let me read the file. Now let me recap:", "Let me read `a.em`, then I'll show the reply:",
+    "I need to show the call:", "I need to paraphrase the request:", "Don't run this. Now let me check `a.em`:",
+    "Now I will not run it:", "Now let me check a.em without running it:", "For example, now let me read `a.em`:",
+    "The model wrote, now let me read `a.em`:", "Let me read `a.em` (for reference only):", "Let me check the reply/example:",
+    "Now the broken output:", "Good.", "Next:", "Then it printed (a.em):", "`a.em`:", "Now `a.em`:",
+    "Here are the reads.\nNow let me read `a.em`.", "The broken output was:\n\nNow let me read `a.em`.",
+    "Never send it.\n\nNow let me read `a.em`.", "The fix is in:\n\n- `a.em`\n\nNow let me read `b.em`.",
+    "Now let me read `a.em`.\n\nThe broken output was:",
+    "Let me read " + "`a.em` " * 200 + "now.",
+    # What these verbs make can be the text that follows.
+    "Let me write the leaked text:", "Let me write out the call:", "Now let me write the reply.", "Let me list the calls it made:",
+    "Let me create a broken reply:", "Let me add the broken output:", "Let me get the raw message:", "Let me view the reply it sent:",
+    "Let me fix the envelope:", "Let me add it below.", "Let me run through the format:",
+    # Captured or broken output.
+    "Let me check the reply that leaked:", "Now let me check the reply that leaked:", "Let me find the raw reply:",
+    "Let me open the captured output:", "Let me run the leaked reply:", "Let me inspect the leaked envelope.",
+    "Reviewing the malformed batch.", "Running the leaked reply.", "Let me read the file. The broken output was:",
+    *(f"Let me check the {word} {noun}:" for word in ("leaked", "raw", "captured", "broken", "malformed", "failed", "garbled",
+                                                      "pasted", "dumped", "verbatim")
+      for noun in ("reply", "response", "output", "message", "envelope", "batch", "call", "JSON", "text")),
+    "Let me check the truncated reply:", "Let me check the corrupted output:", "Let me document the reply. Let me read it:",
+    "Let me check the raw model output:", "Let me read the text the model leaked:", "Let me check the message that was garbled.",
+    "Let me check the output captured in the log:", "Let me look at the reply below:", "Let me check the following reply:",
+    "The raw reply is long. Let me read the file.", "The raw reply is long.\n\nLet me read the file.",
+    # What now runs opens nothing else.
+    "I'll just print its JSON:", "I'll just write the call:", "Let me also show the format:", "Let me just recap:",
+    "Let me take a look below:", "Let me write the reply. Let me read the file.", "Let me read the file. Let me think:",
+    "Let me recap, then I'll read it:", "Let me read the file — here is the reply:", "Let me read the file —", "— Let me read the file.",
+    "Now — the output:", "Let me read `[-1]`:", "Let me read `rows[{}]`:", "Let me check `tool_calls[0]`:", "Running through the format:",
+]
+
+
+@pytest.mark.parametrize("run", [RUN, item(A, B)], ids=["wrapped", "bare"])
+@pytest.mark.parametrize("prose", INTRODUCED)
+def test_a_lead_in_that_shows_something_stays_text(prose, run):
+    for gap in ("\n", "\n\n"):
+        stays(prose + gap + run)
+
+
 @pytest.mark.parametrize("where", [
-    *SHOWN.values(), "```json\n@\n```", "```json\n@", "```\n@", "```\nnotes\n\n@", "~~~json\n@", "~~~\nnotes\n\n@",
+    *SHOWN.values(), "Now let me read `a.em`.\n\n```json\n@\n```", "Now let me read `a.em`: @", "Now let me read `a.em`:\n\n> @",
+    "```json\n@\n```", "```json\n@", "```\n@", "```\nnotes\n\n@", "~~~json\n@", "~~~\nnotes\n\n@",
     "Mind the ` here:\n```\n@",
     "Done. @", "> @", '"@"', "'@'", '"\n@', "`\n@", "> Quoted\n@", "Example:\n@", "For example:\n\n@",
     "The model wrote:\n\n@", "The broken envelope looked like this:\n\n@", "Do not run this:\n\n@",
@@ -312,6 +402,239 @@ def test_a_large_batch_is_quick():
     assert time.perf_counter() - started < 10
 
 
+def bare(*items):
+    return "[" + ", ".join(items) + "]"
+
+
+def tagged(text, gap="\n"):
+    return f"<tool_call>{gap}{text}{gap}</tool_call>"
+
+
+@pytest.mark.parametrize("text, calls", [
+    (item(A, B), [A, B]),
+    (item(A, D, E, B), [A, D, E, B]),
+    (item(A, A), [A]),
+    (item(A, B, A), [A, B]),
+    (bare(item(A, B)), [A, B]),
+    (bare(item(A, D), item(B)), [A, D, B]),
+    (bare(item(B), item(A, D), item(C)), [B, A, D, C]),
+    (bare(item(A, B), item(B), item(D, E)), [A, B, D, E]),
+    (bare('{"id": "c1", "type": "function", "function": ' + item(C) + "}", item(A, B)), [C, A, B]),
+], ids=["object", "four", "same", "repeats", "list", "first", "middle", "two-runs", "function-sibling"])
+def test_without_the_wrapper_every_call_runs_in_the_written_order(text, calls, caplog):
+    pretty = text.replace('"arguments"', '\n "arguments"').replace('}, "name"', '}\n,\n"name"') + "\n"
+    for shape in (text, pretty, tagged(text), tagged(text, "")):
+        for prose in ("", PROSE):
+            reply = prose + "\n\n" + shape if prose else shape
+            assert split(reply) == (calls, prose)
+            assert not caplog.records
+            assert split(reply, allow_missing_args_open=False) == ([], reply)
+            caplog.clear()
+
+
+@pytest.mark.parametrize("bad", REJECTED.values(), ids=REJECTED.keys())
+def test_without_the_wrapper_a_bad_member_rejects_the_object_and_its_list(bad):
+    for text in (bad, bare(bad), bare(bad, item(D)), bare(item(D), bad), bare(item(D), bad, item(B, C)), bare(item(B, C), bad)):
+        stays(text)
+        stays(PROSE + "\n\n" + text)
+        stays(tagged(text))
+
+
+@pytest.mark.parametrize("sibling", [
+    "null", "7", '"x]"', "[]", "{}", f"[{item(A)}]", f"[{item(B, C)}]", '{"name": "read_file"}', item(D)[:-1],
+    '{"name": "read_file", "arguments": {}}', '{"name": "unknown", "arguments": {}}', NATIVE, batch(item(D)),
+    '{"name": "read_file", "arguments": {"path": "z"}, "why": "x"}', '{"name": "read_file": "arguments": {"path": "z"}}',
+    '{"name": "read_file", "arguments": {"path"]: "z"}}',
+])
+def test_without_the_wrapper_a_bad_sibling_rejects_the_whole_list(sibling):
+    for items in ([sibling, item(A, B), item(D)], [item(D), item(A, B), sibling], [item(D), sibling, item(A, B)]):
+        stays(bare(*items))
+
+
+@pytest.mark.parametrize("text", [
+    bare(item(A, B), item(D)).replace("}, {", gap) for gap in ("},, {", "} {", "}\n{", "}: {")
+] + [
+    item(A, D, B).replace("}", "", 1), bare(item(D), item(A, B).replace("}, ", "}x, "), item(C)),
+    bare(item(A, B), item(D).replace("around", 'around"'), item(C)), bare(item(A, B).replace("b.em", 'b.em"]'), item(D)),
+    bare(item(A, B).replace('"arguments":', '"arguments":\\', 1), item(D)),
+    "[" + bare(item(D), item(A, B)) + "]",
+    bare(item(D), item(A, B), ""), "[, " + item(D) + ", " + item(A, B) + "]",
+    '{"calls": ' + bare(item(D), item(A, B)), '{"name": "x", "why": bad, "calls": ' + bare(item(D), item(A, B)) + "}",
+    *(text + tail for text in (item(A, B), bare(item(D), item(A, B))) for tail in (
+        "}", "]", "]}", ",", " done", "\nThen I compare them.", "</tool>", "\n</tool_call>")),
+    *("<tool_call>\n" + text for text in (item(A, B), bare(item(D), item(A, B)))),
+    tagged(item(A, B)) + "\nThen I compare them.", "```json\n" + tagged(item(A, B)) + "\n```", "Example:\n" + tagged(item(A, B)),
+    "<tool_calls>\n" + bare(item(D), item(A, B)) + "\n</tool_calls>",
+])
+def test_without_the_wrapper_nothing_is_missing_or_left_over(text):
+    stays(text)
+
+
+@pytest.mark.parametrize("wrap", [
+    '{"function": @}', '{"type": "function", "function": @}', '{"name": "UseTool", "arguments": @}',
+    '{"name": "set_list", "arguments": @}', '{"function": {"name": "UseTool", "arguments": @}}',
+    '{"name": "a", "parameters": {"name": "b", "arguments": @}}',
+])
+def test_a_run_inside_a_call_object_or_made_up_wrapper_stays_text(wrap):
+    text = wrap.replace("@", item(A, B))
+    stays(text)
+    stays(bare(item(D), text))
+    for items in ([text], [item(D), text], [text, item(D)], ["null", text, item(D)]):
+        for whole in (batch(*items), batch(*items, tail="]"), batch(*items, tail=""),
+                      batch(*items).replace("{", '{"thought": "read it", ', 1)):
+            for reply in (whole, PROSE + "\n\n" + whole, "Example:\n" + whole, "<tool_call>\n" + whole):
+                stays(reply)
+    assert split(batch(text) + "\n\n" + item(D)) == ([D], batch(text))
+
+
+@pytest.mark.parametrize("keys", [("tool", "parameters"), ("name", "parameters"), ("tool", "arguments")])
+def test_a_run_with_the_other_key_names_stays_text(keys):
+    def other(*calls):
+        return item(*calls).replace('"name"', f'"{keys[0]}"').replace('"arguments"', f'"{keys[1]}"')
+
+    assert split(other(A)) == split(batch(other(A))) == ([A], "")
+    functions = ", ".join(f'"type": "function", "function": {item(call)}' for call in (A, B))
+    for run in (other(A, B), other(A, A), "{" + functions + "}", '{"function": ' + other(A, B) + "}",
+                '{"name": "UseTool", "arguments": ' + item(A, B)[:-1] + ', "tool": "x"}}'):
+        for text in (run, bare(run), bare(item(D), run), bare(run, item(D)), batch(run), batch(item(D), run), batch(run, item(D))):
+            stays(text)
+            stays(PROSE + "\n\n" + text)
+            stays("<tool_call>\n" + text)
+    text = bare(item(D), other(A, B))
+    for end in range(text.rindex(f'"{keys[0]}": ') + len(keys[0]) + 3, len(text)):
+        stays(text[:end])
+        stays(batch(text[1:end], tail=""))
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_a_stray_escape_before_a_brace_does_not_mix_two_objects(allowed):
+    broken = '{"name": "read_around", "arguments": \\' + item(D) + "}"
+    text = bare(broken) + "\n\n" + item(A)
+    assert split(text, allow_missing_args_open=allowed) == ([A], bare(broken))
+
+
+@pytest.mark.parametrize("before", ["", PROSE + "\n\n", "<tool_call>\n", "It starts with { or [ and goes on.\n\n"],
+                         ids=["alone", "prose", "tag", "mention"])
+@pytest.mark.parametrize("whole", [item(A, B, C), bare(item(D), item(A, B), item(C)), bare(item(A, B), item(D), item(C))],
+                         ids=["object", "sibling-first", "run-first"])
+def test_without_the_wrapper_a_cut_runs_nothing(before, whole):
+    text = before + whole
+    # Up to the colon of the second "name" it is an ordinary cut call.
+    for end in range(text.index('"name": "read_file"', text.index(item(A)[:-1]) + 9) + 7, len(text)):
+        stays(text[:end])
+
+
+def test_calls_outside_the_list_still_run():
+    for text in (item(A, B), bare(item(C), item(A, B))):
+        assert split(item(D) + "\n" + text) == ([D], text)
+        assert split(text + "\n" + item(D)) == ([D], text)
+        assert split(bare(item(D)) + "\n\n" + text) == ([D], text)
+        assert split(text + "\n\n" + batch(item(D))) == ([D], text)
+        assert split(text + "\n" + NATIVE) == ([("run_shell", {"command": "rm -rf build"})], text)
+
+
+@pytest.mark.parametrize("run", [item(A, B), bare(item(D), item(A, B))], ids=["object", "list"])
+def test_without_the_wrapper_only_an_announced_batch_runs(run):
+    calls = [A, B] if run[0] == "{" else [D, A, B]
+    for prose in (PROSE, "I’ll compare the two reads:", "The constants are in `a.em`.\n\nThat works.\n\n" + PROSE):
+        assert split(prose + "\n\n" + run) == (calls, prose)
+    for where in (*SHOWN.values(), "```json\n@\n```", "~~~\n@", "Done. @", "> @", '"@"', "`@`", "  @", "- @", "Example:\n@",
+                  "The model wrote:\n\n@", "Do not run this:\n\n@", "calls = [\n@", "@\n@", "<pre>\n@", '"""\n@',
+                  "The broken output was:\n\nLet me read the file.\n\n@", COLON_LINE + "\n\n@", BALANCED + "\n@",
+                  json.dumps(RUN) + "\n@"):
+        stays(where.replace("@", run))
+    stays(json.dumps(run))
+    stays(json.dumps(PROSE + "\n" + run))
+    stays("The log has " + json.dumps(run) + " in it.")
+
+
+def test_a_run_without_the_wrapper_in_an_argument_string_is_data():
+    quoting = ("write_file", {"path": "doc.md", "content": VALUE + item(A, B) + "\n" + bare(item(A, B), item(D)) + "\n"})
+    for allowed in (True, False):
+        assert split(item(quoting), allow_missing_args_open=allowed) == ([quoting], "")
+        assert split(bare(item(D), item(quoting)), allow_missing_args_open=allowed) == ([D, quoting], "")
+    assert split(PROSE + "\n" + item(A, quoting)) == ([A, quoting], PROSE)
+    assert split(bare(item(quoting, A), item(D))) == ([quoting, A, D], "")
+    stays(item(quoting, A)[:-1] + ', "id": "x"}')
+    text = item(A, quoting)
+    for end in range(text.index("doc.md"), len(text), 7):
+        stays(text[:end])
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+@pytest.mark.parametrize("data", [
+    '{"name": "Alice", "age": 3}', '{"name": "x", "tags": ["name", "arguments"], "arguments": "none"}', '{"name": "a", "name": "b"}',
+    '[{"name": "Alice"}, {"name": "Bob"}]', '{"name": "name", "arguments": "arguments"}', '{"name": {"name": 1}, "arguments": [1]}',
+])
+def test_plain_data_with_a_name_is_unchanged(data, allowed):
+    assert split(data, allow_missing_args_open=allowed) == ([], data)
+    assert split(data + "\n" + item(D), allow_missing_args_open=allowed) == ([D], data)
+    assert split(bare(data, item(D)), allow_missing_args_open=allowed)[0] == [D]
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+@pytest.mark.parametrize("args", [
+    '{"name": "a", "arguments": "x", "name": "b"}', '{"tool": "t", "parameters": {}, "tool": "u"}', '{"name": "a", "arguments": {}, "name": "b"}',
+    '{"name": "a", "arguments": {}, "arguments": {}}', '{"name": "a", "arguments": "x", "name": "b", "arguments": "y"}',
+    '{"arguments": {"name": "a", "arguments": {}, "name": "b"}}', '{"function": {"name": "f", "parameters": {}, "name": "g"}}',
+    '{"spec": {"name": "a", "arguments": {}, "name": "b", "arguments": {}}}',
+    '{"name": "a", "arguments": {}, "tool": "b", "parameters": {}}',
+])
+def test_a_repeated_key_inside_the_arguments_does_not_stop_the_call(args, allowed):
+    tools = [*TOOLS, _schema_tool("any_args", {}, [])]
+    call = ("any_args", json.loads(args))
+    text = '{"name": "any_args", "arguments": ' + args + "}"
+    for shape in (text, bare(text), tagged(text), '{"type": "function", "function": ' + text + "}"):
+        assert split(shape, tools, allow_missing_args_open=allowed) == ([call], "")
+    assert split(bare(text, item(D)), tools, allow_missing_args_open=allowed) == ([call, D], "")
+    assert split(batch('{"name": "any_args", "arguments": {"name": "a", "arguments": "x", "name": "b"}}'), tools,
+                 allow_missing_args_open=allowed) == ([("any_args", {"name": "b", "arguments": "x"})], "")
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+@pytest.mark.parametrize("other", ['{"name": "x", "arguments": 1, "name": "y"}', item(A, B)], ids=["data", "run"])
+def test_a_comma_outside_brackets_joins_nothing(other, allowed):
+    for text in (item(D) + ", " + other, other + ", " + item(D), item(D) + ",\n" + other):
+        calls, content = split(text, allow_missing_args_open=allowed)
+        assert calls == [D] and other in content
+
+
+ESCAPED = json.dumps(item(A))[1:-1] + " "
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+@pytest.mark.parametrize("unit", [
+    ESCAPED, '\\" ', '{\\"', '" \\"', '5" [1, ', "[", "[{", '["', "] ", "{ ", '{"', "\\", item(D) + ", ", item(A, B) + ", ",
+    '{"name": "a", "arguments": ', '{"name": "a", "arguments": {}, "name": "b", ', '{"x": 1, "tool_calls": [',
+], ids=repr)
+def test_the_time_grows_with_the_length_only(unit, allowed):
+    def took(size):
+        text = "The raw log line was: " + unit * (size // len(unit)) + "\n\n" + PROSE + "\n\n" + item(A, B)
+        best = math.inf
+        for _ in range(3):
+            started = time.perf_counter()
+            split_tool_calls(text, TOOLS, allow_missing_args_open=allowed)
+            best = min(best, time.perf_counter() - started)
+        return best
+
+    # 8 times the text: about 8 times as long, 64 times when quadratic.
+    assert took(48_000) < 28 * took(6_000)
+
+
+def test_large_replies_without_the_wrapper_are_quick():
+    calls = [("read_file", {"path": f"{n}.em", "offset": n}) for n in range(20_000)]
+    started = time.perf_counter()
+    assert split(item(*calls)) == (calls, "")
+    text = bare(*[item(*calls[n:n + 4]) for n in range(0, len(calls), 4)])
+    assert split(text) == (calls, "")
+    stays(text[:-1])
+    stays(text[1:-1].replace("}}, {", "}}\n{"))
+    stays(item(*calls)[:-1] * 2)
+    stays('{"name": "read_file", "arguments": ' * 20_000)
+    stays('{"name": "a", "x": [' * 20_000)
+    assert time.perf_counter() - started < 20
+
+
 @pytest.fixture(params=[False, True], ids=["json", "stream"])
 def check(request, monkeypatch):
     stream = request.param
@@ -355,8 +678,23 @@ async def test_a_key_before_the_list_is_delivered_as_calls(check):
     await check(batch(item(A), item(D)).replace("{", '{"thought": "read it", ', 1), [A, D], "")
 
 
-async def test_an_unfinished_answer_delivers_no_calls(check):
-    text = PROSE + "\n\n" + LIVE
+UNWRAPPED = {"object": item(A, B), "list": bare(item(D), item(A, B)), "tag": tagged(item(A, B))}
+
+
+@pytest.mark.parametrize("run", UNWRAPPED.values(), ids=UNWRAPPED.keys())
+async def test_a_batch_without_the_wrapper_is_delivered_as_calls(check, run):
+    await check(PROSE + "\n\n" + run, [D, A, B] if run[0] == "[" else [A, B], PROSE)
+
+
+@pytest.mark.parametrize("run, calls", [(RUN, [A, B, D]), (item(A, B), [A, B])], ids=["wrapped", "bare"])
+async def test_an_ordinary_lead_in_is_delivered_with_its_calls(check, run, calls):
+    prose = "Good, now let me check `a.em` and the tray_show module."
+    await check(prose + "\n\n" + run, calls, prose)
+
+
+@pytest.mark.parametrize("run", [LIVE, *UNWRAPPED.values()], ids=["wrapped", *UNWRAPPED.keys()])
+async def test_an_unfinished_answer_delivers_no_calls(check, run):
+    text = PROSE + "\n\n" + run
     await check(text, [], text, status="typing")
 
 
@@ -364,6 +702,10 @@ async def test_an_unfinished_answer_delivers_no_calls(check):
     PROSE + "\n\n" + LIVE.replace('"context": 2', '"context": "2"'),
     PROSE + "\n\n" + batch(item(D), item(A, B), tail=""),
     "The broken output was:\n\n" + LIVE,
-], ids=["bad-sibling", "open-list", "shown"])
+    PROSE + "\n\n" + item(A, D)[:-1] + ', "why": 1}',
+    bare(item(D), item(A, B))[:-1],
+    "The broken output was:\n\n" + item(A, B),
+    batch(item(D), '{"name": "UseTool", "arguments": ' + item(A, B) + "}"),
+], ids=["bad-sibling", "open-list", "shown", "bare-extra-key", "bare-open-list", "bare-shown", "made-up-wrapper"])
 async def test_a_rejected_batch_is_delivered_as_text(check, text):
     await check(text, [], text)

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import __version__
-from .errors import ConfigError
+from .errors import BindError, ConfigError
 from .settings import (
     SPECS_BY_KEY,
     Settings,
@@ -387,12 +387,15 @@ def _reserve_sockets(stack: ExitStack, settings: Settings, tunnel: str | None) -
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         try:
             sock = stack.enter_context(socket.socket(family, socket.SOCK_STREAM))
+            if sys.platform == "darwin":  # Rebind over TIME_WAIT. Elsewhere this lets two servers bind one port.
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((host, settings.port))
             if settings.port == 0:
                 settings.port = sock.getsockname()[1]
         except OSError as exc:
             hint = "; check the WireGuard tunnel or unset QWEN_PROXY_WIREGUARD" if host == tunnel else ""
-            raise ConfigError(f"cannot bind {host} on port {settings.port}: {exc}{hint}") from exc
+            raise BindError(f"cannot bind {host} on port {settings.port}: {exc}{hint}",
+                            host=host, port=settings.port, wireguard=host == tunnel) from exc
         sockets.append(sock)
     return sockets
 

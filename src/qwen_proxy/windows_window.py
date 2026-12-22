@@ -303,6 +303,9 @@ class WindowsWindow:
         _main_thread()
         if not self.destroyed:
             self.root.deiconify()
+            # Windows can deny focus to a background process, but not a change of z-order.
+            self.root.attributes("-topmost", True)
+            self.root.attributes("-topmost", False)
             window = self.dialog or self.root
             window.lift()
             window.focus_force()

@@ -6,13 +6,14 @@ import ctypes
 import io
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from qwen_proxy import tray, tray_links, tray_process, tray_update, updates
+from qwen_proxy import settings, tray, tray_links, tray_process, tray_update, updates
 from test_tray_menu import Icon, desktop, pump
 
 SHA = "abc12345" * 5
@@ -159,6 +160,9 @@ def test_failed_tk_pump_stops_once_and_cleans_up(win, desktop):
     win.loop = loop
     assert tray.main() == 1
     assert "Tk update failed" in tray.sys.stderr.getvalue()
+    desktop.alert.assert_called_once()
+    text = " ".join(desktop.alert.call_args.args)
+    assert "RuntimeError" in text and "Tk update failed" not in text
     assert desktop.calls[-2:] == ["close", "stop"]
     win.child.Popen.assert_not_called()
 
@@ -182,7 +186,36 @@ def test_foreground_cli_keeps_updates_check_only(win):
 
 
 @pytest.mark.parametrize("fails", [False, True])
-def test_relaunch_after_worker_and_lock(win, desktop, monkeypatch, fails):
+def test_open_again_while_quitting_relaunches_after_unlock(win, desktop, monkeypatch, fails):
+    gate = threading.Event()
+    close = desktop.close
+    monkeypatch.setattr(desktop, "close", lambda: gate.wait(3) and close())
+
+    def launch(*args, **kwargs):
+        assert win.events[-2:] == ["loop ended", "unlock"] and desktop.calls == ["start", "links", "close", "stop"]
+        if fails:
+            raise OSError("pythonw missing")
+
+    def loop(icon, tick):
+        app = win.window.controller
+        pump(tick, lambda: not app.busy)
+        icon.click("Quit Qwen Proxy")
+        (settings.config_dir() / f"tray-show-{time.time_ns()}-0badcafe").touch()
+        pump(tick, lambda: win.window.show.call_count == 2)
+        gate.set()
+        pump(tick, lambda: icon.stopped)
+
+    win.loop = loop
+    settings.config_dir().mkdir(parents=True, exist_ok=True)
+    win.child.Popen.side_effect = launch
+    assert tray.main() == int(fails)
+    win.child.Popen.assert_called_once()
+    win.window.relaunch_failed.assert_not_called()  # Its text is about an update.
+    assert desktop.alert.call_count == int(fails)
+
+
+@pytest.mark.parametrize("fails, window", [(False, True), (True, True), (True, False)])
+def test_relaunch_after_worker_and_lock(win, desktop, monkeypatch, fails, window):
     def install(process, sha):
         assert process is desktop and sha == SHA
         process.record("install")
@@ -208,6 +241,8 @@ def test_relaunch_after_worker_and_lock(win, desktop, monkeypatch, fails):
         assert app.busy == "install" and not icon["Quit Qwen Proxy"].enabled
         icon.click("Quit Qwen Proxy")
         pump(tick, lambda: icon.stopped)
+        if not window:
+            app.window = None
 
     win.loop = loop
     monkeypatch.setattr(tray_update, "install", install)
@@ -217,4 +252,10 @@ def test_relaunch_after_worker_and_lock(win, desktop, monkeypatch, fails):
     args, options = win.child.Popen.call_args
     assert args[0] == [str(win.python), "-I", "-m", "qwen_proxy.tray"]
     assert options["creationflags"] & win.child.CREATE_NO_WINDOW
-    assert win.events[win.events.index("launch") + 1:] == (["relaunch_failed"] if fails else []) + ["destroy"]
+    assert win.events[win.events.index("launch") + 1:] == (["relaunch_failed"] if fails and window else []) + ["destroy"]
+    if window:
+        desktop.alert.assert_not_called()  # relaunch_failed() is the dialog.
+    else:
+        desktop.alert.assert_called_once()
+        text = " ".join(desktop.alert.call_args.args)
+        assert "Update installed" in text and "could not relaunch" in text and "Open Qwen Proxy again" in text

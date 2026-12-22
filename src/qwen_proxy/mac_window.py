@@ -19,6 +19,12 @@ def _target_class():
         def pressed_(self, sender):
             self.callback(str(sender.identifier()))
 
+        # Finder can reopen the running app instead of launching a second process.
+        @objc.namedSelector(b"applicationShouldHandleReopen:hasVisibleWindows:", b"Z@:@Z")
+        def applicationShouldHandleReopen_hasVisibleWindows_(self, app, visible):
+            self.reopen()
+            return False
+
     return QwenProxyWindowTarget
 
 
@@ -30,6 +36,8 @@ class MacWindow:
         self.controller = controller
         self.target = _target_class().alloc().init()
         self.target.callback = self._pressed
+        self.target.reopen = controller.reopen
+        kit.NSApplication.sharedApplication().setDelegate_(self.target)  # not retained; pystray sets none
         self.buttons = {}
         self.rows = []
         self.links = None
@@ -44,7 +52,7 @@ class MacWindow:
         self.state = self._text("")
         self.state.setFont_(kit.NSFont.boldSystemFontOfSize_(17))
         self.version = self._text("", secondary=True)
-        self.message = self._wrapping_label()
+        self.message = self._wrapping_label(6)
         self.network = kit.NSSegmentedControl.segmentedControlWithLabels_trackingMode_target_action_(
             ["Local", "WireGuard"], kit.NSSegmentSwitchTrackingSelectOne, self.target, b"pressed:")
         self.network.setIdentifier_("network")
@@ -86,10 +94,10 @@ class MacWindow:
             field.setTextColor_(kit.NSColor.secondaryLabelColor())
         return field
 
-    def _wrapping_label(self):
+    def _wrapping_label(self, lines=4):
         field = self.kit.NSTextField.wrappingLabelWithString_("")
         field.setPreferredMaxLayoutWidth_(_WIDTH)
-        field.setMaximumNumberOfLines_(4)
+        field.setMaximumNumberOfLines_(lines)
         field.widthAnchor().constraintEqualToConstant_(_WIDTH).setActive_(True)
         return field
 

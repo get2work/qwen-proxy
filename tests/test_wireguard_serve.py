@@ -1,14 +1,17 @@
-"""WireGuard startup with fake sockets; dashboard calls go through the ASGI app in process."""
+"""WireGuard startup with fake sockets (real loopback for port reuse); dashboard calls go through the ASGI app in process."""
 
 import socket
+import sys
+from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import httpx
 import pytest
 import uvicorn
 
 from qwen_proxy import cli
+from qwen_proxy.errors import ConfigError
 from qwen_proxy.server.app import create_app
 from qwen_proxy.settings import Settings, config_file_path, get_settings, load_settings, set_settings
 
@@ -49,7 +52,8 @@ def listeners(monkeypatch):
         server.started = True
 
     monkeypatch.setattr(cli, "socket", SimpleNamespace(socket=make, AF_INET=socket.AF_INET,
-                                                      AF_INET6=socket.AF_INET6, SOCK_STREAM=socket.SOCK_STREAM))
+                                                      AF_INET6=socket.AF_INET6, SOCK_STREAM=socket.SOCK_STREAM,
+                                                      SOL_SOCKET=socket.SOL_SOCKET, SO_REUSEADDR=socket.SO_REUSEADDR))
     monkeypatch.setattr(uvicorn.Server, "run", run)
     monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: pytest.fail("unexpected single-listener run"))
     yield state
@@ -121,6 +125,55 @@ def test_bind_failure_never_publishes_or_advertises(listeners, capsys, host, ope
     out = capsys.readouterr()
     assert not out.out and host in out.err and "address unavailable" in out.err
     assert len(listeners.sockets) == opened and not listeners.runs and get_settings() is previous
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+def test_address_reuse_is_set_before_bind_and_only_on_macos(listeners, monkeypatch, platform):
+    with ExitStack() as stack, monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", platform)
+        cli._reserve_sockets(stack, Settings(port=8156), "10.77.0.5")
+    assert [sock.address for sock in listeners.sockets] == [("127.0.0.1", 8156), ("10.77.0.5", 8156)]
+    reuse = [call.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)] if platform == "darwin" else []
+    for sock in listeners.sockets:
+        assert [c for c in sock.method_calls if c != call.close()] == [*reuse, call.bind(sock.address)]
+
+
+def reserve(stack, port):
+    # Only the tunnel's address: macOS has no second IPv4 loopback address to bind.
+    settings = Settings(host=None, port=port)
+    [sock] = cli._reserve_sockets(stack, settings, "127.0.0.1")
+    return sock, settings.port
+
+
+def test_a_port_reserved_but_not_yet_listening_is_refused():
+    # Uvicorn listens only after lifespan startup, so a second server can arrive before that.
+    with ExitStack() as stack:
+        _, port = reserve(stack, 0)
+        with pytest.raises(ConfigError, match=f"cannot bind 127.0.0.1 on port {port}"):
+            reserve(stack, port)
+
+
+def test_a_live_listener_is_still_refused():
+    # Same address only. Just macOS runs this with SO_REUSEADDR; elsewhere it is a plain bind.
+    with ExitStack() as stack:
+        sock, port = reserve(stack, 0)
+        sock.listen()
+        with pytest.raises(ConfigError, match=f"cannot bind 127.0.0.1 on port {port}"):
+            reserve(stack, port)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="only macOS sets SO_REUSEADDR")
+def test_restart_rebinds_while_old_connections_are_in_time_wait():
+    with ExitStack() as stack:
+        sock, port = reserve(stack, 0)
+        sock.listen()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+            sock.accept()[0].close()  # The side that closes first keeps TIME_WAIT.
+            assert client.recv(1) == b""
+    with socket.socket() as plain, pytest.raises(OSError):
+        plain.bind(("127.0.0.1", port))  # Without this the rebind below would prove nothing.
+    with ExitStack() as stack:
+        assert reserve(stack, port)[1] == port
 
 
 def dashboard(base):

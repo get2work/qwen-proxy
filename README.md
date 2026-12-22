@@ -1628,6 +1628,7 @@ Click a problem to see the fix.
 - **No icon:** Check the menu bar on macOS or the hidden icons by the clock on Windows. With the app closed, run `qwen-proxy tray` in the original virtual environment to try it interactively in the foreground. If you moved or replaced the environment, [install the launcher again](#menu-bar-and-notification-area) from the new one.
 - **Server already running:** The app can only stop or restart a server it started. Stop a separate `qwen-proxy` with `Ctrl+C` in its own terminal first, then choose **Start**.
 - **Startup fails at login:** If you saved a [WireGuard](#wireguard) listener, connect the tunnel so its address is available, then choose **Start**.
+- **Startup failed (…):** The app names the error type. `~/.qwen-proxy/tray-error.log` keeps where the latest such failure happened, without the error text because it can contain credentials. Run `qwen-proxy serve` in a terminal for the full message.
 
 </details>
 

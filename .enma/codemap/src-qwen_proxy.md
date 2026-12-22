@@ -261,6 +261,20 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/cli.py"
+symbol: "_port_free"
+ordinal: 0
+kind: "trap"
+text: "Deliberately has no SO_REUSEADDR. _reserve_sockets sets it on macOS only (sys.platform == \"darwin\"); tray_process._available sets it on all POSIX. On macOS (XNU in_pcblookup_local, wild_okay=0) the option makes bind ignore another program's wildcard listener, so *:8090 would look free for 127.0.0.1:8090. On Linux two sockets with the option can both bind one address and port until one listens, and uvicorn listens only after lifespan startup, so _reserve_sockets must not set it there. Cost: on POSIX a default (non-explicit) port moves up during TIME_WAIT, and on Linux a WireGuard restart on a fixed port can still fail during TIME_WAIT. Only pick_port with the default port uses _port_free; the tray pins QWEN_PORT for its child, so never reaches it. macOS and Linux behaviour from source and documentation, not run there."
+evidence: "`sock.bind((host, port))`"
+hash: "span2:3d9303570267efcc"
+quote: "quote:a84897e58d48b419"
+written: "2026-12-22"
+commit: "b3e709b"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/cli.py"
 symbol: "_serve"
 ordinal: 0
 kind: "how"
@@ -515,12 +529,12 @@ file: "src/qwen_proxy/rollover.py"
 symbol: "_has_tool_call"
 ordinal: 0
 kind: "how"
-text: "summary_problem already rejects leading _ENVELOPE (includes missing arguments opener batches) and native markup. For offered tools, use tools._tagged_head/_tagged_batch for prefixed tagged recoveries and keep _find even when strict tagged recovery fails. split_tool_calls instead skips _find for those and may log reply excerpts via _warn_leftovers. tests/test_rollover.py covers the 714-character raw path via decide, fallback and excerpt suppression."
+text: "summary_problem already rejects leading _ENVELOPE (includes missing arguments opener batches) and native markup. For offered tools, use tools._tagged_head/_tagged_batch for prefixed tagged recoveries and keep _find even when strict tagged recovery fails. A batch that _find rejected as _REPEATED (calls run together, with or without the wrapper) also counts as a call unless more than PROSE_LIMIT prose follows it (an example). split_tool_calls instead skips _find for tagged ones and may log reply excerpts via _warn_leftovers. tests/test_rollover.py covers the 714-character raw path via decide, fallback, excerpt suppression and repeated pairs."
 evidence: "`if _tagged_batch(body, tools, head)[0]:`"
-hash: "span2:bbe59d61bb0fe607"
+hash: "span2:5ea29441c4880413"
 quote: "quote:5e83669d0f229a39"
-written: "2026-12-20"
-commit: "7071170"
+written: "2026-12-22"
+commit: "b3e709b"
 by: "coder"
 ---
 
@@ -772,10 +786,26 @@ file: "src/qwen_proxy/tools.py"
 symbol: "_json_calls"
 ordinal: 0
 kind: "how"
-text: "_ENCODED_BATCH at a brace is skipped before _read_object. A _DIRECT marker inside scanner.object_end selects direct salvage; parsed wrappers with guarded or misplaced keys try keyed salvage, then (pairs=True, scanner.repeats, no earlier guarded batch, budget left) \"pairs\" salvage. scanner.repeats also guards an unreadable envelope and a wrapper with another key before \"tool_calls\". Only failed ordinary salvage with a guarded start, no earlier calls/markup and remaining budget retries mixed mode. A comma after a rejected keyed or guarded span extends the rejection to EOF: `}}` could close the envelope early. Tests: test_tool_close_tag.py, test_missing_args_open.py, test_agent_envelopes.py, test_tool_leak_tag.py, test_repeated_pairs.py."
-hash: "span2:2592819bf3c1fbe0"
+text: "_ENCODED_BATCH at a brace is skipped before _read_object. A _DIRECT marker inside scanner.object_end selects direct salvage. A parsed wrapper with a guarded start, a misplaced key or an item with calls run together (twice: _run_together on each object directly in its list) tries keyed salvage, then (pairs=True, scanner.repeats, no earlier guarded batch, nothing found or blocked before it, budget left) \"pairs\" salvage; if twice and still unread it is rejected as _REPEATED (so rollover refuses it as a summary). scanner.repeats also guards an unreadable envelope and a wrapper with another key before \"tool_calls\". Only failed ordinary salvage with a guarded start, no earlier calls/markup and remaining budget retries mixed mode. A comma after a rejected keyed or guarded span extends the rejection to EOF. An object WITHOUT the wrapper for which _run_together is true (parsed or not) goes to runs and is never run on its own; after the loop _bare_batches widens runs to their outermost list, calls already found in it are dropped, and _bare_run recovers the FIRST batch (pairs=True, no other call, guarded envelope or earlier markup), else all are rejected as _REPEATED. Tests: test_tool_close_tag.py, test_missing_args_open.py, test_agent_envelopes.py, test_tool_leak_tag.py, test_repeated_pairs.py."
+evidence: "`twice = any(not key and _run_together(text, i, scanner) for key, i in items)`"
+hash: "span2:270500aae4bbe847"
+quote: "quote:0ad250ed5e5bd65b"
 written: "2026-12-22"
-commit: "5cf3cc9"
+commit: "b3e709b"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_run_together"
+ordinal: 0
+kind: "how"
+text: "Reads one object's own keys through _members (nested objects are jumped with scanner.object_end, keys inside a list are ignored), so it also works on cut or unparsable text. On the call object itself, and in its \"function\" object, True when name, tool, arguments, parameters or function comes twice and there is a name key and an arguments key (function counts as either). It then follows function, else arguments, else parameters, up to 2*_UNWRAP+2 levels; once inside arguments a repeat counts only when they hold two whole calls (\"nana\": name, object arguments, name, object arguments). Any other repeat there is data, so the call runs. A tool_calls wrapper is not handled here: _json_calls calls this for each object directly in its list. Only name/arguments runs are ever recovered (_call_run); the other keys stay text. Tests: test_repeated_pairs.py; _scratch/bare_pairs/diff_head.py SEED N."
+evidence: "`own, start = own and key == \"function\", at[key]`"
+hash: "span2:60c778c93ff63f68"
+quote: "quote:1e92a5e16fdc3a64"
+written: "2026-12-22"
+commit: "b3e709b"
 by: "coder"
 ---
 
@@ -784,10 +814,24 @@ file: "src/qwen_proxy/tools.py"
 symbol: "_salvage"
 ordinal: 0
 kind: "how"
-text: "Keyed mode re-decodes the complete original wrapper. \"pairs\" mode re-decodes only the list, with _call_run turning an object of repeated name/arguments pairs into a tuple of calls; it needs at least one such run, every run an item of the list itself, only an optional } after the list, no fence, and _shown false: no prose, or a last paragraph passing _tagged_action (which covers _ACTION) with no earlier paragraph introducing quoted material. Direct and mixed modes check intact siblings with _checked_call and malformed ones with _flat_call. Mixed requires saw_keyed. Both require the outer brace if saw_keyed. Ordinary salvage uses _salvage_call or _flat_call. Missing arguments opener batches are handled before _find by split_tool_calls, not in salvage. Tests: test_agent_envelopes.py, test_tool_leak_tag.py, test_repeated_pairs.py."
-hash: "span2:7b4f06065e5cade1"
+text: "Keyed mode re-decodes the complete original wrapper. \"pairs\" mode re-decodes only the list, with _call_run turning an object of repeated name/arguments pairs into a tuple of calls; it needs at least one such run, every run an item of the list itself, only an optional } after the list, no fence, and _shown false: no prose, or a last paragraph passing _tagged_action (which covers _ACTION) with no earlier paragraph introducing quoted material. \"bare\" mode (from _bare_run) is the same for a list or a single object without the wrapper, with nothing at all after it; _bare_run blanks one <tool_call> pair around it first. Direct and mixed modes check intact siblings with _checked_call and malformed ones with _flat_call. Mixed requires saw_keyed. Both require the outer brace if saw_keyed. Ordinary salvage uses _salvage_call or _flat_call. Missing arguments opener batches are handled before _find by split_tool_calls, not in salvage. Tests: test_agent_envelopes.py, test_tool_leak_tag.py, test_repeated_pairs.py."
+hash: "span2:242bfcd0cc71189b"
 written: "2026-12-22"
-commit: "5cf3cc9"
+commit: "b3e709b"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_tagged_action"
+ordinal: 0
+kind: "how"
+text: "The lead-in gate, shared by _shown (merged calls: last paragraph only) and _tagged_batch/_tag_in_prose (`] </tool>`). Max PROSE_LIMIT chars, so its cost per call is bounded. Any tool_call/function_call mention refuses. _TAG_NAME turns code without {}<>\" (brackets only as an index after a name: rows[-1]) and words with a short extension into \"x\"; then a — or – becomes a comma. The rest must be one line of plain characters ending in . or : and must not hit _TAG_EXAMPLE, which _shown also applies to earlier paragraphs. _TAG_EXAMPLE includes _TAG_CAPTURED: a _DAMAGED word up to two words before an _OUTPUT noun, or after it (\"reply that leaked\"), unless a code noun follows (handler, file, code). Intent = let me / I'll / I will after a sentence start, comma or connectives, plus up to two _TAG_ADVERB; \"I need to\" only when a verb follows. Any intent matching _TAG_MADE (write/list/get/document... with reply, call, below; output, message only with a final \":\") refuses. Then the last sentence may be a _TAG_STATUS (Reading..., Running...), or every intent in the sentence of the LAST intent needs a _TAG_VERB and no n't after it; earlier sentences may be thoughts. A sentence after the last action is only checked by _TAG_EXAMPLE, so \"Let me read the file. The output was:\" runs. Tests: test_repeated_pairs.py ANNOUNCED/INTRODUCED, test_tool_close_tag.py; _scratch/lead_in/last_probe.py (growth, undone guards)."
+evidence: "`sentence = line.rfind(\". \", 0, intents[-1].end()) + 1`"
+hash: "span2:569112b83de87e9e"
+quote: "quote:32f186c5bd85a8dd"
+written: "2026-12-22"
+commit: "b3e709b"
 by: "coder"
 ---
 
@@ -796,10 +840,10 @@ file: "src/qwen_proxy/tools.py"
 symbol: "split_tool_calls"
 ordinal: 0
 kind: "how"
-text: "Before _find, _tagged_head detects candidate </tool> ends (including cut tags); only _tag_in_prose sends an intact, schema-checked, unique batch with intervening text and no further call syntax back to ordinary parsing. _tagged_batch and _missing_args_batch handle two all-or-none repairs only when allow_missing_args_open is true; the same flag is passed to _find as pairs (calls run together in one object, recovered in _salvage). On rejection by the first two the entire reply stays text, even native markup. Tests: test_tool_close_tag.py, test_tool_close_delivery.py, test_missing_args_open.py, test_brace_delivery.py, test_repeated_pairs.py."
-hash: "span2:79ebecb4da3fb5d6"
+text: "Before _find, _tagged_head detects candidate </tool> ends (including cut tags); only _tag_in_prose sends an intact, schema-checked, unique batch with intervening text and no further call syntax back to ordinary parsing. _tagged_batch and _missing_args_batch handle two all-or-none repairs only when allow_missing_args_open is true; the same flag is passed to _find as pairs (calls run together in one object, with or without the wrapper, recovered in _salvage). On rejection by the first two the entire reply stays text, even native markup. With no call kept, a lone <tool_call> line is stripped unless _find rejected something as _REPEATED: that reply stays byte for byte. Tests: test_tool_close_tag.py, test_tool_close_delivery.py, test_missing_args_open.py, test_brace_delivery.py, test_repeated_pairs.py."
+hash: "span2:b3f1ac730cd33754"
 written: "2026-12-22"
-commit: "5cf3cc9"
+commit: "b3e709b"
 by: "coder"
 ---
 
@@ -808,11 +852,11 @@ file: "src/qwen_proxy/tray.py"
 symbol: "_Tray"
 ordinal: 0
 kind: "how"
-text: "pystray setup only signals ready. The GUI thread starts the worker, ignores stale polls and skips equal idle views. Pystray rebuilds the menu after callbacks, so submit refreshes that menu only for window actions. Windows tick clears ready before icon.stop() so Tk never pumps after pystray posts WM_STOP. Install requires the confirmed _View by identity; _install rechecks the complete ProxyStatus, including wireguard."
-see_also: "tests/test_windows_tray.py, tests/test_mac_window.py, tests/test_tray_menu.py"
-hash: "span2:6ade06e1a51ce0f1"
-written: "2026-12-20"
-commit: "7071170"
+text: "pystray setup only signals ready. The GUI thread starts the worker, ignores stale polls and skips equal idle views. Pystray rebuilds the menu after callbacks, so submit refreshes that menu only for window actions. Windows tick clears ready before icon.stop() so Tk never pumps after pystray posts WM_STOP. Install requires the confirmed _View by identity; _install rechecks the complete ProxyStatus, including wireguard. Opening the app again (request file or macOS reopen event) is answered in tick by _reopen; during Quit it sets reopening, so main() relaunches after unlock. self.stopped remembers a user Stop even if the server later reports error. _cancel_start is the only call into the worker's ProxyProcess from the GUI thread: before queueing Start, after queueing Stop, and every tick while quitting."
+see_also: "tests/test_windows_tray.py, tests/test_mac_window.py, tests/test_tray_menu.py, tests/test_tray_show.py"
+hash: "span2:e88e63d5b51ed86e"
+written: "2026-12-22"
+commit: "b3e709b"
 by: "frontend"
 ---
 
@@ -833,11 +877,11 @@ file: "src/qwen_proxy/tray.py"
 symbol: "_worker"
 ordinal: 0
 kind: "how"
-text: "With either native window, full snapshot changes and server actions reset links. Worker probes running/external snapshots immediately and schedules another attempt after _LINK_RETRY only while MCP is absent. _has_mcp returns False on both timeout and unavailable endpoint. No main-thread probes. Without a window the worker uses _check instead of _offer and does not install."
-see_also: "tests/test_mac_window.py test_missing_mcp_retries_on_worker_until_confirmed; src/qwen_proxy/tray_links.py"
-hash: "span2:09b823f15ea37eb9"
-written: "2026-12-20"
-commit: "7071170"
+text: "With either native window, full snapshot changes and server actions reset links. Worker probes running/external snapshots immediately and schedules another attempt after _LINK_RETRY only while MCP is absent. _has_mcp returns False on both timeout and unavailable endpoint. No main-thread probes. Without a window the worker uses _check instead of _offer and does not install. Start retry: only auto/start/restart open a _START_RETRY_FOR window, and only while the snapshot is error with retry=True; the queue wait shortens to retry_at and a timeout becomes action \"retry\". start/stop/restart/install/quit reset it, check/login do not. \"show\" only returns a fresh snapshot; the GUI thread decides whether to start."
+see_also: "tests/test_tray_menu.py (clock fixture), tests/test_mac_window.py test_missing_mcp_retries_on_worker_until_confirmed; src/qwen_proxy/tray_links.py"
+hash: "span2:4fc7a304a1182cc9"
+written: "2026-12-22"
+commit: "b3e709b"
 by: "frontend"
 ---
 
@@ -871,12 +915,39 @@ file: "src/qwen_proxy/tray_process.py"
 symbol: "ProxyProcess"
 ordinal: 0
 kind: "how"
-text: "Pins numeric loopback QWEN_HOST and QWEN_PORT. _ready accepts only port, ui and wireguard from the child after all binds; builds fixed paths on the loopback origin. Only self._proc gets EOF/terminate/kill; stop_failed retains it. Initial _health identifies external servers; _External.check serializes subsequent Start and daemon probes and withholds URLs on failed health. It sets done on loss only if _available succeeds on the original host and port. status() reads snapshots without waiting on HTTP."
-see_also: "tests/test_tray_process.py; tests/test_tray_lifecycle.py; tests/test_tray_links.py; src/qwen_proxy/tray_worker.py"
-hash: "span2:f8517279917c19ed"
-written: "2026-12-20"
-commit: "0156b3d"
+text: "Pins numeric loopback QWEN_HOST and QWEN_PORT. _ready accepts one JSON line from the child: port/ui/wireguard after all binds, or an error kind from _FAILURES with exactly its fields, checked by _field and put into our own sentence (_StartFailed: message, retry). Anything else gives _FALLBACK. Only self._proc gets EOF/terminate/kill; stop_failed retains it. Each start() has its own _Attempt; cancel() (any thread) sets its flag and wakes _ready, _shutdown cuts the graceful wait short, and _lock decides ready versus cancelled. cancel() during restart()'s stop phase does nothing. Initial _health identifies external servers; _External.check serializes later Start and daemon probes and sets done on loss only if _available succeeds on the original host and port. status() reads snapshots without waiting on HTTP."
+see_also: "tests/test_tray_process.py; tests/test_tray_lifecycle.py; tests/test_tray_links.py; src/qwen_proxy/tray_worker.py _failure"
+hash: "span2:90738f16fc35e6a7"
+written: "2026-12-22"
+commit: "b3e709b"
 by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tray_show.py"
+symbol: "_terminal"
+ordinal: 0
+kind: "trap"
+text: "Do not replace with stderr.isatty(): on Windows it is True for NUL, which pythonw gets from the relaunch after an update, so the launch failure dialog would be hidden (measured: pythonw + DEVNULL has GetConsoleCP 0, isatty True; python.exe with CREATE_NO_WINDOW has a code page but GetConsoleWindow 0). macOS opens /dev/tty; that a Finder launch has none is not confirmed on a Mac. Covered by tests/test_tray_show.py test_real_windows_launch_without_pystray (real pythonw, _alert replaced); _scratch/tray_reopen/real_dialog.py opens and closes the real MessageBox."
+evidence: "`return bool(ctypes.windll.kernel32.GetConsoleCP())`"
+hash: "span2:6e01cf6cbb29ee35"
+quote: "quote:8c7c4d3e22449f99"
+written: "2026-12-22"
+commit: "b3e709b"
+by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/tray_show.py"
+symbol: "ask"
+ordinal: 0
+kind: "how"
+text: "Second launch: creates config_dir()/tray-show-<time_ns>-<hex>; the running tray answers by deleting it (Requests.take, from _Tray.tick). While waiting it also tries tray.lock: None means the first tray exited, and tray.main() then calls itself to become the app. Requests(started) drops files older than the time taken before single_instance(), only once at startup, so later clock changes do not matter. tray.pid is only for the text in not_responding()."
+see_also: "tests/test_tray_show.py; macOS can send a reopen event instead of a second process: mac_window._target_class"
+hash: "span2:825b0e87c1c7d364"
+written: "2026-12-22"
+commit: "b3e709b"
+by: "frontend"
 ---
 
 ---
@@ -909,10 +980,11 @@ file: "src/qwen_proxy/tray_worker.py"
 symbol: "_serve"
 ordinal: 0
 kind: "how"
-text: "Run Uvicorn on the main thread so eventlog.install finds server.should_exit through SIGINT. After lifespan and all binds TrayServer.main_loop starts the stdin watcher, reports self.config.port and only ui/wireguard from the settings installed by cli._serve (get_settings, not load_settings), then waits for shutdown. _report closes the duplicate stdout reply; main checks reply.closed to prevent a second reply. test_tray_worker exercises EOF during startup and with an open log stream."
-hash: "span2:5d606634712ddd1f"
-written: "2026-12-20"
-commit: "0156b3d"
+text: "Runs Uvicorn on the main thread so eventlog.install finds server.should_exit through SIGINT. TrayServer.startup starts the stdin watcher before lifespan, wraps loaded_app to keep the real lifespan exception (uvicorn passes on only text) and turns uvicorn's SystemExit after a failed bind into BindError via __context__. EOF or stop sets `stopping`; on_tick turns it into should_exit only in main_loop, because should_exit during startup would skip main_loop and the report. After EOF the watcher waits _ORPHAN_TIMEOUT and calls os._exit(1), so a hung startup or shutdown cannot outlive a killed tray. main_loop reports port/ui/wireguard from get_settings; _report closes the reply pipe, which prevents a second report."
+see_also: "tests/test_tray_worker.py; tests/test_tray_lifecycle.py; parent side: tray_process._FAILURES"
+hash: "span2:a4c875357d0bce53"
+written: "2026-12-22"
+commit: "b3e709b"
 by: "coder"
 ---
 
