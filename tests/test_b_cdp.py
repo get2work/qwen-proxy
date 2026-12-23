@@ -12,8 +12,10 @@ from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestServer
 
 from qwen_proxy import cdp
+from qwen_proxy.browser import BrowserTransport
 from qwen_proxy.cdp import CDPPage
 from qwen_proxy.errors import ConnectionLost, TransportError, UpstreamTimeout
+from qwen_proxy.settings import Settings
 
 
 class Devtools:
@@ -274,6 +276,34 @@ async def test_failed_launch_terminates_the_process(monkeypatch, tmp_path):
         await cdp.launch_chrome(port=9333, profile=tmp_path / "p", headless=False, executable=exe)
     assert FakeProc.last.terminated
     assert "--headless=new" not in FakeProc.last.args
+
+
+@pytest.mark.parametrize("where", ["probe", "pause"])
+async def test_a_cancelled_launch_ends_the_browser_nobody_knows_of(monkeypatch, tmp_path, where):
+    """Through BrowserTransport.start, as a request whose client leaves."""
+    monkeypatch.setattr(subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(FakeProc, "last", None, raising=False)
+    waiting = asyncio.Event()
+
+    async def probe(port):
+        if FakeProc.last is not None:
+            waiting.set()
+            if where == "probe":
+                await asyncio.sleep(30)
+        return None
+
+    monkeypatch.setattr(cdp, "probe", probe)
+    exe = tmp_path / "chrome.exe"
+    exe.write_bytes(b"")
+    transport = BrowserTransport(Settings(browser_path=str(exe), browser_profile=tmp_path / "p"), port=9333)
+    starting = asyncio.ensure_future(transport.start())
+    await asyncio.wait_for(waiting.wait(), 5)
+    await asyncio.sleep(0.01)
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    assert FakeProc.last.terminated and transport._proc is None
+    await transport.close()
 
 
 async def test_launch_without_any_browser_names_the_setting(monkeypatch, tmp_path):

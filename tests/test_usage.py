@@ -260,7 +260,7 @@ def test_chat_limit_is_recorded_and_clears():
     assert state.chat() == {"exhausted": False, "recovers_at": None}
     state.note_chat_limit(QuotaExhausted("limit"))
     assert state.chat() == {"exhausted": True, "recovers_at": None}
-    state.note_chat_ok()
+    state.note_chat_ok(state.chat_limited)
     assert state.chat()["exhausted"] is False
 
 

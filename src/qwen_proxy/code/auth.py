@@ -10,14 +10,18 @@ main of 2026-12-17): the public client ``qwen-code-cli`` without PKCE, form-enco
 when 30 s or less remain or once after a 401. The refresh token rotates on every refresh, so refreshes are
 serialised (an asyncio lock per loop plus an OS lock on a file next to the credentials) and the file is re-read
 under them: whoever refreshed first wins and everyone else uses the new pair. A pair that could not be saved (on
-Windows another program holding the file open) is kept in memory and wins over the file until it is saved. Tokens
-are never logged or printed.
+Windows another program holding the file open) is kept in memory and wins over the file until it is saved, or until
+another process saved a newer login. Tokens are never logged or printed.
+
+Whatever changes the file runs in a task of its own under both locks (:meth:`CodeAuth._owned`, :meth:`CodeAuth._alone`):
+a request that is cancelled only stops waiting, so a rotated pair is saved and no lock is free while a thread still writes.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import inspect
 import json
 import logging
@@ -26,12 +30,12 @@ import platform
 import secrets
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlencode
 
 import aiohttp
@@ -47,6 +51,8 @@ __all__ = [
 
 log = logging.getLogger(__name__)
 
+T = TypeVar("T")
+
 AUTH_BASE = "https://auth.qwen.ai"
 WEB_ORIGIN = "https://chat.qwen.ai"  # where the person approves a login (Qwen Code's oauth-config.ts webOrigin)
 CLIENT_ID = "qwen-code-cli"
@@ -55,6 +61,7 @@ REFRESH_EARLY = 30.0
 PLANS = ("plus", "pro")  # Qwen Code activates the subscription route only for these (case-insensitive)
 _TIMEOUT = 30
 _LOCK_WAIT = 45.0
+_CLOSE_WAIT = 5.0  # shutdown waits this long for another process, to save a pair that is only in memory
 # Waits between tries of the rename over the credentials (about 2 s): on Windows it fails while another program
 # (`qwen-proxy code status`, an editor, a virus scanner) has the file open.
 _REPLACE_WAITS = (0.05, 0.1, 0.2, 0.4, 0.5, 0.75)
@@ -242,6 +249,22 @@ else:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+async def _in_thread(work: Callable[..., T], *args: Any) -> T:
+    """``asyncio.to_thread``, but it ends only when the thread has: a cancelled ``to_thread`` returns at once, and the
+    locks around it would be free while the thread still writes."""
+    running = asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, work, *args)
+    cancelled = None
+    while not running.done():
+        try:
+            await asyncio.wait({running})
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        running.exception()  # retrieved: nobody else will
+        raise cancelled
+    return running.result()
+
+
 # ---------------------------------------------------------------------------
 # The client
 
@@ -276,6 +299,9 @@ class CodeAuth:
         self._locks: dict[int, asyncio.Lock] = {}
         self._cache: tuple[tuple[str, int, int], Credentials | None] | None = None
         self._unsaved: Credentials | None = None  # newer than the file, which could not be replaced
+        self._older: frozenset[str] | None = None  # refresh tokens the file had then (None: it could not be read)
+        self._tasks: set[asyncio.Future[Any]] = set()    # what changes the file now, or waits to
+        self._waiting: set[asyncio.Future[Any]] = set()  # those of them that wait for a lock
         self._held_file: tuple[str, int, int] | None = None  # (path, mtime_ns, size) of a file clear() could not delete
         self.refreshes = 0
 
@@ -294,10 +320,20 @@ class CodeAuth:
         return self._session
 
     async def close(self) -> None:
+        """Shutdown: what has begun to change the file ends first (a rotation lost here would log out), what still
+        waits for its turn is dropped, and an unsaved pair is tried once more."""
+        loop = asyncio.get_running_loop()
+        mine = {task for task in self._tasks if task.get_loop() is loop}
+        for task in mine & self._waiting:
+            task.cancel()
+        if mine:
+            await asyncio.wait(mine)
         if self._unsaved is not None:
-            # This process's lock only: the unsaved pair is the newest, and shutdown must not wait on another process.
-            async with self._lock():
-                await asyncio.to_thread(self._flush, _REPLACE_WAITS)
+            with contextlib.suppress(CodeAuthError):  # another process keeps the lock
+                await self._owned(self._save_unsaved(_CLOSE_WAIT, _REPLACE_WAITS))
+            if self._unsaved is not None:
+                log.warning("the Qwen Code login could not be saved to %s and ends with this process; %s", self.path.name,
+                            self.hint)
         if self._session is not None and not self._session.closed and self._session_loop is asyncio.get_running_loop():
             await self._session.close()
         self._session = None
@@ -403,8 +439,7 @@ class CodeAuth:
                                         status=exc.status) from None
                 raise
             credentials = self._tokens(data)
-            async with self._lock(), self._file_lock():
-                await asyncio.to_thread(self.save, credentials)
+            await self._owned(self._store(credentials))
             return credentials
 
     async def login(self, show: Callable[[Device], Any]) -> str:
@@ -416,16 +451,15 @@ class CodeAuth:
         shown = show(device)
         if inspect.isawaitable(shown):
             await shown
-        credentials = await self.poll(device)
+        await self.poll(device)
         info = await self.userinfo()
         plan = str(info.get("member_type") or "")
         if plan.lower() not in PLANS:
             with contextlib.suppress(QwenError):
                 await self.logout()
-            await asyncio.to_thread(self.clear)
             raise PlanRequired(f"the account's plan is {plan or 'unknown'}; Qwen Code needs Plus or Pro",
                                error="plan_required")
-        await self._store_plan(plan, credentials)
+        await self._owned(self._store_plan(plan))
         log.info("logged in to Qwen Code (plan %s)", plan)
         return plan
 
@@ -439,19 +473,61 @@ class CodeAuth:
             self._locks = {key: lock}
         return lock
 
-    @contextlib.asynccontextmanager
-    async def _file_lock(self) -> AsyncIterator[None]:
-        """Another qwen-proxy process using the same file must not refresh at the same time (rotation).
+    async def _owned(self, work: Coroutine[Any, Any, T]) -> T:
+        """Run ``work`` in a task of its own: when the caller is cancelled, it goes on to its end."""
+        task = asyncio.ensure_future(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._ended)
+        await asyncio.wait({task})
+        if task.cancelled():
+            raise AuthUnavailable("qwen-proxy is stopping")
+        return task.result()
 
-        The lock file stays: deleting it would let a waiter that already opened it lock a file nobody else sees."""
+    def _ended(self, task: asyncio.Future[Any]) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled():
+            task.exception()  # retrieved: its caller may be gone
+
+    @contextlib.asynccontextmanager
+    async def _alone(self, wait: float | None = None, retries: tuple[float, ...] = ()) -> AsyncIterator[None]:
+        """Nobody else changes the file: this process's lock, then the one between processes. Only inside :meth:`_owned`.
+        An unsaved pair is dealt with first (:meth:`_settle`), so that :meth:`load` gives the newest login there is."""
+        task = asyncio.current_task()
+        assert task in self._tasks
+        self._waiting.add(task)
+        try:
+            async with self._lock(), self._file_lock(_LOCK_WAIT if wait is None else wait):
+                self._waiting.discard(task)
+                if self._unsaved is not None:
+                    await _in_thread(self._settle, retries)
+                yield
+        finally:
+            self._waiting.discard(task)
+
+    async def _save_unsaved(self, wait: float, retries: tuple[float, ...] = ()) -> None:
+        async with self._alone(wait, retries):
+            pass
+
+    async def _store(self, credentials: Credentials) -> None:
+        async with self._alone():
+            await _in_thread(self.save, credentials)
+
+    def _lock_file(self) -> int:
+        """The open lock file. It stays: deleting it would let a waiter that already opened it lock a file nobody else
+        sees."""
         lock = self.path.with_name(self.path.name + ".lock")
         lock.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        return os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+
+    @contextlib.asynccontextmanager
+    async def _file_lock(self, wait: float) -> AsyncIterator[None]:
+        """Another qwen-proxy process using the same file must not refresh at the same time (rotation)."""
+        fd = self._lock_file()
         try:
-            deadline = time.monotonic() + _LOCK_WAIT
+            deadline = time.monotonic() + wait
             while not _try_lock(fd):
-                if time.monotonic() > deadline:
-                    raise CodeAuthError(f"another qwen-proxy holds {lock.name}; try again", error="locked")
+                if time.monotonic() >= deadline:
+                    raise CodeAuthError(f"another qwen-proxy holds {self.path.name}.lock; try again", error="locked")
                 await asyncio.sleep(0.1)
             try:
                 yield
@@ -465,14 +541,18 @@ class CodeAuth:
 
     async def access_token(self, rejected: str | None = None) -> str:
         """A usable access token: refreshed when 30 s or less remain, or when it is ``rejected`` (a 401)."""
-        if not self._lock().locked():  # else a save may be running in a thread: never race it
-            self._flush()
+        if self._unsaved is not None and not self._lock().locked():  # locked: whoever has it saves the pair
+            with contextlib.suppress(CodeAuthError):  # so does another process: the token here is good meanwhile
+                await self._owned(self._save_unsaved(0.0))
         credentials = self.load()
         if credentials is None:
             raise NotLoggedIn(f"not logged in to Qwen Code: {self.hint}")
         if not self._stale(credentials, rejected):
             return credentials.access_token
-        async with self._lock(), self._file_lock():
+        return await self._owned(self._renewed(rejected))
+
+    async def _renewed(self, rejected: str | None) -> str:
+        async with self._alone():
             credentials = self.load(fresh=True)  # whoever held the locks before us may have refreshed already
             if credentials is None:
                 raise NotLoggedIn(f"not logged in to Qwen Code: {self.hint}")
@@ -482,26 +562,30 @@ class CodeAuth:
 
     async def refresh(self) -> Credentials:
         """Refresh now, whatever the expiry (the live check)."""
-        async with self._lock(), self._file_lock():
+        return await self._owned(self._refreshed())
+
+    async def _refreshed(self) -> Credentials:
+        async with self._alone():
             credentials = self.load(fresh=True)
             if credentials is None:
                 raise NotLoggedIn(f"not logged in to Qwen Code: {self.hint}")
             return await self._refresh(credentials)
 
     async def _refresh(self, credentials: Credentials) -> Credentials:
+        """Inside :meth:`_alone`: from the request on, the pair on disk may be dead at the server."""
         form = {"grant_type": "refresh_token", "client_id": self.client_id, "refresh_token": credentials.refresh_token}
         try:
             data = await self._call("token", "refresh", form=form)
         except CodeAuthError as exc:
             if exc.error != "invalid_grant":
                 raise
-            await asyncio.to_thread(self.clear)
+            await _in_thread(self.clear)
             log.warning("Qwen Code refused the refresh token; logged out of Qwen Code (%s)", self.hint)
             raise SessionExpired(f"the Qwen Code login expired or was revoked: {self.hint}", error=exc.error,
                                  status=exc.status) from None
         fresh = self._tokens(data, credentials.member_type)
         # Before anyone uses it: the old refresh token is dead now. In a thread: a held file is retried for ~2 s.
-        await asyncio.to_thread(self.save, fresh)
+        await _in_thread(self.save, fresh)
         self.refreshes += 1
         log.info("Qwen Code access token refreshed (valid %d s)", round(fresh.expires_at - self._clock()))
         return fresh
@@ -517,17 +601,16 @@ class CodeAuth:
             info = await self._call("userinfo", "userinfo", token=await self.access_token(rejected=token))
         plan = info.get("member_type")
         if isinstance(plan, str):
-            await self._store_plan(plan)
+            await self._owned(self._store_plan(plan))
         return info
 
-    async def _store_plan(self, plan: str, default: Credentials | None = None) -> None:
-        """Store ``plan`` with the login (``default`` when there is none), under the refresh's locks and off the loop:
-        a pair rotated meanwhile is never written over with an older one."""
-        async with self._lock(), self._file_lock():
-            credentials = self.load(fresh=True) or default
+    async def _store_plan(self, plan: str) -> None:
+        """Store ``plan`` with the login there is now: a pair rotated meanwhile is never written over with an older one,
+        and one that was logged out meanwhile does not come back."""
+        async with self._alone():
+            credentials = self.load(fresh=True)
             if credentials is not None and credentials.member_type != plan:
-                credentials.member_type = plan
-                await asyncio.to_thread(self.save, credentials)
+                await _in_thread(self.save, replace(credentials, member_type=plan))
 
     async def logout(self) -> bool:
         """Forget the login, then revoke the refresh token. False when there was no login.
@@ -535,9 +618,12 @@ class CodeAuth:
         The login is forgotten even when the revoke fails (that error is raised after); a file that cannot be deleted
         never stops the revoke (see :meth:`clear`).
         """
-        async with self._lock(), self._file_lock():  # a refresh running now must not save its new pair after this
+        return await self._owned(self._logout())
+
+    async def _logout(self) -> bool:
+        async with self._alone():  # a refresh running now must not save its new pair after this
             credentials = self.load(fresh=True)
-            await asyncio.to_thread(self.clear)
+            await _in_thread(self.clear)
         if credentials is None:
             return False
         form = {"client_id": self.client_id, "token": credentials.refresh_token, "token_type_hint": "refresh_token"}
@@ -558,22 +644,41 @@ class CodeAuth:
             return None
         key = (str(path), stat.st_mtime_ns, stat.st_size)
         if key == self._held_file:  # the logged-out file clear() could not delete: never read, deleted when let go
-            self._unlink(())
+            self._delete_held(key)
             return None
         self._held_file = None  # replaced since: a new login
         if not fresh and self._cache is not None and self._cache[0] == key:
             return self._cache[1]
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            credentials = self._read()
         except (OSError, ValueError) as exc:
             log.warning("cannot read %s (%s); log in to Qwen Code again", path.name, type(exc).__name__)
             return None
-        credentials = None
-        if isinstance(data, dict) and data.get("client_id") == self.client_id and data.get("auth_base") == self.base:
-            credentials = Credentials.from_file(data)
         self._cache = (key, credentials)
         self._note(credentials)
         return credentials
+
+    def _read(self) -> Credentials | None:
+        """What the file holds; None for another client's or no login."""
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("client_id") == self.client_id and data.get("auth_base") == self.base:
+            return Credentials.from_file(data)
+        return None
+
+    def _delete_held(self, key: tuple[str, int, int]) -> None:
+        """Not while another process has the lock: it may be saving a new login there."""
+        with contextlib.suppress(OSError):
+            fd = self._lock_file()
+            try:
+                if _try_lock(fd):
+                    try:
+                        stat = self.path.stat()
+                        if (str(self.path), stat.st_mtime_ns, stat.st_size) == key:
+                            self._unlink(())
+                    finally:
+                        _unlock(fd)
+            finally:
+                os.close(fd)
 
     def _note(self, credentials: Credentials | None) -> None:
         if self._seen is not None and credentials is not None:
@@ -582,22 +687,50 @@ class CodeAuth:
     def save(self, credentials: Credentials) -> bool:
         """Atomic: a temp file (mode 0600 where the OS has modes) renamed over the old one.
 
-        When the rename keeps failing (Windows, the file open elsewhere) ``credentials`` stay in memory, win over
+        When that fails (Windows, the file open elsewhere; a full disk) ``credentials`` stay in memory, win over
         the file, and are saved again at the next token use and at :meth:`close`: False then."""
         self._note(credentials)
-        if self._write(credentials, _REPLACE_WAITS):
+        try:
+            why = None if self._write(credentials, _REPLACE_WAITS) else "another program has it open"
+        except OSError as exc:
+            why = type(exc).__name__
+        if why is None:
             self._unsaved = None
             return True
         if self._unsaved is None:
-            log.warning("could not save the Qwen Code login to %s (another program has it open); it is kept in "
-                        "memory and saved again at the next use and at shutdown", self.path.name)
+            log.warning("could not save the Qwen Code login to %s (%s); it is kept in memory and saved again at the next "
+                        "use and at shutdown", self.path.name, why)
+        self._older = self._tokens_on_disk()
         self._unsaved = credentials
         return False
 
-    def _flush(self, waits: tuple[float, ...] = ()) -> None:
-        if self._unsaved is not None and self._write(self._unsaved, waits):
-            self._unsaved = None
-            log.info("the Qwen Code login is saved to %s again", self.path.name)
+    def _tokens_on_disk(self) -> frozenset[str] | None:
+        """The refresh token the file has, as last read when it cannot be read now; None when nobody knows."""
+        try:
+            found = self._read()
+        except FileNotFoundError:
+            found = None
+        except (OSError, ValueError):
+            if self._cache is None:
+                return None
+            found = self._cache[1]
+        return frozenset([found.refresh_token] if found else [])
+
+    def _settle(self, waits: tuple[float, ...] = ()) -> None:
+        """Under the locks: save the unsaved pair, or forget it for a login another process saved since, which is newer."""
+        unsaved = self._unsaved
+        if unsaved is None:
+            return
+        with contextlib.suppress(OSError, ValueError):
+            found = self._read()
+            if found is not None and self._older is not None and found.refresh_token not in {*self._older, unsaved.refresh_token}:
+                self._unsaved = self._cache = None
+                log.info("another qwen-proxy saved a newer Qwen Code login to %s; it is used", self.path.name)
+                return
+        with contextlib.suppress(OSError):  # it stays in memory
+            if self._write(unsaved, waits):
+                self._unsaved = None
+                log.info("the Qwen Code login is saved to %s again", self.path.name)
 
     def _write(self, credentials: Credentials | None, waits: tuple[float, ...]) -> bool:
         """``None`` writes a record without a login."""

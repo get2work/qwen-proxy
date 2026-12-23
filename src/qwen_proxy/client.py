@@ -302,6 +302,7 @@ class QwenClient:
         if self.account.id is not None:
             request = dataclasses.replace(request, account=self.account.id)  # never recorded as the default login's
         usage = self.account.usage
+        own = self._own_login(request.token)  # a caller's own API key has limits of its own
         timing = timings.current()
         # A re-run (after a 401): the first run's attempt did not answer. Closed before the uploads below, which
         # count as upload time, not retry time.
@@ -333,7 +334,7 @@ class QwenClient:
             while True:
                 timing.failed()
                 model = plan.current
-                known = usage.model_limit(model)  # Qwen said this model's limit is used up: it is not sent
+                known = usage.model_limit(model) if own else None  # Qwen said this model's limit is used up: it is not sent
                 if known is None:
                     if not budget.take():
                         # Only a re-run (the server's after a 401) starts with nothing left.
@@ -351,6 +352,7 @@ class QwenClient:
                 streamed = False
                 undo: str | None = None
                 error: QwenError | None = None
+                limits = usage.chat_limited, usage.model_limits.get(_model_key(model))  # as this send begins
                 if request.on_model is not None:
                     request.on_model(model)
                 try:
@@ -383,8 +385,9 @@ class QwenClient:
                                 # Before the yield: a consumer may close this generator as soon as it has the DoneEvent.
                                 self._turn_done(event)
                                 self._title_once(untitled, event.conversation_id)
-                                usage.note_chat_ok()
-                                usage.note_model_ok(model)
+                                if own:
+                                    usage.note_chat_ok(limits[0])
+                                    usage.note_model_ok(model, limits[1])
                                 if target.action == "edit":
                                     REFUSALS.branch_accepted()
                                 if refusals and not info.refused:
@@ -420,11 +423,12 @@ class QwenClient:
                     if rejected and target.action == "edit":
                         REFUSALS.branch_failed(exc)
                     if isinstance(exc, QuotaExhausted):
-                        usage.note_chat_limit(exc)  # the account's limit: never sent again, no backup model (reason_for)
+                        if own:
+                            usage.note_chat_limit(exc)  # the account's limit: never sent again, no backup model (reason_for)
                     elif isinstance(exc, ModelQuotaExhausted):
                         # One model's limit: never sent to it again now; a backup model may take it (reason_for).
                         exc.model = exc.model or _model_key(model)
-                        if known is None:
+                        if known is None and own:
                             usage.note_model_limit(exc)
                         if requested_limit is None and exc.model == _model_key(plan.requested):
                             requested_limit = exc
@@ -741,11 +745,13 @@ class QwenClient:
                     raise
                 raise error from exc
             else:
-                if isinstance(error, QuotaExhausted):
+                own = self._own_login(request.token)
+                if isinstance(error, QuotaExhausted) and own:
                     self.account.usage.note_chat_limit(error)
                 elif isinstance(error, ModelQuotaExhausted):
                     error.model = error.model or _model_key(request.model)
-                    self.account.usage.note_model_limit(error)
+                    if own:
+                        self.account.usage.note_model_limit(error)
                 if partial:
                     # A partial answer would already have streamed without review. Never retry it.
                     info.output = True

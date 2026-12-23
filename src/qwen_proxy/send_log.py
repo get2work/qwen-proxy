@@ -65,14 +65,16 @@ _BUSY_SECONDS = 30.0  # SQLite's lock is not fair: another busy process can keep
 _SYNCHRONOUS = "NORMAL"  # the tests turn it off: waiting for the disk makes a new file take up to a second
 _PRUNE_EVERY = 3600.0
 _DAY = 86400.0
+_CLOCK_BACK = 60.0  # a refusal seen this far ahead of now: the clock was set back (a busy writer is 30 s late at most)
 _LATE = 3600.0  # a refusal this long after the stated reset is still the same limit: Qwen rounds to whole hours
 _VERSION = 1
 _MODEL = re.compile(r"[a-z0-9][a-z0-9._:/-]{0,79}")
 _ANSWERED = ("ok", "refusal", "empty_reply")  # outcomes of a reply that came to its end
 # The limits whose episodes bound a period, by (route, whether one model's).
 _PERIODS = {(WEB, True): "model", (WEB, False): "chat", (CODE, False): "code_quota"}
-_SEND_LIMITS = {WEB: ("model", "chat", "captcha", "block"), CODE: ("code_quota", "code_rate")}
-_UPLOAD_LIMITS = ("upload", "captcha", "block")
+_TAB_LIMITS = ("captcha", "block")
+_SEND_LIMITS = {WEB: ("model", "chat", *_TAB_LIMITS), CODE: ("code_quota", "code_rate")}
+_UPLOAD_LIMITS = ("upload", *_TAB_LIMITS)
 
 _SCHEMA = (
     """CREATE TABLE sends (id TEXT PRIMARY KEY, t REAL NOT NULL, account TEXT NOT NULL, route TEXT NOT NULL,
@@ -256,6 +258,8 @@ class SendLog:
             self._put_limit(limit, account, WEB, None, now)
 
     def _put_limit(self, limit: tuple[str, float | None], account: str, route: str, model: str | None, now: float) -> None:
+        if account == CALLER:
+            return  # many logins under one name: one caller's answer says nothing about another's limit
         kind, recovers_at = limit
         self._put("limit", {"t": now, "account": account, "route": route, "model": model if kind == "model" else None,
                             "kind": kind, "recovers_at": recovers_at})
@@ -345,7 +349,9 @@ class SendLog:
         db.execute(f"INSERT OR REPLACE INTO sends ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' * len(_COLUMNS))})",
                    [row.get(name) for name in _COLUMNS])
         if through is not None:
-            self._over(db, _SEND_LIMITS[row["route"]], row["account"], row["route"], row["model"], row["t"], through)
+            # The audio of a reply is not a chat turn: it says only that the tab gets through.
+            kinds = _TAB_LIMITS if row["chat_type"] == "tts" else _SEND_LIMITS[row["route"]]
+            self._over(db, kinds, row["account"], row["route"], row["model"], row["t"], through)
 
     def _do_unsent(self, db: sqlite3.Connection, send_id: str) -> None:
         db.execute("DELETE FROM sends WHERE id = ?", (send_id,))
@@ -363,8 +369,9 @@ class SendLog:
                           "AND kind = :kind AND model IS :model ORDER BY id DESC LIMIT 1", met).fetchone()
         if (last is not None and last["ended"] is None
                 and met["t"] <= (last["recovers_at"] or last["seen"] + _DAY) + _LATE):
-            db.execute("UPDATE limits SET seen = MAX(seen, ?), recovers_at = COALESCE(?, recovers_at) WHERE id = ?",
-                       (met["t"], met["recovers_at"], last["id"]))
+            seen = met["t"] if last["seen"] > met["t"] + _CLOCK_BACK else max(last["seen"], met["t"])
+            db.execute("UPDATE limits SET seen = ?, recovers_at = COALESCE(?, recovers_at) WHERE id = ?",
+                       (seen, met["recovers_at"], last["id"]))
             return
         db.execute("INSERT INTO limits (t, account, route, model, kind, recovers_at, seen) "
                    "VALUES (:t, :account, :route, :model, :kind, :recovers_at, :t)", met)
@@ -373,13 +380,15 @@ class SendLog:
               started: float, now: float) -> None:
         """Something got through: the open limits it was subject to are over. Only those last met before it ``started``,
         or a turn already running when the limit came would end it; only the latest of each kind, since what came after
-        an older one says nothing about when that ended."""
+        an older one says nothing about when that ended. One last met in the future was met before the clock was set
+        back: nothing could start after it for as long as that was, so anything ends it."""
         db.execute(
-            f"UPDATE limits SET ended = ? WHERE ended IS NULL AND account = ? AND route = ? AND seen <= ? "
+            f"UPDATE limits SET ended = ?, seen = MIN(seen, ?) WHERE ended IS NULL AND account = ? AND route = ? "
+            f"AND (seen <= ? OR seen > ?) "
             f"AND kind IN ({', '.join('?' * len(kinds))}) AND (model IS NULL OR model = ?) AND NOT EXISTS (SELECT 1 "
             f"FROM limits AS later WHERE later.id > limits.id AND later.account = limits.account AND "
             f"later.route = limits.route AND later.kind = limits.kind AND later.model IS limits.model)",
-            (now, account, route, started, *kinds, model))
+            (now, started, account, route, started, now + _CLOCK_BACK, *kinds, model))
 
     # -- reading (blocking: from a thread, or the command line) ----------------------------
 
@@ -502,14 +511,18 @@ def _sound(path: Path) -> bool:
 
 def _prune(db: sqlite3.Connection, now: float) -> bool:
     """Drop what is older than KEEP_DAYS and, over MAX_BYTES, the oldest quarter. All three tables lose the same time:
-    a limit that is kept has every send after it."""
-    cutoff = now - KEEP_DAYS * _DAY
+    a limit that is kept has every send after it. The size never drops a limit that still holds, or the next refusal
+    would begin a new one; nothing got through since, so no send that counts is missing after it."""
+    oldest_kept = cutoff = now - KEEP_DAYS * _DAY
     pages, free, size = (db.execute(f"PRAGMA {name}").fetchone()[0] for name in ("page_count", "freelist_count", "page_size"))
     if (pages - free) * size > MAX_BYTES:
         oldest = db.execute("SELECT t FROM sends ORDER BY t LIMIT 1 OFFSET (SELECT COUNT(*) / 4 FROM sends)").fetchone()
         cutoff = max(cutoff, oldest[0] if oldest else 0.0)
-    return sum(db.execute(f"DELETE FROM {table} WHERE t < ?", (cutoff,)).rowcount
-               for table in ("sends", "limits", "uploads")) > 0
+    dropped = sum(db.execute(f"DELETE FROM {table} WHERE t < ?", (cutoff,)).rowcount for table in ("sends", "uploads"))
+    return dropped + db.execute(
+        "DELETE FROM limits WHERE t < ? AND (seen < ? OR ended IS NOT NULL OR EXISTS (SELECT 1 FROM limits AS later WHERE "
+        "later.id > limits.id AND later.account = limits.account AND later.route = limits.route AND "
+        "later.kind = limits.kind AND later.model IS limits.model))", (cutoff, oldest_kept)).rowcount > 0
 
 
 # ---------------------------------------------------------------------------

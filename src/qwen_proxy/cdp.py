@@ -191,8 +191,8 @@ async def launch_chrome(
     """Start a Chromium-based browser with remote debugging on ``port`` and wait until it answers.
 
     ``executable`` is resolved with :func:`find_browser` (None = auto-detect).
-    Raises TransportError for browser, profile or startup failures. On timeout
-    terminate only the process we started.
+    Raises TransportError for browser, profile or startup failures. On timeout, or
+    when the caller is cancelled, terminate only the process we started.
     """
     executable = find_browser(executable)
     profile = profile_path(profile)
@@ -207,11 +207,15 @@ async def launch_chrome(
         raise TransportError(f"cannot start {executable}: {exc}") from exc
     deadline = time.monotonic() + _LAUNCH_WAIT
     while time.monotonic() < deadline:
-        if await probe(port) is not None:
-            return proc
-        if (code := proc.poll()) is not None:
-            break
-        await asyncio.sleep(0.25)
+        try:
+            if await probe(port) is not None:
+                return proc
+            if (code := proc.poll()) is not None:
+                break
+            await asyncio.sleep(0.25)
+        except BaseException:  # the caller left: nobody else knows of this process
+            await asyncio.to_thread(_terminate, proc)
+            raise
     else:
         code = proc.poll()  # it may have exited during the last sleep
     if code is not None:

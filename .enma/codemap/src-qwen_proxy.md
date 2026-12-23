@@ -678,6 +678,22 @@ hash: "span2:3b2b1583f616a370"
 written: "2026-12-23"
 commit: "9b007ca"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "_turn"
+ordinal: 0
+kind: "how"
+text: "One split_tool_calls for the buffered answer. _skip_assist watches raw choices even with MLX off (including nameless deltas and truncation); can_repair also needs decoder.answer_finished and no output, native activity or media. Only the new missing arguments opener and MLX repair need that gate. Native calls are merged with ordinary text calls afterwards. A limit met after output is noted here on self.account.usage (not for a caller's own API key), before output by create_chat; the StallWatch gets self.account. The one place a web turn goes out: info.send (send_log.Send) begins right before transport.stream and is ended by _recorded, which wraps this generator. Tests: test_brace_delivery.py, test_cross_channel_calls.py, test_mlx_repair.py, test_send_log.py, test_limits_read.py."
+hash: "span2:c8f1f9a0373c8c61"
+written: "2026-12-23"
+commit: "c07ca78"
+by: "coder"
 ---
 
 ---
@@ -745,6 +761,24 @@ hash: "span2:830f082e1261ed34"
 quote: "quote:401dfe37ade3de1c"
 written: "2026-12-23"
 commit: "9b007ca"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "create_chat"
+ordinal: 0
+kind: "trap"
+text: "A remembered model limit (known = usage.model_limit(model) of the client's account, raised without a send) must NOT go through _undo: _undo would make the backup an edit-style branch of a message never sent (reused chat) or return None (client-chosen chat with QWEN_PROXY_REFUSAL_UNDO=0), i.e. no forward and a 429. It uses undo \"again\" (same target). A stall uses \"new_chat\" (Qwen may still write in the stalled chat) or nothing. `limits` is what the account's chat and model limit were as THIS send begins; only that object is ended by its DoneEvent, so take it per attempt, not per request. A caller's own API key (own False) neither reads nor writes the account's limits. For an added account request.account is overwritten with its id first, so no caller can record its chat as the default login's. Uploads happen in _prepare, before the loop and before model_limit is looked at, so a turn that ends as the model's 429 has spent its uploads. In the record of sends a limit met by chats/new is written here (not streamed, not known); a remembered one is not written again. Tests: test_forwarding.py, test_limits_read.py, test_accounts_state.py, test_send_log.py."
+evidence: "`undo = \"again\"  # nothing was sent: the next model goes where this one would have`"
+hash: "span2:356c72fd1eea291c"
+quote: "quote:401dfe37ade3de1c"
+written: "2026-12-23"
+commit: "c07ca78"
 by: "coder"
 ---
 
@@ -1154,6 +1188,22 @@ text: "How a limit episode ends: the first accepted send (or upload) that STARTE
 hash: "span2:3bf6fbc04c3a72b2"
 written: "2026-12-23"
 commit: "9b007ca"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/send_log.py"
+symbol: "_over"
+ordinal: 0
+kind: "how"
+text: "How a limit episode ends: the first accepted send (or upload) that STARTED at or after the episode's last refusal (`seen`). A turn already running when the limit came does not end it, another model does not end a model's limit, and a reply's audio (chat_type tts) ends only captcha and block. `seen` more than _CLOCK_BACK (60 s) ahead of now means the wall clock was set back: then any accepted send ends it, and _do_limit moves `seen` back at the next refusal. 60 s because another process's writer can be up to _BUSY_SECONDS late. State is only in the limits table, so a restart or a second process continues the same episode; usage.USAGE plays no part. _do_limit decides whether a refusal continues the latest open row (up to 1 h after recovers_at, or 25 h after `seen` when Qwen gave no time) or is a new one. Only the latest row of each kind is ever ended. account CALLER has no episodes (_put_limit). _prune keeps the latest open row over MAX_BYTES, not over KEEP_DAYS."
+hash: "span2:8adace2f93f81c14"
+written: "2026-12-23"
+commit: "c07ca78"
 by: "coder"
 ---
 
@@ -2332,6 +2382,22 @@ text: "One per web account (USAGE: the default's). read() gathers the 5 parts (_
 hash: "span2:880a0e69631a3325"
 written: "2026-12-23"
 commit: "b3a529d"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/usage.py"
+symbol: "UsageState"
+ordinal: 0
+kind: "how"
+text: "One per web account (USAGE: the default's). read() gathers the 5 parts (_READS) in parallel through transport.fetch_entitlement, unwrap()s the envelope, keeps each part's last good value when a later read fails, caches CACHE_SECONDS (180). use_reset_card re-reads, POSTs once, 409 read like the FE. Limits met by turns: chat_limited (one dict or None), model_limits (by model_key), upload (one dict or None). Each note_*_limit stores a NEW dict; note_*_ok(before) ends the limit only if it is still the object seen when that send began (client.create_chat takes `limits` right before each send). No reset time: chat and upload are over after _NO_RESET_SECONDS (a day). Two kinds of question: model_limit()/upload_limit() use up the probe (one send per MODEL_PROBE_SECONDS, 900) and are only for the code about to send; limit_of()/chat_limit()/limit_of_uploads() only look, and answer None too once a probe is due. chat()/models()/uploads() are the display. A caller's own API key (client._own_login) neither reads nor writes any of them. Wall clock = self._wall (tests monkeypatch it). Tests: test_limits_read.py, test_usage.py, test_model_limit.py, test_upload_limit.py."
+hash: "span2:42603ea0833cb914"
+written: "2026-12-23"
+commit: "c07ca78"
 by: "coder"
 ---
 

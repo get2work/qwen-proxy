@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import gc
 import json
 import logging
 import os
 import pathlib
+import random
 import sys
 import threading
 import time
@@ -20,6 +22,7 @@ from qwen_proxy import cli
 from qwen_proxy.code import auth as auth_module
 from qwen_proxy.code.auth import (
     AuthBlocked,
+    AuthUnavailable,
     CodeAuthError,
     DeviceExpired,
     NotLoggedIn,
@@ -358,6 +361,273 @@ async def test_a_held_lock_is_waited_for_and_then_refused(fake, auth, monkeypatc
     assert fake.refreshes == 1
 
 
+# -- a request that is cancelled, a proxy that stops ---------------------------------------------------------------
+
+
+def hold_fsync(monkeypatch) -> tuple[threading.Event, threading.Event]:
+    """The next save hangs in its fsync (a busy disk) until told to go on: (it is there, let it go on)."""
+    real, there, go_on, armed = os.fsync, threading.Event(), threading.Event(), [True]
+
+    def fsync(fd):
+        if armed[0]:
+            armed[0] = False
+            there.set()
+            assert go_on.wait(20)
+        return real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    return there, go_on
+
+
+async def leave(waiting: asyncio.Future) -> None:
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+
+async def soon(true) -> None:
+    for _ in range(400):
+        if true():
+            return
+        await asyncio.sleep(0.01)
+    pytest.fail("it never happened")
+
+
+def is_newest(fake, auth) -> bool:
+    """The refresh token on disk is one the server still takes, and what this process uses."""
+    return saved_refresh(auth) in fake.refresh_ok and saved_refresh(auth) == auth.load(fresh=True).refresh_token
+
+
+@pytest.mark.parametrize("save", ["flush", "refresh"])
+async def test_a_cancelled_request_leaves_the_lock_to_its_save(fake, auth, monkeypatch, save):
+    """The next request must wait for the write: refreshed meanwhile, the pair would be written over by the older one."""
+    fake.log_in(auth, expires_in=5)
+    if save == "flush":
+        refuse_replace(monkeypatch, 4)  # the rotated pair is only in memory: the next use saves it
+        await auth.access_token()
+    there, go_on = hold_fsync(monkeypatch)
+    waiting = asyncio.ensure_future(auth.access_token())
+    assert await asyncio.to_thread(there.wait, 10)
+    await leave(waiting)
+    token = auth.load().access_token
+    following = asyncio.ensure_future(auth.access_token(rejected=token))
+    await asyncio.sleep(0.2)
+    assert not following.done() and fake.refreshes == 1
+    go_on.set()
+    assert await asyncio.wait_for(following, 10) != token
+    await asyncio.sleep(0.1)
+    assert is_newest(fake, auth)
+    await auth.refresh()  # not logged out
+
+
+async def test_a_request_cancelled_while_the_server_rotates_still_saves_the_new_pair(fake, auth):
+    old = fake.log_in(auth, expires_in=5)
+    fake.refresh_delay = 0.2
+    waiting = asyncio.ensure_future(auth.access_token())
+    await soon(lambda: token_posts(fake, "refresh_token"))
+    await leave(waiting)
+    await soon(lambda: saved_refresh(auth) != old.refresh_token)
+    assert fake.refreshes == 1 and is_newest(fake, auth)
+
+
+@pytest.mark.parametrize("what", ["login", "userinfo", "logout", "refused"])
+async def test_every_other_write_or_delete_keeps_the_lock_when_its_caller_leaves(fake, auth, monkeypatch, what):
+    there, go_on = threading.Event(), threading.Event()
+
+    def held(real):
+        def run(*args):
+            there.set()
+            assert go_on.wait(20)
+            return real(*args)
+        return run
+
+    if what != "login":
+        fake.log_in(auth, expires_in=5 if what == "refused" else 900, member_type=None)
+    if what == "refused":
+        fake.refresh_ok = set()
+    name = "save" if what in ("login", "userinfo") else "clear"
+    monkeypatch.setattr(auth, name, held(getattr(auth, name)))
+    calls = {"login": lambda: auth.login(lambda device: None), "userinfo": auth.userinfo, "logout": auth.logout,
+             "refused": auth.access_token}
+    waiting = asyncio.ensure_future(calls[what]())
+    assert await asyncio.to_thread(there.wait, 10)
+    await leave(waiting)
+    assert auth._lock().locked()
+    lock = os.open(auth.path.with_name(auth.path.name + ".lock"), os.O_RDWR | os.O_CREAT)
+    assert not auth_module._try_lock(lock)  # another process waits too
+    os.close(lock)
+    go_on.set()
+    await soon(lambda: not auth._lock().locked())
+    if name == "save":
+        assert is_newest(fake, auth)
+    else:
+        assert not auth.path.exists()
+    if what == "logout":
+        await soon(lambda: fake.revoked)  # and the login is not left valid at the server
+
+
+@pytest.mark.parametrize("where", ["server", "disk"])
+async def test_shutdown_waits_for_a_rotation_that_is_under_way(fake, auth, monkeypatch, where):
+    fake.log_in(auth, expires_in=5)
+    fake.refresh_delay = 0.2 if where == "server" else 0
+    there, go_on = hold_fsync(monkeypatch)
+    waiting = asyncio.ensure_future(auth.access_token())
+    if where == "server":
+        go_on.set()
+        await soon(lambda: token_posts(fake, "refresh_token"))
+    else:
+        assert await asyncio.to_thread(there.wait, 10)
+    await leave(waiting)
+    closing = asyncio.ensure_future(auth.close())
+    await asyncio.sleep(0.05)
+    assert not closing.done()
+    go_on.set()
+    await asyncio.wait_for(closing, 10)
+    assert fake.refreshes == 1 and saved_refresh(auth) in fake.refresh_ok
+
+
+async def test_shutdown_does_not_wait_for_another_process(fake, auth, monkeypatch):
+    fake.log_in(auth, expires_in=5)
+    held = os.open(auth.path.with_name(auth.path.name + ".lock"), os.O_RDWR | os.O_CREAT)
+    assert auth_module._try_lock(held)
+    try:
+        waiting = asyncio.ensure_future(auth.access_token())
+        await soon(lambda: auth._lock().locked())
+        started = time.monotonic()
+        await auth.close()
+        assert time.monotonic() - started < 2 and fake.refreshes == 0
+        with pytest.raises(AuthUnavailable, match="stopping"):
+            await waiting
+    finally:
+        auth_module._unlock(held)
+        os.close(held)
+
+
+async def test_a_loop_that_ends_during_a_save_leaves_it_whole(fake, auth, monkeypatch):
+    """asyncio.run cancels every task that is left, twice here: the lock is still not given away before the thread ends."""
+    fake.log_in(auth, expires_in=5)
+    there, go_on = hold_fsync(monkeypatch)
+    waiting = asyncio.ensure_future(auth.access_token())
+    assert await asyncio.to_thread(there.wait, 10)
+    tasks = [waiting, *getattr(auth, "_tasks", ())]
+    for _ in range(2):
+        for task in tasks:
+            task.cancel()
+        await asyncio.sleep(0.05)
+    assert auth._lock().locked()
+    go_on.set()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert waiting.cancelled() and not auth._lock().locked() and saved_refresh(auth) in fake.refresh_ok
+
+
+# -- two processes, one of them with a pair it could not save --------------------------------------------------------
+
+
+@pytest.mark.parametrize("when", ["use", "refresh", "shutdown"])
+async def test_an_unsaved_pair_never_replaces_another_process_newer_login(fake, auth, monkeypatch, when):
+    fake.log_in(auth, expires_in=5)
+    refuse_replace(monkeypatch, 4)
+    token = await auth.access_token()  # rotated, and only in memory
+    other = fake.auth(clock=auth.time, sleep=auth.time.sleep)
+    newer = fake.log_in(other)  # the person logs in again elsewhere
+    await other.close()
+    if when == "use":
+        assert await auth.access_token() == newer.access_token
+    elif when == "refresh":
+        assert await auth.access_token(rejected=token) == newer.access_token and fake.refreshes == 1
+    else:
+        await auth.close()
+    assert saved_refresh(auth) == newer.refresh_token
+
+
+async def test_an_unsaved_pair_is_saved_although_the_file_could_not_be_read_either(fake, auth, monkeypatch):
+    """Held so that it can be neither replaced nor read: what is on disk later is the old pair, not a newer one."""
+    fake.log_in(auth, expires_in=5)
+    refuse_replace(monkeypatch, 4)
+    real, blind = pathlib.Path.read_text, [False]
+
+    def read_text(self, *args, **kwargs):
+        if blind[0] and self == auth.path:
+            raise PermissionError(13, "in use")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    real_replace = os.replace
+    monkeypatch.setattr(os, "replace", lambda *a: (blind.__setitem__(0, True), real_replace(*a))[1])
+    token = await auth.access_token()
+    blind[0] = False
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert await auth.access_token() == token and is_newest(fake, auth)
+
+
+@pytest.mark.parametrize("seed", range(6))
+async def test_whatever_is_cancelled_or_fails_the_file_ends_with_a_pair_the_server_takes(fake, auth, monkeypatch, seed):
+    """Three qwen-proxies (each a CodeAuth with its own locks in memory, and the real lock file between them), requests
+    cancelled at any moment, and renames that fail now and then."""
+    rng, real, failing = random.Random(seed), os.replace, [True]
+
+    def replace(src, dst):
+        if failing[0] and rng.random() < 0.3:
+            raise PermissionError(13, "Access is denied")
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(os, "fsync", lambda fd: time.sleep(rng.random() * 0.01))
+    monkeypatch.setattr(auth_module, "_REPLACE_WAITS", ())
+    fake.log_in(auth)
+    await auth.access_token()
+    fake.refresh_delay = 0.003
+    others = [fake.auth(clock=auth.time, sleep=auth.time.sleep) for _ in range(2)]
+
+    async def request(login) -> None:
+        with contextlib.suppress(CodeAuthError):
+            used = await login.access_token()
+            if rng.random() < 0.5:
+                await login.access_token(rejected=used)
+
+    waiting = []
+    for _ in range(40):
+        waiting.append(asyncio.ensure_future(request(rng.choice([auth, *others]))))
+        await asyncio.sleep(rng.random() * 0.02)
+        if rng.random() < 0.5:
+            rng.choice(waiting).cancel()
+    await asyncio.gather(*waiting, return_exceptions=True)
+    failing[0] = False
+    for login in (auth, *others):
+        await login.close()
+    assert fake.refreshes > 3 and saved_refresh(auth) in fake.refresh_ok
+
+
+async def test_a_full_disk_does_not_lose_the_rotated_pair(fake, auth, monkeypatch, caplog):
+    fake.log_in(auth, expires_in=5)
+    real = os.fsync
+
+    def full(fd):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", full)
+    token = await auth.access_token()
+    assert await auth.access_token() == token and fake.refreshes == 1 and saved_refresh(auth) not in fake.refresh_ok
+    monkeypatch.setattr(os, "fsync", real)
+    assert await auth.access_token() == token and is_newest(fake, auth)
+    assert "kept in memory" in caplog.text
+
+
+async def test_a_logged_out_file_is_not_deleted_while_another_process_writes_a_login_there(fake, auth, monkeypatch):
+    fake.log_in(auth)
+    held = hold_file(monkeypatch, auth)
+    await auth.logout()
+    held[0] = False
+    lock = os.open(auth.path.with_name(auth.path.name + ".lock"), os.O_RDWR | os.O_CREAT)
+    assert auth_module._try_lock(lock)
+    try:
+        assert auth.load() is None and auth.path.exists()
+    finally:
+        auth_module._unlock(lock)
+        os.close(lock)
+    assert auth.load() is None and not auth.path.exists()
+
+
 # -- Windows: the credentials file held open while logging out ----------------------------------------------------
 
 
@@ -475,6 +745,8 @@ async def test_a_held_file_never_blocks_the_loop(fake, auth, monkeypatch, what):
                 await auth.access_token()
     hold_file(monkeypatch, auth)
     monkeypatch.setattr(auth_module, "_REPLACE_WAITS", (0.1, 0.1, 0.1))  # each save or delete retries for 0.3 s
+    monkeypatch.setattr(os, "fsync", lambda fd: time.sleep(0.3))  # a busy disk: 3 s were measured
+    await asyncio.to_thread(int)  # the worker thread's start waits for a free core on a busy machine
     gc.collect()  # Don't count collecting cycles left by earlier tests as a loop stall.
     started = time.monotonic()
     stall = await longest_stall(action)

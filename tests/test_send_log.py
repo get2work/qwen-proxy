@@ -465,6 +465,73 @@ def limits(record: SendLog) -> list[tuple]:
     return [(r["t"], r["seen"], r["ended"]) for r in rows("limits", record.path)]
 
 
+@BOTH
+def test_callers_with_keys_of_their_own_have_no_limits_in_the_record(stream):
+    back = int((time.time() + HOUR) * 1000)
+    with serve(FakeQwen(captured(back), qwen_sse("fine"))) as http:
+        for tag, status in (("one", 429), ("two", 200)):
+            answer = http.post(CHAT, headers={"Authorization": f"Bearer {jwt(tag=tag)}"}, json={"stream": stream, "messages": HI})
+            assert answer.status_code == status
+    assert brief("account", "outcome") == [("api-key", "model_quota_exhausted"), ("api-key", "ok")] and rows("limits") == []
+
+
+def test_reading_a_reply_aloud_does_not_end_the_chat_limit(wall):
+    """The repeat turn goes through, then another turn meets the limit before the audio comes."""
+    audio = f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'tts': 'AQAC'}}]})}\n\n"
+
+    class Limited(FakeQwen):
+        async def stream(self, path, payload, *, token=None):
+            if "tts" in path:
+                for error in (QuotaExhausted("limit"), CaptchaRequired("solve it")):
+                    SENDS.limit(error, account="default")
+            async for chunk in super().stream(path, payload, token=token):
+                yield chunk
+
+    with serve(Limited(qwen_sse("Say it"), audio)) as http:
+        assert http.post("/v1/audio/speech", json={"input": "Say it"}).status_code == 200
+    assert brief("kind", "outcome") == [("speech", "ok"), ("voice", "ok")]
+    assert [(r["kind"], r["ended"] is None) for r in rows("limits")] == [("chat", True), ("captcha", False)]
+
+
+@pytest.mark.parametrize("back", [2 * HOUR, 90 * 86400.0])
+def test_a_clock_set_back_does_not_leave_a_limit_open(tmp_path, wall, back):
+    record = record_of(tmp_path, wall)
+    send(record, limited(wall))
+    wall.now -= back
+    wrong = wall.now
+    send(record)
+    assert [ended for _, _, ended in limits(record)] == [wrong]
+    wall.now += 60
+    send(record, limited(wall))
+    assert record.periods("default", "web", "qwen4-max")[0]["sends"] == 1  # the answer after the change is in the period
+    # Refused again after the clock went back: only a turn begun after that ends it.
+    record = SendLog(tmp_path / "again.db", clock=wall)
+    wall.now += back
+    send(record, limited(wall))
+    wall.now -= back
+    early = record.send(account="default", route="web", model="qwen4-max", asked="qwen4-max")
+    early.begin()
+    wall.now += 10
+    send(record, limited(wall))
+    early.end()
+    assert [ended for _, _, ended in limits(record)] == [None]
+    wall.now += 10
+    send(record)
+    assert [ended for _, _, ended in limits(record)] == [wall.now]
+
+
+def test_a_refusal_another_process_wrote_first_is_not_taken_for_a_changed_clock(tmp_path, wall):
+    """Its writer can be up to 30 s ahead of this one's."""
+    record = record_of(tmp_path, wall)
+    under_way = record.send(account="default", route="web", model="qwen4-max", asked="qwen4-max")
+    under_way.begin()
+    other = SendLog(record.path, clock=lambda: wall.now + 30)
+    send(other, limited(wall))
+    assert other.flush()
+    under_way.end()
+    assert [ended for _, _, ended in limits(record)] == [None]
+
+
 def test_an_answer_that_was_under_way_does_not_end_a_limit(tmp_path, wall):
     record, start = record_of(tmp_path, wall), wall.now
     early = record.send(account="default", route="web", model="qwen4-max", asked="qwen4-max")
@@ -599,7 +666,8 @@ def test_a_callers_own_key_is_never_the_account_and_never_written(stream):
         USAGE.clear()
         assert ask(http, stream=stream).status_code == 200
     assert brief("account") == [("api-key",), ("api-key",), ("default",)]
-    assert {r["account"] for r in rows("uploads") + rows("limits")} == {"api-key"} and rows("limits")[0]["ended"] is None
+    assert {r["account"] for r in rows("uploads")} == {"api-key"}
+    assert rows("limits") == []  # one name for many logins: one caller's answer would end another's limit
     raw = SENDS.path.read_bytes()
     assert all(secret.encode() not in raw for secret in (key, account_id(key), account_id(key)[:12]))
 
@@ -849,6 +917,37 @@ def test_over_its_size_the_oldest_rows_go_and_the_file_shrinks(tmp_path, wall, m
     left = rows(path=record.path)
     assert 740 < len(left) < 760 and left[0]["t"] > first + 240 and left[-1]["t"] == wall.now
     assert record.path.stat().st_size < size * 0.9
+
+
+def test_over_its_size_a_limit_that_still_holds_stays_and_ends_as_usual(tmp_path, wall, monkeypatch):
+    record, began = record_of(tmp_path, wall), wall.now
+    for model in ("over", "twice", "twice", "holds"):
+        send(record, limited(wall, 200.0), model=model)
+        if model == "over":
+            wall.now += 1
+            send(record, model=model)
+        if model == "twice":
+            wall.now += 300 * HOUR  # the next one is another limit
+    held = wall.now
+    for _ in range(1000):
+        wall.now += 1
+        send(record, model="another")
+    assert record.flush(60)
+    monkeypatch.setattr(send_log, "MAX_BYTES", record.path.stat().st_size // 2)
+    wall.now += send_log._PRUNE_EVERY
+    send(record, model="another")
+    assert record.flush() and rows(path=record.path)[0]["t"] > held
+    left = rows("limits", record.path)
+    assert [(r["model"], r["ended"]) for r in left] == [("twice", None), ("holds", None)] and left[0]["t"] > began
+    send(record, limited(wall, 200.0), model="holds")
+    assert len(limits(record)) == 2  # still the same one
+    wall.now += 1
+    send(record, model="holds")
+    assert limits(record)[-1][2] == wall.now
+    wall.now += (send_log.KEEP_DAYS + 1) * 86400
+    record._next_prune.clear()
+    send(record)
+    assert limits(record) == []  # held or not, its days are over
 
 
 @BOTH

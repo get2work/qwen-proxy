@@ -274,6 +274,9 @@ def _status_error(status: int, content_type: str, text: str) -> QwenError:
 
 
 def _rejection(data: JsonDict, what: str) -> QwenError:
+    quota = quota_in(str(data.get("raw") or "") or json.dumps(data))
+    if quota is not None:
+        return quota  # the account's or the model's limit, not a rejection another model could answer
     status = data.get("status")
     inner = data.get("data") if isinstance(data.get("data"), dict) else {}
     code = str(inner.get("code") or "")

@@ -14,6 +14,7 @@ from qwen_proxy.errors import (
     AuthError,
     CaptchaRequired,
     KeyExpired,
+    QuotaExhausted,
     RateLimited,
     UpstreamRejected,
     UpstreamTimeout,
@@ -140,6 +141,15 @@ async def test_create_chat_failures(upstream, transport):
     upstream.routes[("POST", "/api/v2/chats/new")] = text_answer("", status=401)
     with pytest.raises(AuthError):
         await transport.create_chat(model="m", chat_type="t2t", chat_mode="guest", token=None, project_id=None)
+
+
+@pytest.mark.parametrize("status", [200, 400, 429])
+async def test_the_chat_limit_met_by_create_chat(upstream, transport, status):
+    body = {"success": False, "data": {"code": "quota_exhausted", "details": "limit", "recovery_time": 90}}
+    upstream.routes[("POST", "/api/v2/chats/new")] = json_answer(body, status=status)
+    with pytest.raises(QuotaExhausted) as caught:
+        await transport.create_chat(model="m", chat_type="t2t", chat_mode="guest", token=None, project_id=None)
+    assert caught.value.recovers_at is not None
 
 
 async def test_stream_yields_text(upstream, transport):

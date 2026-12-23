@@ -208,6 +208,9 @@ def raise_for_answer(answer: dict, what: str) -> None:
     status = answer.get("status")
     if answer.get("success") is not False and status is None:
         return
+    quota = quota_in(str(answer.get("raw") or ""))  # an HTTP error's body
+    if quota is not None:
+        raise quota
     if status == 401:
         raise AuthError(f"{what}: Qwen answered 401", status=401)
     if status == 429:

@@ -4,6 +4,20 @@ Written through codemap_write. One entry per --- block; values are JSON. Freshne
 
 ---
 file: "src/qwen_proxy/code/auth.py"
+symbol: "_alone"
+ordinal: 0
+kind: "trap"
+text: "Never write or delete the credentials file with asyncio.to_thread inside `async with lock` in the caller's own task: a cancelled to_thread returns at once, the lock is free while the thread still writes, and an older pair then replaces a newer one (proven 2026-12-23, logged out at the next refresh). Every change goes _owned(coroutine) -> _alone() (asyncio lock, then the OS lock file) -> _in_thread(work). _owned runs it in a task of its own, so a cancelled request only stops waiting and the rotated pair is still saved, also when the cancel comes while the server answers. _in_thread waits for its thread even when the loop is torn down. close() cancels the tasks that still wait for a lock (_waiting; their callers get AuthUnavailable \"stopping\"), waits for the others (at most one HTTP call of 30 s), and waits _CLOSE_WAIT 5 s for another process before it gives an unsaved pair up with a WARNING. Tests: test_code_auth.py from \"a request that is cancelled\" on; the second process there is a second CodeAuth or a held lock file, not a real process."
+evidence: "`assert task in self._tasks`"
+hash: "span2:8020ee6732182a62"
+quote: "quote:c1164110fdd1dab5"
+written: "2026-12-23"
+commit: "c07ca78"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/code/auth.py"
 symbol: "access_token"
 ordinal: 0
 kind: "trap"
@@ -32,6 +46,42 @@ quote: "quote:eda098259466a4ed"
 written: "2026-12-23"
 commit: "c4b5c00"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/code/auth.py"
+symbol: "access_token"
+ordinal: 0
+kind: "trap"
+text: "Every write of the credentials file must be off the event loop: _write fsyncs, which took 3.0 s on a busy disk (measured; loop CPU 0, another thread ran on). access_token's _flush of an unsaved pair ran on the loop until 2026-12-23 and stalled every request while another program held the file; only login leaves such a pair right before a token use, so only test_a_held_file_never_blocks_the_loop[login] failed now and then. That test makes fsync take 0.3 s. Also: refresh rotates the token. access_token skips _flush while a save holds the per-loop lock, tests staleness (expiry <=30 s or rejected token), then re-reads under both asyncio and OS file locks and tests again before refreshing. _refresh clears on invalid_grant and saves the rotated pair in a thread before returning. load() prefers _unsaved when replace failed, and returns None for a file whose auth_base is not this CodeAuth's base (a test must pass base= to read a fake's file). Two accounts must never share a credentials file."
+evidence: "`await asyncio.to_thread(self._flush)`"
+hash: "span2:3991695c6c574a2e"
+quote: "quote:e801c14ee9046103"
+written: "2026-12-23"
+commit: "c07ca78"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/code/auth.py"
+symbol: "access_token"
+ordinal: 0
+kind: "trap"
+text: "Every write of the credentials file must be off the event loop: _write fsyncs, which took 3.0 s on a busy disk (measured). The refresh token rotates: access_token tests staleness (expiry <=30 s or rejected token), then _renewed re-reads under both locks and tests again. load() prefers _unsaved, a pair that could not be saved. An unsaved pair is tried again at each use without waiting for a lock somebody else has (_settle writes it, or drops it when another process saved a login whose refresh token is not in _older). load() returns None for a file whose auth_base is not this CodeAuth's base (a test must pass base= to read a fake's file). Two accounts must never share a credentials file. test_a_held_file_never_blocks_the_loop makes fsync take 0.3 s; only its [login] case has an unsaved pair right before a token use."
+evidence: "`await self._owned(self._save_unsaved(0.0))`"
+hash: "span2:1dffde0d84648131"
+quote: "quote:f22de54228b1f3b6"
+written: "2026-12-23"
+commit: "c07ca78"
+by: "coder"
 ---
 
 ---
@@ -59,6 +109,24 @@ hash: "span2:aa727a38d11f4751"
 quote: "quote:4c2af8f0016c7858"
 written: "2026-12-17"
 commit: "58deec6"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/code/auth.py"
+symbol: "clear"
+ordinal: 0
+kind: "how"
+text: "clear() never raises OSError: drops _cache/_unsaved, retries the unlink on PermissionError per _REPLACE_WAITS (time.sleep, so async callers run it through _in_thread, under both locks: see _alone), then overwrites the file with a record whose \"tokens\" is null (_write(None, ())), else records self._held_file=(path, mtime_ns, size): load() returns None for a file with that exact key and deletes it once it can (_delete_held: only with the OS lock free and the key unchanged, as another process may be saving a login there); a different key (a new login) or a successful _write lifts it. One WARNING \"could not delete ...\". _logout revokes after the locks are released, in the same owned task, so a caller that leaves does not stop the revoke. Tests: tests/test_code_auth.py hold_file."
+evidence: "`written = self._write(None, ())`"
+hash: "span2:aa727a38d11f4751"
+quote: "quote:4c2af8f0016c7858"
+written: "2026-12-23"
+commit: "c07ca78"
 by: "coder"
 ---
 

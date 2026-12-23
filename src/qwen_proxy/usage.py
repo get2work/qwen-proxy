@@ -42,6 +42,7 @@ CACHE_SECONDS = 180.0
 # While a model is remembered as limited, one turn is sent to it this often, so a wrong or missing reset time heals
 # itself: a refused probe costs Qwen's sub-second limit reply, a good one clears the mark.
 MODEL_PROBE_SECONDS = 900.0  # the upload limit too
+_NO_RESET_SECONDS = 86400.0  # a limit Qwen gave no reset time for is taken as over after this
 HISTORY_SIZE = 20
 _FE_VERSION = "0.3.65"
 # part -> (method, URL, extra query parameters)
@@ -275,8 +276,8 @@ class UsageState:
         self.read_at: float | None = None      # self._clock() of the last read
         self.updated_at: float | None = None   # wall time of the last read that got any part
         self.available: bool | None = None
-        self.chat_exhausted = False
-        self.chat_recovers_at: float | None = None
+        # The chat limit: recovers_at, until, next_probe (wall times or None), message, details
+        self.chat_limited: dict[str, Any] | None = None
         # model_key -> recovers_at, seen_at, next_probe (wall times or None), said, message
         self.model_limits: dict[str, dict[str, Any]] = {}
         # The file-upload limit: recovers_at, seen_at, until, next_probe (wall times or None), said, message
@@ -419,20 +420,32 @@ class UsageState:
     # -- the chat limit ---------------------------------------------------------------
 
     def note_chat_limit(self, exc: QuotaExhausted) -> None:
-        if not self.chat_exhausted or self.chat_recovers_at != exc.recovers_at:
+        now, old = self._wall(), self.chat_limited
+        if old is None or now >= old["until"] or old["recovers_at"] != exc.recovers_at:
             log.warning("%s", exc.message)
-        self.chat_exhausted, self.chat_recovers_at = True, exc.recovers_at
+        self.chat_limited = {"recovers_at": exc.recovers_at, "until": exc.recovers_at or now + _NO_RESET_SECONDS,
+                             "next_probe": now + MODEL_PROBE_SECONDS, "message": exc.message, "details": exc.details}
 
-    def note_chat_ok(self) -> None:
-        if self.chat_exhausted:
+    def note_chat_ok(self, before: dict[str, Any] | None) -> None:
+        """A turn was answered: the limit is over, unless Qwen refused another one since this one was sent (``before``: what
+        :attr:`chat_limited` was then)."""
+        if self.chat_limited is not None and self.chat_limited is before:
             log.info("Qwen's chat limit is available again")
-        self.chat_exhausted, self.chat_recovers_at = False, None
+            self.chat_limited = None
+
+    def chat_limit(self) -> QuotaExhausted | None:
+        """The limit while it holds, for choosing an account: a look, never a probe. None too when the last refusal is
+        :data:`MODEL_PROBE_SECONDS` old: a turn may then find out."""
+        entry, now = self.chat_limited, self._wall()
+        if entry is None or now >= entry["until"] or now >= entry["next_probe"]:
+            return None
+        return QuotaExhausted(entry["message"], recovers_at=entry["recovers_at"], details=entry["details"])
 
     def chat(self) -> dict[str, Any]:
-        if self.chat_exhausted and self.chat_recovers_at is not None and self._wall() >= self.chat_recovers_at:
-            self.chat_exhausted, self.chat_recovers_at = False, None
-        return {"exhausted": self.chat_exhausted,
-                "recovers_at": _iso(self.chat_recovers_at) if self.chat_exhausted and self.chat_recovers_at else None}
+        entry = self.chat_limited
+        if entry is None or self._wall() >= entry["until"]:
+            return {"exhausted": False, "recovers_at": None}
+        return {"exhausted": True, "recovers_at": _iso(entry["recovers_at"])}
 
     # -- per-model limits -------------------------------------------------------------
 
@@ -452,22 +465,30 @@ class UsageState:
         self.model_limits[key] = {"recovers_at": exc.recovers_at, "seen_at": now, "next_probe": now + MODEL_PROBE_SECONDS,
                                   "said": exc.said, "message": exc.message}
 
-    def note_model_ok(self, model: str | None) -> None:
-        """A turn on ``model`` was answered: its limit is over."""
-        if self.model_limits.pop(model_key(model), None) is not None:
-            log.info("Qwen's limit for %s is over: it answered again", model_key(model))
+    def note_model_ok(self, model: str | None, before: dict[str, Any] | None) -> None:
+        """A turn on ``model`` was answered: its limit is over, unless Qwen refused another one since this one was sent
+        (``before``: its entry in :attr:`model_limits` then)."""
+        key = model_key(model)
+        if before is not None and self.model_limits.get(key) is before:
+            del self.model_limits[key]
+            log.info("Qwen's limit for %s is over: it answered again", key)
 
     def model_limit(self, model: str | None) -> ModelQuotaExhausted | None:
         """The error to answer a turn for ``model`` with, without sending it, while its limit holds; None once the
         reset time passed, and once every :data:`MODEL_PROBE_SECONDS` (that turn is sent, as a probe)."""
+        known = self.limit_of(model)
+        entry = self.model_limits.get(model_key(model))
+        if known is None and entry is not None:
+            entry["next_probe"] = self._wall() + MODEL_PROBE_SECONDS
+            log.info("Qwen's limit for %s: sending one turn to see whether it is back", model_key(model))
+        return known
+
+    def limit_of(self, model: str | None) -> ModelQuotaExhausted | None:
+        """What :meth:`model_limit` would answer, without using up the probe: for choosing an account."""
         key = model_key(model)
         self._expire_models()
         entry = self.model_limits.get(key)
-        if entry is None:
-            return None
-        if self._wall() >= entry["next_probe"]:
-            entry["next_probe"] = self._wall() + MODEL_PROBE_SECONDS
-            log.info("Qwen's limit for %s: sending one turn to see whether it is back", key)
+        if entry is None or self._wall() >= entry["next_probe"]:
             return None
         return ModelQuotaExhausted(f"{entry['message']}; not sent to Qwen", model=key, recovers_at=entry["recovers_at"],
                                    said=entry["said"])
@@ -500,7 +521,7 @@ class UsageState:
             f"it is back at about {_iso(exc.recovers_at)}" if exc.recovers_at else "Qwen did not say when it is back",
             MODEL_PROBE_SECONDS)
         self.upload = {"recovers_at": exc.recovers_at, "seen_at": now if old is None else old["seen_at"],
-                       "until": exc.recovers_at or now + 86400, "next_probe": now + MODEL_PROBE_SECONDS,
+                       "until": exc.recovers_at or now + _NO_RESET_SECONDS, "next_probe": now + MODEL_PROBE_SECONDS,
                        "said": exc.said, "message": exc.message}
 
     def note_upload_ok(self, before: dict[str, Any] | None) -> None:
@@ -513,12 +534,16 @@ class UsageState:
     def upload_limit(self) -> UploadQuotaExhausted | None:
         """The error to answer an upload with, without asking Qwen, while the limit holds; None once its time passed,
         and once every :data:`MODEL_PROBE_SECONDS` (that upload is the probe)."""
-        entry, now = self.upload, self._wall()
-        if entry is None or now >= entry["until"]:
-            return None
-        if now >= entry["next_probe"]:
+        known, entry, now = self.limit_of_uploads(), self.upload, self._wall()
+        if known is None and entry is not None and now < entry["until"]:
             entry["next_probe"] = now + MODEL_PROBE_SECONDS
             log.info("Qwen's file-upload limit: trying one upload to see whether it is back")
+        return known
+
+    def limit_of_uploads(self) -> UploadQuotaExhausted | None:
+        """What :meth:`upload_limit` would answer, without using up the probe: for choosing an account."""
+        entry, now = self.upload, self._wall()
+        if entry is None or now >= entry["until"] or now >= entry["next_probe"]:
             return None
         return UploadQuotaExhausted(entry["message"], recovers_at=entry["recovers_at"], said=entry["said"])
 

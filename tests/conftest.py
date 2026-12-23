@@ -54,6 +54,7 @@ def _reset_process_state() -> None:
     # FakeCaptcha) is still patched in at this teardown and has no block.
     if isinstance(captcha.CAPTCHA, captcha.CaptchaState):
         captcha.CAPTCHA.unblock()
+        captcha.CAPTCHA.count = 0
     usage.USAGE.clear()
     updates.UPDATES.clear()
     account.ACCOUNT.clear()
