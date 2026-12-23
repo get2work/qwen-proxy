@@ -169,6 +169,19 @@ function tokensDetail(tokens) {
   return `${fmtInt(prompt)} prompt${cached}, ${fmtInt(tokens.completion ?? 0)} completion`;
 }
 
+/** What Qwen's refusal of an upload did to a request (`upload_limit`): the reset, the uploads made and what went without. */
+function uploadLimitDetail(limit) {
+  const parts = [!limit.daily ? "a short rate limit on uploads"
+    : limit.recovers_at ? `reached, back at about ${fmtFull(limit.recovers_at)}` : "reached, reset time unknown"];
+  parts.push(`${plural(Number(limit.uploads) || 0, "upload")} before it`);
+  const inlined = Number(limit.inlined) || 0;
+  const shortened = Number(limit.shortened) || 0;
+  const missing = Number(limit.missing) || 0;
+  if (inlined) parts.push(`${plural(inlined, "file")} sent as text${shortened ? `, ${fmtInt(shortened)} of them shortened by ${plural(Number(limit.left_out_chars) || 0, "character")}` : ""}`);
+  if (missing) parts.push(`${plural(missing, "older file")} not attached`);
+  return parts.join("; ");
+}
+
 /** A Qwen Code turn's repeated tool results (`history`), or null when it had none and none were removed. */
 function historyDetail(history) {
   const duplicate = Number(history.duplicate) || 0;
@@ -364,6 +377,7 @@ export function createRequests(panel) {
       items.push(["Model limit", [el("strong", { text: limitName(limit) }), " ", el("span", { class: "mono", text: limit.model }),
         ": Qwen refuses this model until its reset; the other models and the chat limit are not affected"]]);
     }
+    if (req.upload_limit) items.push(["Upload limit", uploadLimitDetail(req.upload_limit)]);
     if (req.error) items.push(["Error", el("div", { class: "err-text", text: req.error })]);
     return el("dl", { class: "details" }, items.map(([label, value]) => [el("dt", { text: label }), el("dd", {}, value)]));
   }

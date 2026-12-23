@@ -27,6 +27,7 @@ const SUGGESTIONS = [
 const ERROR_TITLES = {
   __proto__: null,
   quota_exhausted: "Qwen's chat limit is used up",
+  upload_quota_exhausted: "Qwen's file-upload limit is used up",
   rate_limit_exceeded: "Qwen is rate limiting",
   captcha_required: "Qwen wants a captcha solved",
   qwen_blocked: "Proxy web session cooldown",

@@ -13,6 +13,7 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
 import mimetypes
 import re
@@ -27,8 +28,9 @@ import aiohttp
 from aiohttp.abc import AbstractResolver, ResolveResult
 
 from .attachments import clean_name
-from .contracts import Transport, UploadedFile, UploadSource
-from .errors import AuthError, InvalidRequest, QwenError, TransportError, UpstreamRejected, UpstreamTimeout
+from .contracts import JsonDict, Transport, UploadedFile, UploadSource
+from .errors import (AuthError, InvalidRequest, QwenError, RateLimited, TransportError, UploadQuotaExhausted,
+                     UpstreamRejected, UpstreamTimeout)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,8 @@ PARSE_STATUS_PATH = "/api/v2/files/parse/status"
 PARSE_POLL_SECONDS = 2.0  # the site's own interval; read at use, so tests can shorten it
 PARSE_TIMEOUT = 120.0
 _PARSING = ("running", "pending", "processing", "waiting", "queued")
+LIMIT_MAX_HOURS = 24  # the upload limit is a daily one: a longer wait is bad data
+_DAILY = re.compile(r"\bdaily\b|\btoday", re.IGNORECASE)
 MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 _MAX_REDIRECTS = 5
 _REDIRECTS = (301, 302, 303, 307, 308)
@@ -281,6 +285,35 @@ async def _read(transport: Transport, source: UploadSource) -> tuple[bytes, str,
     return data, name, source.content_type or (declared.split(";", 1)[0].strip() if declared else None)
 
 
+def _limit_error(answer: JsonDict) -> RateLimited | None:
+    """The error when ``answer`` is a ``RateLimited`` refusal: :class:`UploadQuotaExhausted` when it gives hours to wait
+    or speaks of the day, else a plain, short RateLimited. Live, 2026-12-23: ``data: {code: "RateLimited", details,
+    template, num}``, ``num`` the whole hours left (5 at 14:04 and at 14:09); whether ``success`` is false in it was not
+    recorded, and a RateLimited that is not the daily limit was not seen."""
+    data = answer.get("data")
+    if isinstance(answer.get("raw"), str):  # a status other than 200: the transport passes the body on as text
+        try:
+            body = json.loads(answer["raw"])
+        except ValueError:
+            return None
+        data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, dict) or data.get("code") != "RateLimited":
+        return None
+    hours, template, details = data.get("num"), str(data.get("template") or ""), str(data.get("details") or "")
+    known = (isinstance(hours, (int, float)) and not isinstance(hours, bool) and 0 < hours <= LIMIT_MAX_HOURS
+             and (not template or "hour" in template.lower()))
+    if not known and not _DAILY.search(f"{details}\n{template}"):
+        return RateLimited(f"Qwen is rate limiting file uploads: {(details or template)[:300] or 'it gave no reason'}",
+                           status=answer.get("status"))
+    recovers_at = time.time() + hours * 3600 if known else None
+    when = (f"it should be back at about {time.strftime('%Y-%m-%d %H:%M', time.localtime(recovers_at))}" if known
+            else "Qwen did not say when it is back")
+    return UploadQuotaExhausted(
+        f"Qwen's daily file-upload limit for this account is reached; {when}. Images, PDFs and Office files cannot be "
+        "sent until then; text chat may still work",
+        recovers_at=recovers_at, said=details[:300], status=answer.get("status"))
+
+
 async def upload(transport: Transport, source: UploadSource, *, token: str | None) -> UploadedFile:
     """Upload one file: STS token from Qwen, then a signed PUT to OSS, both through ``transport``."""
     data, filename, content_type = await _read(transport, source)
@@ -299,6 +332,8 @@ async def upload(transport: Transport, source: UploadSource, *, token: str | Non
         detail = answer.get("raw") or answer.get("data") or answer
         if status == 401:
             raise AuthError("upload refused: not authorised", status=401)
+        if (limit := _limit_error(answer)) is not None:
+            raise limit
         raise UpstreamRejected(f"upload refused by Qwen: {str(detail)[:300]}", status=status)
     put_url = str(sts["file_url"]).split("?", 1)[0]
     response = await transport.send_raw(
@@ -322,6 +357,8 @@ async def parse_file(transport: Transport, uploaded: UploadedFile, *, token: str
     answer = await transport.fetch_json(PARSE_PATH, {"file_id": file_id}, token=token)
     if answer.get("status") == 401:
         raise AuthError("file parse refused: not authorised", status=401)
+    if (limit := _limit_error(answer)) is not None:
+        raise limit
     if answer.get("success") is False:
         detail = answer.get("raw") or answer.get("data") or answer
         raise UpstreamRejected(f"Qwen refused to parse {name!r}: {str(detail)[:300]}", status=answer.get("status"))

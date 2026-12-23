@@ -145,6 +145,7 @@ def _streamed(exc: errors.UpstreamStalled) -> errors.UpstreamStalled:
     (errors.UpstreamRejected("forbidden", status=403), None),
     (errors.UpstreamRejected("downloading https://x/a.png failed: HTTP 404", status=404), None),
     (errors.UpstreamRejected("upload refused by Qwen: quota", status=400), None),
+    (errors.UploadQuotaExhausted("Qwen's daily file-upload limit is reached"), None),
     (errors.QwenError("OSS upload failed: HTTP 503: busy", status=503), None),
     (asyncio.CancelledError(), None),
     (TimeoutError(), None),

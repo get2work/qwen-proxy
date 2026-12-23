@@ -1,7 +1,7 @@
 """Context windows and output limits for ``/v1/models`` and chat reuse; no network.
 
 Public API: ModelLimits, DEFAULT_CONTEXT, BUILTIN_LIMITS, LIVE, LiveModels, live_entries, entry_for,
-context_for, model_card, parse_overrides, overrides_from, largest_context, reuse_limit.
+context_for, model_card, parse_overrides, overrides_from, largest_context, reuse_limit, prompt_chars.
 
 :data:`LIVE` holds the last live list ``client.fetch_models`` read; everything else is pure.
 
@@ -38,6 +38,7 @@ __all__ = [
     "overrides_from",
     "largest_context",
     "reuse_limit",
+    "prompt_chars",
     "LIVE",
     "LiveModels",
 ]
@@ -46,6 +47,8 @@ __all__ = [
 DEFAULT_CONTEXT = 131_072
 
 WILDCARD = "*"
+# Text of about a token per character: anything but ASCII (Chinese, ...), numbers and hex (a digit is a token), base64.
+_DENSE = re.compile(r"[^\x00-\x7f]+|[A-Za-z0-9+/=_-]{40,}|[A-Za-z]{0,8}[0-9][A-Za-z0-9]*")
 # Chat reuse leaves room for the answer and for the prompt the proxy adds (tool definitions, system).
 REUSE_OUTPUT_DEFAULT = 32_000
 REUSE_MARGIN = 82_000
@@ -249,6 +252,12 @@ def reuse_limit(model_id: str, live_entry: Mapping[str, Any] | None, *, override
         return REUSE_UNKNOWN
     tokens = limits.context - (limits.max_output or REUSE_OUTPUT_DEFAULT) - REUSE_MARGIN
     return max(REUSE_FLOOR, REUSE_CHARS_PER_TOKEN * tokens)
+
+
+def prompt_chars(text: str) -> int:
+    """The length of ``text`` in the characters :func:`reuse_limit` counts, :data:`REUSE_CHARS_PER_TOKEN` to a token:
+    dense text counts double. An estimate on the safe side for most text; Qwen's tokenizer is not here to ask."""
+    return 2 * len(text) - len(_DENSE.sub("", text))
 
 
 class LiveModels:

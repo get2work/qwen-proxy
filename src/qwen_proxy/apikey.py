@@ -205,6 +205,11 @@ class KeyStore:
             self._entries.move_to_end(key)
         return entry
 
+    def holds(self, key: str, access: str) -> bool:
+        """Whether ``access`` is the current access token of ``key``."""
+        entry = self._entries.get(_strip_bearer(key))
+        return entry is not None and entry.pair.access == access
+
     def _expiring(self, pair: TokenPair, margin: float = REFRESH_MARGIN) -> bool:
         exp = jwt_expiry(pair.access)
         return exp is not None and exp - self._clock() <= margin

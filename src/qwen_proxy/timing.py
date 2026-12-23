@@ -95,10 +95,11 @@ class Timing:
     def end(self) -> None:
         self.ended = clock()
 
-    def uploaded(self, started: float) -> None:
-        """One upload since ``started`` (on :data:`clock`), made outside any attempt."""
+    def uploaded(self, started: float, files: int = 1) -> None:
+        """One upload since ``started`` (on :data:`clock`), made outside any attempt; ``files`` 0: Qwen refused it for
+        its upload limit."""
         self.upload += clock() - started
-        self.uploads += 1
+        self.uploads += files
 
     def as_dict(self, total_ms: int) -> dict[str, Any]:
         """The phases in ms; with ``other`` (the rest of ``total_ms``) they add up to the total:

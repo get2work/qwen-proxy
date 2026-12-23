@@ -1,5 +1,5 @@
 """Qwen's usage and limits: the plan, the weekly Agent limit, credits and reset cards, read the way chat.qwen.ai
-(FE 0.3.65) reads them, and the chat limit and the per-model limits as the last chat turns met them.
+(FE 0.3.65) reads them, and the chat limit, the per-model limits and the file-upload limit as the last turns met them.
 
 Public API: ENTITLEMENT, MEMBER, CACHE_SECONDS, MODEL_PROBE_SECONDS, PARTS, AGENT_ONLY, ResetConflict, ResetDisabled,
 UnknownResetCard, UsageState, USAGE,
@@ -24,7 +24,8 @@ from typing import Any
 from urllib.parse import urlencode
 
 from .contracts import ENTITLEMENT_HOST, MEMBER_HOST, Transport
-from .errors import AuthError, InvalidRequest, ModelQuotaExhausted, QuotaExhausted, QwenError, UpstreamRejected
+from .errors import (AuthError, InvalidRequest, ModelQuotaExhausted, QuotaExhausted, QwenError, UploadQuotaExhausted,
+                     UpstreamRejected)
 from .models import parse_model_id
 
 __all__ = [
@@ -40,7 +41,7 @@ MEMBER = f"https://{MEMBER_HOST}"
 CACHE_SECONDS = 180.0
 # While a model is remembered as limited, one turn is sent to it this often, so a wrong or missing reset time heals
 # itself: a refused probe costs Qwen's sub-second limit reply, a good one clears the mark.
-MODEL_PROBE_SECONDS = 900.0
+MODEL_PROBE_SECONDS = 900.0  # the upload limit too
 HISTORY_SIZE = 20
 _FE_VERSION = "0.3.65"
 # part -> (method, URL, extra query parameters)
@@ -278,6 +279,8 @@ class UsageState:
         self.chat_recovers_at: float | None = None
         # model_key -> recovers_at, seen_at, next_probe (wall times or None), said, message
         self.model_limits: dict[str, dict[str, Any]] = {}
+        # The file-upload limit: recovers_at, seen_at, until, next_probe (wall times or None), said, message
+        self.upload: dict[str, Any] | None = None
         self.reads = 0
 
     def _lock(self) -> asyncio.Lock:
@@ -483,11 +486,55 @@ class UsageState:
                  "seen_at": _iso(entry["seen_at"]), "message": entry["said"]}
                 for key, entry in sorted(self.model_limits.items())]
 
+    # -- the file-upload limit ----------------------------------------------------------
+
+    def note_upload_limit(self, exc: UploadQuotaExhausted) -> None:
+        """Qwen refused an upload for its daily limit: later turns skip the call. One WARNING per episode; the reset
+        time comes in whole hours, so a refusal within an hour after it is still the same one."""
+        now, old = self._wall(), self.upload
+        if old is not None and now >= old["until"] + 3600:
+            old = None
+        say = log.warning if old is None else log.info
+        say("Qwen's daily file-upload limit is reached; %s; until then large tool results and text files go into the prompt "
+            "as text and other files of a new message are refused (one upload every %g s is tried, to see whether it is back)",
+            f"it is back at about {_iso(exc.recovers_at)}" if exc.recovers_at else "Qwen did not say when it is back",
+            MODEL_PROBE_SECONDS)
+        self.upload = {"recovers_at": exc.recovers_at, "seen_at": now if old is None else old["seen_at"],
+                       "until": exc.recovers_at or now + 86400, "next_probe": now + MODEL_PROBE_SECONDS,
+                       "said": exc.said, "message": exc.message}
+
+    def note_upload_ok(self, before: dict[str, Any] | None) -> None:
+        """An upload was taken: the limit is over, unless another was refused since this one began (``before``: what
+        :attr:`upload` was then)."""
+        if self.upload is not None and self.upload is before:
+            log.info("Qwen takes file uploads again")
+            self.upload = None
+
+    def upload_limit(self) -> UploadQuotaExhausted | None:
+        """The error to answer an upload with, without asking Qwen, while the limit holds; None once its time passed,
+        and once every :data:`MODEL_PROBE_SECONDS` (that upload is the probe)."""
+        entry, now = self.upload, self._wall()
+        if entry is None or now >= entry["until"]:
+            return None
+        if now >= entry["next_probe"]:
+            entry["next_probe"] = now + MODEL_PROBE_SECONDS
+            log.info("Qwen's file-upload limit: trying one upload to see whether it is back")
+            return None
+        return UploadQuotaExhausted(entry["message"], recovers_at=entry["recovers_at"], said=entry["said"])
+
+    def uploads(self) -> dict[str, Any]:
+        """The ``uploads`` object of the usage block."""
+        entry = self.upload
+        if entry is None or self._wall() >= entry["until"]:
+            return {"exhausted": False, "recovers_at": None, "seen_at": None, "message": None}
+        return {"exhausted": True, "recovers_at": _iso(entry["recovers_at"]), "seen_at": _iso(entry["seen_at"]),
+                "message": entry["said"]}
+
     # -- output ---------------------------------------------------------------------
 
     def summary(self, *, history: bool = True) -> dict[str, Any]:
-        """``/v1/usage``: plan, agent, credits, reset_cards, chat, models, updated_at, errors (``history=False``:
-        /health)."""
+        """``/v1/usage``: plan, agent, credits, reset_cards, chat, models, uploads, updated_at, errors
+        (``history=False``: /health)."""
         parts = self.parts
         plan, agent = parts.get("plan"), parts.get("agent")
         credits_, ledger = parts.get("credits"), parts.get("credits_history")
@@ -506,6 +553,7 @@ class UsageState:
             "reset_cards": None if parts.get("reset_cards") is None else [dict(c) for c in parts["reset_cards"]],
             "chat": self.chat(),
             "models": self.models(),
+            "uploads": self.uploads(),
             "updated_at": _iso(self.updated_at),
             "errors": dict(self.errors),
         }

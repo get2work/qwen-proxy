@@ -20,7 +20,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from ..errors import ErrorInfo, ModelQuotaExhausted, QuotaExhausted, QwenBlocked, QwenError, classify
+from ..errors import (ErrorInfo, ModelQuotaExhausted, QuotaExhausted, QwenBlocked, QwenError, UploadQuotaExhausted,
+                      classify)
 
 __all__ = ["install_handlers", "error_response", "sse_error_frame", "retry_after"]
 
@@ -53,8 +54,8 @@ def error_response(exc: BaseException) -> JSONResponse:
 
 
 def retry_after(exc: BaseException) -> int | None:
-    """Seconds for ``Retry-After``: until Qwen's chat limit or a model's limit is back (:class:`QuotaExhausted`,
-    :class:`ModelQuotaExhausted`) or the local verification cooldown ends (:class:`QwenBlocked`), else None."""
+    """Seconds for ``Retry-After``: until Qwen's chat limit, a model's limit or the upload limit is back
+    (:class:`QuotaExhausted`, :class:`ModelQuotaExhausted`, :class:`UploadQuotaExhausted`) or the local verification cooldown ends (:class:`QwenBlocked`), else None."""
     if isinstance(exc, QwenBlocked):
         return exc.retry_seconds()
     if isinstance(exc, ModelQuotaExhausted):
@@ -64,9 +65,13 @@ def retry_after(exc: BaseException) -> int | None:
         if exc.recovers_at is None:
             return math.ceil(MODEL_PROBE_SECONDS)
         return max(1, math.ceil(min(exc.recovers_at - time.time(), MODEL_PROBE_SECONDS)))
-    if not isinstance(exc, QuotaExhausted):
+    if not isinstance(exc, (QuotaExhausted, UploadQuotaExhausted)):
         return None
     if exc.recovers_at is None:
+        if isinstance(exc, UploadQuotaExhausted):
+            from ..usage import MODEL_PROBE_SECONDS
+
+            return math.ceil(MODEL_PROBE_SECONDS)  # the next upload the proxy tries
         return UNKNOWN_RECOVERY_SECONDS
     return max(1, math.ceil(exc.recovers_at - time.time()))
 

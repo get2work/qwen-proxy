@@ -12,6 +12,22 @@ hash: "span2:4624135c6f90cdff"
 written: "2026-12-23"
 commit: "c4b5c00"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/account_runtime.py"
+symbol: "CodeRuntime"
+ordinal: 0
+kind: "how"
+text: "confirm() asks auth.qwen.ai userinfo whose login it is, once per access token (about every 15 min in use), before a turn that CodeRoute.may_take says could go to Qwen Code (app._code_turn). accounts.check_login then runs in a thread (it can wait 2 s for another process) and its returned version goes into _checked. Passed: route.web becomes the linked browser account. Until then, and for CONFIRM_AGAIN 60 s after a failed question, route.web is the NoWeb object (no weekly %, no projects; its captcha is the linked account's, for QWEN_CODE_MODE=fallback) and app passes transport=None. Both are needed: NoWeb with the linked transport would read the linked account's data. A wrong login is a 409, except that an automatic turn of the linked BROWSER account goes to the web. Health field \"verified\". Tests: test_accounts_server.py (fixture code: who, asked, gate)."
+hash: "span2:e04668fa45f80637"
+written: "2026-12-23"
+commit: "b3a529d"
+by: "coder"
 ---
 
 ---
@@ -79,6 +95,22 @@ text: "Which Qwen login an added account is: the first email seen is kept as sha
 hash: "span2:f5fb46bc986ed165"
 written: "2026-12-23"
 commit: "c4b5c00"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/accounts.py"
+symbol: "check_login"
+ordinal: 0
+kind: "how"
+text: "Which Qwen login an added account is: the first email seen is kept as sha256(id NUL email) in accounts/<id>/login.json; another one, or one another account of the same kind (or, for browsers, the default) has, raises WrongLogin. A linked Code/browser pair is compared in BOTH directions, so the one seen second is refused. The work is in _check_login, under accounts/logins.lock (_LOGINS_WAIT 2 s, time.sleep), because the server and the CLI both write login.json; the server therefore calls it (and note_default_login) with asyncio.to_thread. It returns the logins_version read INSIDE the lock: callers keep that one, since a version read after the await may count a login this check did not see. login.json's \"unverified\": true (mark_unverified, set by the CLI before a device flow) is cleared only by a passed check; verified() reads it. Callers: WebAccount.check_login (async) from BrowserTransport._compare_login, CodeRuntime.confirm, cli._accounts_code_login (sync). The default account is only noted, never refused; the default Qwen Code login is never compared. Tests: test_accounts.py, test_accounts_server.py, test_accounts_state.py."
+hash: "span2:1754f51f766b9c47"
+written: "2026-12-23"
+commit: "b3a529d"
 by: "coder"
 ---
 
@@ -524,6 +556,36 @@ quote: "quote:1840e2108ac474a2"
 written: "2026-12-18"
 commit: "b84227a"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "_attach_parts"
+ordinal: 0
+kind: "how"
+text: "The upload pass of a turn (_prepare calls it, before create_chat's attempt loop, so what it raises gets no resend and no backup model). 1) Scans request.messages for image_url and file parts, deduped, checking every part before any upload. 2) _offload_large_results: every tool result > LARGE_RESULT_CHARS uploaded first, preview inline; not in attachments.fit. 3) attachments.fit with room minus the request's OWN files: text gives way first (inline_text), then oldest PDFs/Office and images -> left_out. 4) The first RateLimited from an upload stops asking: later large results stay whole, text files become _FileText parts (which _fitted/_shorten recognise), a binary of _newest_user raises, an older one becomes attachments.missing (daily limit only; a short RateLimited raises) with one WARNING. _checked raises only for a newest text file that does not fit. With uploads allowed the completion payload equals HEAD b3a529d's (_scratch/upload_limit/compare.py). Tests: test_file_parts.py, test_upload_limit.py."
+evidence: "`own = request.files`"
+hash: "span2:8a726274557ef4b2"
+quote: "quote:1840e2108ac474a2"
+written: "2026-12-23"
+commit: "b3a529d"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "_shorten"
+ordinal: 0
+kind: "how"
+text: "Makes a prompt fit once an upload limit left tool results and text files in it. Called per attempt by _fitted (a smaller backup model gets its own cut from the unshortened _Target.request) and by _checked as a dry run. `over` comes from _over: model_info.prompt_chars of the built prompt, plus what a reused chat holds (history up to the last reply), minus model_info.reuse_limit. Order: large results before the last reply (oldest first), older _FileText parts, newest results; each down to LARGE_RESULT_PREVIEW with a note. Typed text and newest text files are never cut, so the result can still be over: it is then sent. Mutants: _scratch/upload_limit/mutants.py. Tests: test_upload_limit.py."
+hash: "span2:792518647235d29b"
+written: "2026-12-23"
+commit: "b3a529d"
+by: "coder"
 ---
 
 ---
@@ -615,6 +677,24 @@ hash: "span2:1cc4f5cd20c47e92"
 quote: "quote:401dfe37ade3de1c"
 written: "2026-12-23"
 commit: "c4b5c00"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "create_chat"
+ordinal: 0
+kind: "trap"
+text: "A remembered model limit (known = usage.model_limit(model) of the client's account, raised without a send) must NOT go through _undo: _undo would make the backup an edit-style branch of a message never sent (reused chat) or return None (client-chosen chat with QWEN_PROXY_REFUSAL_UNDO=0), i.e. no forward and a 429. It uses undo \"again\" (same target). A stall uses \"new_chat\" (Qwen may still write in the stalled chat) or nothing. For an added account request.account is overwritten with its id first, so no caller can record its chat as the default login's. Uploads happen in _prepare, before the loop and before model_limit is looked at, so a turn that ends as the model's 429 has spent its uploads. Tests: tests/test_forwarding.py, tests/test_accounts_state.py."
+evidence: "`undo = \"again\"  # nothing was sent: the next model goes where this one would have`"
+hash: "span2:4603f8951db8e326"
+quote: "quote:401dfe37ade3de1c"
+written: "2026-12-23"
+commit: "b3a529d"
 by: "coder"
 ---
 
@@ -708,6 +788,24 @@ quote: "quote:2c272b9d990fb999"
 written: "2026-12-18"
 commit: "adeca54"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/fallback.py"
+symbol: "reason_for"
+ordinal: 0
+kind: "how"
+text: "Which errors forward to the next backup: 'upstream' for UpstreamStalled with output False, EmptyReply, UpstreamRejected (a content verdict too unless _INPUT matches: input/输入; an over-long prompt Qwen refuses too), a plain QwenError 5xx; 'rate_limit' for RateLimited/ModelQuotaExhausted; 'unavailable' for ModelUnavailable. None for AuthError/401/403, CaptchaRequired/WafBlocked (QwenBlocked too), InvalidRequest, ProjectError, QuotaExhausted and UploadQuotaExhausted (the account's), plain UpstreamTimeout/TransportError, uploads (_NOT_THE_MODEL), non-QwenErrors, anything after output. Removing a type from the exclusion tuple alone is usually an equivalent mutant, but not for the RateLimited subclasses. Tests: tests/test_fallback.py test_reason_for, tests/test_forwarding.py."
+evidence: "`if _SECURITY.search(said) and (_INPUT.search(said) or not isinstance(exc, UpstreamRejected)):`"
+hash: "span2:7d75b6422f73c8dc"
+quote: "quote:2c272b9d990fb999"
+written: "2026-12-23"
+commit: "b3a529d"
+by: "coder"
 ---
 
 ---
@@ -758,6 +856,18 @@ see_also: "https://github.com/Neywa-Labs/mlx-vlm#thinking-budget; tests/test_mlx
 hash: "span2:9a7d6d477c9676b5"
 written: "2026-12-19"
 commit: "afe2c42"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/model_info.py"
+symbol: "prompt_chars"
+ordinal: 0
+kind: "how"
+text: "The project's only token estimate for text: characters at REUSE_CHARS_PER_TOKEN (2) to a token, with _DENSE text (non-ASCII, words with digits, runs of 40+ base64 characters) counted double, comparable with reuse_limit. Used for prompts under Qwen's upload limit only; chat_cache._chars (which decides when a chat is left) still counts plain characters with whitespace runs as one. Tests: test_upload_limit.py -k \"dense or prompt_chars\"."
+hash: "span2:30805f205f8b628d"
+written: "2026-12-23"
+commit: "b3a529d"
 by: "coder"
 ---
 
@@ -1074,6 +1184,23 @@ hash: "span2:0ec710b0dac1d1c6"
 written: "2026-12-19"
 commit: "afe2c42"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/timing.py"
+symbol: "Timing"
+ordinal: 0
+kind: "how"
+text: "RequestRecorder sets timing.CURRENT to the request summary's Timing. as_dict reports queued, retry, rollover, upload, setup, first_byte, waiting, thinking and answer in ms; not_attached, uploads, bytes and stall counters span attempts. uploaded(started, files=0) adds the time of an upload Qwen refused for a limit without counting it. attempt() charges an open attempt to retry via failed(), resets per-attempt stamps and counts; first_event = earliest reasoning or answer (else end). eventlog.timing_line logs totals and unaccounted 'other' for requests with attempts."
+see_also: "tests/test_request_timing.py; tests/test_timing_code_route.py; tests/test_stall_guard.py"
+hash: "span2:621c6caa3e0954b5"
+written: "2026-12-23"
+commit: "b3a529d"
+by: "coder"
 ---
 
 ---
@@ -1084,10 +1211,10 @@ kind: "trap"
 text: "failed() charges an open attempt to retry and clears its stamps (preventing double counting if a re-upload or fallback fails before another attempt), NOT counts or finish_reason: router._empty_reason reads finish_reason after failed(). attempt() resets per-attempt counts including tool_calls. Upload, not_attached, bytes/empty_chunks/alternative_chunks/stalls span attempts. waiting_ms goes from first_byte to the first thought or answer (else end): a late thinking summary can give thinking_ms 0 with reasoning_chars > 0. total_ms is wall time (RequestRecorder), phases use timing.clock: compare phase sums with fake-clock elapsed."
 evidence: "`self.sent = self.first_byte = self.thought = self.answered = self.ended = None`"
 see_also: "tests/test_request_timing.py test_random_call_orders_never_count_time_twice; tests/test_timing_code_route.py; tests/test_stall_guard.py; tests/test_tool_counts.py"
-hash: "span2:0ec710b0dac1d1c6"
+hash: "span2:621c6caa3e0954b5"
 quote: "quote:8b9353d34664561c"
-written: "2026-12-20"
-commit: "0156b3d"
+written: "2026-12-23"
+commit: "b3a529d"
 by: "coder"
 ---
 
@@ -2053,6 +2180,18 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/upload.py"
+symbol: "_limit_error"
+ordinal: 0
+kind: "how"
+text: "Tells a RateLimited refusal of getstsToken or files/parse apart: UploadQuotaExhausted (remembered, Retry-After) needs a wait in hours (num over 0 to 24, and a template that says hours if there is one) or \"daily\"/\"today\" in details or template; else a plain RateLimited. Only the daily body was seen live (2026-12-23); the log of it shows just the data object, so success is not checked. A non-200 answer carries the body as text in `raw`. Tests: test_upload_limit.py."
+hash: "span2:190bc58b79e4211d"
+written: "2026-12-23"
+commit: "b3a529d"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/usage.py"
 symbol: "UsageState"
 ordinal: 0
@@ -2061,6 +2200,36 @@ text: "USAGE: read() gathers the 5 parts (_READS) in parallel through transport.
 hash: "span2:2ebd967c7d902e07"
 written: "2026-12-18"
 commit: "2280c41"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/usage.py"
+symbol: "UsageState"
+ordinal: 0
+kind: "how"
+text: "One per web account (USAGE: the default's). read() gathers the 5 parts (_READS) in parallel through transport.fetch_entitlement, unwrap()s the envelope, keeps each part's last good value when a later read fails, caches CACHE_SECONDS (180). use_reset_card re-reads, POSTs once, 409 read like the FE. Chat limit: note_chat_limit/note_chat_ok; chat() clears after recovers_at. Per-model limits: model_limits keyed by model_key; note_model_limit / note_model_ok / model_limit(model) -> a fresh ModelQuotaExhausted while it holds, None after recovers_at and once per MODEL_PROBE_SECONDS (900, the probe). Upload limit: `upload`, one entry or None; note_upload_limit (one WARNING per episode; a refusal within an hour after its time is the same one, as Qwen gives whole hours), upload_limit() like model_limit, uploads() for the usage block. client.QwenClient.upload uses it, not for an API key a caller brought. summary() has models and uploads. GET /ui/api/usage returns summary() only. Wall clock = self._wall (tests monkeypatch it)."
+hash: "span2:880a0e69631a3325"
+written: "2026-12-23"
+commit: "b3a529d"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/usage.py"
+symbol: "note_upload_ok"
+ordinal: 0
+kind: "trap"
+text: "A good upload ends the limit only if `upload` is still the very object seen when that upload began: one that started before a refusal finishes after it and would wipe a limit just learnt. note_upload_limit therefore always stores a NEW dict; do not update the old one in place. Tests: test_upload_limit.py test_an_upload_that_began_before_the_refusal_does_not_end_the_limit."
+evidence: "`if self.upload is not None and self.upload is before:`"
+hash: "span2:6198245f748f0438"
+quote: "quote:3cb0064fbf641566"
+written: "2026-12-23"
+commit: "b3a529d"
 by: "coder"
 ---
 

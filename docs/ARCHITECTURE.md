@@ -132,6 +132,12 @@ caller, each failed or refused attempt goes on as `fallback.plan` allows:
   limited is skipped the same way, without a send. Not noted again. The rollover's summary turn
   (`ChatCache._roll_over` `ask`) keeps backups on for this reason (it stays in the old chat: no
   history). After streamed answer text, `_turn` notes it and yields it as an `ErrorEvent`.
+- **Upload limit** (`UploadQuotaExhausted`, `upload_quota_exhausted`): the account's daily limit, from
+  `upload._limit_error`. Recorded in `UsageState.upload`; while it holds `QwenClient.upload` raises it without
+  asking. `_attach_parts` then keeps large tool results and text files in the prompt, names other files of earlier
+  messages, and raises it for one of the newest user message, before the attempt loop: no resend, no backup
+  model. `_fitted` shortens tool results and older text files per attempt to the model's size. Another
+  `RateLimited` refusal of an upload is a plain, short one and is not recorded.
 - **Other errors** (`fallback.reason_for`): the next backup model (`QWEN_PROXY_FALLBACK_ON`) for every
   error another model could answer: `ModelUnavailable`, `UpstreamRejected` (a content verdict too,
   unless about the input), a 5xx, `EmptyReply`, `UpstreamStalled` before output. Never `AuthError`,

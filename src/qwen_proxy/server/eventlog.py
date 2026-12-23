@@ -1,7 +1,8 @@
 """In-memory server logs and request summaries for the dashboard (``/ui/api/logs``, ``/ui/api/requests``).
 
 Public API: LogLine, LogBuffer, LOGS, RequestSummary, RequestLog, REQUESTS, RequestRecorder, install, uninstall,
-stopping, mask, set_secrets, set_account_secrets, secret_values, note, note_switch, note_error, timing_line, timing_health.
+stopping, mask, set_secrets, set_account_secrets, secret_values, note, note_upload_limit, note_switch, note_error,
+timing_line, timing_health.
 
 :func:`install` (at server start) adds a logging handler that keeps the last :data:`MAX_LINES` lines,
 numbered, with secrets masked (:func:`mask`: ``sse.redact`` plus the configured API keys).
@@ -37,7 +38,7 @@ from ..sse import redact
 
 __all__ = [
     "MAX_LINES", "MAX_REQUESTS", "LogLine", "LogBuffer", "LOGS", "RequestSummary", "RequestLog", "REQUESTS",
-    "RequestRecorder", "install", "uninstall", "stopping", "mask", "set_secrets", "set_account_secrets", "secret_values", "note", "note_switch", "note_error",
+    "RequestRecorder", "install", "uninstall", "stopping", "mask", "set_secrets", "set_account_secrets", "secret_values", "note", "note_upload_limit", "note_switch", "note_error",
     "timing_line", "timing_health",
 ]
 
@@ -298,6 +299,9 @@ class RequestSummary:
     tab: dict[str, Any] | None = None    # the Qwen tab at the last send (browser.py, tab_state)
     account: str | None = None            # once accounts were added: the id ("default" too) and label it ran on
     account_label: str | None = None
+    # Only when Qwen refused an upload for a limit: {daily, recovers_at, inlined, shortened, left_out_chars, missing}
+    # (client.py)
+    upload_limit: dict[str, Any] | None = None
     started: float = field(default_factory=time.monotonic, repr=False)
     timing: timings.Timing = field(default_factory=timings.Timing, repr=False)
 
@@ -311,6 +315,10 @@ class RequestSummary:
         del row["started"]
         if self.account is None:
             del row["account"], row["account_label"]
+        if self.upload_limit is None:
+            del row["upload_limit"]
+        else:
+            row["upload_limit"]["uploads"] = self.timing.uploads  # here too: a refused request has no timing
         row["timing"] = self.chat_timing
         return row
 
@@ -358,6 +366,13 @@ def note(**fields: Any) -> None:
             setattr(summary, name, value)
 
 
+def note_upload_limit(**fields: Any) -> None:
+    """Add ``fields`` to the current request's ``upload_limit``."""
+    summary = _CURRENT.get()
+    if summary is not None:
+        summary.upload_limit = {**(summary.upload_limit or {}), **fields}
+
+
 def note_switch(from_model: str, to_model: str, reason: str) -> None:
     summary = _CURRENT.get()
     if summary is not None:
@@ -376,7 +391,7 @@ def timing_line(summary: RequestSummary) -> str | None:
     sent), ``retry`` joins the sum when an earlier attempt failed, ``rollover`` when the old chat was asked for a
     summary (``rollover summary`` or ``rollover full`` goes in the brackets when the conversation moved), ``upload``
     when the turn uploaded files (their count goes in the brackets, and ``not attached N`` for files Qwen's
-    per-message caps left out), ``setup`` from 0.05 s on (chat creation, a
+    per-message caps left out; ``upload limit (N as text, M shortened, K missing)`` when Qwen took no more uploads), ``setup`` from 0.05 s on (chat creation, a
     captcha on ``chats/new``); ``stalls N`` goes in the brackets when the stall guard ended an attempt. ``other`` is what no phase covers (the login and project lookup, the end of the
     response), as on the page. ``account LABEL (ID)`` ends the brackets once accounts were added. None for a request that sent no chat turn."""
     times = summary.chat_timing
@@ -394,6 +409,10 @@ def timing_line(summary: RequestSummary) -> str | None:
     retry += f" + setup {s['setup_ms']:.1f}" if times["setup_ms"] >= 50 else ""
     uploads = f", uploads {times['uploads']}" if times["uploads"] else ""
     uploads += f", not attached {times['not_attached']}" if times["not_attached"] else ""
+    if summary.upload_limit is not None:
+        met = summary.upload_limit
+        more = "".join(f", {met[key]} {key}" for key in ("shortened", "missing") if met.get(key))
+        uploads += f", upload {'limit' if met.get('daily') else 'rate limit'} ({met.get('inlined', 0)} as text{more})"
     uploads += f", stalls {times['stalls']}" if times["stalls"] else ""
     mode = f", mode {times['thinking_mode']}" if times["thinking_mode"] else ""
     mode += f", rollover {summary.rollover}" if summary.rollover else ""

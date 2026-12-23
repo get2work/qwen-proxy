@@ -19,6 +19,7 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 | RateLimited           | 429  | rate_limit_error      | rate_limit_exceeded      |
 | QuotaExhausted        | 429  | rate_limit_error      | quota_exhausted          |
 | ModelQuotaExhausted   | 429  | rate_limit_error      | model_quota_exhausted (+ model, recovers_at) |
+| UploadQuotaExhausted  | 429  | rate_limit_error      | upload_quota_exhausted (+ recovers_at) |
 | CaptchaRequired       | 503  | server_error          | captcha_required         |
 | QwenBlocked           | 503  | server_error          | qwen_blocked (Retry-After; + scope, retry_after, retry_at) |
 | UpstreamTimeout (+UpstreamStalled), TimeoutError | 504 | server_error | upstream_timeout |
@@ -46,6 +47,7 @@ __all__ = [
     "RateLimited",
     "QuotaExhausted",
     "ModelQuotaExhausted",
+    "UploadQuotaExhausted",
     "ModelUnavailable",
     "CaptchaRequired",
     "QwenBlocked",
@@ -159,6 +161,22 @@ class ModelQuotaExhausted(RateLimited):
                  said: str = "", status: int | None = None, details: Any = None):
         super().__init__(message, status=status, details=details)
         self.model = model
+        self.recovers_at = recovers_at
+        self.said = said
+
+
+class UploadQuotaExhausted(RateLimited):
+    """Qwen's daily file-upload limit of the account is used up; its chat may still answer. ``recovers_at`` is epoch
+    seconds (Qwen gives whole hours, so it is approximate) or None, ``said`` Qwen's text.
+
+    No backup model is tried: every model needs the same upload.
+    """
+
+    code = "upload_quota_exhausted"
+
+    def __init__(self, message: str = "", *, recovers_at: float | None = None, said: str = "", status: int | None = None,
+                 details: Any = None):
+        super().__init__(message, status=status, details=details)
         self.recovers_at = recovers_at
         self.said = said
 
@@ -373,6 +391,8 @@ def classify(exc: BaseException) -> ErrorInfo:
                      "retry_at": datetime.fromtimestamp(until, timezone.utc).astimezone().isoformat()}
         elif isinstance(exc, ModelQuotaExhausted):
             extra = {"model": exc.model, "recovers_at": iso_time(exc.recovers_at)}
+        elif isinstance(exc, UploadQuotaExhausted):
+            extra = {"recovers_at": iso_time(exc.recovers_at)}
         return ErrorInfo(exc.http_status, exc.error_type, exc.code, message, extra)
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         return ErrorInfo(504, "server_error", "upstream_timeout", str(exc) or "upstream timed out")

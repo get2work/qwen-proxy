@@ -9,7 +9,7 @@ decoded file from there (:func:`file_part`).
 Public API: FILE_PARTS, MAX_FILE_BYTES, MAX_FILES_PER_MESSAGE, MAX_DOCUMENTS, MAX_IMAGES, MAX_FILENAME_CHARS,
 DOCUMENT_TYPES, IMAGE_TYPES, IMAGE_PARTS, TEXT_EXTENSIONS, FilePart, clean_name, file_part, forget, check_count,
 check_encodable, check_messages,
-inline_text, left_out, inline_text_files, fit, part_names, image_label, without_data.
+inline_text, left_out, missing, inline_text_files, fit, part_names, image_label, without_data.
 """
 
 from __future__ import annotations
@@ -292,6 +292,12 @@ def left_out(name: str, kind: Kind) -> str:
     """What the prompt says at the place of an attachment Qwen's per-message caps left out (:func:`fit`)."""
     what, cap = ("Image", f"{MAX_IMAGES} images") if kind == "image" else ("File", f"{MAX_DOCUMENTS} documents")
     return f"{what} {name} was attached here; it is not attached again: one message carries at most {cap}."
+
+
+def missing(name: str, kind: Kind) -> str:
+    """What the prompt says at the place of an older attachment that Qwen's daily upload limit kept out."""
+    return (f"{'Image' if kind == 'image' else 'File'} {name} was attached here; it is missing: Qwen's daily file-upload "
+            "limit is reached, so it could not be sent.")
 
 
 def inline_text_files(messages: list[Message]) -> list[Message]:

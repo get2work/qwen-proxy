@@ -150,6 +150,8 @@ export function createUsage(slot) {
     if (credits?.total !== null && credits?.total !== undefined) parts.push(`${fmtInt(credits.total)} credits`);
     if (cards) parts.push(plural(cards, "reset card"));
     if (chat.exhausted) parts.push(`chat limit reached${chat.recovers_at ? `, back at ${fmtFull(chat.recovers_at)}` : ""}`);
+    const uploads = data?.uploads ?? {};
+    if (uploads.exhausted) parts.push(`file-upload limit reached${uploads.recovers_at ? `, back at about ${fmtFull(uploads.recovers_at)}` : ""}`);
     for (const entry of limits) {
       parts.push(`${limitName(entry)} limit reached, ${entry.recovers_at ? `back at ${fmtFull(entry.recovers_at)}` : "reset time unknown"}`);
     }
@@ -185,6 +187,7 @@ export function createUsage(slot) {
       const agent = data.agent;
       const credits = data.credits;
       const chat = data.chat ?? {};
+      const uploads = data.uploads ?? {};
       const left = percent(agent);
       fill(kv,
         el("dt", { text: "Plan" }), el("dd", {}, plan ? [TIERS[plan.tier] ?? plan.tier, plan.expires ? el("span", { class: "muted", text: `, renews or ends ${fmtFull(plan.expires)}` }) : null] : none("unknown")),
@@ -202,6 +205,10 @@ export function createUsage(slot) {
         el("dt", { text: "Chat limit" }), el("dd", {}, chat.exhausted
           ? badge(`reached${chat.recovers_at ? `, back at ${fmtAt(chat.recovers_at)}` : ""}`, "bad")
           : el("span", { class: "muted", text: "not reached in the chats qwen-proxy sent" })),
+        el("dt", { text: "Upload limit" }), el("dd", {}, uploads.exhausted
+          ? [badge(`reached${uploads.recovers_at ? `, back at about ${fmtAt(uploads.recovers_at)}` : ""}`, "bad"),
+            el("div", { class: "inline-note", text: "Text goes into the prompt meanwhile; images, PDFs and Office files of a new message are refused." })]
+          : el("span", { class: "muted", text: "not reached in the files qwen-proxy sent" })),
         el("dt", { text: "Model limits" }), el("dd", {}, limits.length
           ? [el("ul", { class: "limit-list" }, limits.map(limitItem)),
             el("div", { class: "inline-note", text: "Only these models are refused until then; the other models and the chat limit are not affected." })]

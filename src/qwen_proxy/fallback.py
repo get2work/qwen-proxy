@@ -39,6 +39,7 @@ from .errors import (
     QwenError,
     RateLimited,
     TransportError,
+    UploadQuotaExhausted,
     UpstreamRejected,
     UpstreamStalled,
     UpstreamTimeout,
@@ -202,7 +203,8 @@ def reason_for(exc: BaseException, *, output_started: bool = False) -> str | Non
     QwenError with an HTTP 5xx status; EmptyReply; UpstreamStalled before output (client.py sends it to a new chat).
     Refusals are client.py's ``refusal`` reason. Never: anything once ``output_started``,
     AuthError/KeyExpired/KeyRevoked, QuotaExhausted (the chat limit is the account's, so every model shares it;
-    chat.qwen.ai FE 0.3.65 names no model in it), CaptchaRequired and WafBlocked (the same tab: the Qwen Code route's
+    chat.qwen.ai FE 0.3.65 names no model in it), UploadQuotaExhausted (likewise the account's),
+    CaptchaRequired and WafBlocked (the same tab: the Qwen Code route's
     business), InvalidRequest, ProjectError, a plain UpstreamTimeout and TransportError (the way to Qwen, not the
     model), an input content-safety verdict, a 401/403, upload/TTS failures, client disconnects (CancelledError)
     and every non-QwenError.
@@ -214,7 +216,7 @@ def reason_for(exc: BaseException, *, output_started: bool = False) -> str | Non
     if isinstance(exc, EmptyReply):
         return "upstream"
     if isinstance(exc, (AuthError, CaptchaRequired, InvalidRequest, ProjectError, WafBlocked,
-                        UpstreamTimeout, TransportError, QuotaExhausted)):
+                        UpstreamTimeout, TransportError, QuotaExhausted, UploadQuotaExhausted)):
         return None
     if isinstance(exc, ModelUnavailable):
         return "unavailable"

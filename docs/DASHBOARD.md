@@ -196,7 +196,7 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   | `queued_ms` | as above |
   | `retry_ms` | attempts that did not answer (429 re-sends, backup models, refusal re-sends, attempts the stall guard ended, the run before a 401 re-run) and the waits between them, pacing excluded |
   | `rollover_ms` | asking the outgrown chat for a handoff summary before the new chat's turn (`QWEN_PROXY_ROLLOVER`); 0 when the conversation did not move or `QWEN_PROXY_ROLLOVER` is `full` (a summary that failed still counts the time it took). That turn's sends are not counted in `attempts`; a captcha in it is in `captcha_ms` |
-  | `upload_ms`, `uploads` | uploading the turn's tool results over 30 000 characters and its images, summed over the request (re-uploads for a move to a new chat included), and how many uploads were made |
+  | `upload_ms`, `uploads` | uploading the turn's tool results over 30 000 characters and its images, summed over the request (re-uploads for a move to a new chat included), and how many uploads were made. A request that met Qwen's daily upload limit also has, outside `timing`, `upload_limit: {daily, recovers_at, inlined, shortened, left_out_chars, missing, uploads}`: the daily limit or a short one, the reset time, the files that went into the prompt as text, how many of them were shortened to fit and by how many characters, the older files only named in it (the last three only when it happened), and the uploads made; the details show it as *Upload limit* |
   | `attempts` | sends of the turn to Qwen |
   | `setup_ms` | the answering attempt: from its start (after pacing) to its completion request: creating the chat when there is none yet (with a captcha on `chats/new`), the prompt and payload; on a follow-up and on the Qwen Code route about 0 |
   | `first_byte_ms` | the answering attempt: from its completion request to Qwen's first SSE data line (in browser mode the tab's login check and readiness gate before the in-page fetch included) |
@@ -219,7 +219,8 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   Each finished chat request also logs one INFO line whose phases add up to the total, e.g.
   `timing qwen4-max@rt_sp: total 35.2s = wait 0.0 + first byte 0.8 + waiting 3.3 + thinking 18.7 + answer 12.4 + other 0.0 (attempts 1, captcha 0.0, mode Auto)`
   (`+ retry N` joins the sum when an earlier attempt failed, `+ rollover N` when the old chat was asked for a
-  summary, `+ upload N` when the turn uploaded files (`, uploads N` in the brackets), `, stalls N` in the brackets
+  summary, `+ upload N` when the turn uploaded files (`, uploads N` in the brackets), `, upload limit (N as text, M shortened, K missing)`
+  in the brackets when Qwen took no more uploads, `, stalls N` in the brackets
   when the stall guard ended an attempt, `+ setup N` from 0.05 s on, and `, rollover summary` or `, rollover full`
   closes the brackets when the conversation moved to a new chat).
   `/health.timing` is
@@ -315,7 +316,8 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
 - `GET /ui/api/usage` → the `/v1/usage` object as last read **(addition)**. It never reads Qwen (no GET does); the
   page reads with `POST /ui/api/usage/refresh`. `available` is null until the first read. `models`: the models Qwen
   refuses now, `[{"model", "exhausted", "recovers_at" (ISO or null), "seen_at", "message"}]`; empty, or absent on an
-  older server, when none is (the page treats both the same).
+  older server, when none is (the page treats both the same). `uploads`: the daily file-upload limit,
+  `{"exhausted", "recovers_at" (ISO, approximate, or null), "seen_at", "message"}`; the Usage dialog shows it.
 - `GET /ui/api/update` → `{"enabled","repo","installed": {"version","commit","short","kind","where"},"latest": {"sha","short","date","message"}|null,"behind","ahead","checked_at","error","command"}`
   from the last check **(addition)**; nothing is sent to GitHub.
 - `GET /ui/api/models` → as in the contract, each model with `"project": name|null` **(addition)**;

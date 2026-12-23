@@ -53,6 +53,7 @@ from .errors import (
     QuotaExhausted,
     QwenError,
     RateLimited,
+    UploadQuotaExhausted,
     UpstreamRejected,
     UpstreamStalled,
     UpstreamTimeout,
@@ -77,6 +78,7 @@ BRANCH_REJECTIONS = 3        # edit-style branches in a row rejected as bad requ
 BRANCH_OFF_SECONDS = 600.0   # ...for this long, unless a branch is accepted meanwhile
 LARGE_RESULT_CHARS = 30_000
 LARGE_RESULT_PREVIEW = 2_000
+_CUT_NOTE = 300  # at least the length of the note on a shortened text (_shorten)
 _TASK_DONE = ("success", "succeeded", "finished", "finish", "completed")
 _TASK_FAILED = ("failed", "failure", "error", "cancelled", "canceled")
 _TASK_PENDING = ("running", "pending", "processing", "queued", "waiting")
@@ -189,6 +191,16 @@ class _Attachment:
     name: str                      # how logs and the prompt name it
     places: list[tuple[int, int]]
     upload_name: str | None = None  # an image URL's upload name (_image_name)
+
+
+class _FileText(dict):
+    """The text part of a text file that Qwen took no upload for; ``newest``: of the newest user message."""
+
+    def __init__(self, name: str, text: str, newest: bool) -> None:
+        from .attachments import inline_text
+
+        super().__init__(type="text", text=inline_text(name, text))
+        self.name, self.whole, self.newest = name, text, newest
 
 
 def _visible_text(request: ChatRequest) -> bool:
@@ -337,7 +349,7 @@ class QwenClient:
                         target.created = True
                         made = target.attempt(model)
                         untitled[target.chat_id] = (made, self._record_chat(made, target.chat_id))
-                    attempt = target.attempt(model)
+                    attempt = self._fitted(target.attempt(model))
                     undo = self._undo(target, can_leave)
                     # The last send allowed returns even a refusal: there is nothing to send it to.
                     info.may_retry = detect != "off" and undo is not None and plan.has_next("refusal") and budget.left > 0
@@ -871,9 +883,14 @@ class QwenClient:
         upload. The turn is ONE Qwen message however many messages it folds (a new chat with the whole history), so
         Qwen's per-message caps apply to the parts with the request's own ``files`` (``attachments.fit``); offloaded
         tool results neither count nor give way. Text over the caps is written into the prompt, and a PDF, Office
-        file or image over them is named at its place instead, with one WARNING and ``timing.not_attached``."""
+        file or image over them is named at its place instead, with one WARNING and ``timing.not_attached``.
+
+        From the first upload Qwen refuses for a limit on, tool results stay whole in the prompt and text files are
+        written into it (:meth:`_fitted` shortens them). Any other file fails the turn with that error when it belongs
+        to the newest user message or the limit is a short one; under the daily limit (:class:`UploadQuotaExhausted`)
+        an older one is named at its place, with one WARNING, or it would block its conversation for the day."""
         from .attachments import (MAX_DOCUMENTS, MAX_IMAGES, check_count, file_part, fit, forget, image_label,
-                                  inline_text, left_out)
+                                  inline_text, left_out, missing)
 
         found: list[_Attachment] = []
         keys: dict[Any, _Attachment] = {}
@@ -901,21 +918,25 @@ class QwenClient:
                 keys[key] = found[-1]
         keys.clear()  # its keys hold the files' bytes, which go as each is uploaded
         own = request.files
-        request = await self._offload_large_results(request)
+        request, limit, inlined = await self._offload_large_results(request)
         if not found:
-            return request
+            return self._checked(request, limit, inlined)
         taken_images = sum(1 for f in own if f.get("file_class") == "vision")
         inline, left = fit([a.kind for a in found], documents=MAX_DOCUMENTS - (len(own) - taken_images),
                            images=MAX_IMAGES - taken_images)
         messages = [dict(m) if isinstance(m, dict) else m for m in request.messages]
-        for n in sorted(inline | left):
-            attachment = found[n]
+
+        def write(attachment: _Attachment, part: JsonDict) -> None:
             for i, j in attachment.places:
                 content = messages[i]["content"] = list(messages[i]["content"])
                 forget(content[j])
-                text = (inline_text(attachment.name, attachment.item.text()) if n in inline
-                        else left_out(attachment.name, attachment.kind))
-                content[j] = {"type": "text", "text": text}
+                content[j] = part
+
+        for n in sorted(inline | left):
+            attachment = found[n]
+            write(attachment, {"type": "text", "text": (
+                inline_text(attachment.name, attachment.item.text()) if n in inline
+                else left_out(attachment.name, attachment.kind))})
         if inline or left:
             logger.warning(
                 "Qwen takes at most %d documents and %d images in one message, and this turn holds %d and %d: %s",
@@ -926,19 +947,94 @@ class QwenClient:
                                         ("named in it but not attached", left)) if group))
             timings.current().not_attached += len(left)
         files = list(request.files)
+        asking = _newest_user(messages)
+        gone: list[str] = []
         for n in [n for n in range(len(found)) if n not in inline and n not in left]:
             attachment = found[n]
-            if isinstance(attachment.item, str):
-                source = UploadSource(url=attachment.item, filename=attachment.upload_name)
-                files.append(await self._timed_upload(source, request.token))
-            else:
-                logger.info("Uploading %s for the turn", attachment.item.describe())
-                files.append(await self._timed_upload(attachment.item.source(), request.token,
-                                                      parse=attachment.kind != "image"))
-                for i, j in attachment.places:
-                    forget(request.messages[i]["content"][j])
+            if limit is None:
+                try:
+                    if isinstance(attachment.item, str):
+                        source = UploadSource(url=attachment.item, filename=attachment.upload_name)
+                        files.append(await self._timed_upload(source, request.token))
+                    else:
+                        logger.info("Uploading %s for the turn", attachment.item.describe())
+                        files.append(await self._timed_upload(attachment.item.source(), request.token,
+                                                              parse=attachment.kind != "image"))
+                        for i, j in attachment.places:
+                            forget(request.messages[i]["content"][j])
+                except RateLimited as exc:
+                    limit = exc
+            if limit is not None:
+                newest = any(i in asking for i, _ in attachment.places)
+                if attachment.kind == "text":
+                    write(attachment, _FileText(attachment.name, attachment.item.text(), newest))
+                    inlined += 1
+                elif newest or not isinstance(limit, UploadQuotaExhausted):
+                    raise limit
+                else:
+                    write(attachment, {"type": "text", "text": missing(attachment.name, attachment.kind)})
+                    gone.append(attachment.name)
             attachment.item = None  # its bytes can go
-        return dataclasses.replace(request, messages=messages, files=files)
+        if gone:
+            logger.warning("Qwen's daily file-upload limit: %d file(s) of an earlier message are named in the prompt but "
+                           "not attached (%s)", len(gone), ", ".join(gone))
+            _note_upload_limit(limit, missing=len(gone))
+        return self._checked(dataclasses.replace(request, messages=messages, files=files), limit, inlined)
+
+    def _checked(self, request: ChatRequest, limit: RateLimited | None, inlined: int) -> ChatRequest:
+        """The prepared turn, once ``limit`` put ``inlined`` files into its text. The limit's error only when a text file
+        of the newest user message does not fit: it cannot be shortened without the client knowing. One no longer than a
+        tool result that always goes inline may go over the size, or typed text over it would be refused for the file."""
+        if not inlined:
+            return request
+        from .model_info import prompt_chars
+
+        _note_upload_limit(limit, inlined=inlined)
+        new = [part for part in _file_texts(request.messages) if part.newest]
+        if sum(prompt_chars(part.whole) for part in new) <= LARGE_RESULT_CHARS:
+            return request
+        over = _shorten(request.messages, self._over(request))[1]
+        if over <= 0:
+            return request
+        cap = self._prompt_cap(request.model)
+        why = (f"{', '.join(f'{part.name} ({len(part.whole)} characters)' for part in new)} would have to go as text, and "
+               f"the prompt is then about {cap + over} characters long (dense text counted double), over the {cap} that "
+               f"{request.model} is sent at most")
+        if isinstance(limit, UploadQuotaExhausted):
+            raise UploadQuotaExhausted(f"{limit.message}. {why}", recovers_at=limit.recovers_at, said=limit.said)
+        raise RateLimited(f"{limit.message}. {why}", status=limit.status)
+
+    def _prompt_cap(self, model: str) -> int:
+        """The most of ``model_info.prompt_chars`` sent to ``model`` in one chat when text had to replace uploads: the
+        size at which a chat is left (``model_info.reuse_limit``), not QWEN_REUSE_MAX_CHARS, which is only a preference.
+        It comes from the context window: nothing shows that Qwen takes ONE prompt that long (1.57 million characters
+        for qwen4-max), it was never tried. One that Qwen refuses is a 502 ``upstream_error`` with its words."""
+        from .model_info import overrides_from, reuse_limit
+
+        return reuse_limit(model, self.account.live.entry(model), overrides=overrides_from(self.settings))
+
+    def _over(self, request: ChatRequest) -> int:
+        """By how much the prompt, with what a reused chat holds already, is over the model's size."""
+        from .model_info import prompt_chars
+
+        size = prompt_chars(build_prompt(request))
+        if request.followup and request.history:
+            held = request.history[:_newest(request.history)]
+            size += prompt_chars(build_prompt(dataclasses.replace(request, messages=held, history=None, followup=False,
+                                                                  tools=None)))
+        return size - self._prompt_cap(request.model)
+
+    def _fitted(self, attempt: ChatRequest) -> ChatRequest:
+        """``attempt`` with what an upload limit left in its text shortened to what its model is sent. A large tool
+        result is whole here only for that reason; typed text over the size goes as it is, as it does with uploads."""
+        if not any(map(_is_large_result, attempt.messages)) and not _file_texts(attempt.messages):
+            return attempt
+        messages, _, shortened, cut = _shorten(attempt.messages, self._over(attempt))
+        if shortened:
+            logger.info("Left %d characters of %d tool result(s) or text file(s) out of the prompt: they cannot be "
+                        "uploaded and %s is not sent them all as text", cut, shortened, attempt.model)
+            _note_upload_limit(None, shortened=shortened, left_out_chars=cut)
+        return dataclasses.replace(attempt, messages=messages)
 
     async def _model_message(self, model: str, token: str | None, exc: ModelUnavailable) -> str:
         try:
@@ -952,10 +1048,13 @@ class QwenClient:
             f"or pass a Qwen API key ({exc.message})"
         )
 
-    async def _offload_large_results(self, request: ChatRequest) -> ChatRequest:
-        """Upload tool results over 30 000 chars as text files and keep a preview inline (spec §5)."""
+    async def _offload_large_results(self, request: ChatRequest) -> tuple[ChatRequest, RateLimited | None, int]:
+        """Upload tool results over 30 000 chars as text files and keep a preview inline (spec §5). Once Qwen refuses
+        one for a limit (returned, with how many it left) the rest stay as they are."""
+        limit: RateLimited | None = None
+        whole = 0
         if not any(_is_large_result(m) for m in request.messages):
-            return request
+            return request, limit, whole
         messages: list[Message] = []
         files: list[UploadedFile] = list(request.files)
         for n, message in enumerate(request.messages):
@@ -964,16 +1063,23 @@ class QwenClient:
                 continue
             content: str = message["content"]
             name = f"tool-result-{message.get('tool_call_id') or n}.txt"
-            uploaded = await self._timed_upload(
-                UploadSource(data=content.encode("utf-8"), filename=name, content_type="text/plain"), request.token,
-            )
-            files.append(uploaded)
+            if limit is None:
+                try:
+                    files.append(await self._timed_upload(
+                        UploadSource(data=content.encode("utf-8"), filename=name, content_type="text/plain"), request.token,
+                    ))
+                except RateLimited as exc:
+                    limit = exc
+            if limit is not None:
+                messages.append(message)
+                whole += 1
+                continue
             preview = content[:LARGE_RESULT_PREVIEW]
             messages.append({
                 **message,
                 "content": f"{preview}\n…[{len(content)} chars; the full result is in the attached file {name}]",
             })
-        return dataclasses.replace(request, messages=messages, files=files)
+        return dataclasses.replace(request, messages=messages, files=files), limit, whole
 
     # -- other endpoints ---------------------------------------------------
 
@@ -998,9 +1104,39 @@ class QwenClient:
         return any(data.get(key) for key in ("id", "email", "token"))
 
     async def upload(self, source: UploadSource, *, token: str | None = None) -> UploadedFile:
+        """Upload one file. While Qwen's upload limit for the account is remembered (``usage.upload_limit``) it is
+        raised without asking."""
         from .upload import upload
 
-        return await upload(self._transport, source, token=token)
+        usage, own = self.account.usage, self._own_login(token)
+        before, known = usage.upload, usage.upload_limit() if own else None
+        if known is not None:
+            _note_upload_limit(known)
+            raise known
+        try:
+            uploaded = await upload(self._transport, source, token=token)
+        except RateLimited as exc:
+            self._upload_refused(exc, token)
+            raise
+        if own:
+            usage.note_upload_ok(before)
+        return uploaded
+
+    def _own_login(self, token: str | None) -> bool:
+        """False for the token of an API key a caller brought: another Qwen login, with limits of its own."""
+        from .apikey import KEYS, default_login
+
+        if not token:
+            return True
+        _, key = default_login(self.settings)
+        return bool(key) and KEYS.holds(key, token)
+
+    def _upload_refused(self, exc: RateLimited, token: str | None) -> None:
+        _note_upload_limit(exc)
+        if not isinstance(exc, UploadQuotaExhausted):
+            logger.warning("%s; not taken for the daily limit, so the next turn tries again", exc.message)
+        elif self._own_login(token):
+            self.account.usage.note_upload_limit(exc)
 
     async def _timed_upload(self, source: UploadSource, token: str | None, *, parse: bool = False) -> UploadedFile:
         """An upload for the turn's own messages, counted in the request's ``upload_ms`` and ``uploads``; ``parse``:
@@ -1008,13 +1144,22 @@ class QwenClient:
         from .upload import parse_file
 
         started = timings.clock()
+        taken = 1
         try:
-            uploaded = await self.upload(source, token=token)
+            try:
+                uploaded = await self.upload(source, token=token)
+            except RateLimited:
+                taken = 0
+                raise
             if parse:
-                await parse_file(self._transport, uploaded, token=token)
+                try:
+                    await parse_file(self._transport, uploaded, token=token)
+                except RateLimited as exc:
+                    self._upload_refused(exc, token)
+                    raise
             return uploaded
         finally:
-            timings.current().uploaded(started)
+            timings.current().uploaded(started, taken)
 
     async def speech(self, request: SpeechRequest) -> SpeechResult:
         from .tts import speech
@@ -1123,6 +1268,73 @@ def _is_large_result(message: Message) -> bool:
         and isinstance(message.get("content"), str)
         and len(message["content"]) > LARGE_RESULT_CHARS
     )
+
+
+def _newest(messages: list[Message]) -> int:
+    """Where the messages after the last reply begin."""
+    return next((n + 1 for n in range(len(messages) - 1, -1, -1)
+                 if isinstance(messages[n], dict) and messages[n].get("role") == "assistant"), 0)
+
+
+def _newest_user(messages: list[Message]) -> range:
+    """The newest user message, with user messages directly before it: what the person asks now."""
+    users = [isinstance(m, dict) and m.get("role") == "user" for m in messages]
+    last = first = max((n for n, user in enumerate(users) if user), default=-1)
+    while first > 0 and users[first - 1]:
+        first -= 1
+    return range(max(first, 0), last + 1)
+
+
+def _file_texts(messages: list[Message]) -> list[_FileText]:
+    return [part for m in messages if isinstance(m, dict) and isinstance(m.get("content"), list)
+            for part in m["content"] if isinstance(part, _FileText)]
+
+
+def _shorten(messages: list[Message], over: int) -> tuple[list[Message], int, int, int]:
+    """``messages`` with their prompt ``over`` fewer ``model_info.prompt_chars`` long, or as near as it gets: large tool
+    results and text files (:class:`_FileText`) lose their ends, each as much as needed but for
+    :data:`LARGE_RESULT_PREVIEW`. First the results before the last reply, the oldest first, then older files, then the
+    newest results; never a file of the newest user message or typed text. Also how much it is still over, how many were
+    shortened and by how many characters."""
+    from .attachments import inline_text
+    from .model_info import prompt_chars
+
+    out, shortened, cut, newest = list(messages), 0, 0, _newest(messages)
+    places: list[tuple[int, int | None]] = [(n, None) for n, m in enumerate(out) if _is_large_result(m)]
+    places += [(n, j) for n, m in enumerate(out) if isinstance(m, dict) and isinstance(m.get("content"), list)
+               for j, part in enumerate(m["content"])
+               if isinstance(part, _FileText) and not part.newest and len(part.whole) > LARGE_RESULT_PREVIEW + _CUT_NOTE]
+    for n, j in sorted(places, key=lambda at: (at[0] >= newest, at[1] is not None, at[0], at[1] or 0)):
+        if over <= 0:
+            break
+        part = None if j is None else out[n]["content"][j]
+        whole: str = out[n]["content"] if part is None else part.whole
+        size = prompt_chars(whole)
+        # Dense text gives more than one per character; when the end is less dense than the rest, one is certain.
+        for less in ((over + _CUT_NOTE) * len(whole) // size + 1, over + _CUT_NOTE):
+            keep = max(LARGE_RESULT_PREVIEW, len(whole) - less)
+            note = (f"\n…[qwen-proxy left out the last {len(whole) - keep} of this "
+                    f"{'result' if part is None else 'file'}'s {len(whole)} characters: Qwen takes no more file uploads "
+                    "for now, and the conversation is too long to send whole as text]")
+            freed = size - prompt_chars(whole[:keep] + note)
+            if freed >= over:
+                break
+        if part is None:
+            out[n] = {**out[n], "content": whole[:keep] + note}
+        else:
+            content = list(out[n]["content"])
+            content[j] = {"type": "text", "text": inline_text(part.name, whole[:keep]) + note}
+            out[n] = {**out[n], "content": content}
+        over, shortened, cut = over - freed, shortened + 1, cut + len(whole) - keep
+    return out, over, shortened, cut
+
+
+def _note_upload_limit(limit: RateLimited | None, **counts: int) -> None:
+    from .errors import iso_time
+    from .server.eventlog import note_upload_limit
+
+    note_upload_limit(**({} if limit is None else {"daily": isinstance(limit, UploadQuotaExhausted),
+                                                   "recovers_at": iso_time(getattr(limit, "recovers_at", None))}), **counts)
 
 
 def _note_switch(from_model: str, to_model: str, reason: str) -> None:
