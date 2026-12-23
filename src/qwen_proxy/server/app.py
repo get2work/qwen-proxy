@@ -14,7 +14,8 @@ one chunk per event and ``: keep-alive`` after :data:`HEARTBEAT_SECONDS` of upst
 silence. A failure after that is one ``data: {"error": ...}`` frame and ``[DONE]``.
 
 A request runs on the default account unless it names an added one (``X-Qwen-Account``) or continues a chat of one
-(:func:`_choose`); then everything it does, and what it leaves behind, is that account's (``account_runtime``).
+(:func:`_choose`), or its project is in a group of accounts (``accounts.Group``): then the group's first account. Everything
+it does, and what it leaves behind, is that account's (``account_runtime``).
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import UploadFile
 
 from .. import accounts, phone_alert
-from ..account_runtime import DEFAULT_WEB, RUNTIMES, Chosen, CodeRuntime, web_of
+from ..account_runtime import DEFAULT_WEB, RUNTIMES, Chosen, CodeRuntime, not_for_this_caller, web_of
 from ..attachments import check_messages
 from ..contracts import (
     ASPECT_RATIOS,
@@ -63,6 +64,7 @@ from ..errors import (
     AccountConflict,
     AccountError,
     AccountForbidden,
+    AccountsUnreadable,
     AuthError,
     EmptyReply,
     InvalidRequest,
@@ -72,6 +74,7 @@ from ..errors import (
     ProjectError,
     QwenError,
     UnknownAccount,
+    UnknownGroup,
     UnsupportedMediaType,
     UpstreamStalled,
     classify,
@@ -228,26 +231,34 @@ def _image_source(value: str) -> UploadSource:
 # Account, login, refresh and projects
 
 
-def _choose(request: Request, body_token: Any = None, conversation_id: str | None = None) -> Chosen:
-    """The accounts this request runs on: the one ``X-Qwen-Account`` names, else the one its ``conversation_id``
-    belongs to, else the default. Raises an AccountError rather than answer with another account."""
-    from ..apikey import request_key
-    from ..chat_log import CHATS
+def _trusted_caller(request: Request) -> bool:
     from ..mcp.http import _local_request
     from ..wireguard import trusted
+
+    settings = get_settings()
+    return _local_request(request.scope, settings.port) or trusted(request.scope, settings)
+
+
+def _choose(request: Request, body_token: Any = None, conversation_id: str | None = None, *,
+            ref: ModelRef | None = None, messages: list[Message] | None = None) -> Chosen:
+    """The accounts this request runs on: the one ``X-Qwen-Account`` names, else the one its ``conversation_id``
+    belongs to, else those of its group (:func:`_grouped`), else the default. Raises an AccountError rather than answer
+    with another account. ``ref`` None: the endpoint has no project."""
+    from ..apikey import request_key
+    from ..chat_log import CHATS
 
     named = request.headers.getlist("x-qwen-account")
     record = CHATS.get(conversation_id) if conversation_id else None
     owner = record.account if record is not None and accounts.is_account_id(record.account) else None
+    key = request_key(body_token if isinstance(body_token, str) else None, request.headers.get("authorization"),
+                      request.headers.get("x-api-key"))
     if not named and owner is None:
-        return RUNTIMES.choose(None)
+        return _grouped(request, bool(key), record is not None, ref, messages or [])
     if len(named) > 1:
         raise InvalidRequest("X-Qwen-Account may be sent once")
-    settings = get_settings()
-    if not (_local_request(request.scope, settings.port) or trusted(request.scope, settings)):
+    if not _trusted_caller(request):
         raise AccountForbidden("only a client on this computer or a trusted WireGuard peer may choose an account")
-    if request_key(body_token if isinstance(body_token, str) else None, request.headers.get("authorization"),
-                   request.headers.get("x-api-key")):
+    if key:
         raise AccountConflict("a request uses an API key or an account, not both")
     chosen = RUNTIMES.choose(named[0]) if named else None
     if owner is not None:
@@ -261,7 +272,86 @@ def _choose(request: Request, body_token: Any = None, conversation_id: str | Non
     elif record is not None and chosen is not None and not chosen.is_default:
         raise AccountConflict(f"chat {conversation_id} belongs to the default account, not {chosen.label}")
     assert chosen is not None
+    if request.headers.getlist("x-qwen-group"):
+        group = _named_group(request, accounts.load_groups())
+        # One of a linked pair is enough: they are one login.
+        if not any(a is not None and (a.id or accounts.DEFAULT) in ids
+                   for a, ids in ((chosen.web, group.browser), (chosen.code, group.code))):
+            raise AccountConflict(f"account {chosen.label} is not in group {group.name}")
     return chosen
+
+
+def _named_group(request: Request, known: accounts.Accounts) -> accounts.Group:
+    asked = request.headers.getlist("x-qwen-group")
+    if len(asked) > 1:
+        raise InvalidRequest("X-Qwen-Group may be sent once")
+    group = known.group(asked[0])
+    if group is None:
+        raise UnknownGroup(f"no account group {asked[0].strip()[:60]!r}; `qwen-proxy accounts group list` shows them")
+    return group
+
+
+def _grouped(request: Request, own_key: bool, default_chat: bool, ref: ModelRef | None, messages: list[Message]) -> Chosen:
+    """The accounts of a request that names none: its group's (``X-Qwen-Group``, else the one its project is in, else the
+    one for other projects), or the default account's without a group. ``own_key``: a login of the caller's own is in no
+    group. ``default_chat``: it goes on in a chat of the default account, which only that login has."""
+    from ..projects import project_from_request
+
+    asked = bool(request.headers.getlist("x-qwen-group"))
+    may_choose = _trusted_caller(request)
+    if asked and not may_choose:  # before anything is looked up: the answer is the same whether the group exists
+        raise not_for_this_caller()
+    if own_key:
+        if asked:
+            raise AccountConflict("a request uses an API key or a group of accounts, not both")
+        return RUNTIMES.choose(None)
+    if not asked and (default_chat or ref is None):
+        return RUNTIMES.choose(None)
+    try:
+        known = accounts.load_groups()
+    except AccountsUnreadable:
+        if may_choose:
+            raise
+        accounts.configured()  # logs the problem, which names the file
+        raise AccountsUnreadable("the accounts of this proxy cannot be used now; its log says why") from None
+    if not asked and not known.groups:
+        return RUNTIMES.choose(None)
+    group = _named_group(request, known) if asked else None
+    if default_chat:
+        if group is not None and accounts.DEFAULT not in group.browser:
+            raise AccountConflict(f"the chat belongs to the default account, which is not in group {group.name}")
+        return RUNTIMES.choose(None)
+    project = None if ref is None else project_from_request(
+        header=request.headers.get("x-qwen-project"), suffix=ref.project, messages=messages, settings=get_settings())
+    mine = known.group_of(project.name) if project is not None else None
+    if group is not None and mine is not None and mine is not group:
+        raise AccountConflict(f"project {project.name} is in group {mine.name}, not {group.name}")  # type: ignore[union-attr]
+    group = group or mine or known.rest
+    if group is None:
+        return RUNTIMES.choose(None)
+    if not may_choose and accounts.DEFAULT not in group.browser:
+        raise not_for_this_caller()
+    if project is not None and project.name:
+        _note_left_chats(project.name, group)
+    return RUNTIMES.of_group(known, group, only_default=not may_choose)
+
+
+_left_noted: set[tuple[str, str]] = set()
+
+
+def _note_left_chats(project: str, group: accounts.Group) -> None:
+    """One WARNING per project when it has chats on an account outside its group: they do not come along."""
+    from ..apikey import default_login
+    from ..chat_log import CHATS
+
+    if (project.casefold(), group.name) in _left_noted:
+        return
+    _left_noted.add((project.casefold(), group.name))
+    left = accounts.outside(group, (r.account for r in CHATS.in_project(project)), default_login(get_settings())[0])
+    if left:
+        log.warning("project %s is in account group %s, but %d recorded chat(s) of it are on other accounts. They stay there: "
+                    "a conversation goes on in a new chat of the group with the history its client sends, and only a request "
+                    "with the old conversation_id still uses the old account", project, group.name, left)
 
 
 def _note_account(account: Any) -> None:
@@ -337,10 +427,21 @@ async def _resolve_project(
     )
     if project is None:
         return None
-    # ensure() itself falls back to the default project when a prompt-derived name is unusable.
-    project_id = await _with_refresh(
-        login, backend, lambda token: projects.ensure(project, backend.transport, token=token, account=login.account),
-    )
+    # ensure() itself falls back to the default project when a prompt-derived name is unusable: not on an account outside
+    # that project's group.
+    wanted = project
+    if project.source == "prompt" and login.key is None and _elsewhere(settings.project, backend):
+        wanted = replace(project, source="suffix")
+    try:
+        project_id = await _with_refresh(
+            login, backend, lambda token: projects.ensure(wanted, backend.transport, token=token, account=login.account),
+        )
+    except ProjectError as exc:
+        if wanted is project:
+            raise
+        log.info("project %r from the system prompt: %s; the turn goes without a project, as %s is in another account group",
+                 project.name, exc.message, settings.project)
+        return None
     if project_id is not None:
         try:
             name = projects.name_of(project_id)
@@ -348,6 +449,12 @@ async def _resolve_project(
             name = None
         note(project=name or project.name or project_id, project_source=project.source)
     return project_id
+
+
+def _elsewhere(project: str | None, backend: ChatBackend) -> bool:
+    """Whether ``project`` is in a group without the account of ``backend``."""
+    group = accounts.load_groups().group_of(project)
+    return group is not None and (web_of(backend).id or accounts.DEFAULT) not in group.browser
 
 
 async def _code_turn(
@@ -370,19 +477,18 @@ async def _code_turn(
             raise chosen.no_code(model)
         note(backend="web", backend_reason="the account has no Qwen Code account")
         return None
-    sees_web = backend is not None
     if isinstance(chosen.code, CodeRuntime):
         if chosen.code.route.may_take(body, stalled=stalled):
             try:
                 await chosen.code.confirm()
             except AccountError as exc:
-                by_browser = chosen.web is not None and chosen.label == chosen.web.label
+                by_browser = chosen.web is not None and (chosen.group is not None or chosen.label == chosen.web.label)
                 if explicit or not (by_browser or stalled):
                     raise
                 log.warning("Qwen Code route: not used: %s", exc.message)
                 note(backend="web", backend_reason="the linked Qwen Code account has another login or cannot be checked")
                 return None
-        sees_web = chosen.code.sees_web
+    sees_web = backend is not None and chosen.code_sees_web
 
     async def project() -> tuple[str | None, str | None] | None:
         if project_from_request(header=request.headers.get("x-qwen-project"), suffix=ref.project,
@@ -1162,9 +1268,10 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             reading.add_done_callback(first_uses.discard)
         return backend
 
-    async def web_backend(request: Request, body_token: Any = None) -> ChatBackend:
+    async def web_backend(request: Request, body_token: Any = None, ref: ModelRef | None = None,
+                          messages: list[Message] | None = None) -> ChatBackend:
         """The backend for an endpoint that only the web route has."""
-        chosen = _choose(request, body_token)
+        chosen = _choose(request, body_token, ref=ref, messages=messages)
         backend = await backend_of(chosen)
         if backend is None:
             raise chosen.no_web()
@@ -1233,6 +1340,8 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         grant_id = _req_str(body, "grant_id")
         if body.get("confirm") is not True:
             raise InvalidRequest("confirm must be true: this spends one of the account's reset cards. " + AGENT_ONLY)
+        if "x-qwen-group" in request.headers:
+            raise InvalidRequest("a reset card is spent on one login: name the account (X-Qwen-Account), not a group")
         backend = await web_backend(request)
         account, transport = web_of(backend), backend.transport
         result = await account.usage.use_reset_card(transport, grant_id, await account.login_token(transport))
@@ -1275,7 +1384,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         chat_type = explicit_type if explicit_type and explicit_type != "t2t" else ref.chat_type or "t2t"
         effort = _opt_str(body, "reasoning_effort") or ref.reasoning_effort or "medium"
 
-        chosen = _choose(request, body.get("token"), _opt_str(body, "conversation_id"))
+        chosen = _choose(request, body.get("token"), _opt_str(body, "conversation_id"), ref=ref, messages=messages)
         backend = await backend_of(chosen)
         reasoning = get_settings().reasoning
 
@@ -1401,7 +1510,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         note(model=model, stream=stream)
         messages: list[Message] = [{"role": "user", "content": prompt}]
 
-        backend = await web_backend(request, body.get("token"))
+        backend = await web_backend(request, body.get("token"), ref, messages)
         login = await _login(request, body.get("token"), backend)
         project_id = await _resolve_project(request, ref, messages, login, backend)
         answering = _Answering(ref.base)
@@ -1450,7 +1559,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         ref = parse_model_id(_media_model(model))
         note(model=model or ref.base, model_used=ref.base)
         messages: list[Message] = [{"role": "user", "content": prompt}]
-        backend = await web_backend(request, token)
+        backend = await web_backend(request, token, ref, messages)
         login = await _login(request, token, backend)
         project_id = await _resolve_project(request, ref, messages, login, backend)
         files: list[UploadedFile] = []
@@ -1531,7 +1640,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         ref = parse_model_id(_media_model(_opt_str(body, "model")))
         note(model=_opt_str(body, "model") or ref.base, model_used=ref.base)
         messages: list[Message] = [{"role": "user", "content": text}]
-        backend = await web_backend(request, body.get("token"))
+        backend = await web_backend(request, body.get("token"), ref, messages)
         login = await _login(request, body.get("token"), backend)
         project_id = await _resolve_project(request, ref, messages, login, backend)
         speech = SpeechRequest(

@@ -490,6 +490,7 @@ qwen-proxy mcp [--mcp-config PATH] list | add NAME [--env K=V]... [--timeout S] 
               | import claude [NAMES...] [--all] [--project DIR]... [--dry-run]
 qwen-proxy warmup [--browser PATH]  # attach on 9222 or launch a visible browser; open chat.qwen.ai
 qwen-proxy accounts list | add browser LABEL | add code LABEL | login ID | rename ID LABEL | enable ID | disable ID | remove ID  # docs/ACCOUNTS.md
+qwen-proxy accounts group list | add NAME | remove NAME | use NAME ACCOUNT... | drop ACCOUNT | projects NAME [PROJECT...] | rest NAME [--off]
 qwen-proxy notify-test             # send one test alert to the configured ntfy topic
 qwen-proxy chats list | prune | retitle [--older-than AGE] [--dry-run] [--yes] | forget ID... | path
 qwen-proxy usage history [--days N] [--json]  # what sends.db holds, per account and model (§7); no request

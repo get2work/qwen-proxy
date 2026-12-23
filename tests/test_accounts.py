@@ -7,12 +7,13 @@ import logging
 import os
 import re
 import stat
+from dataclasses import replace
 
 import pytest
 
 from account_fakes import CODE_A, CODE_B, ID_A, ID_B, browser_account, code_account, configure, link
 from qwen_proxy import accounts
-from qwen_proxy.accounts import Accounts
+from qwen_proxy.accounts import Accounts, Group
 from qwen_proxy.errors import (
     AccountDisabled,
     AccountsUnreadable,
@@ -69,7 +70,10 @@ def test_a_changed_file_is_read_again():
     ("{not json", "invalid JSON"),
     ([], "version"),
     ({"version": 2}, "version"),
-    ({"version": 1, "tokens": []}, "unknown field 'tokens'"),
+    ("", "is empty"), ("  \n", "is empty"),
+    ('{"version": 1, "browser": [], "browser": []}', "'browser' is there twice"),
+    ({"version": 1, "Browser": []}, "unknown field 'Browser'; did you mean 'browser'?"),
+    ({"version": 1, "codes": []}, "did you mean 'code'?"),
     ({"version": 1, "browser": {}}, "must be a list"),
     ({"version": 1, "browser": ["x"]}, "must be an object"),
     ({"version": 1, "browser": [{"id": ID_A}]}, "label is missing"),
@@ -121,6 +125,101 @@ def test_a_bad_file_is_refused_as_a_whole_and_left_alone(doc, said):
     assert "accounts.json" in str(caught.value) and "hunter2" not in str(caught.value)
     assert accounts.configured() is False                     # the default account goes on
     assert accounts.accounts_path().read_bytes() == before
+
+
+def grouped(*groups, **lists) -> dict:
+    known = {"browser": [browser(), browser(id=ID_B, label="home", profile="profiles/b", port=9224)], "code": [code(browser=ID_A)]}
+    return {"version": 1, **known, **lists, "groups": list(groups)}
+
+
+@pytest.mark.parametrize(("groups", "said"), [
+    ({}, "'groups' must be a list"), (["x"], "must be an object"), ([{}], "name is missing"), ([{"name": 5}], "name must be text"),
+    ([{"name": "g", "rules": 1}], "unknown field 'rules'"), ([{"name": "g", "browser": ID_A}], "browser must be a list"),
+    ([{"name": "g", "projects": [1]}], "projects must be a list"),
+    ([{"name": "g", "other_projects": 1}], "other_projects must be true or false"),
+    ([{"name": "a/b"}], "a name has"), ([{"name": "Default"}], "a name has"), ([{"name": ID_A}], "a name has"),
+    ([{"name": "g"}, {"name": "G"}], "two groups have this name"),
+    ([{"name": "g", "browser": ["browser-cccccccccccc"]}], "no browser account"),
+    ([{"name": "g", "browser": [CODE_A]}], "no browser account"), ([{"name": "g", "browser": ["work"]}], "no browser account"),
+    ([{"name": "g", "browser": [ID_A, ID_A]}], "one group at most"),
+    ([{"name": "g", "browser": ["default"]}, {"name": "h", "browser": ["default"]}], "default is already in group g"),
+    ([{"name": "g", "browser": [ID_A]}, {"name": "h", "browser": [ID_A]}], "work is already in group g"),
+    ([{"name": "g", "browser": [ID_A]}, {"name": "h", "code": [CODE_A]}], "one Qwen login"),
+    ([{"name": "g", "browser": ["default"]}, {"name": "h", "code": ["default"]}], "one Qwen login"),
+    ([{"name": "g", "projects": ["app"]}, {"name": "h", "projects": ["APP"]}], "already in group g"),
+    ([{"name": "g", "projects": ["a/b"]}], "project"),
+    ([{"name": "g", "other_projects": True}, {"name": "h", "other_projects": True}], "already takes the other projects"),
+])
+def test_a_bad_group_is_refused_with_the_whole_file(groups, said):
+    write(grouped() | {"groups": groups})
+    with pytest.raises(ConfigError, match=re.escape(said)):
+        accounts.load()
+
+
+def test_groups_come_back_and_a_file_without_them_stays_as_it_was():
+    known = configure(browser_account(ID_A, "work", 9223), code_account(CODE_A, "code", ID_A))
+    assert "groups" not in json.loads(accounts.accounts_path().read_text(encoding="utf-8"))  # an older version can read it
+    office = Group("Office", (ID_A, "default"), (CODE_A,), ("app", "site"))
+    rest = Group("rest", other_projects=True)
+    accounts.save(Accounts(known.browser, known.code, (office, rest)))
+    known = accounts.load()
+    assert known.groups == (office, rest) and known.group(" office ") == office and known.group("x") is None
+    assert known.group_of("APP") == office and known.group_of("other") is None and known.group_of(None) is None
+    assert known.rest == rest
+    write(grouped({"name": "g", "browser": [ID_B, ID_A], "code": [CODE_A]}))
+    assert accounts.load().groups[0].browser == (ID_B, ID_A)              # its own order
+
+
+OFFICE = {"name": "office", "browser": [ID_A], "projects": ["app"]}
+
+
+@pytest.mark.parametrize("text", [
+    *(json.dumps(grouped() | {key: [OFFICE]}).replace('"groups": [], ', "") for key in (
+        "Groups", "GROUPS", "group", "grops", "gruops", "groups ", "_groups", "groups_off", "account-groups", "gruppen", "teams")),
+    json.dumps(grouped(OFFICE)).replace('"groups"', '"groups'), json.dumps(grouped(OFFICE))[:-1], json.dumps([grouped(OFFICE)]),
+    json.dumps(grouped(OFFICE) | {"version": 2}), json.dumps(grouped(OFFICE) | {"version": "1"}), json.dumps("groups"), "null",
+    "", " \n", "\0\0\0", "{", "not json", "[" * 200_000,
+    *(json.dumps(grouped() | {"groups": bad}) for bad in ({}, None, False, 0, "", {"office": OFFICE}, [{}], [None], [OFFICE | {"x": 1}])),
+    json.dumps(grouped(OFFICE))[:-1] + ', "groups": []}',                 # JSON takes the last of the two
+    json.dumps(grouped(OFFICE | {"projects": ["app"]})).replace('"projects": ["app"]', '"projects": ["app"], "projects": []'),
+    json.dumps(grouped(OFFICE, browser=[{"id": "x"}])),                   # nothing wrong with the groups themselves
+], ids=lambda text: text[:30].strip() + "..." + text[-40:].strip())
+def test_a_file_that_may_have_groups_never_counts_as_one_without(text):
+    write(text)
+    with pytest.raises(AccountsUnreadable, match="groups cannot be used") as caught:
+        accounts.load_groups()
+    assert "accounts.json: " in caught.value.message and accounts.configured() is False
+    assert "hunter2" not in caught.value.message
+
+
+def test_a_file_that_surely_has_no_groups_still_counts_as_no_accounts_for_a_request():
+    assert accounts.load_groups() == Accounts()                           # no file
+    write({"version": 1, "browser": [{"id": ID_A}], "groups": []})
+    assert accounts.load_groups() == Accounts()
+
+
+def test_a_file_that_goes_away_with_its_groups_is_missed_until_a_restart(monkeypatch):
+    configure(browser_account(ID_A, "work", 9223), groups=(Group("office", (ID_A,), projects=("app",)),))
+    assert accounts.load_groups().groups
+    accounts.accounts_path().unlink()                                     # some editors do this for a moment at every save
+    with pytest.raises(AccountsUnreadable, match="is gone, and it had account groups"):
+        accounts.load_groups()
+    configure(browser_account(ID_A, "work", 9223))
+    assert accounts.load_groups().browser
+    accounts.accounts_path().unlink()
+    assert accounts.load_groups() == Accounts()                           # it had none
+    monkeypatch.setattr(accounts, "_had_groups", None)                    # another process, or after a restart
+    assert accounts.load_groups() == Accounts()
+
+
+def test_fields_of_a_newer_version_are_kept_and_never_shown():
+    newer = {"tokens": ["hunter2-secret"], "theme": {"dark": True}, "$schema": "x", "comment": "mine"}
+    write({"version": 1, "browser": [browser()]} | newer)
+    known = accounts.load()
+    assert known.find("work") and accounts.configured() and "hunter2" not in repr(known)
+    accounts.save(replace(known, groups=(Group("g", (ID_A,)),)))
+    doc = json.loads(accounts.accounts_path().read_text(encoding="utf-8"))
+    assert {name: doc[name] for name in newer} == newer and doc["groups"][0]["name"] == "g"
 
 
 @pytest.mark.parametrize("chosen", ["", "accounts", f"accounts/{ID_B}/browser-profile"])

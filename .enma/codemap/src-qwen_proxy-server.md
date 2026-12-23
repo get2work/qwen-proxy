@@ -62,6 +62,52 @@ quote: "quote:d80e67a77bc4f189"
 written: "2026-12-23"
 commit: "c4b5c00"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/server/app.py"
+symbol: "_code_turn"
+ordinal: 0
+kind: "trap"
+text: "The Qwen Code decision must stay BEFORE _login/_resolve_project in chat_completions: with a project configured, _resolve_project goes through the Chrome transport (QwenBlocked during a hard block; a captcha or relogin waits minutes), so a hook after it answers 503 and QWEN_CODE_MODE=fallback never triggers. The web login/project lookup runs only inside the lazy project() callable (bounded by router._carry_project) and inside web_frames, never before the decision. Proven by _scratch/code_wiring/mutants.py hook_after_web_login. Also called a second time after the web route stalled twice (stalled=True, from after_stall / code_frames; continues=(head, role)). The route is chosen.code's: None must never fall back to router.CODE. For an added Code account CodeRuntime.confirm runs first; unless sees_web (same login, checked), neither project() nor transport may reach the web account: in a group that one can be another login."
+evidence: "`sees_web = backend is not None and chosen.code_sees_web`"
+hash: "span2:7f913064ea5885fb"
+quote: "quote:1da12d78d909d9d2"
+written: "2026-12-23"
+commit: "c07ca78"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/app.py"
+symbol: "_grouped"
+ordinal: 0
+kind: "how"
+text: "The account of a request that names none, called by _choose after X-Qwen-Account and an added account's conversation_id. In order: the caller's own API key -> default account, in no group; a recorded chat of the default login -> default; X-Qwen-Group; the group listing the request's project (projects.project_from_request, no network; compared by NAME, any case); accounts.rest; else default. An endpoint without a project (ref None: models, usage, voices) never reads the groups unless the header is sent. accounts.load_groups raises 503 for a broken file that may have groups. An untrusted caller gets only the default account, if the group has it. Nothing moves between accounts yet. A new endpoint with a project must pass ref and messages to web_backend, else it runs on the default account whatever the group. Tests: test_account_groups.py."
+hash: "span2:94cebd65c3169b68"
+written: "2026-12-23"
+commit: "c07ca78"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/server/app.py"
+symbol: "_grouped"
+ordinal: 0
+kind: "how"
+text: "The account of a request that names none, called by _choose after X-Qwen-Account and an added account's conversation_id. In order: an untrusted caller with X-Qwen-Group -> 403, before anything is looked up; the caller's own API key -> default account, in no group; a recorded chat of the default login -> default; X-Qwen-Group; the group listing the request's project (projects.project_from_request, no network; compared by NAME, any case); accounts.rest; else default. An endpoint without a project (ref None: models, usage, voices) never reads the groups unless the header is sent. accounts.load_groups raises 503 for a broken file that may have groups. An untrusted caller gets only the default account, if the group has it; every refusal about groups it can get is account_runtime.not_for_this_caller(), one text (Chosen.only_default for the Code route), and a broken file is told without its path. Nothing moves between accounts yet. A new endpoint with a project must pass ref and messages to web_backend, else it runs on the default account whatever the group. Tests: test_account_groups.py."
+hash: "span2:29866c1aede8db10"
+written: "2026-12-23"
+commit: "c07ca78"
+by: "coder"
 ---
 
 ---

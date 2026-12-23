@@ -16,7 +16,7 @@ import pytest
 from account_fakes import CODE_A, CODE_B, ID_A, ID_B, browser_account, code_account, configure, link
 from code_fakes import FakeQwenCode
 from qwen_proxy import accounts, cdp, cli, warmup
-from qwen_proxy.accounts import BrowserAccount, CodeAccount
+from qwen_proxy.accounts import BrowserAccount, CodeAccount, Group
 from qwen_proxy.chat_log import CHATS, ChatRecord
 from qwen_proxy.code import tab
 from qwen_proxy.code.auth import AuthUnavailable, CodeAuth
@@ -288,6 +288,65 @@ def test_a_login_at_a_hand_edited_path_makes_no_file_there(used, given, monkeypa
     chosen = replace(code, credentials=str(accounts.accounts_path().parent / "chosen.json"), custom_path=True)
     accounts.save(replace(accounts.load(), code=(chosen,)))
     assert run("login", "code") == 0 and started == [moved.path, chosen.path]
+
+
+# -- groups ------------------------------------------------------------------------------------------
+
+
+def test_a_group_from_the_command_line(used, capsys):
+    assert run("group", "list") == 0 and "no groups" in capsys.readouterr().out
+    assert run("group", "add", "office") == 0 and run("group", "add", "rest") == 0
+    capsys.readouterr()
+    assert run("group", "use", "Office", "home", "work", "code", "HOME") == 0
+    assert "group office: browser home, work; code code; projects none" in capsys.readouterr().out
+    assert run("group", "use", "office", "work") == 0                    # sets, does not add
+    assert "note: code, the same Qwen login as work, is not in the group" in capsys.readouterr().out
+    assert run("group", "use", "rest", "default") == 0 and run("group", "rest", "rest") == 0
+    assert "every project in no group" in capsys.readouterr().out
+    office, rest = accounts.load().groups
+    assert (office.browser, office.code) == ((ID_A,), ()) and rest.other_projects
+    assert (rest.browser, rest.code) == (("default",), ("default",))
+    assert run("list") == 0 and "group office: browser work" in capsys.readouterr().out
+    assert run("group", "drop", "work") == 0 and accounts.load().groups[0].browser == ()
+    assert run("group", "drop", "default") == 0 and accounts.load().groups[1].code == ()
+    assert run("group", "rest", "rest", "--off") == 0 and accounts.load().rest is None
+    capsys.readouterr()
+    assert run("group", "remove", "office") == 0 and "now use the default account" in capsys.readouterr().out
+    assert [g.name for g in accounts.load().groups] == ["rest"] and len(list(accounts.load())) == 3
+
+
+def test_giving_a_group_a_project_says_which_chats_stay_behind(used, capsys):
+    for chat_id, owner in (("00000004", ID_B), ("00000005", None), ("00000006", ID_A)):
+        record = chat(f"{chat_id}-0000-4000-8000-000000000000", owner)
+        record.project = "App"
+        CHATS.add(record)
+    assert run("group", "add", "office") == 0 and run("group", "projects", "office", "app", "site") == 0
+    assert "requests that need the web chat are refused" in capsys.readouterr().out
+    assert run("group", "use", "office", "work", "code") == 0
+    assert "note: 2 recorded chat(s) of app are on accounts outside the group and stay there" in capsys.readouterr().out
+    assert accounts.load().groups[0].projects == ("app", "site")
+    assert run("group", "projects", "office") == 0 and accounts.load().groups[0].projects == ()
+
+
+@pytest.mark.parametrize(("args", "said"), [
+    (("use", "nobody", "work"), "no group 'nobody'"), (("use", "office", "work", "nobody"), "no account 'nobody'"),
+    (("add", "OFFICE"), "two groups"), (("add", "a/b"), "a name has"), (("use", "rest", "home"), "already in group office"),
+    (("projects", "rest", "APP"), "already in group office"), (("drop", "work"), "is in no group"),
+    (("drop", "nobody"), "no account 'nobody'"), (("remove", "nobody"), "no group")])
+def test_a_bad_group_command_changes_nothing(used, args, said, capsys):
+    known = accounts.load()
+    accounts.save(replace(known, groups=(Group("office", (ID_B,), projects=("app",)), Group("rest"))))
+    before = accounts.load()
+    assert run("group", *args) == 1
+    assert said in capsys.readouterr().err and accounts.load() == before
+
+
+def test_a_removed_account_leaves_its_group(used, capsys):
+    accounts.save(replace(accounts.load(), groups=(Group("office", (ID_A, ID_B), (CODE_A,)),)))
+    assert run("rename", "work", "desk") == 0 and accounts.load().groups[0].browser == (ID_A, ID_B)
+    assert run("remove", "desk") == 0
+    assert "group office: browser home; code code" in capsys.readouterr().out
+    assert accounts.load().groups[0] == Group("office", (ID_B,), (CODE_A,))
 
 
 # -- two commands at once ----------------------------------------------------------------------------

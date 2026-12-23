@@ -1,13 +1,14 @@
 """One object per Qwen account with everything the running proxy keeps for it.
 
 Public API: DefaultWeb, WebAccount, NoWeb, DefaultCode, CodeRuntime, DEFAULT_WEB, DEFAULT_CODE, Chosen, Runtimes,
-RUNTIMES, web_of.
+RUNTIMES, web_of, not_for_this_caller.
 
 Limits, captchas, log-ins, pacing, chat reuse and projects belong to one Qwen login, so each added account has its own
 instance of every class that keeps them. The default account's are the module-level objects (``usage.USAGE``,
 ``captcha.CAPTCHA``, ``code.router.CODE``, ...), read at use because tests and older callers replace or use them by name.
 
 :meth:`Runtimes.choose` picks the accounts of one request. It never answers with another account than the one asked for.
+:meth:`Runtimes.of_group` picks them from a group (``accounts.Group``), and never one outside it.
 """
 
 from __future__ import annotations
@@ -18,9 +19,17 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from . import accounts
-from .accounts import BROWSER, CODE, BrowserAccount, CodeAccount
-from .errors import AccountError, AccountsUnreadable, ConfigError, InvalidRequest, QwenError
+from . import accounts, rotation
+from .accounts import BROWSER, CODE, Accounts, BrowserAccount, CodeAccount, Group
+from .errors import (
+    AccountDisabled,
+    AccountError,
+    AccountForbidden,
+    AccountsUnreadable,
+    ConfigError,
+    InvalidRequest,
+    QwenError,
+)
 
 if TYPE_CHECKING:
     from .account import AccountState
@@ -38,7 +47,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DefaultWeb", "WebAccount", "NoWeb", "DefaultCode", "CodeRuntime", "DEFAULT_WEB", "DEFAULT_CODE", "Chosen", "Runtimes",
-    "RUNTIMES", "web_of",
+    "RUNTIMES", "web_of", "not_for_this_caller",
 ]
 
 log = logging.getLogger(__name__)
@@ -346,24 +355,55 @@ def web_of(backend: Any) -> DefaultWeb | WebAccount:
     return getattr(backend, "account", None) or DEFAULT_WEB
 
 
+def not_for_this_caller() -> AccountForbidden:
+    """The one answer a caller that may not choose an account gets about groups: it says nothing about which there are."""
+    return AccountForbidden("this request needs an account or a group that only a client on this computer or a trusted "
+                            "WireGuard peer may use")
+
+
 @dataclass(frozen=True)
 class Chosen:
     """The accounts of one request. ``web`` None: a Qwen Code account without a (usable) browser account was named.
-    ``code`` None: the browser account has no Qwen Code account."""
+    ``code`` None: the browser account has no Qwen Code account. ``group``: the group they were picked from.
+    ``only_default``: the caller may use no other account of the group, nor know of it."""
 
     web: DefaultWeb | WebAccount | None
     code: DefaultCode | CodeRuntime | None
     label: str = accounts.DEFAULT
+    group: Group | None = None
+    only_default: bool = False
 
     @property
     def is_default(self) -> bool:
         return self.web is DEFAULT_WEB and self.code is DEFAULT_CODE
 
+    @property
+    def code_sees_web(self) -> bool:
+        """Whether the web account is the one with the Qwen Code account's login: only then its weekly limit and projects
+        are that account's. In a group the two first accounts can be different logins."""
+        if isinstance(self.code, CodeRuntime):
+            return self.code.sees_web and self.code._linked is self.web
+        return self.web is DEFAULT_WEB
+
     def no_web(self) -> AccountError:
+        if self.only_default:
+            return not_for_this_caller()
+        if self.group is not None:
+            if self.group.browser:
+                return AccountDisabled(f"every browser account of group {self.group.name} is disabled; "
+                                       "`qwen-proxy accounts enable ID`")
+            return AccountError(f"group {self.group.name} has no browser account, and this request needs the web chat; "
+                                "`qwen-proxy accounts group use` sets its accounts")
         return AccountError(f"account {self.label} is a Qwen Code account without an enabled browser account linked to "
                             "it, and this request needs the web chat; a code/<model> id goes to Qwen Code")
 
-    def no_code(self, model: str) -> InvalidRequest:
+    def no_code(self, model: str) -> QwenError:
+        if self.only_default:
+            return not_for_this_caller()
+        if self.group is not None:
+            if self.group.code:
+                return AccountDisabled(f"{model}: every Qwen Code account of group {self.group.name} is disabled")
+            return InvalidRequest(f"{model}: group {self.group.name} has no Qwen Code account")
         return InvalidRequest(f"{model}: account {self.label} has no enabled Qwen Code account linked to it")
 
 
@@ -418,9 +458,25 @@ class Runtimes:
             web = self.web(config)
             linked = next((c for c in known.code if c.browser == config.id and c.enabled), None)
             return Chosen(web, self.code(linked, web) if linked is not None else None, config.label)
+        code = self._code_of(config, known)
+        return Chosen(code._linked, code, config.label)
+
+    def _code_of(self, config: CodeAccount, known: Accounts) -> CodeRuntime:
         partner = next((b for b in known.browser if b.id == config.browser and b.enabled), None)
-        web = self.web(partner) if partner is not None else None
-        return Chosen(web, self.code(config, web), config.label)
+        return self.code(config, self.web(partner) if partner is not None else None)
+
+    def of_group(self, known: Accounts, group: Group, *, only_default: bool = False) -> Chosen:
+        """The accounts a request of ``group`` runs on: the first enabled one of each of its lists, or None.
+        ``only_default``: for a caller that may use no other account than the default one."""
+        def of(kind: str, default: Any, runtime: Any) -> Any:
+            found = rotation.first(m for m in rotation.members(known, group, kind)
+                                   if not only_default or m.id == accounts.DEFAULT)
+            if found is None:
+                return None
+            return default if found.id == accounts.DEFAULT else runtime(known.find(found.id))
+
+        return Chosen(of(BROWSER, DEFAULT_WEB, self.web), of(CODE, DEFAULT_CODE, lambda c: self._code_of(c, known)),
+                      group.name, group, only_default)
 
     def health(self) -> dict[str, Any] | None:
         """``/health.accounts``: None without added accounts. Nothing is started or asked for it."""

@@ -17,7 +17,7 @@ from pathlib import Path
 import httpx
 
 from qwen_proxy import accounts, relogin
-from qwen_proxy.accounts import Accounts, BrowserAccount, CodeAccount
+from qwen_proxy.accounts import Accounts, BrowserAccount, CodeAccount, Group
 from qwen_proxy.browser import BrowserTransport
 from test_b_browser import FakeChrome, FakeTab, Resp
 from test_integration_chat import qwen_sse
@@ -96,8 +96,9 @@ def code_account(account_id: str, label: str, browser: str | None = None, **chan
     return CodeAccount(account_id, label, f"accounts/{account_id}/credentials.json", browser, **changes)
 
 
-def configure(*configs: BrowserAccount | CodeAccount) -> Accounts:
-    known = Accounts(tuple(c for c in configs if c.kind == accounts.BROWSER), tuple(c for c in configs if c.kind == accounts.CODE))
+def configure(*configs: BrowserAccount | CodeAccount, groups: tuple[Group, ...] = ()) -> Accounts:
+    known = Accounts(tuple(c for c in configs if c.kind == accounts.BROWSER), tuple(c for c in configs if c.kind == accounts.CODE),
+                     tuple(groups))
     accounts.save(known)
     return known
 

@@ -119,12 +119,15 @@ async def test_an_account_that_cannot_be_used_is_refused_on_every_endpoint_and_n
     assert sent(world) == (0, 0, 0) and world.default.calls == []
 
 
-async def test_a_broken_file_stops_the_added_accounts_but_not_the_default(world):
-    accounts.accounts_path().write_text("{", encoding="utf-8")
-    assert "invalid JSON" in refused(await ask(world.http, "work"), 503, "accounts_unreadable")
-    assert (await ask(world.http)).status_code == 200
-    assert sent(world) == (1, 0, 0)
-    assert "invalid JSON" in (await world.http.get("/health")).json()["accounts"]["error"]
+@pytest.mark.parametrize(("text", "said", "default"), [
+    ('{"version": 1, "browser": [{"id": 5}]}', "id must be text", 200),   # surely no groups
+    ("{", "invalid JSON", 503)])                                          # nobody knows: test_account_groups.py
+async def test_a_broken_file_stops_the_added_accounts_and_the_default_only_if_it_may_have_groups(world, text, said, default):
+    accounts.accounts_path().write_text(text, encoding="utf-8")
+    assert said in refused(await ask(world.http, "work"), 503, "accounts_unreadable")
+    assert (await ask(world.http)).status_code == default
+    assert sent(world) == (int(default == 200), 0, 0)
+    assert said in (await world.http.get("/health")).json()["accounts"]["error"]
 
 
 async def test_the_header_may_be_sent_once(world):

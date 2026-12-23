@@ -8,7 +8,7 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 | InvalidRequest        | 400  | invalid_request_error | invalid_request          |
 | UnsupportedMediaType  | 415  | invalid_request_error | unsupported_media_type   |
 | ProjectError (+subs)  | 400  | invalid_request_error | project_error / ...      |
-| UnknownAccount        | 400  | invalid_request_error | unknown_account          |
+| UnknownAccount, UnknownGroup | 400 | invalid_request_error | unknown_account / unknown_group |
 | AccountNotSignedIn    | 401  | authentication_error  | account_not_signed_in    |
 | AccountDisabled, AccountForbidden | 403 | invalid_request_error | account_disabled / account_forbidden |
 | AccountConflict, WrongLogin | 409 | invalid_request_error | account_conflict / account_wrong_login |
@@ -64,6 +64,7 @@ __all__ = [
     "ProjectRoutingDisabled",
     "AccountError",
     "UnknownAccount",
+    "UnknownGroup",
     "AccountDisabled",
     "AccountForbidden",
     "AccountConflict",
@@ -81,12 +82,14 @@ class QwenError(Exception):
     """Base for every expected failure. Unclassified subclasses map to 502 upstream_error.
 
     ``status`` is the upstream HTTP status when there was one; ``details`` is
-    free-form context for logs (never sent to clients).
+    free-form context for logs (never sent to clients). ``usable_at`` (epoch s) is when an
+    account of a group is back, set when all of them are limited (``rotation``).
     """
 
     http_status: int = 502
     error_type: str = "server_error"
     code: str = "upstream_error"
+    usable_at: float | None = None
 
     def __init__(self, message: str = "", *, status: int | None = None, details: Any = None):
         super().__init__(message)
@@ -294,6 +297,10 @@ class UnknownAccount(AccountError):
     code = "unknown_account"
 
 
+class UnknownGroup(AccountError):
+    code = "unknown_group"
+
+
 class AccountDisabled(AccountError):
     http_status = 403
     code = "account_disabled"
@@ -307,7 +314,7 @@ class AccountForbidden(AccountError):
 
 
 class AccountConflict(AccountError):
-    """The request names one account and carries something of another (a chat, an API key)."""
+    """The request names one account or group and carries something of another (a chat, a project, an API key)."""
 
     http_status = 409
     code = "account_conflict"

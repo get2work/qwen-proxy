@@ -72,6 +72,50 @@ hash: "span2:47fddce64de30153"
 written: "2026-12-23"
 commit: "c4b5c00"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/account_runtime.py"
+symbol: "Runtimes"
+ordinal: 0
+kind: "how"
+text: "RUNTIMES holds one WebAccount / CodeRuntime per ADDED account, made at first use. choose(name, owner=) returns Chosen(web, code): the default pair without a name, else the named account and its linked partner. of_group(known, group, only_default=) returns the first ENABLED account of each list of a group (rotation.first), which can be two logins: ask Chosen.code_sees_web before giving the Code route anything of the web account. web or code is None when there is none; the callers raise no_web()/no_code(), never use the default's. The Code runtime is linked to its own browser account, seen by the route only after CodeRuntime.confirm. DefaultWeb/DefaultCode are properties reading the module singletons (usage.USAGE, captcha.CAPTCHA, router.CODE, ...) at use, so tests that monkeypatch those names still work. app._choose / _grouped add the header, trust, API-key, conversation-owner and project rules. A changed port or path in accounts.json is not picked up by a runtime that exists, and a removed or disabled account's Chrome stays open until close() (restart). Tests: test_accounts_state.py, test_accounts_server.py, test_account_groups.py; conftest clears RUNTIMES and replaces account_runtime.new_limiter."
+hash: "span2:5581224c52c7f476"
+written: "2026-12-23"
+commit: "c07ca78"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/account_runtime.py"
+symbol: "Runtimes"
+ordinal: 0
+kind: "how"
+text: "RUNTIMES holds one WebAccount / CodeRuntime per ADDED account, made at first use. choose(name, owner=) returns Chosen(web, code): the default pair without a name, else the named account and its linked partner. of_group(known, group, only_default=) returns the first ENABLED account of each list of a group (rotation.first), which can be two logins: ask Chosen.code_sees_web before giving the Code route anything of the web account. web or code is None when there is none; the callers raise no_web()/no_code(), never use the default's; with only_default (an untrusted caller) both are not_for_this_caller(), which names no group. The Code runtime is linked to its own browser account, seen by the route only after CodeRuntime.confirm. DefaultWeb/DefaultCode are properties reading the module singletons (usage.USAGE, captcha.CAPTCHA, router.CODE, ...) at use, so tests that monkeypatch those names still work. app._choose / _grouped add the header, trust, API-key, conversation-owner and project rules. A changed port or path in accounts.json is not picked up by a runtime that exists, and a removed or disabled account's Chrome stays open until close() (restart). Tests: test_accounts_state.py, test_accounts_server.py, test_account_groups.py; conftest clears RUNTIMES and replaces account_runtime.new_limiter."
+hash: "span2:03fb8e618ba04a8f"
+written: "2026-12-23"
+commit: "c07ca78"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/accounts.py"
+symbol: "_check_groups"
+ordinal: 0
+kind: "how"
+text: "What keeps two groups apart: each account id (per list) and each project (casefolded) in one group at most, one group with other_projects, and a linked Code/browser pair in one group; the default Qwen Code login and the default browser account count as such a pair. \"default\" is a member id in both lists. It runs on load and on save, so the CLI relies on it for its error messages. The \"groups\" key is written only when there are groups: an older version refuses a file with it. Tests: test_accounts.py -k group."
+hash: "span2:937d9dcf7958b74a"
+written: "2026-12-23"
+commit: "c07ca78"
+by: "coder"
 ---
 
 ---
@@ -127,6 +171,18 @@ text: "Which Qwen login an added account is: the first email seen is kept as sha
 hash: "span2:1754f51f766b9c47"
 written: "2026-12-23"
 commit: "b3a529d"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/accounts.py"
+symbol: "load_groups"
+ordinal: 0
+kind: "how"
+text: "Which accounts.json problems stop requests that name no account (503 accounts_unreadable) and which let the default account go on. load() raises _GroupsUnknown, a ConfigError, for everything but an orderly file without groups: unreadable, empty, bad JSON, wrong top level or version, a field twice at any level (_once), an unknown top-level field that looks like a known one (_meant: name close to one, or a value that holds \"projects\"), any mistake while \"groups\" is there and not [], and a file that went away after this process read groups from it (_had_groups; memory only, so a restart forgets it). A plain ConfigError (a bad account, no groups) counts as no accounts. A new check in load() must decide which of the two it raises. Unknown fields that look like nothing known load, are kept in Accounts.extra and written back by save(). Tests: test_accounts.py -k \"groups or newer or goes_away\", test_account_groups.py -k hand_edit."
+hash: "span2:7537dfc060155166"
+written: "2026-12-23"
+commit: "c07ca78"
 by: "coder"
 ---
 
@@ -1152,6 +1208,34 @@ hash: "span2:fd8f981c99f41893"
 quote: "quote:22290a36d444e57e"
 written: "2026-12-20"
 commit: "7071170"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/rotation.py"
+symbol: "Turn"
+ordinal: 0
+kind: "how"
+text: "Not called by the server yet (only first/members are, from Runtimes.of_group). How a caller must drive it: next() gives an account; on an error before output ask may_leave(exc, sent=), True -> next(), False -> raise final(exc); landed() at the first event, after which next() raises RuntimeError. next() raises verdict() when nobody is left. The turn's own first enabled account is also given out when it is known to be in trouble the rules do not move for, so it ends there as without a group. No account is handed out twice; with Ask.backup one passed over only for a known model limit is given at the end with backup=True. holds() is for ChatRequest.hold of design step 4. The verdict is a copy of the error of the account back first, with usable_at, which server/errors.retry_after reads. Tests: test_rotation.py (test_whatever_happens_the_rules_hold is randomised, 6000 seeds); mutants: _scratch/rotation_build/mutants.py."
+hash: "span2:53ab4c4b150c2a1f"
+written: "2026-12-23"
+commit: "c07ca78"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/rotation.py"
+symbol: "Turn"
+ordinal: 0
+kind: "how"
+text: "Not called by the server yet (only first/members are, from Runtimes.of_group). How a caller must drive it: Turn(..., home=) with the same home as ordered(); next() gives an account; on an error before output ask may_leave(exc, sent=), True -> next(), False -> raise final(exc); landed() at the first event. next() raises RuntimeError unless may_leave let the last account go, and the verdict() when nobody is left. The turn's own account (home, else the first enabled) is also given out when it is known to be in trouble the rules do not move for, so it ends there as without a group. An account is never given twice for the same model. Backup model: once per turn, only on the own account and only when nothing but the asked model is the matter there: either next() gives it again with backup=True (run create_chat without a hold then), or holds() (for ChatRequest.hold of design step 4) answers False there, which counts as that attempt. holds() is True on every other account. Notes are per (account, model or None for the whole account); an account is back when the whole-account trouble and its soonest model are both over. verdict() is a function so that the Code step can pass it the troubles of both lists. Tests: test_rotation.py (test_whatever_happens_the_rules_hold: 20,000 seeds with books of its own); mutants: _scratch/rotation_build/mutants.py, mutants2.py."
+hash: "span2:7b51cd3106ac1326"
+written: "2026-12-23"
+commit: "c07ca78"
 by: "coder"
 ---
 

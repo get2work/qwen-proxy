@@ -42,7 +42,7 @@ from .terminal import banner as _banner
 if TYPE_CHECKING:
     import uvicorn
 
-    from .accounts import Account, Accounts, BrowserAccount, CodeAccount
+    from .accounts import Account, Accounts, BrowserAccount, CodeAccount, Group
 
 SERVER_APP = "qwen_proxy.server.app:app"
 PORT_SEARCH = 100
@@ -156,7 +156,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mimp.add_argument("--dry-run", action="store_true")
 
     acc = sub.add_parser("accounts", help="more Qwen accounts next to the default one (accounts.json; docs/ACCOUNTS.md)")
-    asub = acc.add_subparsers(dest="action", metavar="{list,add,login,rename,enable,disable,remove}", required=True)
+    asub = acc.add_subparsers(dest="action", metavar="{list,add,login,rename,enable,disable,remove,group}", required=True)
     asub.add_parser("list", help="the accounts, their ids and where each one's login is kept")
     aadd = asub.add_parser("add", help="add an account: browser LABEL | code LABEL")
     kinds = aadd.add_subparsers(dest="kind", metavar="{browser,code}", required=True)
@@ -186,6 +186,21 @@ def _build_parser() -> argparse.ArgumentParser:
                          help="code: also revoke the login and delete its file")
     aremove.add_argument("--forget-chats", action="store_true",
                          help="browser: also drop its chats from chats.json (they stay on chat.qwen.ai)")
+    agroup = asub.add_parser("group", help="which accounts a project may use, in which order")
+    gsub = agroup.add_subparsers(dest="group_action", metavar="{list,add,remove,use,drop,projects,rest}", required=True)
+    gsub.add_parser("list", help="the groups, their accounts and projects")
+    gsub.add_parser("add", help="make an empty group").add_argument("name")
+    gsub.add_parser("remove", help="forget a group; its accounts stay").add_argument("name")
+    guse = gsub.add_parser("use", help="set the group's accounts, the first to be used first")
+    guse.add_argument("name")
+    guse.add_argument("accounts", nargs="+", metavar="ACCOUNT", help="id or label; default: both default logins")
+    gsub.add_parser("drop", help="take an account out of its group").add_argument("account", metavar="ACCOUNT")
+    gprojects = gsub.add_parser("projects", help="set the projects that use the group (none: no project)")
+    gprojects.add_argument("name")
+    gprojects.add_argument("projects", nargs="*", metavar="PROJECT")
+    grest = gsub.add_parser("rest", help="let the group take every project that is in no group, and requests without one")
+    grest.add_argument("name")
+    grest.add_argument("--off", action="store_true", help="no longer: these go to the default account")
 
     chats = sub.add_parser("chats", help="list or delete the Qwen chats qwen-proxy created (chats.json)")
     chsub = chats.add_subparsers(dest="action", metavar="{list,prune,retitle,forget,path}", required=True)
@@ -758,6 +773,8 @@ def _accounts(args: argparse.Namespace) -> int:
         known = accounts.load()
         account = _account_named(known, args.account)
         return 1 if account is None else _accounts_login(args, account, known)
+    if args.action == "group":
+        return _accounts_group(args)
     with accounts.changing():
         known = accounts.load()
         account = _account_named(known, args.account)
@@ -782,11 +799,114 @@ def _account_named(known: Accounts, name: str) -> Account | None:
 
 
 def _with(known: Accounts, account_id: str, changed: Account | None) -> Accounts:
-    """``known`` with one account replaced, or left out (None)."""
+    """``known`` with one account replaced, or left out (None), of its group too."""
     def swap(items: tuple) -> tuple:
         return tuple(changed if a.id == account_id else a for a in items if changed is not None or a.id != account_id)
 
-    return replace(known, browser=swap(known.browser), code=swap(known.code))
+    groups = known.groups if changed is not None else tuple(g.without(account_id) for g in known.groups)
+    return replace(known, browser=swap(known.browser), code=swap(known.code), groups=groups)
+
+
+def _accounts_group(args: argparse.Namespace) -> int:
+    from . import accounts
+
+    if args.group_action == "list":
+        known = accounts.load()
+        if not known.groups:
+            print("no groups; `qwen-proxy accounts group add NAME`")
+        for group in known.groups:
+            print(_group_line(known, group))
+        return 0
+    with accounts.changing():
+        known = accounts.load()
+        if args.group_action == "drop":
+            account = None if args.account.strip().casefold() == accounts.DEFAULT else _account_named(known, args.account)
+            if account is None and args.account.strip().casefold() != accounts.DEFAULT:
+                return 1
+            left = tuple(g.without(account.id if account else accounts.DEFAULT) for g in known.groups)
+            if left == known.groups:
+                _err(f"{args.account} is in no group")
+                return 1
+            changed = [new for old, new in zip(known.groups, left) if old != new]
+            known = replace(known, groups=left)
+        elif args.group_action == "add":
+            changed = [accounts.Group(args.name.strip())]
+            known = replace(known, groups=(*known.groups, *changed))
+        else:
+            group = known.group(args.name)
+            if group is None:
+                _err(f"no group {args.name!r} (qwen-proxy accounts group list)")
+                return 1
+            new = _changed_group(args, known, group)
+            if new is group:
+                return 1
+            changed = [] if new is None else [new]
+            known = replace(known, groups=tuple(new if g is group else g for g in known.groups if new or g is not group))
+        accounts.save(known)
+    if not changed:
+        print(f"removed group {group.name}; its projects now use "
+              f"{f'group {known.rest.name}' if known.rest else 'the default account'}")
+        return 0
+    for group in changed:
+        print(_group_line(known, group))
+        _group_notes(known, group)
+    return 0
+
+
+def _changed_group(args: argparse.Namespace, known: Accounts, group: Group) -> Group | None:
+    """``group`` as the command leaves it: None when it goes, the same object when an account does not exist."""
+    from . import accounts
+
+    if args.group_action == "remove":
+        return None
+    if args.group_action == "rest":
+        return replace(group, other_projects=not args.off)
+    if args.group_action == "projects":
+        return replace(group, projects=tuple(dict.fromkeys(p.strip() for p in args.projects)))
+    lists: dict[str, list[str]] = {accounts.BROWSER: [], accounts.CODE: []}
+    for name in args.accounts:
+        if name.strip().casefold() == accounts.DEFAULT:
+            for ids in lists.values():
+                ids.append(accounts.DEFAULT)
+            continue
+        account = _account_named(known, name)
+        if account is None:
+            return group
+        lists[account.kind].append(account.id)
+    return replace(group, **{kind: tuple(dict.fromkeys(ids)) for kind, ids in lists.items()})
+
+
+def _group_line(known: Accounts, group: Group) -> str:
+    from . import accounts
+
+    def names(kind: str) -> str:
+        labels = {a.id: a.label + ("" if a.enabled else " (off)") for a in getattr(known, kind)}
+        return ", ".join(labels.get(i, i) for i in getattr(group, kind)) or "none"
+
+    projects = [*group.projects, *(["every project in no group"] if group.other_projects else [])]
+    return (f"group {group.name}: browser {names(accounts.BROWSER)}; code {names(accounts.CODE)}; "
+            f"projects {', '.join(projects) or 'none'}")
+
+
+def _group_notes(known: Accounts, group: Group) -> None:
+    """What a change of the group does that its line does not say."""
+    from . import accounts
+    from .chat_log import CHATS
+    from .settings import get_settings
+
+    for code in known.code:
+        if code.browser is not None and (code.id in group.code) != (code.browser in group.browser):
+            browser = next(b.label for b in known.browser if b.id == code.browser)
+            inside, missing = (code.label, browser) if code.id in group.code else (browser, code.label)
+            print(f"note: {missing}, the same Qwen login as {inside}, is not in the group")
+    if not group.browser and (group.projects or group.other_projects):
+        print("note: the group has no browser account, so requests that need the web chat are refused")
+    key = _login_of(get_settings())[0]
+    for project in group.projects:
+        left = accounts.outside(group, (r.account for r in CHATS.in_project(project)), key)
+        if left:
+            print(f"note: {left} recorded chat(s) of {project} are on accounts outside the group and stay there; its next "
+                  "turns start new chats in the group, with the history the client sends")
 
 
 def _accounts_list(known: Accounts) -> int:
@@ -796,7 +916,6 @@ def _accounts_list(known: Accounts) -> int:
     print("default  the login qwen-proxy always had (`qwen-proxy doctor`, `qwen-proxy code status`)")
     if not known:
         print(f"no accounts added ({accounts.accounts_path()}); `qwen-proxy accounts add browser LABEL`")
-        return 0
     for account in known:
         state = "on" if account.enabled else "off"
         if account.kind == accounts.BROWSER:
@@ -812,6 +931,8 @@ def _accounts_list(known: Accounts) -> int:
             linked = next((b.label for b in known.browser if b.id == account.browser), None)
             where = f"credentials {account.path}" + (f", linked to {linked}" if linked else "")
         print(f"{account.id}  {state:<3}  {account.label}: {seen}; {where}")
+    for group in known.groups:
+        print(_group_line(known, group))
     return 0
 
 
@@ -989,6 +1110,9 @@ def _accounts_remove(args: argparse.Namespace) -> int:
           "requests for it")
     for code in unlinked:
         print(f"Qwen Code account {code.label} is no longer linked to a browser account")
+    for group in known.groups:
+        if account.id in getattr(group, account.kind):
+            print(f"it was in a group, now: {_group_line(left, group.without(account.id))}")
     own = accounts.made_for(account)  # looked at again right before it goes
     if not browser:
         if args.delete_credentials and own is not None:

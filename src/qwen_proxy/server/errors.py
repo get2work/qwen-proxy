@@ -62,18 +62,21 @@ def retry_after(exc: BaseException) -> int | None:
         from ..usage import MODEL_PROBE_SECONDS
 
         # The proxy sends that model a turn again (a probe) at least this often.
-        if exc.recovers_at is None:
+        back = exc.usable_at or exc.recovers_at
+        if back is None:
             return math.ceil(MODEL_PROBE_SECONDS)
-        return max(1, math.ceil(min(exc.recovers_at - time.time(), MODEL_PROBE_SECONDS)))
+        return max(1, math.ceil(min(back - time.time(), MODEL_PROBE_SECONDS)))
     if not isinstance(exc, (QuotaExhausted, UploadQuotaExhausted)):
-        return None
-    if exc.recovers_at is None:
+        back = getattr(exc, "usable_at", None)
+        return None if back is None else max(1, math.ceil(back - time.time()))
+    back = exc.usable_at or exc.recovers_at
+    if back is None:
         if isinstance(exc, UploadQuotaExhausted):
             from ..usage import MODEL_PROBE_SECONDS
 
             return math.ceil(MODEL_PROBE_SECONDS)  # the next upload the proxy tries
         return UNKNOWN_RECOVERY_SECONDS
-    return max(1, math.ceil(exc.recovers_at - time.time()))
+    return max(1, math.ceil(back - time.time()))
 
 
 def sse_error_frame(exc: BaseException) -> str:

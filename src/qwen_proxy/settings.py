@@ -207,6 +207,12 @@ def _check_context_length(value: str) -> None:
     parse_overrides(value)
 
 
+def _check_rotate_on(value: str) -> None:
+    from .rotation import parse_events
+
+    parse_events(value)
+
+
 def _check_auto_login(value: str) -> None:
     from .relogin import check_method
 
@@ -417,6 +423,31 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 "With several Qwen accounts, the least time between sends of two different accounts; each account also "
                 "has its own pacing, as above (0 = off).", off=0.5, soft=True, minimum=0, maximum=60, step=0.1,
                 unit="s"),
+    SettingSpec("QWEN_PROXY_ROTATE", "bool", "rotate", False,
+                "Let a turn that meets a limit go to the next account of its group. Not active yet: a request stays on the "
+                "group's first account.", soft=True),
+    SettingSpec("QWEN_PROXY_ROTATE_ON", "str", "rotate_on", "chat_limit,model_limit,upload_limit,block,code_quota",
+                "Which limits move a turn: chat_limit, model_limit, upload_limit, block, code_quota, code_rate "
+                "(comma-separated), or off.", check=_check_rotate_on, off="off", soft=True,
+                placeholder="chat_limit,model_limit", input="list"),
+    SettingSpec("QWEN_PROXY_ROTATE_CAPTCHA", "str", "rotate_captcha", "now",
+                "What a turn does when Qwen shows a captcha that needs you.", off="never", soft=True, choices=(
+                    Choice("now", "Move at once", "The next account takes the turn; the captcha stays open for you."),
+                    Choice("wait", "Wait, then move", "The turn moves when nobody solved the captcha in time."),
+                    Choice("never", "Never move", "The turn waits for you and fails if nobody comes."),
+                )),
+    SettingSpec("QWEN_PROXY_ROTATE_ORDER", "str", "rotate_order", "list",
+                "Which account of a group a new conversation starts on, and which one comes next.", off="list", soft=True,
+                choices=(
+                    Choice("list", "Your order", "The first account of the group that works."),
+                    Choice("least_used", "Least used", "The one with the fewest sends of the model in the last 24 hours."),
+                )),
+    SettingSpec("QWEN_PROXY_ROTATE_RETURN", "bool", "rotate_return", False,
+                "Bring a conversation that moved back to the group's first account once that works again; its whole history "
+                "is then sent again.", soft=True),
+    SettingSpec("QWEN_PROXY_ROTATE_RESERVE", "bool", "rotate_reserve", True,
+                "Count Qwen Code's reserve as a limit, so the next account's allowance is used before anyone's reserve.",
+                soft=True),
     SettingSpec("QWEN_PROXY_ALLOW_API_RESET", "bool", "allow_api_reset", False,
                 "Let POST /v1/usage/reset spend a reset card (it restores the weekly Agent limit only)."),
     SettingSpec("QWEN_PROXY_SEND_LOG", "bool", "send_log", True,
@@ -604,6 +635,12 @@ class Settings:
     newchat_jitter: float = 1.0
     max_per_minute: int = 0
     account_gap: float = 0.5
+    rotate: bool = False
+    rotate_on: str = "chat_limit,model_limit,upload_limit,block,code_quota"
+    rotate_captcha: str = "now"
+    rotate_order: str = "list"
+    rotate_return: bool = False
+    rotate_reserve: bool = True
     allow_api_reset: bool = False
     send_log: bool = True
     update_check: bool = True

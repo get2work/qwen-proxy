@@ -10,6 +10,7 @@ from qwen_proxy.code.router import parse_models
 from qwen_proxy.context_blocks import parse_skip
 from qwen_proxy.fallback import parse_reasons
 from qwen_proxy.refusals import parse_patterns
+from qwen_proxy.rotation import parse_events
 from qwen_proxy.server import dashboard
 from qwen_proxy.code import backend
 from qwen_proxy.settings import (
@@ -29,7 +30,8 @@ NUMBERS = [s for s in SETTINGS if s.input_type == "number"]
 SELECTS = [s for s in SETTINGS if s.input_type == "select"]
 # Settings with a fixed set of values: each must be a select.
 FIXED = ("QWEN_CODE_MODE", "QWEN_PROXY_AUTO_LOGIN", "QWEN_PROXY_PROMPT_STYLE", "QWEN_PROXY_MCP_LOG_LEVEL",
-         "QWEN_PROXY_REFUSAL_DETECT", "QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS", "QWEN_PROXY_ROLLOVER")
+         "QWEN_PROXY_REFUSAL_DETECT", "QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS", "QWEN_PROXY_ROLLOVER",
+         "QWEN_PROXY_ROTATE_CAPTCHA", "QWEN_PROXY_ROTATE_ORDER")
 # On/off settings: a toggle, since a bool select's "1"/"0" choices would refuse nothing a toggle accepts.
 ON_OFF = ("QWEN_PROXY_REASONING", "QWEN_PROXY_UPDATE_CHECK", "QWEN_BROWSER", "QWEN_CODE_CACHE", "QWEN_CODE_DEDUPE")
 
@@ -187,6 +189,7 @@ LIST_PARSERS = {
     "QWEN_PROXY_REFUSAL_PATTERNS": (parse_patterns, ("no, sorry", "cannot")),
     "QWEN_PROXY_FALLBACK_ON": (parse_reasons, ("unavailable", "refusal")),
     "QWEN_CODE_MODELS": (parse_models, ("qwen4-max", "a=b")),
+    "QWEN_PROXY_ROTATE_ON": (parse_events, ("chat_limit", "block")),
 }
 
 

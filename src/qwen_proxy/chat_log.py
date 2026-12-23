@@ -184,6 +184,10 @@ class ChatLog:
     def get(self, chat_id: str) -> ChatRecord | None:
         return self._ensure().get(chat_id)
 
+    def in_project(self, name: str) -> list[ChatRecord]:
+        """The chats recorded in the project ``name`` (any case), as last read."""
+        return [r for r in self._ensure().values() if (r.project or "").casefold() == name.casefold()]
+
     # -- changes -----------------------------------------------------------------
 
     def add(self, record: ChatRecord) -> None:

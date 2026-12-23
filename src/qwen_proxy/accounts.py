@@ -1,12 +1,13 @@
 """The added Qwen accounts: ``~/.qwen-proxy/accounts.json`` and which Qwen login each one is.
 
-Public API: DEFAULT, BROWSER, CODE, BrowserAccount, CodeAccount, Accounts, accounts_path, account_dir, made_for,
-is_account_id, new_id, load, save, changing, configured, known_login, verified, mark_unverified, check_login,
+Public API: DEFAULT, BROWSER, CODE, BrowserAccount, CodeAccount, Group, Accounts, accounts_path, account_dir, made_for,
+is_account_id, new_id, load, load_groups, save, changing, configured, known_login, verified, mark_unverified, check_login,
 note_default_login, logins_version.
 
 The file has two lists, ``browser`` and ``code``, and never a token, password or email. Today's login is the
 ``default`` account: it is not in the file, and keeps the identity it always had (None, or its API key's hash).
-Every added account has a generated id that never changes; its label is for people.
+Every added account has a generated id that never changes; its label is for people. A third list, ``groups``, says which
+accounts a project may use, in which order: what a project sends stays inside its group.
 
 An added account is one Qwen login for good. The first login seen for it is kept as a fingerprint in
 ``accounts/<id>/login.json``; another login, or one that another account has, is refused (:func:`check_login`).
@@ -25,8 +26,9 @@ import os
 import re
 import secrets
 import time
-from collections.abc import Iterator
-from dataclasses import dataclass, fields
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field, fields, replace
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -34,8 +36,8 @@ from .errors import AccountDisabled, AccountsUnreadable, ConfigError, TransportE
 from .settings import config_dir, get_settings
 
 __all__ = [
-    "DEFAULT", "BROWSER", "CODE", "BrowserAccount", "CodeAccount", "Accounts", "accounts_path", "account_dir",
-    "made_for", "is_account_id", "new_id", "load", "save", "changing", "configured", "known_login", "verified",
+    "DEFAULT", "BROWSER", "CODE", "BrowserAccount", "CodeAccount", "Group", "Accounts", "accounts_path", "account_dir",
+    "made_for", "is_account_id", "new_id", "load", "load_groups", "save", "changing", "configured", "known_login", "verified",
     "mark_unverified", "check_login", "note_default_login", "logins_version",
 ]
 
@@ -97,9 +99,44 @@ Account = BrowserAccount | CodeAccount
 
 
 @dataclass(frozen=True)
+class Group:
+    """Accounts that may stand in for each other, by id (``default``: the default account of that list), the first to be
+    used first, and the projects that use them. ``other_projects``: also every project that is in no group, and requests
+    without one."""
+
+    name: str
+    browser: tuple[str, ...] = ()
+    code: tuple[str, ...] = ()
+    projects: tuple[str, ...] = ()
+    other_projects: bool = False
+
+    def without(self, account_id: str, kind: str | None = None) -> Group:
+        """The group when ``account_id`` left it (``kind``: only that list)."""
+        return replace(self, **{name: tuple(i for i in getattr(self, name) if i != account_id)
+                                for name in (BROWSER, CODE) if kind in (None, name)})
+
+
+@dataclass(frozen=True)
 class Accounts:
     browser: tuple[BrowserAccount, ...] = ()
     code: tuple[CodeAccount, ...] = ()
+    groups: tuple[Group, ...] = ()
+    extra: dict[str, Any] = field(default_factory=dict, repr=False)
+    """Fields of the file this version does not know: written back as they are, never shown."""
+
+    def group(self, name: str) -> Group | None:
+        wanted = name.strip().casefold()
+        return next((g for g in self.groups if g.name.casefold() == wanted), None)
+
+    def group_of(self, project: str | None) -> Group | None:
+        """The group that lists ``project`` (any case)."""
+        wanted = (project or "").casefold()
+        return next((g for g in self.groups if wanted and wanted in [p.casefold() for p in g.projects]), None)
+
+    @property
+    def rest(self) -> Group | None:
+        """The group for every other project."""
+        return next((g for g in self.groups if g.other_projects), None)
 
     def __iter__(self) -> Iterator[Account]:
         yield from self.browser
@@ -121,6 +158,13 @@ class Accounts:
         if not account.enabled:
             raise AccountDisabled(f"account {account.label} is disabled; `qwen-proxy accounts enable {account.id}`")
         return account
+
+
+def outside(group: Group, owners: Iterable[str | None], key: str | None = None) -> int:
+    """How many of these chats (their recorded accounts) are not on a browser account of ``group``. The default account's are
+    recorded under None or, with ``key``, that identity of QWEN_API_KEY; chats of a caller's own key belong to nobody here."""
+    ids = (DEFAULT if owner in (None, key) else owner for owner in owners)
+    return sum(i not in group.browser for i in ids if i == DEFAULT or is_account_id(i))
 
 
 def accounts_path() -> Path:
@@ -274,19 +318,72 @@ def _check(accounts: Accounts) -> None:
     for account in accounts.code:
         if account.browser is not None and not any(b.id == account.browser for b in accounts.browser):
             raise ConfigError(f"code account {account.label!r}: no browser account {account.browser[:40]!r}")
+    _check_groups(accounts)
+
+
+def _check_groups(accounts: Accounts) -> None:
+    """ConfigError unless each account and each project is in one group at most: that is what keeps them apart."""
+    from .projects import check_project_name
+
+    names: set[str] = set()
+    owners: dict[tuple[str, str], str] = {}
+    projects: dict[str, str] = {}
+    rest: str | None = None
+    for group in accounts.groups:
+        where, folded = f"group {group.name[:40]!r}", group.name.casefold()
+        if not _LABEL.fullmatch(group.name) or folded == DEFAULT or is_account_id(folded):
+            raise ConfigError(f"{where}: a name has 1-40 letters, digits, spaces, '.', '_' or '-', starts with a letter or "
+                              f"digit, and is not {DEFAULT!r} or shaped like an id")
+        if folded in names:
+            raise ConfigError(f"{where}: two groups have this name")
+        names.add(folded)
+        for kind in (BROWSER, CODE):
+            for account_id in getattr(group, kind):
+                known = {a.id: a.label for a in getattr(accounts, kind)} | {DEFAULT: DEFAULT}
+                if account_id not in known:
+                    raise ConfigError(f"{where}: no {kind} account {account_id[:40]!r}")
+                if (kind, account_id) in owners:
+                    raise ConfigError(f"{where}: {kind} account {known[account_id]} is already in group "
+                                      f"{owners[kind, account_id]}; an account is in one group at most")
+                owners[kind, account_id] = group.name
+        for project in group.projects:
+            try:
+                check_project_name(project)
+            except ValueError as exc:
+                raise ConfigError(f"{where}: {exc}") from None
+            if project.casefold() in projects:
+                raise ConfigError(f"{where}: project {project} is already in group {projects[project.casefold()]}")
+            projects[project.casefold()] = group.name
+        if group.other_projects:
+            if rest is not None:
+                raise ConfigError(f"{where}: group {rest} already takes the other projects")
+            rest = group.name
+    # One login, or used as one: the default Qwen Code login has the default account's weekly limit and projects.
+    for code, browser in [(DEFAULT, DEFAULT), *((c.id, c.browser) for c in accounts.code if c.browser is not None)]:
+        mine, theirs = owners.get((CODE, code)), owners.get((BROWSER, browser))
+        if mine is not None and theirs is not None and mine != theirs:
+            label = next((c.label for c in accounts.code if c.id == code), "the default account")
+            raise ConfigError(f"Qwen Code account {label} is in group {mine} and its browser account in group {theirs}: they "
+                              "are one Qwen login and belong in one group")
 
 
 # ---------------------------------------------------------------------------
 # The file
 
 _cache: tuple[tuple[str, int, int], Accounts] | None = None
+_had_groups: str | None = None  # the path of the file as this process last read it, when it had groups
 _warned: str | None = None
+
+
+class _GroupsUnknown(ConfigError):
+    """The file cannot be used, and nobody can say that it has no groups: no request may be sent to the default account
+    because of that. Everything is this unless :func:`_parse` found an orderly file without groups."""
 
 
 def load() -> Accounts:
     """The accounts, read again whenever the file changed (no file = none). ConfigError on a file that cannot be
     used as a whole: a part of it could send a request to the wrong account."""
-    global _cache
+    global _cache, _had_groups
     path = accounts_path()
     try:
         stat = path.stat()
@@ -296,36 +393,104 @@ def load() -> Accounts:
             return cached[1]
         text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
+        if _had_groups == str(path):
+            raise _GroupsUnknown(f"{path}: is gone, and it had account groups; put it back, or restart qwen-proxy to go on "
+                                 "without groups") from None
         return Accounts()
     except (OSError, UnicodeDecodeError) as exc:
-        raise ConfigError(f"{path}: cannot be read ({type(exc).__name__})") from None
+        raise _GroupsUnknown(f"{path}: cannot be read ({type(exc).__name__})") from None
+    if not text.strip():
+        raise _GroupsUnknown(f"{path}: is empty; delete it to go on without added accounts")
     try:
-        doc = json.loads(text)
-    except ValueError as exc:
-        raise ConfigError(f"{path}: invalid JSON ({exc})") from None
-    try:
-        accounts = _parse(doc)
+        accounts = _parse(json.loads(text, object_pairs_hook=_once))
     except ConfigError as exc:
-        raise ConfigError(f"{path}: {exc}") from None
+        raise type(exc)(f"{path}: {exc}") from None
+    except (ValueError, RecursionError) as exc:
+        raise _GroupsUnknown(f"{path}: invalid JSON ({exc})") from None
     _cache = key, accounts
+    _had_groups = str(path) if accounts.groups else None
     return accounts
+
+
+def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """JSON keeps the last of two fields with one name: the first, a group or its projects, would be gone unseen."""
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        names = [name for name, _ in pairs]
+        raise _GroupsUnknown(f"the field {next(n for n in names if names.count(n) > 1)[:40]!r} is there twice")
+    return found
+
+
+def load_groups() -> Accounts:
+    """:func:`load` for a request that names no account. A file that cannot be used counts as no accounts, as in
+    :func:`configured`, only when it surely has no groups; else AccountsUnreadable: the default account may be outside
+    the group of the request's project."""
+    try:
+        return load()
+    except _GroupsUnknown as exc:
+        raise AccountsUnreadable(f"the account groups cannot be used: {exc}") from None
+    except ConfigError:
+        return Accounts()
+
+
+_FIELDS = ("version", BROWSER, CODE, "groups")
+
+
+def _meant(name: str, value: Any) -> str | None:
+    """The known field an unknown one looks like: by its name, or groups by what they hold."""
+    plain = re.sub(r"[^a-z]", "", name.casefold())
+    if "group" in plain or '"projects":' in json.dumps(value) or '"other_projects":' in json.dumps(value):
+        return "groups"
+    return next(iter(get_close_matches(plain, _FIELDS, 1, 0.7)), None)
 
 
 def _parse(doc: Any) -> Accounts:
     if not isinstance(doc, dict) or doc.get("version") != _VERSION:
-        raise ConfigError(f'needs an object with "version": {_VERSION}')
-    unknown = sorted(set(doc) - {"version", BROWSER, CODE})
-    if unknown:
-        raise ConfigError(f"unknown field {str(unknown[0])[:40]!r}")
+        raise _GroupsUnknown(f'needs an object with "version": {_VERSION}')
+    extra = {name: doc[name] for name in doc if name not in _FIELDS}
+    for name, value in extra.items():
+        if (meant := _meant(name, value)) is not None:
+            raise _GroupsUnknown(f"unknown field {name[:40]!r}; did you mean {meant!r}?")
+    if doc.get("groups", []) != []:
+        try:
+            return _accounts(doc, extra)
+        except ConfigError as exc:
+            raise _GroupsUnknown(str(exc)) from None
+    return _accounts(doc, extra)
+
+
+def _accounts(doc: dict[str, Any], extra: dict[str, Any]) -> Accounts:
     lists: dict[str, tuple[Any, ...]] = {}
     for name, kind in ((BROWSER, BrowserAccount), (CODE, CodeAccount)):
         raw = doc.get(name, [])
         if not isinstance(raw, list):
             raise ConfigError(f"{name!r} must be a list")
         lists[name] = tuple(_entry(kind, item, f"{name} account {i}") for i, item in enumerate(raw, 1))
-    accounts = Accounts(**lists)
+    raw = doc.get("groups", [])
+    if not isinstance(raw, list):
+        raise ConfigError("'groups' must be a list")
+    accounts = Accounts(**lists, groups=tuple(_group(item, f"group {i}") for i, item in enumerate(raw, 1)), extra=extra)
     _check(accounts)
     return accounts
+
+
+def _group(raw: Any, where: str) -> Group:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: must be an object")
+    unknown = sorted(set(raw) - {f.name for f in fields(Group)})
+    if unknown:
+        raise ConfigError(f"{where}: unknown field {str(unknown[0])[:40]!r}")
+    if not isinstance(raw.get("name"), str):
+        raise ConfigError(f"{where}: name is missing" if "name" not in raw else f"{where}: name must be text")
+    if not isinstance(raw.get("other_projects", False), bool):
+        raise ConfigError(f"{where}: other_projects must be true or false")
+    values: dict[str, Any] = {name: raw[name] for name in ("name", "other_projects") if name in raw}
+    for name in (BROWSER, CODE, "projects"):
+        items = raw.get(name, [])
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+            raise ConfigError(f"{where}: {name} must be a list of texts")
+        values[name] = tuple(items)
+    return Group(**values)
 
 
 def save(accounts: Accounts) -> None:
@@ -337,6 +502,9 @@ def save(accounts: Accounts) -> None:
     doc = {"version": _VERSION, **{
         name: [{f.name: getattr(a, f.name) for f in fields(a)} for a in getattr(accounts, name)] for name in (BROWSER, CODE)
     }}
+    if accounts.groups:  # an older qwen-proxy refuses a file with this field
+        doc["groups"] = [{f.name: getattr(g, f.name) for f in fields(g)} for g in accounts.groups]
+    doc |= accounts.extra
     _write_atomic(accounts_path(), json.dumps(doc, indent=2) + "\n")
     _cache = None
 
