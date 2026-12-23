@@ -26,12 +26,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from .. import timing
+from .. import accounts, timing
 from ..account_runtime import DEFAULT_WEB
 from ..attachments import FILE_PARTS, FilePart, file_part, inline_text_files
 from ..contracts import DEFAULT_MODEL
 from ..errors import InvalidRequest, ProjectError, QwenError, classify
 from ..models import parse_model_id
+from ..send_log import CODE as CODE_ROUTE, SENDS
 from .auth import CodeAuth
 from .backend import (CodeAnswer, CodeBackend, CodeQuotaExhausted, CodeRateLimited, CodeUnavailable,
                       _DONE_EVENT, _events, _payload, _replace_data, dedupe_tool_results, deduping, drop_reasoning,
@@ -284,11 +285,13 @@ class CodeState:
 
 class CodeRoute:
     """The route: its login, its gateway client and its state. :data:`CODE` is the default account's. ``web``: the web
-    login (``account_runtime``) with the same weekly limit and projects, whose trouble QWEN_CODE_MODE=fallback is for."""
+    login (``account_runtime``) with the same weekly limit and projects, whose trouble QWEN_CODE_MODE=fallback is for.
+    ``account``: whose sends its turns are (``send_log``)."""
 
     def __init__(self, auth: CodeAuth | None = None, backend: CodeBackend | None = None, *,
-                 wall: Callable[[], float] = time.time, web: Any = DEFAULT_WEB) -> None:
+                 wall: Callable[[], float] = time.time, web: Any = DEFAULT_WEB, account: str = accounts.DEFAULT) -> None:
         self.web = web
+        self.account = account
         self.auth = auth or CodeAuth()
         self.backend = backend or CodeBackend(self.auth)
         self.state = CodeState(wall=wall)
@@ -446,10 +449,11 @@ class CodeRoute:
         from ..server.eventlog import note
         from ..settings import get_settings
 
+        model = str(body.get("model") or DEFAULT_MODEL)
+        asked = parse_model_id(model[len(PREFIX):] if route.explicit else model)
         effort = body.get("reasoning_effort")
         if not isinstance(effort, str) or not effort:
-            model = str(body.get("model") or DEFAULT_MODEL)
-            effort = parse_model_id(model[len(PREFIX):] if route.explicit else model).reasoning_effort
+            effort = asked.reasoning_effort
         messages = inline_text_files(list(body.get("messages") or []))
         self.state.requests += 1
         note(model_used=str(route.model))
@@ -467,13 +471,16 @@ class CodeRoute:
         reasoning = get_settings().reasoning
         clock = timing.current()
         headers = {"X-Qwen-Backend": "code", "X-Qwen-Model": str(route.model)}
+        send = clock.sending = SENDS.send(
+            account=self.account, route=CODE_ROUTE, model=route.model, asked=asked.base, after=clock.sending,
+            chat_type="t2t", chars=None if counts is None else counts["chars"] - counts["deduped"])
         if body.get("stream") is True:
             clock.attempt()
             clock.send(f"code {thinking}")
             watch = _Watch(clock, None, self.state)
             try:
                 # Qwen Code marks the conversation for the cache only on streamed requests: the others are one-offs.
-                relay = await self.backend.stream(payload, observe=watch, strip_reasoning=not reasoning)
+                relay = await self.backend.stream(payload, observe=watch, strip_reasoning=not reasoning, send=send)
             except QwenError as exc:
                 clock.failed()
                 raise self._failed(exc, route, classify(exc).code) from None
@@ -485,10 +492,12 @@ class CodeRoute:
         for tries in (1, 2):
             clock.attempt()
             clock.send(f"code {thinking}")
+            if tries > 1:
+                send = clock.sending = send.repeat()
             answer = CodeAnswer()
             watch = _Watch(clock, answer, self.state)
             try:
-                relay = await self.backend.stream(payload, observe=watch, history=False)
+                relay = await self.backend.stream(payload, observe=watch, history=False, send=send)
             except QwenError as exc:
                 clock.failed()
                 failed = self._failed(exc, route, classify(exc).code)
@@ -507,6 +516,8 @@ class CodeRoute:
                 raise
             finally:
                 clock.end()
+                if relay.done and relay.error is None and not watch.answering():
+                    relay.finish("empty_reply")
                 relay.close()
             if watch.answering():
                 break
@@ -597,6 +608,8 @@ class CodeRoute:
                 outcome: dict[str, list[bytes]] = {}
                 async for chunk in self._attempt(relay, sent, outcome, later=tries > 1 or continues is not None):
                     yield chunk
+                if "empty" in outcome:
+                    relay.finish("empty_reply")
                 relay.close()
                 if "empty" not in outcome:
                     clock.end()
@@ -612,7 +625,9 @@ class CodeRoute:
                 clock.attempt()
                 clock.send(f"code {thinking}")
                 watch = _Watch(clock, None, self.state)
-                opening = asyncio.ensure_future(self.backend.stream(payload, observe=watch, strip_reasoning=strip))
+                clock.sending = clock.sending.repeat()
+                opening = asyncio.ensure_future(self.backend.stream(payload, observe=watch, strip_reasoning=strip,
+                                                                    send=clock.sending))
                 async for beat in _beats(opening):
                     yield beat
                 try:

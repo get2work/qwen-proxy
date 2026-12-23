@@ -20,6 +20,7 @@ import re
 import socket
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
@@ -314,8 +315,10 @@ def _limit_error(answer: JsonDict) -> RateLimited | None:
         recovers_at=recovers_at, said=details[:300], status=answer.get("status"))
 
 
-async def upload(transport: Transport, source: UploadSource, *, token: str | None) -> UploadedFile:
-    """Upload one file: STS token from Qwen, then a signed PUT to OSS, both through ``transport``."""
+async def upload(transport: Transport, source: UploadSource, *, token: str | None,
+                 asking: Callable[[int], object] | None = None) -> UploadedFile:
+    """Upload one file: STS token from Qwen, then a signed PUT to OSS, both through ``transport``. ``asking`` gets its size
+    just before Qwen is asked to take it."""
     data, filename, content_type = await _read(transport, source)
     content_type = (
         content_type
@@ -323,6 +326,8 @@ async def upload(transport: Transport, source: UploadSource, *, token: str | Non
         or _sniff(data)
         or "application/octet-stream"
     )
+    if asking is not None:
+        asking(len(data))
     answer = await transport.fetch_json(
         STS_PATH, {"filename": filename, "filesize": len(data), "filetype": content_type}, token=token,
     )

@@ -151,6 +151,7 @@ def account_id(key: str) -> str:
 @dataclass
 class _Entry:
     pair: TokenPair
+    previous: str | None = None  # the access token before it: a request that began with it can still be running
     revoked: str | None = None  # why Qwen refused the refresh token; it is not asked again
     lock: asyncio.Lock | None = None
     loop: asyncio.AbstractEventLoop | None = field(default=None, repr=False)
@@ -206,9 +207,9 @@ class KeyStore:
         return entry
 
     def holds(self, key: str, access: str) -> bool:
-        """Whether ``access`` is the current access token of ``key``."""
+        """Whether ``access`` is the access token of ``key``, or the one just before it."""
         entry = self._entries.get(_strip_bearer(key))
-        return entry is not None and entry.pair.access == access
+        return entry is not None and access in (entry.pair.access, entry.previous)
 
     def _expiring(self, pair: TokenPair, margin: float = REFRESH_MARGIN) -> bool:
         exp = jwt_expiry(pair.access)
@@ -268,7 +269,7 @@ class KeyStore:
             except KeyExpired as exc:
                 raise self._refused(key, entry, exc) from exc
             # The refresh token is not rotated, so an answer without one keeps ours.
-            entry.pair = TokenPair(fresh.access, fresh.refresh or current.refresh)
+            entry.previous, entry.pair = current.access, TokenPair(fresh.access, fresh.refresh or current.refresh)
             log.info("refreshed the Qwen access token for key ...%s", key[-6:])
             return entry.pair
 

@@ -28,6 +28,22 @@ hash: "span2:e04668fa45f80637"
 written: "2026-12-23"
 commit: "b3a529d"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/account_runtime.py"
+symbol: "CodeRuntime"
+ordinal: 0
+kind: "how"
+text: "confirm() asks auth.qwen.ai userinfo whose login it is, once per access token (about every 15 min in use), before a turn that CodeRoute.may_take says could go to Qwen Code (app._code_turn). accounts.check_login then runs in a thread (it can wait 2 s for another process) and its returned version goes into _checked. Passed: route.web becomes the linked browser account. Until then, and for CONFIRM_AGAIN 60 s after a failed question, route.web is the NoWeb object (no weekly %, no projects; its captcha is the linked account's, for QWEN_CODE_MODE=fallback) and app passes transport=None. Both are needed: NoWeb with the linked transport would read the linked account's data. A wrong login is a 409, except that an automatic turn of the linked BROWSER account goes to the web. Health field \"verified\". The route gets account=config.id for send_log. Tests: test_accounts_server.py (fixture code: who, asked, gate)."
+hash: "span2:06b0a806bd38653f"
+written: "2026-12-23"
+commit: "9b007ca"
+by: "coder"
 ---
 
 ---
@@ -646,6 +662,22 @@ hash: "span2:48e92daa4d4e9416"
 written: "2026-12-23"
 commit: "c4b5c00"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "_turn"
+ordinal: 0
+kind: "how"
+text: "One split_tool_calls for the buffered answer. _skip_assist watches raw choices even with MLX off (including nameless deltas and truncation); can_repair also needs decoder.answer_finished and no output, native activity or media. Only the new missing arguments opener and MLX repair need that gate. Native calls are merged with ordinary text calls afterwards. A limit met here is noted on self.account.usage, and the StallWatch gets self.account. The one place a web turn goes out: info.send (send_log.Send) begins right before transport.stream and is ended by _recorded, which wraps this generator. Tests: test_brace_delivery.py, test_cross_channel_calls.py, test_mlx_repair.py, test_send_log.py."
+hash: "span2:3b2b1583f616a370"
+written: "2026-12-23"
+commit: "9b007ca"
+by: "coder"
 ---
 
 ---
@@ -695,6 +727,24 @@ hash: "span2:4603f8951db8e326"
 quote: "quote:401dfe37ade3de1c"
 written: "2026-12-23"
 commit: "b3a529d"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "create_chat"
+ordinal: 0
+kind: "trap"
+text: "A remembered model limit (known = usage.model_limit(model) of the client's account, raised without a send) must NOT go through _undo: _undo would make the backup an edit-style branch of a message never sent (reused chat) or return None (client-chosen chat with QWEN_PROXY_REFUSAL_UNDO=0), i.e. no forward and a 429. It uses undo \"again\" (same target). A stall uses \"new_chat\" (Qwen may still write in the stalled chat) or nothing. For an added account request.account is overwritten with its id first, so no caller can record its chat as the default login's. Uploads happen in _prepare, before the loop and before model_limit is looked at, so a turn that ends as the model's 429 has spent its uploads. In the record of sends a limit met by chats/new is written here (not streamed, not known); a remembered one is not written again. Tests: tests/test_forwarding.py, tests/test_accounts_state.py, tests/test_send_log.py."
+evidence: "`undo = \"again\"  # nothing was sent: the next model goes where this one would have`"
+hash: "span2:830f082e1261ed34"
+quote: "quote:401dfe37ade3de1c"
+written: "2026-12-23"
+commit: "9b007ca"
 by: "coder"
 ---
 
@@ -1072,6 +1122,56 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/send_log.py"
+kind: "where"
+text: "The on-disk record of sends, limit episodes and uploads per account (sends.db, SQLite). SENDS.send/limit/upload record; totals/periods/report read (blocking; `qwen-proxy usage history`, GET /ui/api/usage/history). Send paths: web = client._turn (every turn, retry, backup, summary, speech), ended in client._recorded; TTS stream = tts.speech (kind voice); browser second post = browser._posting_again; Qwen Code = code/backend._post begins, CodeStream.finish/close ends, router makes the Send. Uploads: client.upload. Limits outside a send: client.create_chat (chats/new) and client._timed_upload (files/parse). Not sends: titles, warmup, activity, model/usage reads, video polling. Tests: tests/test_send_log.py; mutants _scratch/send_log/mutants.py."
+hash: "shape2:dee4188b3735f8dd"
+written: "2026-12-23"
+commit: "9b007ca"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/send_log.py"
+symbol: "_damaged"
+ordinal: 0
+kind: "trap"
+text: "sqlite3.OperationalError (disk full, locked, read-only, cannot open) is a SUBCLASS of DatabaseError, so `except sqlite3.DatabaseError` alone would rename a healthy sends.db because the disk was full. Only the exact class means corruption (\"file is not a database\", \"malformed\"). Tests: test_send_log.py -k \"disk_that_takes_nothing or cannot_be_used\"."
+evidence: "`return type(exc) is sqlite3.DatabaseError or isinstance(exc, _OldFormat)`"
+hash: "span2:7d1543b8eccdf402"
+quote: "quote:7d6571888e8979d6"
+written: "2026-12-23"
+commit: "9b007ca"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/send_log.py"
+symbol: "_over"
+ordinal: 0
+kind: "how"
+text: "How a limit episode ends: the first accepted send (or upload) that STARTED at or after the episode's last refusal (`seen`). A turn already running when the limit came does not end it, and another model does not end a model's limit. State is only in the limits table, so a restart or a second process continues the same episode; the in-memory usage.USAGE plays no part. _do_limit decides whether a refusal continues the latest open row (up to 1 h after recovers_at, or 25 h after `seen` when Qwen gave no time) or is a new one. Only the latest row of each kind is ever ended: an older one that was never seen to end keeps ended = null."
+hash: "span2:3bf6fbc04c3a72b2"
+written: "2026-12-23"
+commit: "9b007ca"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/send_log.py"
+symbol: "_write_all"
+ordinal: 0
+kind: "trap"
+text: "Everything waiting goes into ONE transaction on purpose. With one transaction per row, two processes writing back to back lost rows (\"database is locked\" after the 5 s wait) in 10 of 25 rounds of _scratch/send_log/two.py: SQLite's lock is polled, not queued, so a busy process starves the other. With batching and _BUSY_SECONDS 30: 60 of 60 rounds clean, and 30 of 30 with a transaction per iteration (`two.py 30 flush`). BEGIN IMMEDIATE matters too: a deferred transaction that has read cannot wait for the write lock and fails at once."
+evidence: "`while len(items) < _BATCH and not self._waiting.empty():  # only this thread takes from it`"
+hash: "span2:de52b6b438ec3abb"
+quote: "quote:16638c932d2e8ed1"
+written: "2026-12-23"
+commit: "9b007ca"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/settings.py"
 symbol: "load_settings"
 ordinal: 0
@@ -1105,6 +1205,22 @@ hash: "span2:9b3ed7d483b72d45"
 written: "2026-12-20"
 commit: "0156b3d"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/sse.py"
+symbol: "_decode"
+ordinal: 0
+kind: "how"
+text: "ChunkDecoder tracks answer_finished only for the selected response and choice 0. A finished thinking_summary does not finish the answer. An empty answer delta with status finished suffices without [DONE], as does finish_reason stop without a prior typing status. client._turn passes mark_incomplete to iter_sse_json for skipped data. MLX repair and the missing arguments opener repair require answer_finished, not native or other deterministic calls, review or normal streaming. usage has only the three totals with 0 for a missing one (what clients get); reported is Qwen's own object with cached and reasoning tokens, for send_log. Tests: test_mlx_repair.py, test_brace_delivery.py, test_send_log.py."
+hash: "span2:12bbe9b2ac2bb8e8"
+written: "2026-12-23"
+commit: "9b007ca"
+by: "coder"
 ---
 
 ---
@@ -1114,10 +1230,10 @@ ordinal: 0
 kind: "trap"
 text: "The limit marker is ANY boolean extra.update_member on an answer delta (FE 0.3.65 main.js WF @1209886: typeof === \"boolean\"); a Pro account's per-model limit came with update_member FALSE (live capture 2026-12-18, tests/fixtures/model_limit/qwen4_max_limit.sse). Checking `is True` (7781ded..2280c41) let the sentence through as a 200 answer. Since the 2026-12-18 fix round it raises WHEREVER the chunk arrives (the old `not self.events` guard let a limit after reasoning/text through with literal {time}); the client decides the outcome: nothing sent yet -> raise (429 / backup), answer already streamed -> client._turn notes the model and yields ErrorEvent (SSE error frame). quota_error picks ModelQuotaExhausted (whole text matches MODEL_LIMIT) or QuotaExhausted. recovery_epoch makes bad/far (> RECOVERY_MAX_SECONDS, 10 days) times None. Mutants: _scratch/model_limit/mutants.py (39/39)."
 evidence: "`if isinstance(extra.get(\"update_member\"), bool) and phase in (None, \"answer\"):`"
-hash: "span2:9b3ed7d483b72d45"
+hash: "span2:12bbe9b2ac2bb8e8"
 quote: "quote:7f3c285555b97fae"
-written: "2026-12-20"
-commit: "0156b3d"
+written: "2026-12-23"
+commit: "9b007ca"
 by: "coder"
 ---
 
@@ -1195,11 +1311,11 @@ file: "src/qwen_proxy/timing.py"
 symbol: "Timing"
 ordinal: 0
 kind: "how"
-text: "RequestRecorder sets timing.CURRENT to the request summary's Timing. as_dict reports queued, retry, rollover, upload, setup, first_byte, waiting, thinking and answer in ms; not_attached, uploads, bytes and stall counters span attempts. uploaded(started, files=0) adds the time of an upload Qwen refused for a limit without counting it. attempt() charges an open attempt to retry via failed(), resets per-attempt stamps and counts; first_event = earliest reasoning or answer (else end). eventlog.timing_line logs totals and unaccounted 'other' for requests with attempts."
-see_also: "tests/test_request_timing.py; tests/test_timing_code_route.py; tests/test_stall_guard.py"
-hash: "span2:621c6caa3e0954b5"
+text: "RequestRecorder sets timing.CURRENT to the request summary's Timing. as_dict reports queued, retry, rollover, upload, setup, first_byte, waiting, thinking and answer in ms; not_attached, uploads, bytes and stall counters span attempts. uploaded(started, files=0) adds the time of an upload Qwen refused for a limit without counting it. attempt() charges an open attempt to retry via failed(), resets per-attempt stamps and counts; first_event = earliest reasoning or answer (else end). eventlog.timing_line logs totals and unaccounted 'other' for requests with attempts. `sending` (the request's latest send_log.Send) is deliberately NOT annotated: as a dataclass field, RequestSummary.as_dict's asdict() would deep-copy the Send and its SendLog."
+see_also: "tests/test_request_timing.py; tests/test_timing_code_route.py; tests/test_stall_guard.py; tests/test_send_log.py"
+hash: "span2:221737a01b927f22"
 written: "2026-12-23"
-commit: "b3a529d"
+commit: "9b007ca"
 by: "coder"
 ---
 
@@ -1211,10 +1327,10 @@ kind: "trap"
 text: "failed() charges an open attempt to retry and clears its stamps (preventing double counting if a re-upload or fallback fails before another attempt), NOT counts or finish_reason: router._empty_reason reads finish_reason after failed(). attempt() resets per-attempt counts including tool_calls. Upload, not_attached, bytes/empty_chunks/alternative_chunks/stalls span attempts. waiting_ms goes from first_byte to the first thought or answer (else end): a late thinking summary can give thinking_ms 0 with reasoning_chars > 0. total_ms is wall time (RequestRecorder), phases use timing.clock: compare phase sums with fake-clock elapsed."
 evidence: "`self.sent = self.first_byte = self.thought = self.answered = self.ended = None`"
 see_also: "tests/test_request_timing.py test_random_call_orders_never_count_time_twice; tests/test_timing_code_route.py; tests/test_stall_guard.py; tests/test_tool_counts.py"
-hash: "span2:621c6caa3e0954b5"
+hash: "span2:221737a01b927f22"
 quote: "quote:8b9353d34664561c"
 written: "2026-12-23"
-commit: "b3a529d"
+commit: "9b007ca"
 by: "coder"
 ---
 

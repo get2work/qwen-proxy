@@ -215,7 +215,11 @@ def _build_parser() -> argparse.ArgumentParser:
     usage = sub.add_parser("usage", help="Qwen's usage and limits: plan, weekly Agent limit, credits, reset cards")
     usage.add_argument("--json", action="store_true", help="print the /v1/usage object")
     _add_browser_flag(usage)
-    usub = usage.add_subparsers(dest="action", metavar="{reset}")
+    usub = usage.add_subparsers(dest="action", metavar="{history,reset}")
+    uhistory = usub.add_parser("history", help="what qwen-proxy itself sent to Qwen and the limits it met, per account and "
+                                               "model (from sends.db; asks Qwen nothing)")
+    uhistory.add_argument("--days", type=int, default=30, metavar="N", help="count the last N days (default 30)")
+    uhistory.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print it as JSON")
     ureset = usub.add_parser("reset", help="use a reset card: restores the weekly Agent limit only (asks first)")
     ureset.add_argument("grant_id", nargs="?", metavar="GRANT_ID", help="the card to use (default: the only one)")
     ureset.add_argument("--yes", "-y", action="store_true", help="use it without asking")
@@ -1367,9 +1371,85 @@ def usage_lines(summary: dict) -> list[str]:
     return lines
 
 
+def _amount(count: int | None) -> str:
+    """``42.7M``, ``679k``, ``512``; ``no`` when Qwen reported none."""
+    if count is None:
+        return "no"
+    return f"{count / 1e6:.1f}M" if count >= 999_500 else f"{count / 1e3:.0f}k" if count >= 1000 else str(count)
+
+
+def _many(count: int, what: str) -> str:
+    return f"{count} {what}{'' if count == 1 else 's'}"
+
+
+def _moment(iso: str | None) -> str:
+    """An ISO time as a local ``2026-12-23 14:04``."""
+    from datetime import datetime
+
+    return datetime.fromisoformat(iso).astimezone().strftime("%Y-%m-%d %H:%M") if iso else "an unknown time"
+
+
+_LIMITS = {"model": "{model} limit", "chat": "chat limit of the account", "upload": "daily file-upload limit",
+           "code_quota": "weekly Qwen Code quota", "code_rate": "Qwen Code rate limit", "captcha": "captcha that stopped a request",
+           "block": "hard block of the browser"}
+_ROUTES = {"web": "web chat", "code": "Qwen Code"}
+
+
+def _sent(totals: dict) -> str:
+    text = (f"{_many(totals['sends'], 'send')}, {_amount(totals['prompt_tokens'])} prompt and "
+            f"{_amount(totals['completion_tokens'])} completion tokens")
+    if totals["tokens_unknown"]:
+        text += f" (without all tokens of {_many(totals['tokens_unknown'], 'send')})"
+    return text + (f", {totals['refused']} refused" if totals["refused"] else "")
+
+
+def history_lines(report: dict) -> list[str]:
+    """``qwen-proxy usage history``: ``SendLog.report`` for people."""
+    lines = [f"What qwen-proxy sent to Qwen in the last {_many(report['days'], 'day')}. Use of Qwen outside it is not counted."]
+    if not report["recording"]:
+        lines.append("Recording is off (QWEN_PROXY_SEND_LOG=0).")
+    if not report["accounts"]:
+        lines.append("Nothing is recorded yet.")
+    for account in report["accounts"]:
+        name = {"default": "default account", "api-key": "callers with an API key of their own"}.get(
+            account["account"], f"account {account['label'] or '(removed)'} ({account['account']})")
+        lines += ["", name]
+        for row in account["models"]:
+            lines.append(f"  {_ROUTES[row['route']]}, {row['model']}: {_sent(row)}; last {_moment(row['last'])}")
+            if row["route"] == "web":
+                lines.append("    share of its limit used: not enough data yet")
+        files = account["uploads"]
+        if any(files.values()):
+            lines.append(f"  file uploads: {files['accepted']} accepted ({files['bytes'] / 1e6:.1f} MB), {files['refused']} refused"
+                         + (f", {files['unsure']} unclear" if files["unsure"] else ""))
+        for limit in account["limits"]:
+            over = (f"over since {_moment(limit['ended'])}" if limit["ended"]
+                    else f"back at {_moment(limit['recovers_at'])}, as Qwen said" if limit["recovers_at"]
+                    else "nothing got through since")
+            lines.append(f"  {_LIMITS[limit['kind']].format(**limit)}: met {_many(limit['times'], 'time')}, last "
+                         f"{_moment(limit['last_met'])}; {over}")
+            if "periods" not in limit:
+                continue
+            lines += [f"    from {_moment(p['start'])} to the limit at {_moment(p['end'])}: {_sent(p)}" for p in limit["periods"]]
+            lines.append(f"    since the last one: {_sent(limit['since_then'])}")
+    return lines
+
+
+def _usage_history(args: argparse.Namespace) -> int:
+    from .send_log import KEEP_DAYS, SENDS
+
+    if not 1 <= args.days <= KEEP_DAYS:
+        raise UsageError(f"--days must be from 1 to {KEEP_DAYS}: older rows are dropped")
+    report = SENDS.report(args.days)
+    print(json.dumps(report, indent=2, ensure_ascii=False) if args.json else "\n".join(history_lines(report)))
+    return 0
+
+
 def _usage(args: argparse.Namespace) -> int:
     settings = settings_from_args(args)
     set_settings(settings)
+    if args.action == "history":
+        return _usage_history(args)
     return asyncio.run(_usage_run(args, settings))
 
 

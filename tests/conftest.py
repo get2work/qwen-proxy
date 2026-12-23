@@ -8,6 +8,7 @@ import pytest
 from fakes import FakeBackend, FakeTransport
 from qwen_proxy import settings as settings_mod
 from qwen_proxy.chat_log import CHATS  # imported before any fixture moves HOME: see chat_log._REAL_DIRS
+from qwen_proxy.send_log import SENDS
 
 
 @pytest.fixture(autouse=True)
@@ -38,6 +39,7 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     yield home
     # While HOME is still the temp one: write what the test left pending there, then forget it.
     CHATS.close()
+    SENDS.flush()
     _reset_process_state()
     settings_mod.reset_settings()
 
@@ -114,6 +116,14 @@ def no_turn_pacing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(concurrency.ACROSS, "_fixed", 0.0)
     monkeypatch.setattr(concurrency.TURNS, "_fixed_interval", 0.0)
     monkeypatch.setattr(concurrency.TURNS, "_fixed_jitter", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def no_disk_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every test that sends a turn makes a new sends.db; waiting for the disk each time would take minutes."""
+    from qwen_proxy import send_log
+
+    monkeypatch.setattr(send_log, "_SYNCHRONOUS", "OFF")
 
 
 @pytest.fixture

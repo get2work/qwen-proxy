@@ -198,9 +198,11 @@ class CaptchaRequired(QwenError):
 
 class QwenBlocked(CaptchaRequired):
     """Web session verification cooldown. ``retry_after`` is the seconds left when noticed;
-    ``retry_at`` is the local deadline in epoch seconds when known, not an upstream reset time."""
+    ``retry_at`` is the local deadline in epoch seconds when known, not an upstream reset time. ``sent`` False: the
+    request it stopped never went out."""
 
     code = "qwen_blocked"
+    sent = True
 
     def __init__(self, message: str = "", *, retry_after: float, retry_at: float | None = None,
                  clock: Callable[[], float] = time.time, status: int | None = None, details: Any = None):

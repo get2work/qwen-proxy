@@ -262,8 +262,8 @@ class ChunkDecoder:
     when the locked one turns out to be an alternative and nothing was emitted
     yet (replaying the primary's held chunks), and drops every other response.
 
-    ``usage`` holds the latest usage of the reply; ``events`` counts what was emitted. ``useful`` says whether the
-    last chunk fed gave the reply something (an event, a tool call delta, media generation); ``empty_chunks`` counts
+    ``usage`` holds the latest usage of the reply (``reported``: as Qwen sent it); ``events`` counts what was emitted.
+    ``useful`` says whether the last chunk fed gave the reply something (an event, a tool call delta, media generation); ``empty_chunks`` counts
     the chunks of the reply that gave it nothing, ``alternative_chunks`` those set aside for another response.
 
     Qwen's own function calling is recorded, not emitted: ``function_calls`` holds
@@ -277,6 +277,7 @@ class ChunkDecoder:
         self.media_kind: MediaKind = media_kind
         self.response_id: str | None = None
         self.usage: dict[str, int] = {}
+        self.reported: dict[str, Any] = {}
         self.events = 0
         self.useful = False
         self.empty_chunks = 0
@@ -345,6 +346,7 @@ class ChunkDecoder:
                 self.response_id = self._primary
                 self._answer_status = None
                 self.usage = {}
+                self.reported = {}
                 self._summary = []
                 self.function_calls, self.function_results, self.video_task = [], [], None
                 for held in self._held.pop(self._primary, []):
@@ -366,6 +368,7 @@ class ChunkDecoder:
     def _decode(self, chunk: dict) -> list[StreamEvent]:
         usage = chunk.get("usage")
         if isinstance(usage, dict) and usage:
+            self.reported = usage
             self.usage = {k: int(usage.get(k) or 0) for k in ("input_tokens", "output_tokens", "total_tokens")}
         choice = next(
             (c for c in chunk.get("choices") or [] if isinstance(c, dict) and str(c.get("index", 0)) == "0"),

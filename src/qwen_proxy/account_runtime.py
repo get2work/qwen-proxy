@@ -241,7 +241,7 @@ class CodeRuntime:
         auth = CodeAuth(path=config.path, hint=f"run `qwen-proxy accounts login {config.id}`", seen=self._seen)
         self._alone = NoWeb()
         self._own_captcha = self._alone.captcha
-        self.route = CodeRoute(auth, web=self._alone)
+        self.route = CodeRoute(auth, web=self._alone, account=config.id)
         self.flow = LoginFlow(auth, port=0)
         self._who: tuple[str, str] | None = None  # (access token, the email Qwen said it is)
         self._checked: tuple[str, int, str | None] | None = None  # (token, logins_version(), linked id) that passed

@@ -72,6 +72,22 @@ hash: "span2:099a9a14ac009998"
 written: "2026-12-20"
 commit: "29392b1"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/code/backend.py"
+symbol: "CodeStream"
+ordinal: 0
+kind: "how"
+text: "One CodeStream per gateway attempt. _events / _payload / _replace_data are shared with router; each SSE event's data fields form one payload. _process filters per choice before _release observes (_Watch, CodeAnswer), drops reasoning if requested, and emits original bytes unless changed. _held keeps undecided prefix frames in order (16-frame bound if another choice keeps streaming). prime can yield an empty first when held so _attempt starts beats. _flush resolves literals before terminal events or EOF. On a transport break read returns any flush first and raises _broken next read. finish() ends its row in the record of sends (first call counts); close() works out how when nobody said: the error event, a cut stream, [DONE], else cancelled. Tests: test_code_keep.py, test_code_backend.py, test_code_empty.py, test_send_log.py."
+hash: "span2:2282d78298c16b6f"
+written: "2026-12-23"
+commit: "9b007ca"
+by: "coder"
 ---
 
 ---
@@ -85,6 +101,24 @@ hash: "span2:d9319256e4ea4d93"
 quote: "quote:d0c5e926e161655d"
 written: "2026-12-18"
 commit: "d970c62"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/code/backend.py"
+symbol: "_send"
+ordinal: 0
+kind: "how"
+text: "Prompt-cache markers are added at send time (_send -> cache_markers COPY). A CodeBadRequest whose message _about_markers() accepts (names cache_control/ephemeral, or the content's string/array shape and none of image/video/audio/multimodal/download/url/file/inappropriate/policy/safety) is resent ONCE unmarked; CACHE goes False (one WARNING) only when that resend succeeds. A resend that fails raises its own error and leaves CACHE on. Each post is a row in the record of sends (_post begins it; the refused one is ended here). Tests: tests/test_code_cache.py (tiff/download not resent; resend 400/503 keeps markers), test_send_log.py; mutants _scratch/fix_batch4/mutants.py."
+evidence: "`response = await self._post(body, stream=stream, send=send)`"
+hash: "span2:eb162d82a2e47579"
+quote: "quote:8435593a4f9cb5b8"
+written: "2026-12-23"
+commit: "9b007ca"
 by: "coder"
 ---
 
@@ -172,6 +206,22 @@ hash: "span2:95138d75711dd8c9"
 written: "2026-12-23"
 commit: "c4b5c00"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/code/router.py"
+symbol: "CodeRoute"
+ordinal: 0
+kind: "how"
+text: "One per Qwen Code login; CODE is the default's, account_runtime.CodeRuntime.route an added one's; self.account names whose rows its turns are in send_log (\"default\" or the Code account's own id, also when a linked browser account chose it). self.web is the web account whose weekly %, projects and captcha/block it uses (DEFAULT_WEB, the linked browser account once CodeRuntime.confirm found the same login on both, or NoWeb). app._code_turn calls serve before the web route; may_take tells it whether the mode lets this turn go to Qwen Code at all. decide checks code/ prefix, mode, login, _off_route, configured models, exhaustion and cooldown. Fallback requires _web_down() or stalled; unknown weekly quota sends prefer to web, fallback to Code with one warning per stale period. serve returns None on web or UseWeb (counts fallbacks); stalled=True records why a web stall stands if Code cannot take it. continues=(head, role) continues in the web response via _stream. _attempt marks a relayed stream error on the request summary before sending it. backend.CACHE (prompt-cache markers refused) is still one per process."
+hash: "span2:1c28cb859287806d"
+written: "2026-12-23"
+commit: "9b007ca"
+by: "coder"
 ---
 
 ---
@@ -183,6 +233,22 @@ text: "CodeRoute.run inlines text files before carrying project instructions, bu
 hash: "span2:9de77def551e86b9"
 written: "2026-12-20"
 commit: "0156b3d"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/code/router.py"
+symbol: "run"
+ordinal: 0
+kind: "how"
+text: "CodeRoute.run inlines text files before carrying project instructions, building the gateway payload and deduping, then makes the turn's send_log.Send; the empty-reply retry (here and in _stream) is send.repeat(). Streamed: first relay then _stream via _attempt, retry/move to web on _empty, continuations rewrite to the same _Sent head and role. _Watch counts calls per choice and attempt. Non-streamed: include_usage, history=False, _drain under _while_connected, close in finally, retry empty once or raise UseWeb, drop_reasoning when disabled. Just before _json_response overwrite timing.tool_calls from all CodeAnswer.result() messages: it assembles only deltas and creates a new slot for each unindexed id. Tests: test_tool_counts.py, test_code_empty.py, test_stall_guard.py, test_file_parts.py, test_send_log.py."
+hash: "span2:9309218b09e0fcc1"
+written: "2026-12-23"
+commit: "9b007ca"
 by: "coder"
 ---
 

@@ -49,7 +49,7 @@ _ID = re.compile(r"(browser|code)-[0-9a-f]{12}")
 _LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,38}[A-Za-z0-9._-])?")  # an HTTP header value; no @: not an email
 # Files of our own in the config folder that a path must not name.
 _OURS = frozenset({"accounts.json", "accounts.json.lock", "chats.json", "code_credentials.json.lock", "config.env",
-                   "mcp.json", "relogin_state.json"})
+                   "mcp.json", "relogin_state.json", "sends.db", "sends.db-journal", "sends.db.lock"})
 _OWN_FILES = ("login.json", "relogin_state.json")  # in each account's folder
 _LOCK_WAIT = 10.0
 _LOGINS_WAIT = 2.0  # it is held for a few file reads

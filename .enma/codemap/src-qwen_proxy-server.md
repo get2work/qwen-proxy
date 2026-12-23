@@ -93,10 +93,10 @@ file: "src/qwen_proxy/server/dashboard.py"
 symbol: "install_dashboard"
 ordinal: 0
 kind: "how"
-text: "create_app installs /ui after RequestGuard so UiHeaders covers refusals. GET/HEAD under /ui/api/ refuse supplied Sec-Fetch-Site other than same-origin or none; /session checks Origin and only accepts same-origin when Sec-Fetch-Site is present. Writes require X-QP-Token and same_origin (trusted WireGuard requires Origin; primary requires same-origin Fetch Metadata). Status advertises tunnel URLs only to trusted peers. /captcha/recheck uses current_backend, not get_backend: the default startup and watcher use client._backend outside the app getter, whereas an injected factory uses only app.state.backend. No client creation for this POST."
-hash: "span2:31f815e7a459200a"
-written: "2026-12-19"
-commit: "afe2c42"
+text: "create_app installs /ui after RequestGuard so UiHeaders covers refusals. GET/HEAD under /ui/api/ refuse supplied Sec-Fetch-Site other than same-origin or none; /session checks Origin and only accepts same-origin when Sec-Fetch-Site is present. Writes require X-QP-Token and same_origin (trusted WireGuard requires Origin; primary requires same-origin Fetch Metadata). Status advertises tunnel URLs only to trusted peers. /captcha/recheck uses current_backend, not get_backend: the default startup and watcher use client._backend outside the app getter, whereas an injected factory uses only app.state.backend. No client creation for this POST. GET /usage/history is SendLog.report in a thread (sends.db); no page uses it yet."
+hash: "span2:82354804b1cd294d"
+written: "2026-12-23"
+commit: "9b007ca"
 by: "coder"
 ---
 

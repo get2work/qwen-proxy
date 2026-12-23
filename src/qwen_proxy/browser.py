@@ -205,6 +205,14 @@ def _expr(name: str, args: Mapping[str, Any] | None = None) -> str:
     return f"(({installed}) ? window.__qpxCall : {_HELPER_JS})(/*qpx*/{json.dumps(name)}, {json.dumps(args or {})})"
 
 
+def _posting_again(why: Exception) -> None:
+    """``stream`` posts its turn a second time: a send of its own in the record (``send_log``)."""
+    send = timings.current().sending
+    if send is not None:
+        send.end(why)
+        send.begin()
+
+
 class _PageLost(ConnectionLost):
     """The tab navigated or reloaded under a running request; ``answered``: a response had started."""
 
@@ -771,6 +779,7 @@ class BrowserTransport:
             self._block_generation = None
             clear_block("the Qwen tab was reloaded", self.account.captcha)
             return
+        error.sent = False
         raise error
 
     async def _state(self, page: CDPPage, op: str, rid: str) -> Any:
@@ -1124,11 +1133,13 @@ class BrowserTransport:
                           else "a video request may already be paid for" if video else None)
                 await self._recover(page, lost, path.split("?", 1)[0], refuse=refuse)
                 reloaded = True
+                _posting_again(lost)
                 continue
             if resend:
                 # Challenged before Qwen accepted it: solve, then send exactly once more.
                 await self._human(page)
                 resent = True
+                _posting_again(CaptchaRequired("challenged before Qwen took it"))
 
     async def send_raw(
         self, method: HttpMethod, url: str, *, headers: Mapping[str, str] | None = None, body: bytes | None = None,

@@ -62,6 +62,7 @@ Everything is in the config folder (`~/.qwen-proxy`, or the folder of `QWEN_PROX
 | `accounts/<id>/credentials.json` | A Qwen Code login |
 | `accounts/<id>/login.json` | A fingerprint of which login the account is |
 | `chats.json` | The chats of all accounts, each with its account's id |
+| `sends.db` | [What was sent and which limits were met](../README.md#what-qwen-proxy-sent), each row with its account's id |
 
 Each path must be the account's own: one that is, holds or lies in another account's folder is refused, and so is anything else in `accounts/` (a removed account's folder too: move it out to use it again).
 
@@ -75,7 +76,7 @@ Each account has its own Chrome (started at its first request, closed by the pro
 
 ## Not per account yet
 
-- The dashboard, `qwen-proxy usage`, `doctor` and `chats` (with its prune and delete) work on the default account only.
+- The dashboard, `qwen-proxy usage` (except `usage history`, which lists every account), `doctor` and `chats` (with its prune and delete) work on the default account only.
 - `QWEN_PROXY_AUTO_LOGIN=password` is for the default account; `google` works for all.
 - `QWEN_PROJECT_ID` names a project of one login; use project names instead.
 - Qwen file objects that a client sends itself (`files`) are not traced to the account they were uploaded with.

@@ -13,6 +13,7 @@ import base64
 import binascii
 import struct
 
+from . import timing as timings
 from .contracts import (
     TTS_SAMPLE_RATE,
     ChatBackend,
@@ -26,6 +27,7 @@ from .contracts import (
 )
 from .errors import AuthError, EmptyReply, UpstreamRejected
 from .payload import tts_payload
+from .send_log import SENDS, WEB
 from .sse import iter_sse_json, raise_for_chunk
 
 TTS_CONFIG_PATH = "/api/v2/tts/config?omni_speakers=v1&audio_tts_speakers=v1&omni_language=v1&audio_tts_language=v1"
@@ -82,9 +84,13 @@ async def _voice_target(backend: ChatBackend, request: SpeechRequest) -> tuple[s
     return done.conversation_id, done.parent_id
 
 
-async def speech(backend: ChatBackend, request: SpeechRequest) -> SpeechResult:
-    """Text to speech: a repeat turn, then the TTS stream of that reply."""
+async def speech(backend: ChatBackend, request: SpeechRequest, *, owner: str = "default") -> SpeechResult:
+    """Text to speech: a repeat turn, then the TTS stream of that reply. ``owner``: whose send the latter is
+    (``send_log``); it names no model to Qwen."""
     chat_id, response_id = await _voice_target(backend, request)
+    send = timings.current().sending = SENDS.send(account=owner, route=WEB, model=None, asked=request.model, kind="voice",
+                                                  chat_type="tts", new_chat=False)
+    send.begin()
     stream = backend.transport.stream(
         tts_path(chat_id), tts_payload(chat_id, response_id, voice=request.voice), token=request.token,
     )
@@ -101,10 +107,14 @@ async def speech(backend: ChatBackend, request: SpeechRequest) -> SpeechResult:
                         audio += base64.b64decode(data)
                     except (binascii.Error, ValueError):
                         continue
+        if not audio:
+            raise EmptyReply("Qwen returned no audio for the TTS request")
+        send.end()
+    except BaseException as exc:
+        send.end(exc, began=bool(audio))
+        raise
     finally:
         await _aclose(stream)
-    if not audio:
-        raise EmptyReply("Qwen returned no audio for the TTS request")
     pcm = bytes(audio)
     if request.wav:
         return SpeechResult(wav_wrap(pcm), "wav")

@@ -34,6 +34,7 @@ import aiohttp
 
 from ..errors import InvalidRequest, ModelUnavailable, QuotaExhausted, QwenError, RateLimited
 from ..keep import KeepFilter
+from ..send_log import Send
 from .auth import LOGIN_HINT, CodeAuth, CodeAuthError, user_agent
 
 __all__ = [
@@ -447,7 +448,7 @@ class CodeStream:
     """An open gateway stream, relayed in whole SSE events. :meth:`prime` reads up to the first one."""
 
     def __init__(self, response: aiohttp.ClientResponse, *, observe: Callable[[dict], None] | None = None,
-                 strip_reasoning: bool = False) -> None:
+                 strip_reasoning: bool = False, send: Send | None = None) -> None:
         self.response = response
         self.headers = response.headers
         self.first = b""
@@ -463,12 +464,18 @@ class CodeStream:
         self.done = False  # saw data: [DONE]
         self.error: QwenError | None = None  # the first {"error": ...} event; it is relayed like any other
         self.ended = False  # the gateway's stream is read to its end
+        self._send = send   # its row in the record of sends (send_log)
+        self._usage: dict[str, Any] | None = None
+        self._began = False
 
     def _release(self) -> bytes:
         out = []
         while self._held and not self._held[0].pending:
             frame = self._held.pop(0)
             if isinstance(frame.event, dict):
+                self._began = self._began or not isinstance(frame.event.get("error"), dict)
+                if isinstance(frame.event.get("usage"), dict):
+                    self._usage = frame.event["usage"]
                 if self._observe is not None:
                     self._observe(frame.event)
                 if self._strip and drop_reasoning(frame.event):
@@ -569,7 +576,16 @@ class CodeStream:
         if not self.done and self.error is None:
             raise CodeUnavailable("the Qwen Code stream ended before [DONE]")
 
+    def finish(self, how: str | BaseException) -> None:
+        """How this send ended, for the record of sends; the first call counts."""
+        if self._send is not None:
+            self._send.end(how, usage=self._usage, began=self._began)
+
     def close(self) -> None:
+        broken = self.error or self._broken
+        if broken is None and self.ended and not self.done:
+            broken = CodeUnavailable("the Qwen Code stream ended before [DONE]")
+        self.finish(broken or ("ok" if self.done else asyncio.CancelledError()))
         self.response.release()
 
 
@@ -689,28 +705,32 @@ class CodeBackend:
             await self._session.close()
         self._session = None
 
-    async def _send(self, body: dict[str, Any], *, stream: bool, history: bool) -> aiohttp.ClientResponse:
+    async def _send(self, body: dict[str, Any], *, stream: bool, history: bool,
+                    send: Send | None = None) -> aiohttp.ClientResponse:
         """POST ``body`` with the cache markers. A 400 that could be about them sends it once more without; only
         when that goes through are the markers turned off. When it fails too, its error is raised."""
         global CACHE
 
         marked = cache_markers(body, history=history) if caching() else None
         if marked is None:
-            return await self._post(body, stream=stream)
+            return await self._post(body, stream=stream, send=send)
         try:
-            return await self._post(marked, stream=stream)
+            return await self._post(marked, stream=stream, send=send)
         except CodeBadRequest as exc:
             if not _about_markers(exc.message):
                 raise
+            if send is not None:
+                send.end(exc)
             refused = exc.message
-        response = await self._post(body, stream=stream)
+        response = await self._post(body, stream=stream, send=send)
         if CACHE:
             CACHE = False
             log.warning("Qwen Code refused the prompt-cache markers (%s); sending without them until the "
                         "server restarts", refused)
         return response
 
-    async def _post(self, body: dict[str, Any], *, stream: bool) -> aiohttp.ClientResponse:
+    async def _post(self, body: dict[str, Any], *, stream: bool, send: Send | None = None) -> aiohttp.ClientResponse:
+        """Every request for an answer goes out here, each one a row of ``send`` (``send_log``)."""
         session = await self._http()
         data = json.dumps({**body, "stream": stream}, ensure_ascii=False).encode()
         token = await self.auth.access_token()
@@ -719,6 +739,8 @@ class CodeBackend:
             headers = {"Authorization": f"Bearer {token}", "User-Agent": user_agent(),
                        "Content-Type": "application/json",
                        "Accept": "text/event-stream" if stream else "application/json"}
+            if send is not None:
+                send.begin()
             try:
                 response = await session.post(f"{self.base}/chat/completions", data=data, headers=headers,
                                               timeout=timeout, allow_redirects=False)
@@ -726,6 +748,8 @@ class CodeBackend:
                 raise CodeUnavailable(f"api.qwen.ai could not be reached ({type(exc).__name__})") from None
             if response.status == 401 and attempt == 1:
                 response.release()
+                if send is not None:
+                    send.end(CodeAuthError(status=401))
                 token = await self.auth.access_token(rejected=token)
                 continue
             content_type = response.headers.get("Content-Type", "")
@@ -742,15 +766,21 @@ class CodeBackend:
         raise AssertionError("unreachable")
 
     async def stream(self, body: dict[str, Any], *, observe: Callable[[dict], None] | None = None,
-                     strip_reasoning: bool = False, history: bool = True) -> CodeStream:
+                     strip_reasoning: bool = False, history: bool = True, send: Send | None = None) -> CodeStream:
         """An open stream whose first event is already read: any error raised here reached no client. ``history``:
         mark the conversation for the prompt cache too, not only the system message (a turn whose history comes
-        again)."""
-        response = await self._send(body, stream=True, history=history)
-        relay = CodeStream(response, observe=observe, strip_reasoning=strip_reasoning)
+        again). ``send``: its row in the record of sends, which ends with the stream."""
+        try:
+            response = await self._send(body, stream=True, history=history, send=send)
+        except BaseException as exc:
+            if send is not None:
+                send.end(exc)
+            raise
+        relay = CodeStream(response, observe=observe, strip_reasoning=strip_reasoning, send=send)
         try:
             await relay.prime()
-        except BaseException:
+        except BaseException as exc:
+            relay.finish(exc)
             relay.close()
             raise
         return relay

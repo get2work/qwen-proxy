@@ -135,9 +135,9 @@ _GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("MCP", "The built-in HTTP endpoint at /mcp, the MCP servers file and legacy stdio settings.",
      ("QWEN_PROXY_MCP_CONFIG", "QWEN_PROXY_URL", "QWEN_PROXY_MCP_MODEL", "QWEN_PROXY_MCP_TIMEOUT",
       "QWEN_PROXY_MCP_LOG_LEVEL")),
-    ("Updates and usage", "Whether qwen-proxy looks for a newer version on GitHub, and whether the API may spend a "
-                          "reset card.",
-     ("QWEN_PROXY_UPDATE_CHECK", "QWEN_PROXY_UPDATE_REPO", "QWEN_PROXY_ALLOW_API_RESET")),
+    ("Updates and usage", "Whether qwen-proxy looks for a newer version on GitHub, keeps a record of its use of Qwen, and "
+                          "whether the API may spend a reset card.",
+     ("QWEN_PROXY_SEND_LOG", "QWEN_PROXY_UPDATE_CHECK", "QWEN_PROXY_UPDATE_REPO", "QWEN_PROXY_ALLOW_API_RESET")),
 )
 _UPPER = {"API", "URL", "SSE", "MCP", "MLX", "UI", "ID"}
 
@@ -862,6 +862,16 @@ def install_dashboard(
         from ..usage import USAGE
 
         return USAGE.summary()  # what was read last; POST /ui/api/usage/refresh reads Qwen
+
+    @router.get("/ui/api/usage/history")
+    async def usage_history(request: Request) -> dict[str, Any]:
+        from ..send_log import KEEP_DAYS, SENDS
+
+        days = _int_param(request, "days", 30, 1, KEEP_DAYS)
+        try:
+            return await asyncio.to_thread(SENDS.report, days)
+        except ConfigError as exc:
+            raise QwenError(str(exc)) from None
 
     @router.get("/ui/api/update")
     async def update() -> dict[str, Any]:

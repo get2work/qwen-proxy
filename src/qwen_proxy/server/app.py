@@ -1128,8 +1128,10 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         except Exception as exc:
             log.warning("closing the Qwen Code route failed: %s", exc)
         from ..chat_log import CHATS
+        from ..send_log import SENDS
 
         CHATS.flush_quietly()
+        await asyncio.to_thread(SENDS.flush, 5.0)
 
     app = FastAPI(title="qwen-proxy", lifespan=lifespan)
     app.state.backend = None

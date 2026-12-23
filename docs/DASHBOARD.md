@@ -318,6 +318,11 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   refuses now, `[{"model", "exhausted", "recovers_at" (ISO or null), "seen_at", "message"}]`; empty, or absent on an
   older server, when none is (the page treats both the same). `uploads`: the daily file-upload limit,
   `{"exhausted", "recovers_at" (ISO, approximate, or null), "seen_at", "message"}`; the Usage dialog shows it.
+- `GET /ui/api/usage/history?days=30` (1-180) → what `qwen-proxy usage history --json` prints **(addition)**, read from
+  `sends.db`; no page shows it yet. `{"since","days","path","recording","accounts": [{"account","label","models","limits",
+  "uploads"}]}`. A model has `route`, `model`, `sends`, `refused`, `unsure`, the token sums (null when Qwen reported none),
+  `tokens_unknown`, `tokens_complete`, `chars`, `first` and `last`; a limit has `route`, `kind`, `model`, `times`,
+  `last_met`, `recovers_at` and `ended`, and for the chat, model and weekly limits `periods` and `since_then`.
 - `GET /ui/api/update` → `{"enabled","repo","installed": {"version","commit","short","kind","where"},"latest": {"sha","short","date","message"}|null,"behind","ahead","checked_at","error","command"}`
   from the last check **(addition)**; nothing is sent to GitHub.
 - `GET /ui/api/models` → as in the contract, each model with `"project": name|null` **(addition)**;

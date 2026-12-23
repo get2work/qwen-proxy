@@ -471,6 +471,10 @@ OpenAI clients resend the whole history each turn. When a request continues a co
     `KEY: must be 0 or more`, `KEY: must be one of a, b`.
   - As built: `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL` (decimal seconds, 0-3600, default 1.0), `QWEN_PROXY_NEWCHAT_JITTER` (decimal seconds, 0-60, default 1.0), `QWEN_PROXY_MAX_PER_MINUTE` (default 0 = no cap), `QWEN_PROXY_ACCOUNT_GAP` (decimal seconds, 0-60, default 0.5), `QWEN_PROXY_ACTIVITY` (0-60 a minute, default 4), `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS` (1-2, default 1), `QWEN_PROXY_REFUSAL_RETRIES` and `QWEN_PROXY_REFUSAL_UNDO` are soft: a value that does not parse, or a negative number, is logged at WARNING when settings load and the default is used; `config set` still refuses it.
 - **Storage**: `KEY='value'`, single-quoted, dotenv-compatible: `\` is doubled only before `\`, `'` or the end of the value, and `'` is escaped. Rewrite in place, keep other lines, header comment on create.
+- **Record of sends** (as built 2026-12-23; `send_log.py`, `QWEN_PROXY_SEND_LOG`, default 1) [T] test_send_log: `sends.db` (SQLite, format 1) next to `config.env`, tables `sends`, `limits` and `uploads`.
+  - Send `kind`: `turn`, `retry` (the same model again), `backup` (another model or route), `resend` (the transport posted the turn again: the browser after a captcha or a lost page, the Qwen Code route after a 401 or without its cache markers), `summary` (rollover), `speech` and `voice` (the two requests of text to speech). `accepted`: 1 part of a reply came, 0 Qwen refused, null unknown (a timeout, a cut connection, a client that left before the first event). The row is written when the request goes out and again when it ends, so `outcome` null is a send whose process died.
+  - Limit `kind`: `model`, `chat`, `upload`, `code_quota`, `code_rate`, `captcha`, `block`. The episode ends with the first accepted send (or upload) that started after its last refusal. A refusal more than an hour after the stated reset, or 25 hours after the last refusal when none was stated, is a new one. A plain web 429 is an outcome, not a limit.
+  - Not sends: creating or renaming a chat, uploads (own table), reading models or usage, polling a video, stopping an answer, `warmup` and `QWEN_PROXY_ACTIVITY`.
 - **Masking**: secrets (setting kind secret, or a key matching KEY|TOKEN|SECRET|PASSWORD) show as `***` plus the last 4 chars when longer than 12, else `***`; a key with PASSWORD in it always as `***`.
 - **Live apply** (used by a settings UI): project keys and QWEN_API_KEY update the settings object. Reuse/captcha/dump keys are read from os.environ at use time. Others need a restart.
 
@@ -488,6 +492,7 @@ qwen-proxy warmup [--browser PATH]  # attach on 9222 or launch a visible browser
 qwen-proxy accounts list | add browser LABEL | add code LABEL | login ID | rename ID LABEL | enable ID | disable ID | remove ID  # docs/ACCOUNTS.md
 qwen-proxy notify-test             # send one test alert to the configured ntfy topic
 qwen-proxy chats list | prune | retitle [--older-than AGE] [--dry-run] [--yes] | forget ID... | path
+qwen-proxy usage history [--days N] [--json]  # what sends.db holds, per account and model (§7); no request
 ```
 - Headless is the only mode: run uvicorn on the main thread; Ctrl+C stops it. Lifespan shutdown closes the browser transport (and a Chrome we launched).
 - At startup, show the default model, the Web UI (`/ui` when enabled), the OpenAI base URL (`/v1`), `/v1/models` and `/v1/chat/completions`. The `MCP (HTTP)` line shows the local `/mcp` URL (§3.1) or why it is unavailable. With the second listener enabled, the `WireGuard` line gives its private address, actual port and available paths.

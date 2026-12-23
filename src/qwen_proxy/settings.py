@@ -419,6 +419,9 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 unit="s"),
     SettingSpec("QWEN_PROXY_ALLOW_API_RESET", "bool", "allow_api_reset", False,
                 "Let POST /v1/usage/reset spend a reset card (it restores the weekly Agent limit only)."),
+    SettingSpec("QWEN_PROXY_SEND_LOG", "bool", "send_log", True,
+                "Keep a record on this computer of what goes to Qwen and of every limit it meets: times, models, counts "
+                "and sizes, never text. Off writes nothing.", soft=True),
     SettingSpec("QWEN_PROXY_UPDATE_CHECK", "bool", "update_check", True,
                 "Ask GitHub for a newer qwen-proxy at start and every 12 hours. Off never sends a request to GitHub."),
     SettingSpec("QWEN_PROXY_UPDATE_REPO", "str", "update_repo", "https://github.com/get2work/qwen-proxy",
@@ -602,6 +605,7 @@ class Settings:
     max_per_minute: int = 0
     account_gap: float = 0.5
     allow_api_reset: bool = False
+    send_log: bool = True
     update_check: bool = True
     update_repo: str = "https://github.com/get2work/qwen-proxy"
     code_mode: str = "off"

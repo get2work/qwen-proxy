@@ -1,8 +1,8 @@
 """In-memory server logs and request summaries for the dashboard (``/ui/api/logs``, ``/ui/api/requests``).
 
 Public API: LogLine, LogBuffer, LOGS, RequestSummary, RequestLog, REQUESTS, RequestRecorder, install, uninstall,
-stopping, mask, set_secrets, set_account_secrets, secret_values, note, note_upload_limit, note_switch, note_error,
-timing_line, timing_health.
+stopping, mask, set_secrets, set_account_secrets, secret_values, current, note, note_upload_limit, note_switch,
+note_error, timing_line, timing_health.
 
 :func:`install` (at server start) adds a logging handler that keeps the last :data:`MAX_LINES` lines,
 numbered, with secrets masked (:func:`mask`: ``sse.redact`` plus the configured API keys).
@@ -38,7 +38,8 @@ from ..sse import redact
 
 __all__ = [
     "MAX_LINES", "MAX_REQUESTS", "LogLine", "LogBuffer", "LOGS", "RequestSummary", "RequestLog", "REQUESTS",
-    "RequestRecorder", "install", "uninstall", "stopping", "mask", "set_secrets", "set_account_secrets", "secret_values", "note", "note_upload_limit", "note_switch", "note_error",
+    "RequestRecorder", "install", "uninstall", "stopping", "mask", "set_secrets", "set_account_secrets", "secret_values", "current", "note",
+    "note_upload_limit", "note_switch", "note_error",
     "timing_line", "timing_health",
 ]
 
@@ -356,6 +357,11 @@ class RequestLog:
 
 REQUESTS = RequestLog()
 _CURRENT: contextvars.ContextVar[RequestSummary | None] = contextvars.ContextVar("qwen_proxy_request", default=None)
+
+
+def current() -> RequestSummary | None:
+    """The summary of the request being served, or None outside one."""
+    return _CURRENT.get()
 
 
 def note(**fields: Any) -> None:

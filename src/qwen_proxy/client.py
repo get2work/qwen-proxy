@@ -17,7 +17,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
-from . import fallback, timing as timings
+from . import accounts, fallback, timing as timings
 from .account_runtime import DEFAULT_WEB, DefaultWeb, WebAccount
 from .stall import StallWatch, guarded
 
@@ -61,6 +61,7 @@ from .errors import (
 from .keep import KeepFilter
 from .payload import MEDIA_CHAT_TYPES, build_prompt, completion_payload, thinking_mode_of
 from .refusals import decide_early, looks_like_refusal, parse_detect, parse_patterns
+from .send_log import CALLER, SENDS, WEB, Send
 from .settings import Settings, get_settings
 from .sse import ChunkDecoder, SseDump, iter_sse_json, may_be_model_limit, model_limit_name, quota_error, raise_for_answer
 
@@ -98,6 +99,12 @@ class _TurnInfo:
     release: Callable[[], None] | None = None  # gives the concurrency slot back (before a video is polled)
     timing: timings.Timing = dataclasses.field(default_factory=timings.Timing)
     stall: float = 0.0              # QWEN_PROXY_STALL_TIMEOUT for this turn; 0 = never cut
+    # For the record of sends (send_log): the model asked for, what the turn is for, whether its chat is new, and the send.
+    asked: str | None = None
+    kind: str = "turn"
+    new_chat: bool | None = None
+    send: Send | None = None
+    decoder: ChunkDecoder | None = None
 
 
 @dataclasses.dataclass
@@ -207,6 +214,13 @@ def _visible_text(request: ChatRequest) -> bool:
     # Internal TTS repeats and rollover summaries aren't answers for the caller.
     return (request.chat_type not in MEDIA_CHAT_TYPES and request.fallback
             and not (request.followup and request.history is None))
+
+
+def _send_kind(request: ChatRequest) -> str:
+    """What a turn is for (send_log): one of the two internal ones above, or a client's."""
+    if not request.fallback:
+        return "speech"
+    return "summary" if request.followup and request.history is None else "turn"
 
 
 def _media_kind(chat_type: str) -> Any:
@@ -332,7 +346,8 @@ class QwenClient:
                     timing.queued = queued + slot.waited
                     _note_queued(timing.queued)
                     timing.attempt()
-                info = _TurnInfo(detect=detect, patterns=patterns, release=slot.release, timing=timing, stall=stall)
+                info = _TurnInfo(detect=detect, patterns=patterns, release=slot.release, timing=timing, stall=stall,
+                                 asked=plan.requested, kind=_send_kind(request))
                 streamed = False
                 undo: str | None = None
                 error: QwenError | None = None
@@ -353,11 +368,11 @@ class QwenClient:
                     undo = self._undo(target, can_leave)
                     # The last send allowed returns even a refusal: there is nothing to send it to.
                     info.may_retry = detect != "off" and undo is not None and plan.has_next("refusal") and budget.left > 0
-                    streamed = True
+                    streamed, info.new_chat = True, target.created
                     # After _turn parses tools and decides retries, before chat reuse keys the visible reply.
                     keep = KeepFilter() if _visible_text(attempt) else None
-                    turn = self._turn(attempt, chat_id=target.chat_id, prompt=build_prompt(attempt), chat_mode=chat_mode,
-                                      info=info)
+                    turn = self._recorded(info, self._turn(attempt, chat_id=target.chat_id, prompt=build_prompt(attempt),
+                                                           chat_mode=chat_mode, info=info))
                     try:
                         async for event in turn:
                             if note and plan.fell_back and isinstance(event, _ANSWER_EVENTS):
@@ -399,6 +414,8 @@ class QwenClient:
                         REFUSALS.branch_accepted()  # Qwen answered the branch, if only with another refusal
                 except QwenError as exc:
                     error = budget.last_error = exc
+                    if not streamed and known is None:
+                        SENDS.limit(exc, account=self._owner(request.token), model=model)  # met by the chat's creation
                     rejected = streamed and fallback.is_rejection(exc)
                     if rejected and target.action == "edit":
                         REFUSALS.branch_failed(exc)
@@ -595,6 +612,32 @@ class QwenClient:
         CHATS.set_title(chat_id, title)
         logger.debug("Titled chat %s: %s", chat_id, title)
 
+    @staticmethod
+    async def _recorded(info: _TurnInfo, turn: AsyncIterator[StreamEvent]) -> AsyncIterator[StreamEvent]:
+        """The events of ``turn``, with how it ended in the record of sends."""
+
+        def ended(how: str | BaseException) -> None:
+            if info.send is None or info.decoder is None:
+                return  # it was not sent
+            decoder = info.decoder
+            # The limit's own sentence can come as an answer: only what went on to the caller shows there was one.
+            began = info.output if isinstance(how, (QuotaExhausted, ModelQuotaExhausted)) \
+                else bool(decoder.events or decoder.function_calls or decoder.video_task)
+            info.send.end(how, usage=decoder.reported, began=began)
+
+        try:
+            async for event in turn:
+                if isinstance(event, ErrorEvent):
+                    ended(event.error)
+                elif isinstance(event, DoneEvent):
+                    ended("refusal" if info.refused else "ok")
+                yield event
+        except BaseException as exc:  # a client that left is a CancelledError or a GeneratorExit
+            ended("refusal" if isinstance(exc, _Refused) else exc)
+            raise
+        finally:
+            await _aclose(turn)
+
     async def _turn(
         self, request: ChatRequest, *, chat_id: str, prompt: str, chat_mode: ChatMode, info: _TurnInfo | None = None,
     ) -> AsyncIterator[StreamEvent]:
@@ -624,6 +667,11 @@ class QwenClient:
         dump = SseDump(folder) if folder else None
         timing = info.timing
         timing.send(thinking_mode_of(payload["messages"][0]["feature_config"]))
+        info.decoder = decoder
+        info.send = timing.sending = SENDS.send(
+            account=self._owner(request.token), route=WEB, model=request.model, asked=info.asked or request.model,
+            kind=info.kind, after=timing.sending, chat_type=request.chat_type, new_chat=info.new_chat, chars=len(prompt))
+        info.send.begin()
         watch = StallWatch(info.stall, decoder, timing, chat_id, self.account)
         raw = self._transport.stream(completion_path(chat_id), payload, token=request.token)
         try:
@@ -1108,16 +1156,21 @@ class QwenClient:
         raised without asking."""
         from .upload import upload
 
-        usage, own = self.account.usage, self._own_login(token)
+        usage, own, owner = self.account.usage, self._own_login(token), self._owner(token)
         before, known = usage.upload, usage.upload_limit() if own else None
         if known is not None:
             _note_upload_limit(known)
             raise known
+        started, asked = SENDS.clock(), []
         try:
-            uploaded = await upload(self._transport, source, token=token)
-        except RateLimited as exc:
-            self._upload_refused(exc, token)
+            uploaded = await upload(self._transport, source, token=token, asking=asked.append)
+        except BaseException as exc:
+            if asked:
+                SENDS.upload(owner, started, asked[0], exc)
+            if isinstance(exc, RateLimited):
+                self._upload_refused(exc, token)
             raise
+        SENDS.upload(owner, started, asked[0])
         if own:
             usage.note_upload_ok(before)
         return uploaded
@@ -1130,6 +1183,12 @@ class QwenClient:
             return True
         _, key = default_login(self.settings)
         return bool(key) and KEYS.holds(key, token)
+
+    def _owner(self, token: str | None) -> str:
+        """Whose sends and uploads with ``token`` are, in the record of them (``send_log``)."""
+        if self.account.id is not None:
+            return self.account.id
+        return accounts.DEFAULT if self._own_login(token) else CALLER
 
     def _upload_refused(self, exc: RateLimited, token: str | None) -> None:
         _note_upload_limit(exc)
@@ -1156,6 +1215,7 @@ class QwenClient:
                     await parse_file(self._transport, uploaded, token=token)
                 except RateLimited as exc:
                     self._upload_refused(exc, token)
+                    SENDS.limit(exc, account=self._owner(token))
                     raise
             return uploaded
         finally:
@@ -1164,7 +1224,7 @@ class QwenClient:
     async def speech(self, request: SpeechRequest) -> SpeechResult:
         from .tts import speech
 
-        return await speech(self, request)
+        return await speech(self, request, owner=self._owner(request.token))
 
     async def tts_config(self, token: str | None = None) -> JsonDict:
         from .tts import tts_config

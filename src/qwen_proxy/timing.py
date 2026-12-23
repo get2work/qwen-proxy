@@ -53,6 +53,9 @@ class Timing:
     empty_chunks: int = 0         # chunks of the reply in use that decoded to nothing
     alternative_chunks: int = 0   # chunks of another response (an A/B alternative), set aside
     stalls: int = 0               # attempts the stall guard ended (QWEN_PROXY_STALL_TIMEOUT)
+    # The request's latest send (send_log.Send), for the transports, which know when they post it again. No field: a
+    # request's summary copies those.
+    sending = None
 
     def failed(self) -> None:
         """The open attempt, if any, did not answer: its time so far is retry time. Its stamps go too, or the phases

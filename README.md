@@ -462,6 +462,7 @@ qwen-proxy reads what chat.qwen.ai shows under Settings → Usage: your plan, th
 qwen-proxy usage                  # a summary
 qwen-proxy usage --json           # the /v1/usage object
 qwen-proxy usage reset [GRANT_ID] # use a reset card (asks first; --yes to skip the question)
+qwen-proxy usage history          # what qwen-proxy itself sent, and the limits it met (--days N, --json)
 ```
 
 <details>
@@ -486,6 +487,24 @@ It reads from Qwen's usage service (`sg-entitlement.qwen.com` and `sg-member.qwe
 - or with `POST /v1/usage/reset` and the body `{"grant_id": "...", "confirm": true}`. That API route answers 403 `reset_disabled` until you run `qwen-proxy config set QWEN_PROXY_ALLOW_API_RESET 1`; the dashboard cannot change that setting.
 
 Every use is logged at WARNING.
+
+</details>
+
+### What qwen-proxy sent
+
+Qwen has no usage meter for ordinary chat, so qwen-proxy keeps its own record in `~/.qwen-proxy/sends.db` (next to `config.env`). `qwen-proxy usage history` prints it per account and model: how much was sent, and how much went out between one limit and the next. It asks Qwen nothing, and it knows only what went through this proxy: chats in Qwen's own page or app count toward the same limits and are not in it. It says `not enough data yet` where a percentage of the chat limit would be, because Qwen does not publish that limit.
+
+<details>
+<summary><b>Details:</b> what is recorded, what never is, and how long it is kept</summary>
+
+- **Sends**: one row for every request that asks Qwen for an answer, so a retry, a backup model, a rollover's summary and a Qwen Code attempt are rows of their own. Each has the time, account id, route, the model sent and asked for, what it was for, new chat or follow-up, whether Qwen took it, how it ended, the token counts Qwen reported (empty when it reported none, never 0), the characters sent, the project name and the request id.
+- **Limits**: one row per limit, from the first refusal until something gets through again, however often it is met in between and across restarts: a model's limit, the account's chat limit, the upload limit, the Qwen Code quota and rate limit, captchas that stopped a request, and hard blocks. With the reset time when Qwen gave one.
+- **Uploads**: the size of each file Qwen was asked to take, and whether it took it.
+- **Never**: message text, chat titles, file names, URLs, emails, tokens, API keys or a hash of one, and error messages. A model name that does not look like one is recorded as `(other)`. Requests with an API key of the caller's own are kept together under `api-key`, apart from your accounts.
+
+Rows are kept for 180 days, and the oldest quarter is dropped sooner when the file is over 100 MB. A file that is damaged or in an older format is renamed to `sends.db.corrupt-<time>` and a new one is started. If the file cannot be written, requests go on, one warning is logged, and what is sent meanwhile is missing from the record.
+
+`qwen-proxy config set QWEN_PROXY_SEND_LOG 0` turns it off; then nothing is written. Delete `sends.db` to drop what is there.
 
 </details>
 
@@ -1457,10 +1476,11 @@ Grouped as on the dashboard's Settings tab. Click a group to open it.
 </details>
 
 <details>
-<summary><b>Updates and usage</b>: the update check and reset cards over the API</summary>
+<summary><b>Updates and usage</b>: the update check, the record of sends and reset cards over the API</summary>
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `QWEN_PROXY_SEND_LOG` | `1` | Keep a [record of what goes to Qwen](#what-qwen-proxy-sent) and of the limits it meets in `sends.db`: times, models, counts and sizes, never text. `0` = nothing is written |
 | `QWEN_PROXY_UPDATE_CHECK` | `on` | Look for a newer commit on GitHub at start and every 12 hours ([Updates](#updates)); `off` = no request at all |
 | `QWEN_PROXY_UPDATE_REPO` | `https://github.com/get2work/qwen-proxy` | The repository whose `main` the update check compares with (dashboard: read-only) |
 | `QWEN_PROXY_ALLOW_API_RESET` | `0` | Allow `POST /v1/usage/reset` to use a [reset card](#usage-and-limits). Set it with `qwen-proxy config set` only (the dashboard shows it read-only) |
@@ -1507,7 +1527,7 @@ qwen-proxy chats {list [--older-than AGE] [--project NAME] [--all]
                   | forget ID... | path}
 qwen-proxy code {login [--no-browser] | status | logout}
 qwen-proxy doctor [--browser PATH]
-qwen-proxy usage [--json] [--browser PATH] [reset [GRANT_ID] [--yes]]
+qwen-proxy usage [--json] [--browser PATH] [history [--days N] [--json] | reset [GRANT_ID] [--yes]]
 qwen-proxy update [--check]
 qwen-proxy --version
 ```
