@@ -329,7 +329,7 @@ def test_unbalanced_json_outside_an_envelope_is_not_repaired(text, caplog):
 
 
 def test_broken_declared_call_still_warns(caplog):
-    text = envelope('{"name": "' + EXEC + '", "arguments": {"code": "a" "b"}}')
+    text = envelope('{"name": "' + EXEC + '", "arguments": {"code" "a" "b"}}')
     got, visible, [message] = warnings(text, caplog)
     assert got == [] and visible == text and "not valid JSON" in message
 

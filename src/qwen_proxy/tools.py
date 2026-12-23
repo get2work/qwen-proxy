@@ -160,6 +160,29 @@ _LIST_CLOSE = re.compile(r"\s*</tool_calls>")
 _CALL_START = re.compile(r'\{[\s,]*"(?:tool_calls|name|tool|function)"\s*:')
 _CLOSERS = re.compile(r"[\s}\]]*")
 _RAW = re.compile(r'\\.|["{}\[\]]', re.DOTALL)
+# Quotes that no backslash escapes; the first only where a string can end.
+_CLOSING = re.compile(r'(?<!\\)(?:\\\\)*"(?=\s*[,}\]])')
+_STRAY = re.compile(r'(?<!\\)((?:\\\\)*)"')
+_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
+_COLON = re.compile(r"\s*:\s*")
+_ESCAPE = re.compile(r"\\.", re.DOTALL)
+_LIST_END = re.compile(r"[ \t}\]]*(?:\r?\n|\Z)")
+# How a batch puts blanks after a colon and a comma. Other blanks before a string with stray quotes can be its own start:
+# its first quote was lost, and a later one took its place.
+_SPACING = re.compile(r'"name"\s*:([ \t]*)"[^"\\]*"\s*,([ \t]*)"')
+# In a string with stray quotes: a key and its value, also with one of the key's quotes lost or a character too many, or
+# a quote that can be the string's real first one.
+_KEY_INSIDE = re.compile(r'\A\s+"|"\s*:\s*(?:["{\[\d-]|true|false|null)|"[\s}\]]*,[\s{]*"[^"\n]{0,64}:\s*"')
+# The same for a list item, or for a key that no schema names: a quote where a string could start or end.
+_ITEM_INSIDE = re.compile(r'"\s*["\],}:]|[,\[{]\s*"')
+# Two list items whose comma became another character, a backslash too.
+_ITEM_SEAM = re.compile(r'"\s*(?:\\?[^\s"]\s*)?"')
+# The same at the end. A line break is only layout.
+_BLANK_END = re.compile(r'"[ \t]+[,}\]]')
+_SCALAR = re.compile(r"-?\d[\d.eE+-]*|true|false|null|NaN|-?Infinity")
+# The first name of a call or batch, and a name that may be logged.
+_FIRST_NAME = re.compile(r'(?P<batch>\{[\s,]*"tool_calls"\s*:\s*\[[\s,]*)?\{\s*"name"\s*:\s*"(?P<name>[^"\\]+)"')
+_IDENTIFIER = re.compile(r"[A-Za-z_][\w.-]*", re.ASCII)
 _ITEM_AFTER = re.compile(r"\s*[,\]]")
 _SALVAGES = 4
 """Broken envelopes per reply read call by call: each read may run to the end of the text."""
@@ -169,10 +192,16 @@ _UNWRAP = 2
 """Wrapper levels around a call that are removed ({"name": "UseTool", "arguments": {CALL}})."""
 _REPAIRS = 3
 """Missing brackets added to a ``{"tool_calls": ...}`` envelope; more and it is not taken for a call."""
+_QUOTE_STEPS = 60_000
+"""Work per reply on batches with unescaped quotes; a batch that needs more stays text."""
+_READINGS = 16
+"""Readings of one such batch that are looked at; one with more stays text."""
 _CLOSER = {"{": "}", "[": "]"}
 _ARGUMENT_KEYS = ("arguments", "parameters", "function")
 _REPEATED = "it gives a name or arguments twice in one object, and it is not one batch that checks out"
 _SHORT = "its calls lack their closing brace, and it is not one batch that checks out"
+_QUOTED = "it is not valid JSON, and its quotes do not leave exactly one reading that checks out"
+_WHOLE = (_REPEATED, _SHORT, _QUOTED)  # a batch rejected as one piece
 _MID_SENTENCE = "it sits mid-sentence, so it was taken for an example"
 
 
@@ -454,6 +483,8 @@ class _Scanner:
         self.failed: set[int] = set()
         self.guarded: set[int] = set()  # broken batches that must not be rescanned item by item
         self.short: set[int] = set()  # batches with calls that lack their }, past _REPAIRS: all of one or nothing
+        self.steps = _QUOTE_STEPS
+        self._closing: list[int] | None = None
         self._first_start: int | None = None
         self._pos: list[int] | None = None
         self._pairs: list[int] | None = None
@@ -476,6 +507,12 @@ class _Scanner:
         k = bisect.bisect_left(self._pairs, start)
         stop = self.object_end(start)
         return k < len(self._pairs) and (not stop or self._pairs[k] < stop[0])
+
+    def closing(self) -> list[int]:
+        """Every quote that can end a string."""
+        if self._closing is None:
+            self._closing = [m.end() - 1 for m in _CLOSING.finditer(self.text)]
+        return self._closing
 
     def object_end(self, start: int) -> tuple[int, int] | None:
         """End (exclusive) of the ``{...}`` at ``start`` and how many ``}`` are missing at the end of text.
@@ -855,6 +892,8 @@ def _finite_number(raw: str) -> float:
 
 _DECODER = json.JSONDecoder(strict=False, parse_constant=_no_constant)
 _DIRECT_DECODER = json.JSONDecoder(object_pairs_hook=_unique_object, parse_constant=_no_constant, parse_float=_finite_number)
+_QUOTED_DECODER = json.JSONDecoder(strict=False, object_pairs_hook=_unique_object, parse_constant=_no_constant,
+                                   parse_float=_finite_number)
 
 
 def _valid_strings(value: Any) -> bool:
@@ -1358,6 +1397,214 @@ def _missing_args_batch(text: str, tools: list[OpenAITool]) -> tuple[list[ToolCa
     return list(calls.values()), re.sub(r"\n{3,}", "\n\n", text[:head.start()]).strip()
 
 
+def _quote_readings(text: str, start: int, scanner: _Scanner) -> list[Any] | None:
+    """Every way to read ``text[start:]`` as one envelope when any quote in a string of some call's arguments may be a
+    literal one; None when that takes more than :data:`_QUOTE_STEPS` or :data:`_READINGS`.
+
+    A reading is a chain ``(before, start, end, put)`` of changes, last first: ``put`` replaces the text; None is the
+    inside of a string, False of one in a list. Keys and strings outside the arguments must be intact, and spare commas
+    may stand only between calls: `"say "hi",}` can as well be a last quote that became a comma."""
+    size = len(text)
+
+    def structure(i: int, frame: Any, fresh: bool, edits: Any) -> tuple[int, Any, Any] | None:
+        """Read on from inside ``frame`` (bracket, in arguments, parent) to the next string that may hold quotes, or to
+        the end. ``fresh``: nothing in the bracket yet."""
+        while True:
+            scanner.steps -= 1
+            gap = _GAP.match(text, i)
+            commas, at, i = gap[0].count(","), i, gap.end()
+            ch = text[i:i + 1]
+            if not ch:  # the envelope's } may be missing
+                return (size, None, (edits, size, size, "}")) if not (frame[2] or fresh or commas) else None
+            if frame[1] and commas > (not fresh and ch not in "}]"):
+                return None
+            if ch in "}]":
+                if ch != _CLOSER[frame[0]]:
+                    return None
+                if commas:
+                    edits = (edits, at, i, "")
+                i, frame, fresh = i + 1, frame[2], False
+                if frame is None:
+                    return (size, None, edits) if _SPACE.match(text, i).end() == size else None
+                continue
+            if not fresh and not commas:
+                return None
+            if commas > (not fresh):
+                edits = (edits, at, i, "" if fresh else ",")
+            inside = frame[1]
+            if frame[0] == "{":
+                key = _STRING.match(text, i)
+                colon = key and _COLON.match(text, key.end())
+                if not colon:
+                    return None
+                inside = inside or key[0] in ('"arguments"', '"parameters"')
+                i = colon.end()
+                ch = text[i:i + 1]
+            if ch in ("{", "["):
+                i, frame, fresh = i + 1, (ch, inside, frame), True
+                continue
+            if ch == '"' and frame[1]:
+                return i, frame, edits
+            value = (_STRING if ch == '"' else _SCALAR).match(text, i)
+            if not value:
+                return None
+            i, fresh = value.end(), False
+
+    readings: list[Any] = []
+    first = structure(start + 1, ("{", False, None), True, None)
+    todo = [first] if first else []
+    while todo:
+        i, frame, edits = todo.pop()
+        if i == size:
+            readings.append(edits)
+            if len(readings) > _READINGS:
+                return None
+            continue
+        closing = scanner.closing()
+        for k in range(bisect.bisect_right(closing, i), len(closing)):
+            if scanner.steps <= 0:
+                return None
+            node = structure(closing[k] + 1, frame, False, (edits, i + 1, closing[k], None if frame[0] == "{" else False))
+            if node:
+                todo.append(node)
+    return readings
+
+
+def _lacks(value: Any, schema: Any) -> bool:
+    """Whether a required key is missing, or a string is not in its enum, anywhere in ``value``."""
+    if not isinstance(schema, dict):
+        return False
+    if isinstance(value, str):
+        return isinstance(schema.get("enum"), list) and value not in schema["enum"]
+    if isinstance(value, list):
+        return any(_lacks(item, schema.get("items")) for item in value)
+    if not isinstance(value, dict):
+        return False
+    props, required = schema.get("properties"), schema.get("required")
+    return isinstance(required, list) and any(isinstance(key, str) and key not in value for key in required) or (
+        isinstance(props, dict) and any(_lacks(item, props.get(key)) for key, item in value.items()))
+
+
+def _declared(value: Any, schema: Any, keys: set[str]) -> bool:
+    """Whether every object in ``value`` has declared properties; their names go to ``keys``."""
+    if isinstance(value, list):
+        items = schema.get("items") if isinstance(schema, dict) else None
+        return all([_declared(item, items, keys) for item in value])
+    if not isinstance(value, dict):
+        return True
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict):
+        return False
+    keys.update(props)
+    return all([_declared(item, props.get(key), keys) for key, item in value.items()])
+
+
+def _spans(reading: Any) -> Iterator[tuple[int, int, bool]]:
+    """Inside of each argument string of a reading (:func:`_quote_readings`), last first, and whether it is in a list."""
+    while reading:
+        reading, start, end, put = reading
+        if not isinstance(put, str):
+            yield start, end, put is False
+
+
+def _inner_quotes(text: str, start: int, names: set[str], schemas: dict[str, dict[str, Any] | None],
+                  scanner: _Scanner) -> list[tuple[str, dict[str, Any]]] | None:
+    """The calls of the envelope at ``start`` that ends the reply, when unescaped quotes in its argument strings are its
+    only damage (``decode("latin1")``, live 2026-12-23). Empty when it must stay text, None when it is no such batch.
+
+    A string can always run on over the strings after it, so nearly every batch has other readings. Only one in which a
+    call lacks a required argument, or has a string its enum does not list, is ruled out. A key the schema does not know
+    rules out nothing. The one reading left is still refused when a string in it holds what looks like the next key,
+    item or call: those were damaged in another way, and the string ran on over them. So is one with other blanks around
+    any argument string than the batch has elsewhere: it can have lost its own first or last quote."""
+    tail = text.rstrip()
+    if not tail.endswith("]") and not (tail.endswith("}") and tail[:-1].rstrip().endswith("]")):
+        return None
+    readings = _quote_readings(text, start, scanner)
+    if readings is not None and not all(any(_STRAY.search(text, a, b) for a, b, _ in _spans(r)) for r in readings or [None]):
+        return None  # it reads without a stray quote, or not at all: the damage is something else
+    only: tuple[Any, Any, set[str], bool] | None = None
+    for reading in readings or []:
+        pieces, stop, edits = [], len(text), reading
+        while edits:
+            edits, a, b, put = edits
+            pieces += [text[b:stop], put if isinstance(put, str) else _STRAY.sub(r'\1\\"', text[a:b])]
+            stop = a
+        pieces.append(text[start:stop])
+        try:
+            value = _QUOTED_DECODER.decode("".join(reversed(pieces)))
+        except (ValueError, RecursionError):
+            return []
+        keys = {"name", "arguments", "parameters"}
+        fits = known = True
+        for item in value["tool_calls"] if _is_wrapper(value) else []:
+            call = _name_args(item, bare=False)
+            while call:
+                schema = schemas.get(_resolve(call[0], names, quiet=True) or "") or {}
+                fits = fits and not _lacks(call[1], schema)
+                declared = _declared(call[1], schema, keys)
+                call = _nested_call(call[1])
+                known = known and (declared or call is not None)  # a wrapper's arguments are checked as the inner call's
+        if fits:
+            if only:
+                return []
+            only = value, reading, keys, known
+    if not only or not _is_wrapper(only[0]) or only[0].keys() != {"tool_calls"}:
+        return []
+    value, reading, keys, known = only
+    alt = "|".join(re.escape(key) for key in keys)
+    swallowed = re.compile(rf'"(?:[\s}}\]]*,[\s,{{}}\[\]]*|\s+)(?:"(?:{alt})\b|(?:{alt})")|"(?:tool_calls|arguments|parameters)"')
+    blanks = dict(zip(":,", spacing.groups() if (spacing := _SPACING.search(text, start)) else "  ")) | {"[": ""}
+    for a, b, listed in _spans(reading):
+        i = a - 1
+        while text[i - 1] in " \t":
+            i -= 1
+        if text[i:a - 1] != blanks.get(text[i - 1], text[i:a - 1]) or _BLANK_END.match(text, b):
+            return []
+        if _STRAY.search(text, a, b):
+            inside = _ESCAPE.sub("_", text[a:b])  # an escaped quote is text for certain
+            if (_KEY_INSIDE.search(inside) or swallowed.search(inside)
+                    or (listed or not known) and _ITEM_INSIDE.search(inside) or listed and _ITEM_SEAM.search(text, a, b)):
+                return []
+    calls = []
+    for item in value["tool_calls"]:
+        call = _as_call(item, names, bare=False)
+        checked = _offered_call({"name": call[0], "arguments": call[1]}, schemas) if call else None
+        if not checked:
+            return []
+        calls.append((checked["name"], checked["arguments"]))
+    return calls
+
+
+def _items_whole(text: str, start: int) -> bool:
+    """Whether every item of the envelope at ``start`` reads on its own up to the list's end and that ends the line: then
+    no quote of it is damaged, only what stands between or after the items."""
+    i = _SPACE.match(text, _ENVELOPE.match(text, start).end()).end() + 1
+    try:
+        while not text.startswith("]", i := _GAP.match(text, i).end()):
+            _, i = _DECODER.raw_decode(text, i)
+    except (ValueError, RecursionError):
+        return False
+    return _LIST_END.match(text, i) is not None
+
+
+def _later_batch(text: str, start: int, pairs: bool) -> int:
+    """Where a later batch starts that reads whole to the end of the reply, else ``start``."""
+    at = text.rfind("{", start + 1, max(text.rfind('"tool_calls"'), 0))
+    if at >= 0 and _ENVELOPE.match(text, at):
+        read = _read_object(text, at, _Scanner(text, pairs))
+        if read and _CLOSERS.fullmatch(text, read[0]):
+            return at
+    at = text.rfind("\n[", start) + 1
+    if at:
+        try:
+            _DECODER.decode(text[at:])
+            return at
+        except (ValueError, RecursionError):
+            pass
+    return start
+
+
 def _tagged_head(text: str) -> re.Match[str] | None:
     """Find a possible batch terminator, ignoring literal tags inside argument strings."""
     if "<" not in text or not (head := _ENVELOPE.search(text)):
@@ -1534,7 +1781,7 @@ def _name_args(obj: Any, *, bare: bool) -> tuple[str, dict[str, Any]] | None:
     return name, args
 
 
-def _resolve(name: str, names: set[str]) -> str | None:
+def _resolve(name: str, names: set[str], quiet: bool = False) -> str | None:
     """The declared tool ``name`` means: itself, or the one tool whose name ends with ``_`` + ``name``.
 
     Qwen drops a client's prefix (``run_script`` for ``mcp__road_tip__salute_run_script``, live 2026-12-17).
@@ -1547,7 +1794,8 @@ def _resolve(name: str, names: set[str]) -> str | None:
     matches = [known for known in names if known.endswith("_" + name)]
     if len(matches) != 1:
         return None
-    log.info("tool name %r resolved to %r", name, matches[0])
+    if not quiet:
+        log.info("tool name %r resolved to %r", name, matches[0])
     return matches[0]
 
 
@@ -1849,6 +2097,7 @@ def _json_calls(
     runs: list[tuple[int, int]] = []  # those without the wrapper that hold several calls
     unread: set[int] = set()  # where a run starts that does not parse
     encoded = r'\"tool_calls\"' in text
+    later = -1  # a batch at the end that is read on its own
     pos = text.find("{")
     while pos != -1:
         # Escaped quotes can make every brace inside this string look open through EOF.
@@ -1908,6 +2157,26 @@ def _json_calls(
                 # Closers after it that close prose before it make it part of that code, not the reply's tail.
                 if read and not _brackets_closed(text, pos, blocked + [(f.start, f.end) for f in found]):
                     read = None
+        if read is None and envelope and not keyed:
+            if later < 0:
+                later = _later_batch(text, pos, pairs)
+            try:
+                calls = _inner_quotes(text, pos, names, schemas, scanner) if later <= pos else None
+            except RecursionError:
+                calls = []
+            if calls == [] and _items_whole(text, pos):
+                calls = None
+            if calls is not None:
+                end = len(text.rstrip())
+                data.append((pos, end))
+                spans.append(data[-1])
+                fenced = sum(1 for _ in _FENCE.finditer(text, 0, pos)) % 2
+                # Only the first call-shaped object: a later one can stand in a string of a batch that was not read.
+                if calls and pairs and not fenced and pos == _CALL_START.search(text).start():
+                    found.extend(_Found(pos, end, name, args) for name, args in calls)
+                else:
+                    rejected.append((pos, end, _QUOTED))
+                break
         if read is None and pos in scanner.guarded:
             scanned_end = scanner.object_end(pos)
             direct_end = max(direct_end, scanned_end[0] if scanned_end else len(text))
@@ -2157,12 +2426,44 @@ def _call_signs(names: list[str]) -> re.Pattern[str]:
     return re.compile(rf'"(?:name|tool|function)"\s*:\s*"(?:{alt})"|<function=(?:{alt})[>\s]|\[Tool call:\s*(?:{alt})\]')
 
 
+def _last_call(text: str, removed: list[tuple[int, int]], rejected: list[tuple[int, int, str]]) -> re.Match[str] | None:
+    """The call or batch left in ``text`` that ends it, outside a fence and where an intact one would run."""
+    size = len(text.rstrip())
+    if not text.endswith(("}", "]", "</tool>"), 0, size):
+        return None
+    closers = text[len(text.rstrip(" \t\r\n,}]")):]
+    line = text.rfind("\n", 0, len(text) - len(closers)) + 1 if closers.count("}") > 1 else size
+    scanner = _Scanner(text)
+    fences = [m.start() for m in _FENCE.finditer(text)]
+    whole = {start for start, end, why in rejected if why == _QUOTED and end == size}
+    for match in _FIRST_NAME.finditer(text):
+        start = match.start()
+        if bisect.bisect_left(fences, start) % 2 or _inside(start, removed):
+            continue
+        stop = scanner.object_end(start)
+        end = stop[0] if stop else size
+        # Damaged strings hide where it ends; one on the last line, up to a batch's closers, is no example in prose.
+        if (start in whole or end >= size or match["batch"] and start >= line
+                or _CLOSERS.fullmatch(text, end) and _starts_statement(text, start)):
+            return match
+    return None
+
+
 def _warn_leftovers(text: str, names: list[str], removed: list[tuple[int, int]],
                     rejected: list[tuple[int, int, str]]) -> None:
     """Log what still looks like a call to an offered tool after parsing, so a leak into the answer shows."""
     left = [m for m in _call_signs(names).finditer(text) if not _inside(m.start(), removed)]
     if not left:
-        return
+        last = _last_call(text, removed, rejected)
+        if not last:
+            return
+        name = last["name"]
+        if not _resolve(name, set(names), quiet=True):
+            if last["batch"]:
+                log.warning("the model called a tool this request did not offer: %s",
+                            name[:64] if _IDENTIFIER.fullmatch(name) else "(not a tool name)")
+            return
+        left = [last]
     first = left[0].start()
     reason = next((why for start, end, why in rejected if start <= first < end),
                   "it is not valid JSON in a call shape")
@@ -2265,7 +2566,7 @@ def split_tool_calls(text: str, tools: list[OpenAITool], *,
         # A dropped wrapper is reported above; whatever it nests is not reported again.
         _warn_leftovers(text, names, removed + [(start, end) for start, end, _ in dropped], rejected)
     if not calls and not native_spans:
-        whole = any(why in (_REPEATED, _SHORT) for _, _, why in rejected)
+        whole = any(why in _WHOLE for _, _, why in rejected)
         stripped = _strip_lone_openers(text) if names and not whole else text
         if stripped != text:
             return [], re.sub(r"\n{3,}", "\n\n", stripped).strip()

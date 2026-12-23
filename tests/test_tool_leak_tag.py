@@ -161,10 +161,9 @@ def test_an_element_that_cannot_be_recovered_keeps_the_envelope_as_text_and_warn
     assert "tool call left in the reply text" in warning
 
 
-def test_an_undeclared_tool_stays_text_without_a_warning(caplog):
-    # As for a well-formed call of a tool that was not offered: nothing of an offered tool is left to report.
+def test_an_undeclared_tool_stays_text_and_only_its_name_is_logged(caplog):
     text = COLON_LINE + "\n\n" + C.replace('"read_file"', '"read_everything"')
-    assert split(text, caplog) == ([], text, [])
+    assert split(text, caplog) == ([], text, ["the model called a tool this request did not offer: read_everything"])
 
 
 def test_a_broken_envelope_mid_sentence_stays_an_example(caplog):
@@ -890,7 +889,7 @@ def test_a_bare_value_an_optional_parameter_could_take_stays_text(bare, caplog):
 
 def test_a_flattened_call_of_an_unknown_tool_stays_text(caplog):
     text = FLAT_OPENING + "\n\n" + flat('{"name": "fetch_page": "https://a", "max_chars": 1}')
-    assert split(text, caplog, FLAT_TOOLS) == ([], text, [])
+    assert split(text, caplog, FLAT_TOOLS) == ([], text, ["the model called a tool this request did not offer: fetch_page"])
 
 
 @pytest.mark.parametrize("where", SHOWN.values(), ids=SHOWN.keys())
@@ -1080,7 +1079,8 @@ def test_direct_needs_an_exact_tool_and_known_schema(caplog):
         assert split(text, caplog, offered)[:2] == ([], text)
     offered = [_schema_tool("group_find_item", {"pattern": S, "glob": S}, ["pattern"])]
     text = flat('{"name":"find_item":{"pattern":"x"}}', tail="]}")
-    assert split(text, caplog, offered) == ([], text, [])
+    got, left, [warning] = split(text, caplog, offered)  # a short name
+    assert (got, left) == ([], text) and "tool call left in the reply text" in warning
 
 
 def test_direct_requires_every_member_and_the_list_to_close(caplog):

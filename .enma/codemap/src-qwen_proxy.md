@@ -572,6 +572,24 @@ quote: "quote:b102219cb4a44d26"
 written: "2026-12-23"
 commit: "e792729"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/rollover.py"
+symbol: "_has_tool_call"
+ordinal: 0
+kind: "how"
+text: "summary_problem already rejects a leading _ENVELOPE and native markup. For offered tools, use tools._tagged_head/_tagged_batch for prefixed tagged recoveries, then _missing_args_batch (an arguments { missing, whatever prose precedes it), and keep _find even when these fail. A batch that _find rejected for a reason in tools._WHOLE also counts as a call unless more than PROSE_LIMIT prose follows its end (an example): _REPEATED (calls run together, with or without the wrapper), _SHORT (too many calls without their own }, where an envelope would run), _QUOTED (unescaped quotes, more or fewer than one good reading; only at the reply's end). One quoted inline is _MID_SENTENCE and accepted. split_tool_calls instead skips _find for tagged ones and may log reply excerpts via _warn_leftovers. Tests: test_rollover.py (714-character raw path via decide, fallback, excerpt suppression, repeated pairs), test_missing_args_open.py -k \"summary or rejected\", test_inner_quotes.py -k summary."
+evidence: "`if _missing_args_batch(body, tools)[0]:`"
+hash: "span2:9f253842a6640c1c"
+quote: "quote:b102219cb4a44d26"
+written: "2026-12-23"
+commit: "ce96ca2"
+by: "coder"
 ---
 
 ---
@@ -783,6 +801,24 @@ quote: "quote:7d51c9bd7b068db5"
 written: "2026-12-23"
 commit: "e792729"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_Scanner"
+ordinal: 0
+kind: "how"
+text: "One per _find, shared by _legacy_calls and _json_calls. object_end(start) runs _scan forward over _SCANNED once and caches (exclusive end, missing } count) or None (EOF in a string) for repeats of the first start. The second DISTINCT start triggers _build once over the whole reply's quote/backslash/brace positions x (OUT/IN/ESC); later queries use that table. envelope passes failed, guarded, short and repair to _balanced. repair (= _find's pairs) lets any number of calls lack their own }; short holds the starts that needed more than _REPAIRS brackets, a call's own } among them, repaired or not; they are not in guarded unless something else guards them. repeats(start) finds real repeated name/arguments pairs (_PAIR then _PAIR_AGAIN, also cut inside the second), listed once per reply; pairs inside a closed pair's arguments are skipped as data. closing() lists once every unescaped quote before , } or ]; steps is the work left for _quote_readings, shared by all envelopes of the reply. Tests: test_tool_envelopes.py -k \"scan_table or long_unclosed\", test_repeated_pairs.py (mention, cut and other-first-key cases), test_inner_quotes.py -k \"time or quick\"."
+evidence: "`self._first_end = self._scan(start)`"
+hash: "span2:ae481cc4bd9030ba"
+quote: "quote:7d51c9bd7b068db5"
+written: "2026-12-23"
+commit: "ce96ca2"
+by: "coder"
 ---
 
 ---
@@ -977,6 +1013,92 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/tools.py"
+symbol: "_inner_quotes"
+ordinal: 0
+kind: "how"
+text: "Envelope that ends the reply and whose only damage is unescaped \" in argument strings (decode(\"latin1\")). _json_calls calls it when nothing else read the envelope. _quote_readings lists every reading (a string may close at any quote before , } ]), bounded by _Scanner.steps (_QUOTE_STEPS per reply) and _READINGS. Readings lacking a required argument or with a string outside its enum (_lacks) are dropped; exactly one may remain. It is then refused if a string with stray quotes holds a key and its value (_KEY_INSIDE), a known key after a string end, or, in a list or where some object has no declared properties (_declared), any quote where a string could start or end (_ITEM_INSIDE): a second fault breaks the intended reading, and a string that swallowed the structure is then the only one left. Price: code with a dict literal ({\"a\": 1}) stays text. Spare commas inside arguments end a reading. Returns calls, [] (whole envelope is text, reason _QUOTED), or None (not such a batch: the older readers go on). _items_whole turns [] into None when every item reads on its own, so batches lacking only a comma or the outer } run as before. Runs only with pairs, unfenced, at the first call-shaped object. Tests: tests/test_inner_quotes.py (every single fault outside the values); _scratch/inner_quotes/diff_head.py SEED N."
+evidence: "`if (_KEY_INSIDE.search(inside) or swallowed.search(inside)`"
+hash: "span2:b71259a3b957462e"
+quote: "quote:81f424a4c8300fdd"
+written: "2026-12-23"
+commit: "ce96ca2"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_inner_quotes"
+ordinal: 0
+kind: "how"
+text: "Envelope that ends the reply and whose only damage is unescaped \" in argument strings. _json_calls calls it when nothing else read the envelope. _quote_readings lists every reading (a string may close at any quote before , } ]), bounded by _Scanner.steps (_QUOTE_STEPS per reply) and _READINGS. Readings lacking a required argument or with a string outside its enum (_lacks) are dropped; exactly one may remain. It is then refused if a string with stray quotes holds a key and its value or starts with a blank and a quote (_KEY_INSIDE), ends before a blank (_BLANK_END), holds a known key after a string end, or, in a list or where some object has no declared properties (_declared), any quote where a string could start or end (_ITEM_INSIDE): a second fault breaks the intended reading, and a string that swallowed the structure is then the only one left. Price: code with a dict literal ({\"a\": 1}) stays text. Spare commas inside arguments end a reading. Returns calls, [] (whole envelope is text, _QUOTED), or None (not such a batch: the older readers go on). _items_whole turns [] into None when every item reads on its own, so batches lacking only a comma or the outer } run as before. Tests: tests/test_inner_quotes.py; _scratch/inner_quotes/diff_head.py SEED N."
+evidence: "`if (_BLANK_END.match(text, b) or _KEY_INSIDE.search(inside) or swallowed.search(inside)`"
+hash: "span2:92dd16c4e103d66e"
+quote: "quote:e07904fad02c9881"
+written: "2026-12-23"
+commit: "ce96ca2"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_inner_quotes"
+ordinal: 0
+kind: "how"
+text: "Envelope that ends the reply and whose only damage is unescaped \" in argument strings. _json_calls calls it when nothing else read the envelope. _quote_readings lists every reading (a string may close at any quote before , } ]), bounded by _Scanner.steps (_QUOTE_STEPS per reply) and _READINGS. Readings lacking a required argument or with a string outside its enum (_lacks) are dropped; exactly one may remain. It is then refused if a string with stray quotes could begin or end elsewhere (:\"\" without a blank, a blank and a quote first, _BLANK_END), holds a key and its value (_KEY_INSIDE) or a known key after a string end, or, in a list or where some object has no declared properties (_declared), any quote where a string could start or end (_ITEM_INSIDE): a second fault breaks the intended reading, and a string that swallowed the structure is then the only one left. Price: code with a dict literal ({\"a\": 1}) stays text. Spare commas inside arguments end a reading. Returns calls, [] (whole envelope is text, _QUOTED), or None (not such a batch: the older readers go on). _items_whole turns [] into None when every item reads on its own, so batches lacking only a comma or the outer } run as before. Tests: tests/test_inner_quotes.py; _scratch/inner_quotes/diff_head.py SEED N."
+evidence: "`_BLANK_END.match(text, b) or _KEY_INSIDE.search(inside) or swallowed.search(inside)`"
+hash: "span2:aab944096ce24cba"
+quote: "quote:d83d42293c28c6ae"
+written: "2026-12-23"
+commit: "ce96ca2"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_inner_quotes"
+ordinal: 0
+kind: "how"
+text: "Envelope that ends the reply and whose only damage is unescaped \" in argument strings. _json_calls calls it when nothing else read the envelope. _quote_readings lists every reading (a string may close at any quote before , } ]), bounded by _Scanner.steps (_QUOTE_STEPS per reply) and _READINGS. Readings lacking a required argument or with a string outside its enum (_lacks) are dropped; exactly one may remain. It is then refused if a string with stray quotes could begin or end elsewhere (blanks before it unlike the batch's own, _SPACING; blanks after it, _BLANK_END: an outer quote was lost and an inner one took its place), holds a key and its value (_KEY_INSIDE) or a known key after a string end, or, in a list or where some object has no declared properties (_declared), any quote where a string could start or end (_ITEM_INSIDE): a second fault breaks the intended reading, and a string that swallowed the structure is then the only one left. Price: code with a dict literal ({\"a\": 1}) stays text. Spare commas inside arguments end a reading. Returns calls, [] (whole envelope is text, _QUOTED), or None (not such a batch: the older readers go on). _items_whole turns [] into None when every item reads on its own, so batches lacking only a comma or the outer } run as before. Tests: tests/test_inner_quotes.py; _scratch/inner_quotes/diff_head.py SEED N."
+evidence: "`if (text[i:a - 1] != blanks.get(text[i - 1], text[i:a - 1]) or _BLANK_END`"
+hash: "span2:bde3fcaf77adfa8b"
+quote: "quote:5e69882b358e1501"
+written: "2026-12-23"
+commit: "ce96ca2"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_inner_quotes"
+ordinal: 0
+kind: "how"
+text: "Envelope that ends the reply and whose only damage is unescaped \" in argument strings; _json_calls calls it when nothing else read it. _quote_readings lists every reading (a string may close at any quote before , } ]), bounded by _QUOTE_STEPS per reply and _READINGS. A reading without any stray quote: None (other damage). Readings lacking a required argument or with a string outside its enum (_lacks) are dropped; exactly one may remain. Refused then: any argument string, damaged or not, with blanks before it unlike the batch's own (_SPACING) or after it (_BLANK_END), as an outer quote was lost and an inner one took its place; a damaged string holding a key and its value (_KEY_INSIDE) or a known key after a string end; in a list, or where some object has no declared properties (_declared), any quote where a string could start or end (_ITEM_INSIDE); in a list, two quotes with at most one character between (_ITEM_SEAM). Reason: a second fault breaks the intended reading, and a string that swallowed structure is the only one left. Price: {\"a\": 1} in code stays text. Spare commas inside arguments end a reading. Returns calls, [] (envelope is text, _QUOTED) or None (older readers go on). _items_whole turns [] into None when every item reads on its own. Tests: tests/test_inner_quotes.py; _scratch/inner_quotes/diff_head.py SEED N (FAULTS_ONLY=1: groups 3 and 5)."
+evidence: "`or (listed or not known) and _ITEM_INSIDE.search(inside) or listed and _ITEM_SEAM.search(text, a, b)):`"
+hash: "span2:4e0d67f8d307af52"
+quote: "quote:3d8ceb863643806e"
+written: "2026-12-23"
+commit: "ce96ca2"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
 symbol: "_invented_turn"
 ordinal: 0
 kind: "how"
@@ -1058,6 +1180,24 @@ hash: "span2:ddf7ef66284de484"
 quote: "quote:4400fc28f6d554e9"
 written: "2026-12-23"
 commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_json_calls"
+ordinal: 0
+kind: "how"
+text: "_ENCODED_BATCH at a brace is skipped. A _DIRECT marker inside scanner.object_end selects direct salvage. A start in scanner.short counts only when decoded strictly and _all_offered passes; it then follows an envelope's placement rules (no lead-in guard). Else, unless ordinary salvage reads it, it is data up to _batch_end, rejected as _SHORT, or _MID_SENTENCE where an envelope would not run. A parsed wrapper with a guarded start, a misplaced key or calls run together in an item (_run_together) tries keyed, then \"pairs\" salvage (pairs=True, scanner.repeats, no earlier guarded batch, nothing found or blocked before it, budget left); still unread and run together: _REPEATED. Failed ordinary salvage with a guarded start, no earlier calls/markup and budget left retries mixed mode. An envelope still unread goes to _inner_quotes, unless _later_batch finds a whole batch after it that ends the reply: its calls run only with pairs, unfenced and at the first call-shaped object, else the rest of the reply is data, rejected as _QUOTED. A guarded rejection runs to the object's end (EOF when it never closes, or a comma follows). An object WITHOUT the wrapper with _run_together goes to runs; _bare_batches widens runs to their outermost list, calls in it are dropped, _bare_run recovers the FIRST batch, else all are _REPEATED. Tests: test_missing_args_open, test_agent_envelopes, test_tool_leak_tag, test_repeated_pairs, test_inner_quotes."
+evidence: "`rejected.append((pos, end, _SHORT if placed else _MID_SENTENCE))`"
+hash: "span2:216c5825b32a4cc6"
+quote: "quote:4400fc28f6d554e9"
+written: "2026-12-23"
+commit: "ce96ca2"
 by: "coder"
 ---
 
@@ -1153,6 +1293,20 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/tools.py"
+symbol: "_warn_leftovers"
+ordinal: 0
+kind: "how"
+text: "One WARNING per reply at most. _call_signs finds full offered names anywhere outside removed spans. Only when it finds none, _last_call looks for a call or batch left at the END of the reply, unfenced: a short name that _resolve maps to an offered tool gives the usual \"tool call left in the reply text\" with the redacted excerpt; a batch whose first name is not offered at all gives \"the model called a tool this request did not offer: NAME\" (name only, _IDENTIFIER, 64 characters). Tests: tests/test_inner_quotes.py -k \"logged\", tests/test_tool_leak_tag.py."
+evidence: "`last = _last_call(text, removed, rejected)`"
+hash: "span2:69d4ed355a8fd3d1"
+quote: "quote:b5809fc5431d943d"
+written: "2026-12-23"
+commit: "ce96ca2"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
 symbol: "split_tool_calls"
 ordinal: 0
 kind: "how"
@@ -1196,6 +1350,24 @@ hash: "span2:8c7cb4860ec18dea"
 quote: "quote:092d22c961046dcd"
 written: "2026-12-23"
 commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "split_tool_calls"
+ordinal: 0
+kind: "how"
+text: "Before _find, _tagged_head detects candidate </tool> ends (including cut tags); only _tag_in_prose sends an intact, schema-checked, unique batch with intervening text and no further call syntax back to ordinary parsing. _tagged_batch and _missing_args_batch handle two all-or-none repairs only when allow_missing_args_open is true; the same flag is passed to _find as pairs (calls run together in one object, recovered in _salvage; any number of calls without their own }, repaired in _balanced; unescaped quotes in argument strings, recovered in _inner_quotes). _missing_args_batch returns something only when an arguments { is missing, and is used only when _shown is false for the prose before it. If it is not used, a reply matching _MISSING_ARGS_OPEN stays text whole, any other goes to _find. On rejection of a tagged or missing-opener batch the entire reply stays text, even native markup. With no call kept, a lone <tool_call> line is stripped unless _find rejected something for a reason in _WHOLE (_REPEATED, _SHORT, _QUOTED): that reply stays byte for byte. Tests: test_tool_close_tag.py, test_tool_close_delivery.py, test_missing_args_open.py, test_brace_delivery.py, test_repeated_pairs.py, test_inner_quotes.py."
+evidence: "`if batch and not _shown(prose):`"
+hash: "span2:022706433dac4d58"
+quote: "quote:092d22c961046dcd"
+written: "2026-12-23"
+commit: "ce96ca2"
 by: "coder"
 ---
 
