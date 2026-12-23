@@ -54,8 +54,17 @@ def stream(*chunks, tools=(LOOKUP,), mode="external", review="off", transport=No
     return QwenClient(transport, settings=settings).create_chat(req)
 
 
-@pytest.mark.parametrize("source", [BAD, GOOD.replace('"query":', '"query" '), GOOD.replace('"limit":', '"limit" '),
-                                    GOOD.replace('"arguments":', '"arguments" '), GOOD.replace('"name":', '"name" ')])
+@pytest.mark.parametrize("key", ["query", "limit", "arguments", "name"])
+async def test_one_missing_colon_is_read_without_the_model(local, key):
+    calls, done = await collect(stream(content(GOOD.replace(f'"{key}":', f'"{key}" ')), review="all"))
+    [call] = calls.calls
+    assert (call.name, call.arguments) == ("lookup", {"query": "a", "limit": 2}) and done == DONE
+    local.suggest.assert_not_awaited()
+
+
+@pytest.mark.parametrize("source", [
+    BAD, *(GOOD.replace('"lookup",', '"lookup" ').replace(f'"{key}":', f'"{key}" ') for key in ("query", "limit")),
+    *(GOOD.replace('"a",', '"a" ').replace(f'"{key}":', f'"{key}" ') for key in ("arguments", "name"))])
 async def test_punctuation_only_after_parser_miss(local, source):
     assert split_tool_calls(source, [LOOKUP]) == ([], source)
     local.suggest.return_value = " \n" + json.dumps(json.loads(MASK), indent=2) + "\t"

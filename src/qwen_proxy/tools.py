@@ -179,6 +179,15 @@ _ITEM_INSIDE = re.compile(r'"\s*["\],}:]|[,\[{]\s*"')
 _ITEM_SEAM = re.compile(r'"\s*(?:\\?[^\s"]\s*)?"')
 # The same at the end. A line break is only layout.
 _BLANK_END = re.compile(r'"[ \t]+[,}\]]')
+_KEY = re.compile(_STRING.pattern + r"\s*:", re.DOTALL)
+_VALUE = re.compile(r'["{\[\d-]|true|false|null')
+# Single backslashes of a string that was never escaped: C:\temp (but `x:\n    y` breaks the line), \\srv\temp, src\tests,
+# and \b, \f or \/, which nobody means as JSON.
+_NOT_ESCAPED = re.compile(r'(?:(?<!\w)|(?<=\\[nrt]))[A-Za-z]:\\(?!\\|[nr](?!\w))|(?:\A|[\s"\'=(]|\\[nrt])\\\\[\w.$-]{2,}\\(?!\\)|'
+                          r'(?<=\w)(?<!\\[nrt])\\[rt]\w|(?<!\\)(?:\\\\)*\\[bf/]')
+# What two bare quotes enclose; an escape outside them is skipped. In a short one a line break or tab is code ("a\nb").
+_LITERAL = re.compile(r'\\.|"([^"\\]*(?:\\.[^"\\]*)*)"', re.DOTALL)
+_CONTROL = re.compile(r'(?<!\\)(?:\\\\)*\\(?:["nrt]|u00[01])')
 _SCALAR = re.compile(r"-?\d[\d.eE+-]*|true|false|null|NaN|-?Infinity")
 # The first name of a call or batch, and a name that may be logged.
 _FIRST_NAME = re.compile(r'(?P<batch>\{[\s,]*"tool_calls"\s*:\s*\[[\s,]*)?\{\s*"name"\s*:\s*"(?P<name>[^"\\]+)"')
@@ -196,12 +205,15 @@ _QUOTE_STEPS = 60_000
 """Work per reply on batches with unescaped quotes; a batch that needs more stays text."""
 _READINGS = 16
 """Readings of one such batch that are looked at; one with more stays text."""
+_SHORT_LITERAL = 200
+"""Characters between two bare quotes that can be one literal in code; longer ones are more likely text."""
 _CLOSER = {"{": "}", "[": "]"}
 _ARGUMENT_KEYS = ("arguments", "parameters", "function")
 _REPEATED = "it gives a name or arguments twice in one object, and it is not one batch that checks out"
 _SHORT = "its calls lack their closing brace, and it is not one batch that checks out"
 _QUOTED = "it is not valid JSON, and its quotes do not leave exactly one reading that checks out"
-_WHOLE = (_REPEATED, _SHORT, _QUOTED)  # a batch rejected as one piece
+_SEPARATOR = "it is not valid JSON: a comma or colon is missing, and it is not one batch that checks out at the reply's end"
+_WHOLE = (_REPEATED, _SHORT, _QUOTED, _SEPARATOR)  # a batch rejected as one piece
 _MID_SENTENCE = "it sits mid-sentence, so it was taken for an example"
 
 
@@ -1507,6 +1519,90 @@ def _spans(reading: Any) -> Iterator[tuple[int, int, bool]]:
             yield start, end, put is False
 
 
+def _never_escaped(inside: str) -> bool:
+    """Whether the backslashes in a string with bare quotes look like its own text: then its escapes would change it."""
+    return bool(_NOT_ESCAPED.search(inside)) or any(
+        m[1] and len(m[1]) <= _SHORT_LITERAL and _CONTROL.search(m[1]) for m in _LITERAL.finditer(inside.replace('"""', "")))
+
+
+def _checked_calls(items: list[Any], names: set[str],
+                   schemas: dict[str, dict[str, Any] | None]) -> list[tuple[str, dict[str, Any]]]:
+    """Every item as a call that passes :func:`_offered_call`, else none."""
+    calls = []
+    for item in items:
+        call = _as_call(item, names, bare=False)
+        checked = _offered_call({"name": call[0], "arguments": call[1]}, schemas) if call else None
+        if not checked:
+            return []
+        calls.append((checked["name"], checked["arguments"]))
+    return calls
+
+
+def _with_separator(raw: str) -> tuple[list[Any], str | None] | None:
+    """The items of an envelope with its missing separator put back: a colon after a key (then also the string it goes
+    before), a comma before a quoted key, or the commas between calls (then None if each of those starts its line). No
+    items when it is damaged in another way too, None when a missing separator is not the first damage."""
+    i = _SPACE.match(raw, _ENVELOPE.match(raw).end()).end() + 1
+    items: list[Any] = []
+    between = inside = False
+    value: str | None = None
+    try:
+        while not raw.startswith("]", at := _GAP.match(raw, i).end()):
+            if items and "," not in raw[i:at] and raw.startswith("{", at):
+                between = True
+                value = value if "\n" in raw[i:at] else ""
+            try:
+                item, i = _QUOTED_DECODER.raw_decode(raw, at)
+            except json.JSONDecodeError as exc:
+                colon = exc.msg.startswith("Expecting ':'")
+                if inside or not colon and not (exc.msg.startswith("Expecting ','") and _VALUE.match(raw, exc.pos)):
+                    raise
+                if not colon and not _KEY.match(raw, exc.pos):
+                    # In a list, or the key's colon is gone as well. After a quote it is one only if a whole value stands there.
+                    if raw[:exc.pos].rstrip().endswith('"'):
+                        _QUOTED_DECODER.raw_decode(raw, exc.pos)
+                    return [], ""
+                inside = True
+                word = _STRING.match(raw, exc.pos) if colon else None
+                value = word[0][1:-1] if word else ""
+                raw = raw[:exc.pos] + (":" if colon else ",") + raw[exc.pos:]
+                item, i = _QUOTED_DECODER.raw_decode(raw, at)
+            items.append(item)
+    except (ValueError, RecursionError):
+        return ([], "") if between or inside else None
+    if not between and not inside:
+        return None
+    return (items if between != inside and raw[at + 1:].strip(" \t\r\n,") in ("", "}") else []), value
+
+
+def _known_keys(calls: list[tuple[str, dict[str, Any]]], schemas: dict[str, dict[str, Any] | None]) -> set[str]:
+    """The keys these calls can have."""
+    keys = set(_CALL_KEYS)
+    for call in calls:
+        while call:
+            _declared(call[1], schemas.get(call[0]), keys)
+            call = _nested_call(call[1])
+    return keys
+
+
+def _two_places(items: list[Any], names: set[str], schemas: dict[str, dict[str, Any] | None]) -> bool:
+    """Whether the ``}`` a batch lost can also have closed the object at the end of some call's arguments earlier: its last
+    members are arguments of the call as well."""
+    for item in items:
+        call = _name_args(item, bare=False)
+        name, args = (_resolve(call[0], names, quiet=True), call[1]) if call else (None, {})
+        key, last = next(reversed(args.items()), ("", None))
+        members = list(last.items()) if isinstance(last, dict) else []
+        props = (schemas.get(name or "") or {}).get("properties")
+        for k in range(len(members) - 1, 0, -1):
+            if members[k][0] in args or not isinstance(props, dict) or members[k][0] not in props:
+                break
+            moved = {**args, key: dict(members[:k]), **dict(members[k:])}
+            if _checked_call({"name": name, "arguments": moved}, schemas):
+                return True
+    return False
+
+
 def _inner_quotes(text: str, start: int, names: set[str], schemas: dict[str, dict[str, Any] | None],
                   scanner: _Scanner) -> list[tuple[str, dict[str, Any]]] | None:
     """The calls of the envelope at ``start`` that ends the reply, when unescaped quotes in its argument strings are its
@@ -1516,7 +1612,8 @@ def _inner_quotes(text: str, start: int, names: set[str], schemas: dict[str, dic
     call lacks a required argument, or has a string its enum does not list, is ruled out. A key the schema does not know
     rules out nothing. The one reading left is still refused when a string in it holds what looks like the next key,
     item or call: those were damaged in another way, and the string ran on over them. So is one with other blanks around
-    any argument string than the batch has elsewhere: it can have lost its own first or last quote."""
+    any argument string than the batch has elsewhere: it can have lost its own first or last quote. And one whose strings
+    look as if nothing in them was escaped (:func:`_never_escaped`)."""
     tail = text.rstrip()
     if not tail.endswith("]") and not (tail.endswith("}") and tail[:-1].rstrip().endswith("]")):
         return None
@@ -1553,7 +1650,8 @@ def _inner_quotes(text: str, start: int, names: set[str], schemas: dict[str, dic
         return []
     value, reading, keys, known = only
     alt = "|".join(re.escape(key) for key in keys)
-    swallowed = re.compile(rf'"(?:[\s}}\]]*,[\s,{{}}\[\]]*|\s+)(?:"(?:{alt})\b|(?:{alt})")|"(?:tool_calls|arguments|parameters)"')
+    swallowed = re.compile(rf'"(?:[\s}}\]]*,[\s,{{}}\[\]]*|\s+)(?:"(?:{alt})\b|(?:{alt})")|"(?:tool_calls|arguments|parameters)"'
+                           rf'|"\s*"(?:{alt})"\s*(?:{_VALUE.pattern})')
     blanks = dict(zip(":,", spacing.groups() if (spacing := _SPACING.search(text, start)) else "  ")) | {"[": ""}
     for a, b, listed in _spans(reading):
         i = a - 1
@@ -1561,19 +1659,19 @@ def _inner_quotes(text: str, start: int, names: set[str], schemas: dict[str, dic
             i -= 1
         if text[i:a - 1] != blanks.get(text[i - 1], text[i:a - 1]) or _BLANK_END.match(text, b):
             return []
-        if _STRAY.search(text, a, b):
-            inside = _ESCAPE.sub("_", text[a:b])  # an escaped quote is text for certain
+        inside = text[a:b]
+        if _never_escaped(inside):
+            return []
+        if _STRAY.search(inside):
+            # A comma where a string could end and the next begin: that one's key can be lost. `split(",")` is code, as
+            # long as the batch itself puts a blank there.
+            if any(m[1] and m[1].strip() == "," and (m[1] != "," or not blanks[","]) for m in _LITERAL.finditer(inside)):
+                return []
+            inside = _ESCAPE.sub("_", inside)  # an escaped quote is text for certain
             if (_KEY_INSIDE.search(inside) or swallowed.search(inside)
                     or (listed or not known) and _ITEM_INSIDE.search(inside) or listed and _ITEM_SEAM.search(text, a, b)):
                 return []
-    calls = []
-    for item in value["tool_calls"]:
-        call = _as_call(item, names, bare=False)
-        checked = _offered_call({"name": call[0], "arguments": call[1]}, schemas) if call else None
-        if not checked:
-            return []
-        calls.append((checked["name"], checked["arguments"]))
-    return calls
+    return _checked_calls(value["tool_calls"], names, schemas)
 
 
 def _items_whole(text: str, start: int) -> bool:
@@ -2098,6 +2196,7 @@ def _json_calls(
     unread: set[int] = set()  # where a run starts that does not parse
     encoded = r'\"tool_calls\"' in text
     later = -1  # a batch at the end that is read on its own
+    torn = False  # after an object that was not read: what follows can stand in one of its strings
     pos = text.find("{")
     while pos != -1:
         # Escaped quotes can make every brace inside this string look open through EOF.
@@ -2166,6 +2265,37 @@ def _json_calls(
                 calls = []
             if calls == [] and _items_whole(text, pos):
                 calls = None
+            stop = scanner.object_end(pos) or (len(text), 2)
+            put = _with_separator(text[pos:stop[0]]) if not calls and stop[1] < 2 else None
+            if not calls and stop[1] > 1:
+                # Cut off, or it runs into the next one: judged by its calls that close, and none of them runs. Without one it is
+                # a mention.
+                i = _SPACE.match(text, envelope.end()).end() + 1
+                while text.startswith("{", at := _GAP.match(text, i).end()) and (closed := scanner.object_end(at)) and not closed[1]:
+                    i = closed[0]
+                put = _with_separator(text[pos:i] + "]}")
+                if put:
+                    put = None if put[1] is None else ([], "")
+            if put is not None:
+                items, value = put
+                # Not where an intact one runs: a batch that lost a separator is often shown for it, so all prose of the reply
+                # must announce a call. After a rejected one the reply shows both, or damaged both.
+                alone = pairs and not torn and not rejected and _SPACE.match(text, stop[0]).end() == len(text) and not _shown(
+                    "\n\n".join(text[a:b] for a, b in zip([0, *(f.end for f in found)], [*(f.start for f in found), pos])).strip())
+                checked = _checked_calls(items, names, schemas) if alone else []
+                placed = _starts_statement(text, pos) or _LINE_END.match(text, stop[0])
+                if value is None and items and not torn and placed and all(_as_call(item, names, bare=True) for item in items):
+                    calls, read = None, (stop[0], {"tool_calls": items})  # each call runs on its own anyway
+                elif checked and value not in _known_keys(checked, schemas):
+                    calls, read = None, (stop[0], {"tool_calls": [{"name": name, "arguments": args} for name, args in checked]})
+                elif calls is None and pos not in scanner.guarded:  # a guarded one is rejected below, with what follows it
+                    # Damaged in another way too, its end is not certain.
+                    end = stop[0] if items else later if later > pos else len(text)
+                    data.append((pos, end))
+                    spans.append(data[-1])
+                    rejected.append((pos, stop[0], _SEPARATOR if placed else _MID_SENTENCE))
+                    pos = text.find("{", end)
+                    continue
             if calls is not None:
                 end = len(text.rstrip())
                 data.append((pos, end))
@@ -2202,6 +2332,14 @@ def _json_calls(
             pos = text.find("{", end)
             continue
         value = read[1] if read else None
+        # A } was put back somewhere before the list's end. The envelope's own has only one place.
+        if read and envelope and _is_wrapper(value) and (stop := scanner.object_end(pos)) and (
+                stop[1] > text[pos:read[0]].rstrip().endswith("]")) and _two_places(value["tool_calls"], names, schemas):
+            data.append((pos, read[0]))
+            spans.append(data[-1])
+            rejected.append((pos, read[0], _SHORT))
+            pos = text.find("{", read[0])
+            continue
         if not envelope and not _is_wrapper(value) and _run_together(text, pos, scanner):
             scanned_end = scanner.object_end(pos)
             runs.append((pos, scanned_end[0] if scanned_end else len(text)))
@@ -2217,6 +2355,7 @@ def _json_calls(
             # One that never closes is a mention (`starts with {"tool_calls": [`, an elided example): it holds
             # nothing, or a real call after it would leak.
             close = None
+            torn = torn or bool(_CALL_START.match(text, pos))
             if pos >= broken[1] and _CALL_START.match(text, pos):
                 raw_ends = _raw_ends(text) if raw_ends is None else raw_ends
                 close = raw_ends.get(pos)
@@ -2435,7 +2574,7 @@ def _last_call(text: str, removed: list[tuple[int, int]], rejected: list[tuple[i
     line = text.rfind("\n", 0, len(text) - len(closers)) + 1 if closers.count("}") > 1 else size
     scanner = _Scanner(text)
     fences = [m.start() for m in _FENCE.finditer(text)]
-    whole = {start for start, end, why in rejected if why == _QUOTED and end == size}
+    whole = {start for start, end, why in rejected if why in (_QUOTED, _SEPARATOR) and end >= size}
     for match in _FIRST_NAME.finditer(text):
         start = match.start()
         if bisect.bisect_left(fences, start) % 2 or _inside(start, removed):
@@ -2463,10 +2602,12 @@ def _warn_leftovers(text: str, names: list[str], removed: list[tuple[int, int]],
                 log.warning("the model called a tool this request did not offer: %s",
                             name[:64] if _IDENTIFIER.fullmatch(name) else "(not a tool name)")
             return
-        left = [last]
-    first = left[0].start()
+    first = (left[0] if left else last).start()
     reason = next((why for start, end, why in rejected if start <= first < end),
                   "it is not valid JSON in a call shape")
+    if not left:  # no excerpt: this near the end of a reply it is mostly arguments
+        log.warning("tool call left in the reply text, not returned as tool_calls: %s. Tool: %s", reason, name)
+        return
     from .sse import redact
 
     start = max(0, first - 40)

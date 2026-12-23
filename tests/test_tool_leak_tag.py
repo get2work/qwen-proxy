@@ -743,11 +743,10 @@ ITEM_A = json.dumps({"name": "read_file", "arguments": {"path": "a"}})
 ITEM_C = json.dumps({"name": "read_file", "arguments": {"path": "c"}})
 # The middle item of a three-call envelope, broken: HEAD ran the whole items around it, and so does the parser now.
 BROKEN_MIDDLE = {
-    "a key without its colon": ', {"name": "read_file", "arguments": {"path": "b", "content" "x"}}, ',
     "a value that lost a quote": ', {"name": "read_file", "arguments": {"path": b"}}, ',
     "lost } and : for the comma": ', {"name": "read_file", "arguments": {"path": "b"}:\n  ',
     # Not prose after the first call: it lies between two calls of the list.
-    "a long one without its colon": ', {"name": "read_file", "arguments": {"path": "b", "content" "' + "x " * 700 + '"}}, ',
+    "a long one that lost a quote": ', {"name": "read_file", "arguments": {"path": b, "content": "' + "x " * 700 + '"}}, ',
 }
 
 
@@ -756,6 +755,13 @@ def test_whole_calls_around_a_broken_item_still_run(middle, caplog):
     # The sentence after it: a call that only closers follow runs anyway.
     text = THINKING + "\n\n" + '{"tool_calls": [' + ITEM_A + middle + ITEM_C + "]}\nThen I compare them."
     assert split(text, caplog)[0] == [("read_file", {"path": "a"}), ("read_file", {"path": "c"})]
+
+
+@pytest.mark.parametrize("content", ["x", "x " * 700], ids=["short", "long"])
+def test_no_call_runs_around_an_item_without_its_colon(content, caplog):
+    middle = ', {"name": "read_file", "arguments": {"path": "b", "content" "' + content + '"}}, '
+    text = THINKING + "\n\n" + '{"tool_calls": [' + ITEM_A + middle + ITEM_C + "]}\nThen I compare them."
+    assert split(text, caplog)[:2] == ([], text)
 
 
 # --- flattened calls: no "arguments" object, the first argument without its key (live 2026-12-18, qwen3.8-max).

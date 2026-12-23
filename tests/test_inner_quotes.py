@@ -65,6 +65,7 @@ def batch(*items, tail="]}"):
     return '{"tool_calls": [' + ", ".join(items) + tail
 
 
+COUNT_CALL = call("count", n=1)
 DOC_REPLY = batch(call("write_file", path="notes/handoff.md", content=DOC))
 
 
@@ -134,7 +135,11 @@ ONE_READING = {
     "only quotes": [("run_shell", {"command": '"""'})],
     "brackets and commas after quotes": [("run_shell", {"command": 'f(["a", "b"], {c: "d"}) "], "}, "}]} "}}]'})],
     "escapes next to quotes": [("run_shell", {"command": 'a\\"b\\\\"c\n"\t\\'})],
-    "native markup": [("run_shell", {"command": 'echo "<function=run_shell>\n<parameter=command>\nls\n</parameter>\n</function>"'})],
+    "native markup": [("run_shell", {"command": 'echo "x"\n<function=run_shell>\n<parameter=command>\nls\n</parameter>\n</function>'})],
+    "line breaks between statements": [("run_shell", {"command": 'if x:\n    print("a")\nfor c in y:\n\n\tprint("b", c)\r\nprint("c")\n'})],
+    "a tab at a line's start or after a blank": [("run_shell", {"command": 'all:\n\tgcc "a.c"\n\t\techo "b"\r\nx = 1 \t# "c"'})],
+    "escaped backslashes": [("run_shell", {"command": 'cd "C:\\temp\\new" && type \\\\srv\\temp\\a.txt "a\\nb"\n'})],
+    "a string over several lines": [("run_shell", {"command": 'def f():\n    """Say "hi".\n\n    Twice.\n    """\n    return "x"\n'})],
     "a legacy call": [("run_shell", {"command": 'echo "x"\n[Tool call: run_shell] (id=x)\nArguments: {}'})],
     "nested objects": [("set_notes", {"entries": [{"label": "a", "text": 'the "b" part'}]})],
     "an array": [("set_notes", {"tags": ['the "next" part']})],
@@ -225,14 +230,10 @@ REFUSED = {
     "a bad sibling after it": call("run_shell", command='echo "x"') + ", " + call("count", m=1),
     "null": call("run_shell", command='echo "x"') + ", null",
     # Damaged in another way too: the string must not swallow what follows it.
-    "no colon after it": call("grep", pattern="a", glob="b").replace('"glob": ', '"glob" '),
     "a lost key quote": call("grep", pattern="a", glob="b").replace('"glob"', 'glob"'),
     "a lost value quote": call("grep", pattern="a", glob="b").replace('"b"', 'b"'),
     "no comma in a list": nested("set_notes", {"tags": ["a", "b"]}).replace('"a", ', '"a" '),
-    "no comma between arguments": call("grep", pattern="a", glob="b").replace('"a", ', '"a" '),
     "a call without its }": call("run_shell", command='echo "x"')[:-1] + ", " + call("run_shell", command="ls"),
-    "a sibling without a colon": ", ".join([call("run_shell", command="a"), '{"name": "run_shell", "arguments" {"command": "b"}}', call("count", n=1),
-                                            call("run_shell", command="c")]),
     "a sibling without a key quote": call("run_shell", command="a") + ', {"name": "run_shell", arguments": {"command": "b"}}',
 }
 
@@ -244,10 +245,69 @@ def test_all_of_a_batch_or_nothing(items):
         stays(before + batch(call("count", n=1), items, call("count", n=2)))
 
 
+# Bare quotes AND single backslashes: written with no escaping at all, so an escape in it is not what it says.
+RAW = {
+    "a path with a tab": ('dir "C:\\temp\\"', {"timeout": 5}), "a path outside the quotes": ('cd C:\\temp && echo "x"', {}),
+    "a path with a line break": ('type "d:\\notes\\new.txt"', {}), "a share": ('dir "\\\\srv\\temp"', {}),
+    "a share outside the quotes": ('dir \\\\srv\\new && echo "x"', {}), "a word edge": ('grep "\\bword\\b" a.txt', {}),
+    "a relative path with a tab": ('echo "x" && cd src\\tests', {}), "with a carriage return": ('echo "x" && cd src\\run', {}),
+    "a relative path": ('echo "x" && cd src\\fakes\\bin', {}), "a slash": ('sed s/a\\/b/c/ "x"', {}),
+    "a line break in a literal": ('print("a\\nb")', {}), "at its end": ('print("done\\n")', {}), "alone": ('x = "\\n".join(y)', {}),
+    "a tab in a literal": ('x.split("\\t")', {}), "a quote in a literal": ('print("a\\"b")', {}), "an escape code": ('print("\\u001b[0m")', {}),
+    "after other lines": ('import os\nprint("a")\nprint("b\\n")', {}),
+}
+
+
+@pytest.mark.parametrize("command, more", RAW.values(), ids=RAW.keys())
+def test_a_string_that_was_never_escaped_stays_text(command, more):
+    rest = "".join(f', "{k}": {v}' for k, v in more.items())
+    item = '{"name": "run_shell", "arguments": {"command": "' + command + '"' + rest + "}}"
+    for before in ("", PROSE + " ", PROSE + "\n\n"):
+        stays(before + batch(item))
+        stays(before + batch(COUNT_CALL, item))
+
+
+def test_the_path_beside_a_string_with_bare_quotes_counts_too():
+    stays(batch('{"name": "write_file", "arguments": {"path": "C:\\temp\\a.md", "content": "say "hi" now"}}'))
+    # Valid JSON is not repaired, so it is taken at its word, as before.
+    assert split(batch('{"name": "run_shell", "arguments": {"command": "cd C:\\temp"}}')) == ([("run_shell", {"command": "cd C:\temp"})], "")
+
+
 @pytest.mark.parametrize("offer", [[tool(RUN, {}, [])], [{"name": RUN}], [*OFFER, SCRIPT | {"type": "x"}, tool("other_run_script", {"code": S}, ["code"])]],
                          ids=["no properties", "no schema", "two tools for the short name"])
 def test_the_name_must_mean_one_tool_with_a_schema(offer):
     stays(LIVE, offer)
+
+
+# A key was lost, or the string holds a comma between quotes: nobody can tell (a real case, 2026-12-23).
+LOST_KEY = {
+    "of the last argument": '{"name": "grep", "arguments": {"pattern": "ebb|flow", "*.txt"}}',
+    "before another argument": '{"name": "run_script", "arguments": {"lang": "python", "code": "x = 1", "D:/x", "timeout_ms": 2}}',
+    "with its blank left": '{"name": "grep", "arguments": {"pattern": "ebb|flow",  "*.txt"}}', "in compact JSON": '{"name":"grep","arguments":{"pattern":"ebb|flow","*.txt"}}',
+    "on the next line": '{"name": "grep", "arguments": {"pattern": "ebb|flow",\n  "*.txt"}}', "after bare quotes": '{"name": "grep", "arguments": {"pattern": "say "a b" now", "*.txt"}}',
+    "in a list of objects": '{"name": "set_notes", "arguments": {"entries": [{"label": "a", "text": "ebb", "x"}]}}',
+    "between list items": '{"name": "set_notes", "arguments": {"tags": ["say "next" now", "*.txt"]}}',
+}
+
+
+@pytest.mark.parametrize("item", LOST_KEY.values(), ids=LOST_KEY.keys())
+def test_a_lost_key_is_a_second_reading(item):
+    for before in ("", PROSE + " ", PROSE + "\n\n"):
+        stays(before + batch(item))
+        stays(before + batch(COUNT_CALL, item))
+
+
+def test_a_key_that_lost_its_comma_and_colon_is_no_text():
+    for gap in ('""cwd""', '" "cwd" "', '""cwd" "'):
+        for item in ('{"name":"run_script","arguments":{"lang":"python","code":"x = 1' + gap + 'D:/x"}}',
+                     '{"name": "run_script", "arguments": {"lang": "python", "code": "x = 1' + gap + 'D:/x"}}'):
+            stays(batch(item))
+            stays(batch(item, COUNT_CALL))
+
+
+def test_quoted_words_with_commas_between_still_run():
+    for command in ('print("a", "b")', 'f("a", "b", "c") + g("d")', '"a", "b"', 's.split(",") or ",".join(x)'):
+        assert split(batch(call("run_shell", command=command))) == ([("run_shell", {"command": command})], "")
 
 
 # One more fault: the string must not run on over the structure it broke (the differential's cases, 2026-12-23).
@@ -255,7 +315,6 @@ SWALLOWED = {
     "a bracket before a key": '- {"tool_calls": [{"name": "' + RUN + '", "arguments": {"lang": "node", "code": "say "hi" now ", ]cwd": "D:\\\\x"}}, ]}',
     "a bracket before a nested key": 'Let me read it. {"tool_calls": [{"name": "set_notes", "arguments": {"entries": [{"label": "a", ]text": "[1] print("a")\\nx = 1\\n'
                                      'D:\\\\x \\n{"a": "b"}d["k"] "}, {"label": "a", "text": "\\\\d""}]}}]\n}\n',
-    "a nested key without its colon": batch('{"name": "set_notes", "arguments": {"entries": [{"label": "a", "text": "b"}, {"text": "x", "label" "b"}]}}'),
     "a comma for the last quote": batch(call("run_shell", command='say "hi"').replace('""}}', '",}}')),
     "a quote for the space before the value": batch(call("run_shell", command='say "hi" now').replace(': "say', ':" "say')),
     "a quote for the blank before the value": batch(call("run_shell", command='say "hi" now').replace(': "say', ':""say')),
@@ -418,8 +477,11 @@ def test_a_left_call_to_a_short_name_is_logged(caplog):
     for text in (broken, PROSE + " " + broken, PROSE + "\n\n" + broken, bearer, LIVE.replace('"code":', '"code"'), LIVE[:-4] + "]}}",
                  '{"name": "run_script", "arguments": {"lang" "python"}}'):
         [warning] = warned(text, caplog)
-        assert "tool call left in the reply text (1 place(s))" in warning and "run_script" in warning
-        assert "abcdefghijklmnop" not in warning and len(warning) < 420
+        assert "tool call left in the reply text" in warning and warning.endswith(": run_script") and "JSON" in warning
+        assert not re.search("abcdefghijklmnop|import|python|lang", warning) and len(warning) < 220
+    # The older warning, for a full name, still shows where.
+    [warning] = warned(broken.replace("run_script", RUN), caplog)
+    assert "(1 place(s))" in warning and "Excerpt: " in warning and "import os" in warning
     [warning] = warned(LIVE, caplog, allow_missing_args_open=False)
     assert "tool call left in the reply text" in warning
 
