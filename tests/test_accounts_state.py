@@ -9,7 +9,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from account_fakes import CODE_A, ID_A, ID_B, LoginChrome, browser_account, code_account, configure, fast_browsers
+from account_fakes import (
+    CODE_A,
+    ID_A,
+    ID_B,
+    LoginChrome,
+    browser_account,
+    code_account,
+    configure,
+    fast_browsers,
+    logins_lock_held,
+    longest_stall,
+)
 from fakes import FakeBackend, FakeTransport, collect
 from qwen_proxy import accounts, browser, captcha, cdp, relogin, timing
 from qwen_proxy.account import AccountState
@@ -456,6 +467,31 @@ async def test_without_accounts_the_default_tab_is_never_asked_who_it_is(browser
     configure()
     await browsers.default.fetch_json("/api/v2/x")
     assert browsers.main.asked() == 0 and not (accounts.account_dir(accounts.DEFAULT) / "login.json").exists()
+
+
+async def test_the_default_accounts_request_goes_on_while_its_login_cannot_be_noted(browsers):
+    async with logins_lock_held():
+        worst, answer = await longest_stall(browsers.default.fetch_json("/api/v2/x"))
+    assert answer == {"ok": 1} and worst < 0.5, f"the event loop stood still for {worst:.2f} s"
+
+
+async def test_a_login_learnt_while_another_is_checked_is_still_compared_with_it(browsers, monkeypatch):
+    """The check runs in a thread: another account's login can be stored between its end and what is noted of it."""
+    s = browsers
+    await s.ta.fetch_json("/api/v2/x")
+    s.chrome_a.tab().token = "renewed"
+    real = accounts.check_login
+
+    def check(account, email):
+        version = real(account, email)
+        if account.id == ID_A:
+            accounts.note_default_login("a@example.com")              # the default account signs in as A meanwhile
+        return version
+
+    monkeypatch.setattr(accounts, "check_login", check)
+    await s.ta.fetch_json("/api/v2/x")
+    with pytest.raises(WrongLogin, match="the default account"):
+        await s.ta.fetch_json("/api/v2/x")
 
 
 # -- starting and closing Chrome ---------------------------------------------------------------------

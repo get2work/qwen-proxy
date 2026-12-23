@@ -24,6 +24,8 @@ from account_fakes import (
     configure,
     fast_browsers,
     local,
+    logins_lock_held,
+    longest_stall,
 )
 from code_fakes import FakeQwenCode, json_of
 from qwen_proxy import accounts, cdp
@@ -263,6 +265,15 @@ async def test_without_accounts_nothing_new_shows(world):
     assert "accounts" not in (await world.http.get("/health")).json()
     refused(await ask(world.http, "work"), 400, "unknown_account")
     assert sent(world) == (1, 0, 0) and RUNTIMES._web == {} and RUNTIMES._code == {}
+
+
+@pytest.mark.parametrize(("name", "body"), [("work", {}), ("code work", {"model": "code/qwen4-max"})], ids=["browser", "code"])
+async def test_a_login_check_that_waits_for_another_process_does_not_stop_the_server(world, code, name, body):
+    async with logins_lock_held():
+        worst, reply = await longest_stall(ask(world.http, name, **body))
+    assert "another qwen-proxy is checking a login" in refused(reply, 503, "accounts_unreadable")
+    assert worst < 0.5, f"the event loop stood still for {worst:.2f} s"
+    assert (await ask(world.http, name, **body)).status_code == 200
 
 
 # -- Qwen Code -----------------------------------------------------------------------------------------

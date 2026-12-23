@@ -894,11 +894,19 @@ def _code_auth(account: CodeAccount):
 
 
 def _foreign_file(account: CodeAccount) -> bool:
-    """Says so when a login would overwrite a file that is not one of the proxy's credentials files."""
+    """Says so when a login would overwrite a file that is not one of the proxy's credentials files, or make one at a
+    path nobody chose: a relative one that is not the account's own is a hand edit."""
     from . import accounts
 
-    if accounts.made_for(account) is not None or not account.path.exists():
+    if accounts.made_for(account) is not None:
         return False
+    if not account.path.exists():
+        if account.custom_path:
+            return False
+        _err(f"{account.path} is not where qwen-proxy keeps the login of {account.label}, and there is no login. Set its "
+             f"credentials in {accounts.accounts_path()} to \"accounts/{account.id}/credentials.json\", or add the account "
+             "again with --credentials PATH for a file of your own")
+        return True
     try:
         record = json.loads(account.path.read_text(encoding="utf-8"))
     except (OSError, ValueError):

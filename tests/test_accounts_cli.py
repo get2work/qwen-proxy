@@ -261,6 +261,35 @@ def test_a_login_never_overwrites_a_file_that_is_something_else(used, monkeypatc
     assert "would overwrite" in capsys.readouterr().err and moved.path.read_text(encoding="utf-8") == '{"mine": 1}'
 
 
+@pytest.mark.parametrize("given", ["ACCOUN~1/code-cccccccccccc/credentials.json", "elsewhere/mine.json"])
+def test_a_login_at_a_hand_edited_path_makes_no_file_there(used, given, monkeypatch, capsys):
+    _, code = used
+    moved = replace(code, credentials=given)
+    accounts.save(replace(accounts.load(), code=(moved,)))
+    started = []
+
+    async def sign_in(args, auth, **kwargs):
+        started.append(auth.path)
+        return 0
+
+    async def whose(self):
+        return {"email": ""}
+
+    monkeypatch.setattr(cli, "_code_run", sign_in)
+    monkeypatch.setattr(CodeAuth, "userinfo", whose)
+    assert run("login", "code") == 1
+    said = capsys.readouterr().err
+    assert started == [] and not moved.path.parent.exists()
+    assert str(moved.path) in said and f"accounts/{code.id}/credentials.json" in said and "accounts.json" in said
+    # A login that is there already goes on, and so does a path the person chose.
+    moved.path.parent.mkdir(parents=True)
+    moved.path.write_text(json.dumps({"version": 1, "auth_base": "x", "client_id": "y", "tokens": None}), encoding="utf-8")
+    assert run("login", "code") == 0
+    chosen = replace(code, credentials=str(accounts.accounts_path().parent / "chosen.json"), custom_path=True)
+    accounts.save(replace(accounts.load(), code=(chosen,)))
+    assert run("login", "code") == 0 and started == [moved.path, chosen.path]
+
+
 # -- two commands at once ----------------------------------------------------------------------------
 
 # A second `qwen-proxy accounts` process; its save is slow, so that two of them overlap.

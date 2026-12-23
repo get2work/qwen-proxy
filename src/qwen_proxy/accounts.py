@@ -52,7 +52,7 @@ _OURS = frozenset({"accounts.json", "accounts.json.lock", "chats.json", "code_cr
                    "mcp.json", "relogin_state.json"})
 _OWN_FILES = ("login.json", "relogin_state.json")  # in each account's folder
 _LOCK_WAIT = 10.0
-_LOGINS_WAIT = 2.0  # the server waits for it on its event loop; it is held for a few file reads
+_LOGINS_WAIT = 2.0  # it is held for a few file reads
 
 
 @dataclass(frozen=True)
@@ -291,8 +291,9 @@ def load() -> Accounts:
     try:
         stat = path.stat()
         key = (str(path), stat.st_mtime_ns, stat.st_size)
-        if _cache is not None and _cache[0] == key:
-            return _cache[1]
+        cached = _cache  # check_login runs in threads
+        if cached is not None and cached[0] == key:
+            return cached[1]
         text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return Accounts()
@@ -411,7 +412,8 @@ def _login_file(account_id: str) -> Path:
 
 
 def _logins_locked() -> contextlib.AbstractContextManager[None]:
-    """For reading and writing login.json files together: the server and the command line both do."""
+    """For reading and writing login.json files together: the server and the command line both do. It waits with
+    time.sleep, so the server takes it in a thread."""
     return _locked(config_dir() / "accounts" / "logins.lock", _LOGINS_WAIT,
                    "another qwen-proxy is checking a login; try again")
 
@@ -469,27 +471,32 @@ def _keep_login(account_id: str, login: str | None, *, unverified: bool = False)
     _logins += 1
 
 
-def note_default_login(email: str) -> None:
-    """The default account may change its login at any time; it is only remembered, for the others' checks."""
+def note_default_login(email: str) -> int:
+    """The default account may change its login at any time; it is only remembered, for the others' checks. Returns the
+    :func:`logins_version` this left."""
     login = _fingerprint(DEFAULT, email)
     try:
         with _logins_locked():
             with contextlib.suppress(ConfigError):
                 if known_login(DEFAULT) == login:
-                    return
+                    return _logins
             _keep_login(DEFAULT, login)
+            return _logins
     except (OSError, ConfigError) as exc:
         log.warning("could not remember which login the default account has: %s",
                     exc if isinstance(exc, ConfigError) else type(exc).__name__)
+        return _logins
 
 
-def check_login(account: Account, email: str) -> None:
+def check_login(account: Account, email: str) -> int:
     """``email`` is signed in where ``account`` works: WrongLogin unless it is this account's login and no other's, and
     the same as the account linked to it, whichever of the two was seen first. The first login seen becomes the
-    account's. No message names a login."""
+    account's. No message names a login. Returns the :func:`logins_version` it was checked against: one read later may
+    count a login this check did not see."""
     try:
         with _logins_locked():
             _check_login(account, email)
+            return _logins
     except ConfigError as exc:
         raise AccountsUnreadable(f"account {account.label}: its login cannot be checked: {exc}") from None
 

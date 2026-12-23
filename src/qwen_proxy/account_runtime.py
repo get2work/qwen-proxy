@@ -105,8 +105,8 @@ class DefaultWeb:
         """Its login only matters to the added accounts, which must not have the same one."""
         return accounts.configured()
 
-    def check_login(self, email: str) -> None:
-        accounts.note_default_login(email)
+    async def check_login(self, email: str) -> int:
+        return await asyncio.to_thread(accounts.note_default_login, email)
 
     async def login_token(self, transport: Transport) -> str | None:
         from .usage import login_token
@@ -179,13 +179,14 @@ class WebAccount(_Own):
     def watches_login(self) -> bool:
         return True
 
-    def check_login(self, email: str) -> None:
+    async def check_login(self, email: str) -> int:
         from .server.eventlog import set_account_secrets
 
         set_account_secrets(self.id, [email])
-        accounts.check_login(self.config, email)
+        version = await asyncio.to_thread(accounts.check_login, self.config, email)  # it can wait for another process
         self.relogin.email = email.strip().lower()
         self.switches.logged_in = True
+        return version
 
     async def close(self) -> None:
         client, self._client = self._client, None
@@ -299,11 +300,11 @@ class CodeRuntime:
                 return
             set_account_secrets(self.id, [self._who[1]])
             try:
-                accounts.check_login(self.config, self._who[1])
+                version = await asyncio.to_thread(accounts.check_login, self.config, self._who[1])
             except AccountError:
                 self._set(False)
                 raise
-            self._checked = (token, accounts.logins_version(), linked)
+            self._checked = (token, version, linked)
             self._set(True)
 
     def _set(self, confirmed: bool | None) -> None:

@@ -29,7 +29,7 @@ Each account needs a Qwen login of its own. The first login the proxy sees in an
 
 `ID` is the id or the label. Two commands at once wait for each other, up to 10 seconds. A running server sees added, renamed, disabled and removed accounts at the next request, but:
 
-- **A changed port or profile needs a restart** (these can only be changed by editing the file), as does a changed credentials path.
+- **A changed port or profile needs a restart** (these can only be changed by editing the file), as does a changed credentials path. `accounts login` makes no new credentials file at a relative path other than the account's own; use `--credentials PATH` for one of your own.
 - **The Chrome of a removed or disabled account stays open until the proxy stops**, if the proxy started it. It gets no more requests; you can close its window yourself.
 
 A Qwen Code login is **unverified** until Qwen said whose it is: `accounts list` and `/health` show it. The login command checks it, and the server checks it again at its first use. While it is unverified, `code/<model>` works, but the linked browser account's weekly limit and project instructions are not used.

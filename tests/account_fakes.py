@@ -5,8 +5,13 @@ The real BrowserTransport, relogin and captcha code run against it; only the Dev
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -106,6 +111,30 @@ def link(at: Path, target: Path) -> None:
         _winapi.CreateJunction(str(target), str(at))
     else:
         at.symlink_to(target, target_is_directory=True)
+
+
+async def longest_stall(work) -> tuple[float, object]:
+    """How long the event loop stood still at most while ``work`` ran, and its result."""
+    running, worst, last = asyncio.ensure_future(work), 0.0, time.monotonic()
+    while not running.done():
+        await asyncio.sleep(0.01)
+        now = time.monotonic()
+        worst, last = max(worst, now - last), now
+    return worst, await running
+
+
+@contextlib.asynccontextmanager
+async def logins_lock_held():
+    """Another process holds the lock around the login records."""
+    code = ("import time; from qwen_proxy import accounts\n"
+            "with accounts._logins_locked(): print('ready', flush=True); time.sleep(60)")
+    holder = subprocess.Popen([sys.executable, "-B", "-c", code], stdout=subprocess.PIPE, text=True)
+    try:
+        assert (await asyncio.to_thread(holder.stdout.readline)).strip() == "ready"
+        yield
+    finally:
+        holder.kill()
+        await asyncio.to_thread(holder.communicate, None, 30)
 
 
 def local(app, *, client: tuple[str, int] = ("127.0.0.1", 5), base: str = BASE) -> httpx.AsyncClient:

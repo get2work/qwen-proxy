@@ -862,8 +862,7 @@ class BrowserTransport:
                 email = await signed_in_email(page)
                 self._who = (token, email) if email else None
             if token and self._who is not None:
-                account.check_login(self._who[1])
-                self._checked = (token, accounts.logins_version())
+                self._checked = (token, await account.check_login(self._who[1]))
             elif account.id is None:
                 self._checked = (token, accounts.logins_version())  # not asked again for this token
             else:
