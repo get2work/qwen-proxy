@@ -891,7 +891,7 @@ On the [Qwen Code route](#qwen-code-route), tool calls are native and this parse
 
 ### Local assistance
 
-**Local model repair is off by default.** On the web route, the deterministic parser runs first. It can fix unambiguous errors, such as a missing opening `{` in the `arguments` object of a standalone tool call at the end of a reply. It won't guess at ambiguous arguments.
+**Local model repair is off by default.** On the web route, the deterministic parser runs first. It can fix unambiguous errors in a batch of tool calls at the end of a reply, such as calls without the opening `{` of their `arguments` object or without their own closing `}`. It won't guess at ambiguous arguments.
 
 If the parser cannot read a complete reply consisting only of malformed tool-call JSON, a local model can suggest punctuation fixes. It gets the structure with argument values masked, not images. It cannot add or change names or values. Prose, fenced examples and truncated replies are not candidates. If the suggestion fails validation, the server is unavailable or the request times out, repair leaves the text alone.
 

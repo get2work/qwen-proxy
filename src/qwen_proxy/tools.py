@@ -72,6 +72,19 @@ _ENVELOPE = re.compile(r'\{[\s,]*"tool_calls"\s*:')
 _DIRECT = re.compile(r'\{\s*"name"\s*:\s*"(?:[^"\\]|\\.)*"\s*:\s*\{')
 _MISSING_ARGS_OPEN = re.compile(r'"(?:arguments|parameters)"\s*:\s*(?="(?:[^"\\]|\\.)*(?:"\s*:|\\?\Z))')
 _MISSING_ITEM = re.compile(r'\{\s*"name"\s*:\s*"([^"\\\x00-\x1f]+)"\s*,\s*"arguments"\s*:\s*')
+# The arguments of an item without their `{`: strings and plain values up to the first `}`, so nothing nested.
+_FLAT_ARGS = re.compile(r'[^"{}]*(?:"[^"\\]*(?:\\.[^"\\]*)*"[^"{}]*)*\}', re.DOTALL)
+_BATCH_HEAD = re.compile(r'^\{[ \t\r\n]*"tool_calls"[ \t\r\n]*:[ \t\r\n]*\[[ \t\r\n]*', re.MULTILINE)
+_BATCH_TAIL = re.compile(r"\][ \t\r\n]*(?:\}[ \t\r\n]*)?\Z")
+_CALL_CLOSE = re.compile(r"[ \t\r\n]*\}")
+# For the end of a broken batch: a string, a lone quote or escape, or a bracket.
+_BATCH_PART = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|["\\{}\[\]]', re.DOTALL)
+_LAST_ITEM = re.compile(r"\}(?:[\s,]|null\b)*\]")
+# More of the batch, or of a string, after that end.
+_BATCH_MORE = re.compile(r'[}\]]*\w|[ \t}\]]*["\\{\[]|[\s}\]]*,\s*(?:[,"{}\[\]]|null)')
+_NEXT_ITEM = re.compile(r'\s*(?=\{\s*"name")')
+# A null item after a call without its `}` stands in that call.
+_NULL_ITEM = re.compile(r'("[^"\\]*(?:\\.[^"\\]*)*")|,\s*null\s*(?=[,}])', re.DOTALL)
 _PAIR = re.compile(r'"name"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*"arguments"\s*:\s*(?=\{)')
 # After a _PAIR's arguments: another pair, or the text cut inside one or inside a repeated key.
 _PAIR_AGAIN = re.compile(
@@ -92,10 +105,11 @@ _TAG_NAME = re.compile(r"`(?:[^`\n{}\[\]<>\"]|(?<=[\w)\]])\[[^`\n{}\[\]<>\"]*\])
 _TAG_VERB = re.compile(
     r"(?:check|read|review|inspect|look (?:at|up|for|into)|take a(?:nother)? (?:(?:quick|closer) )?look(?: at|(?=[,.:]))|"
     r"search|fetch|analy[sz]e|compare|trace|investigate|find|grep|open|examine|verify|run(?! through\b)|"
-    r"view|list|get|gather|update|edit|fix|write|create|add)(?=[ ,.:])")
+    r"view|list|get|gather|update|edit|fix|write|create|add|batch|query|decompile)(?=[ ,.:])")
 # What these verbs make can be the text that follows.
 _TAG_MADE = re.compile(
-    r"(?:view|list|get|gather|update|edit|fix|write|create|add|document|paraphrase|recap|repeat|share|give) "
+    r"(?:view|list|get|gather|update|edit|fix|write|create|add|document|paraphrase|recap|repeat|share|give|"
+    r"batch(?:ing)?|query(?:ing)?|decompil(?:e|ing)) "
     r"[^.:]*\b(?:(?:below|here|following|out|down|leaked|repl(?:y|ies)|envelopes?|batch(?:es)?|calls?(?! (?:sites?|to)\b))\b|(?:responses?|messages?|outputs?|formats?)\b[^.:]*:)")
 _TAG_ADVERB = r"(?:(?:also|first|next|now|then|just|quickly) ){0,2}"
 # "I need to" often states a goal ("I need to understand it."), so it counts only with one of the verbs.
@@ -103,7 +117,7 @@ _TAG_INTENT = re.compile(
     r"(?:^|[.,] +)(?:(?:now|next|first|then|ok|okay|good|great|right|alright|so|also|and|finally),? +){0,3}"
     rf"(?:i'll|i will|let me|i need to(?= {_TAG_ADVERB}{_TAG_VERB.pattern})) {_TAG_ADVERB}")
 _TAG_STATUS = re.compile(r"(?:ready|(?:checking|reading|reviewing|inspecting|looking (?:at|up)|searching|"
-                         r"fetching|analy[sz]ing|running(?! through\b))\b[^.,]*)[.:]")
+                         r"fetching|analy[sz]ing|running(?! through\b)|batching|querying|decompiling)\b[^.,]*)[.:]")
 # Captured or broken output: the damage (at most two words) before the noun, or after it ("the reply that leaked"). Not
 # the code that handles it ("the raw response handler").
 _DAMAGED = r"(?:leaked|raw|captured|broken|malformed|failed|garbled|dumped|truncated|corrupt(?:ed)?|mangled|damaged)"
@@ -158,6 +172,8 @@ _REPAIRS = 3
 _CLOSER = {"{": "}", "[": "]"}
 _ARGUMENT_KEYS = ("arguments", "parameters", "function")
 _REPEATED = "it gives a name or arguments twice in one object, and it is not one batch that checks out"
+_SHORT = "its calls lack their closing brace, and it is not one batch that checks out"
+_MID_SENTENCE = "it sits mid-sentence, so it was taken for an example"
 
 
 # ---------------------------------------------------------------------------
@@ -432,10 +448,12 @@ class _Scanner:
     :meth:`object_end` scans once and remembers the answer. A second distinct start pays for a table built in
     one backward pass. :meth:`envelope` remembers the envelope starts that a failed scan proved fail too."""
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, repair: bool = False) -> None:
         self.text = text
+        self.repair = repair  # a batch may lack the } of any number of calls
         self.failed: set[int] = set()
         self.guarded: set[int] = set()  # broken batches that must not be rescanned item by item
+        self.short: set[int] = set()  # batches with calls that lack their }, past _REPAIRS: all of one or nothing
         self._first_start: int | None = None
         self._pos: list[int] | None = None
         self._pairs: list[int] | None = None
@@ -443,7 +461,7 @@ class _Scanner:
     def envelope(self, start: int) -> tuple[int, str] | None:
         if start in self.failed:
             return None
-        return _balanced(self.text, start, self.failed, self.guarded)
+        return _balanced(self.text, start, self.failed, self.guarded, self.short, self.repair)
 
     def repeats(self, start: int) -> bool:
         """Whether an object in the ``{...}`` at ``start`` gives a name and arguments and then another pair (the text
@@ -594,7 +612,8 @@ class _Frame:
 
 
 def _balanced(text: str, start: int, failed: set[int] | None = None,
-              guarded: set[int] | None = None) -> tuple[int, str] | None:
+              guarded: set[int] | None = None, short: set[int] | None = None,
+              repair: bool = False) -> tuple[int, str] | None:
     """End of the ``{"tool_calls": ...}`` envelope at ``start`` and its text with up to :data:`_REPAIRS` missing
     ``}``/``]`` added: before a ``]`` or ``}`` that closes an outer bracket, before the ``,`` of a ``{`` that follows
     a comma inside an object (the next call), and at the end. None when that is not enough or the text ends in a
@@ -603,6 +622,8 @@ def _balanced(text: str, start: int, failed: set[int] | None = None,
     A reply cut inside the list is closed only when its last call has a complete ``arguments`` value: it would
     otherwise become a call with no or half its arguments, so a last call without that key keeps it all text. A
     closed list missing only the envelope's ``}`` is closed whatever its calls hold (tools with no arguments).
+    ``repair`` adds any number when only the calls' own ``}`` (and the envelope's) are missing. ``short`` collects a
+    start that needs more than :data:`_REPAIRS`, a call's own ``}`` among them, repaired or not.
     ``failed`` collects the ``{`` still open at the end of a failed scan whose own scan fails the same way."""
     out: list[str] = []
     stack: list[_Frame] = []
@@ -617,7 +638,12 @@ def _balanced(text: str, start: int, failed: set[int] | None = None,
             last_call = frame
         return frame
 
+    def too_many() -> None:
+        if own and short is not None:
+            short.add(start)
+
     added = 0
+    own = 0  # of these, a call's own }
     in_string = escaped = False
     last = ""  # the last character outside strings and whitespace (a string counts as its closing ")
     comma = 0  # where in ``out`` the last run of commas starts
@@ -665,14 +691,18 @@ def _balanced(text: str, start: int, failed: set[int] | None = None,
         elif ch == "{" and last == "," and stack[-1].opener == "{":
             # A "{" can follow a comma in an object only as the next call: the one before was left open.
             out.insert(comma, "}")
-            pop()
+            own += pop().call
             added += 1
         elif ch in "}]":
             opener = "{" if ch == "}" else "["
             if not any(frame.opener == opener for frame in stack):
+                if own > _REPAIRS:
+                    too_many()
                 return None
             while stack[-1].opener != opener:
-                out.insert(len(out) - 1, _CLOSER[pop().opener])
+                frame = pop()
+                out.insert(len(out) - 1, _CLOSER[frame.opener])
+                own += frame.call
                 added += 1
             pop()
         if ch in "{[":
@@ -686,13 +716,24 @@ def _balanced(text: str, start: int, failed: set[int] | None = None,
                 if guarded is not None and _misplaced(item):
                     guarded.add(start)
             stack.append(_Frame(ch, i, added, inside, call))
-        if added > _REPAIRS:
+        if added > _REPAIRS and not (repair and added == own):
+            too_many()
+            if failed is not None:  # not the last three brackets: a batch, its list and its call can read alone
+                failed.update(frame.pos for frame in stack[:-3] if added - frame.added > _REPAIRS)
             return None
         if not ch.isspace():
             last = ch
         if not stack:
+            if added > _REPAIRS and short is not None:
+                short.add(start)
             return i + 1, "".join(out)
-    if in_string or len(stack) + added > _REPAIRS:
+    listed = len(stack) == 1 and not in_string  # only the envelope's } is missing
+    if listed and repair and added == own and added + 1 > _REPAIRS and short is not None:
+        short.add(start)
+    elif in_string or len(stack) + added > _REPAIRS:
+        own += any(frame.call and (frame.done or frame is stack[-1] and last == "}") for frame in stack)
+        if listed or own > _REPAIRS:  # else the reply is cut: the whole calls before the cut still run
+            too_many()
         if failed is not None:
             failed.update(frame.pos for depth, frame in enumerate(stack)
                           if in_string or len(stack) - depth + added - frame.added > _REPAIRS)
@@ -708,6 +749,49 @@ def _balanced(text: str, start: int, failed: set[int] | None = None,
     return len(text), "".join(out) + "".join(_CLOSER[frame.opener] for frame in reversed(stack))
 
 
+def _batch_end(text: str, start: int) -> int:
+    """End of the rejected batch at ``start``: past its list's ``]`` and the envelope's ``}``. The end of the text unless
+    that is certain: up to there only calls' own ``}`` are missing, and nothing after it can belong to the batch. A
+    misplaced ``]`` or a lost quote would put later items, or markup in their strings, outside it (they ran)."""
+    stack: list[str] = []
+    last = start  # the bracket before this one
+    for part in _BATCH_PART.finditer(text, start):
+        ch = part[0]
+        if ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            opener = "{" if ch == "}" else "["
+            if opener not in stack:
+                break
+            while stack.pop() != opener:
+                pass
+            if len(stack) < 2:
+                if ch == "}" or not stack or not _LAST_ITEM.match(text, last):
+                    break
+                close = _CALL_CLOSE.match(text, part.end())
+                end = close.end() if close else part.end()
+                more = _BATCH_MORE.match(text, end)
+                if more and not more[0].lstrip("}]") == '"' == text[start - 1:start]:
+                    break
+                read = _balanced(text[start:end], 0, short=set(), repair=True)
+                item = None if close else _NEXT_ITEM.match(text, end)
+                try:
+                    if item:  # the list's next item, unless it stands alone
+                        after = _SPACE.match(text, _DIRECT_DECODER.raw_decode(text, item.end())[1]).end()
+                        if text[after:after + 1] in (",", "]", "}", "{"):
+                            break
+                    if read and read[0] == end - start and _loads(_NULL_ITEM.sub(lambda m: m[1] or "", read[1])):
+                        return end
+                except (ValueError, RecursionError):
+                    pass
+                break
+        elif len(ch) == 1:
+            break
+        if ch in "{}[]":
+            last = part.start()
+    return len(text)
+
+
 def _read_object(text: str, start: int, scanner: _Scanner | None = None) -> tuple[int, Any] | None:
     """Parse the JSON object at ``start``; returns (end, value). One missing final ``}`` is allowed, and in a
     ``{"tool_calls": ...}`` envelope a few missing brackets anywhere (:func:`_balanced`)."""
@@ -717,7 +801,13 @@ def _read_object(text: str, start: int, scanner: _Scanner | None = None) -> tupl
         if balanced is None:
             return None
         end, raw = balanced
-        value = _loads(raw)
+        if start in scanner.short:
+            try:
+                value = _DIRECT_DECODER.decode(raw)
+            except (ValueError, RecursionError):
+                return None
+        else:
+            value = _loads(raw)
         return (end, value) if isinstance(value, dict) else None
     scanned = scanner.object_end(start)
     if scanned is None:
@@ -1187,43 +1277,85 @@ def _checked_call(item: Any, schemas: dict[str, dict[str, Any] | None]) -> dict[
     return {"name": name, "arguments": args}
 
 
-def _missing_args_batch(text: str, tools: list[OpenAITool], at: int) -> list[ToolCall]:
-    """Insert one `{` at a call's arguments, then read the original items strictly, never a subset."""
-    head = re.match(r'(?:[ \t]*\r?\n)*\{[ \t\r\n]*"tool_calls"[ \t\r\n]*:[ \t\r\n]*\[[ \t\r\n]*', text)
+def _offered_call(item: dict[str, Any], schemas: dict[str, dict[str, Any] | None]) -> dict[str, Any] | None:
+    """:func:`_checked_call`, also for a call in ``UseTool``: kept in it when that is offered, else taken out."""
+    args = item["arguments"]
+    if item["name"] != "UseTool" or not _nested_call(args):
+        return _checked_call(item, schemas)
+    if "UseTool" not in schemas:
+        return _checked_call(args, schemas)
+    schema = schemas["UseTool"]
+    props = schema.get("properties") if schema else None
+    if not isinstance(props, dict) or args.get("name") in schemas and not _checked_call(args, schemas):
+        return None
+    slot = props.get("arguments")
+    if isinstance(slot, dict) and slot.get("type") == "object" and slot.keys() <= {"type", "description", "additionalProperties"}:
+        schema = {**schema, "properties": {**props, "arguments": {"type": "object"}}}
+    return item if _valid_strings(args) and _checked_value(args, schema, open_arguments=True) else None
+
+
+def _all_offered(value: dict[str, Any], schemas: dict[str, dict[str, Any] | None]) -> bool:
+    """Whether a batch holds nothing but calls that pass :func:`_offered_call`."""
+    return _is_wrapper(value) and value.keys() == {"tool_calls"} and all(
+        isinstance(item, dict) and item.keys() == {"name", "arguments"} and isinstance(item["arguments"], dict)
+        and _offered_call(item, schemas) for item in value["tool_calls"])
+
+
+def _missing_args_batch(text: str, tools: list[OpenAITool]) -> tuple[list[ToolCall], str]:
+    """The batch that ends the reply when calls in it lack the ``{`` of their arguments (live 2026-12-22), and the prose
+    before it. Any call may lack its own ``}``: a ``, {`` or ``]`` after complete arguments can only follow a whole call.
+    Everything else is read strictly, never a subset. With every ``{`` in place :func:`_balanced` repairs it."""
+    first = _CALL_START.search(text)
+    head = _BATCH_HEAD.match(text, first.start()) if first else None
     if not head:
-        return []
-    schemas = _schemas(tools, unique=True)
+        return [], ""
     i = head.end()
-    calls = []
-    seen: set[tuple[str, str]] = set()
+    items: list[dict[str, Any]] = []
     repaired = False
     while text.startswith("{", i):
-        missing = not repaired and (prefix := _MISSING_ITEM.match(text, i)) and prefix.end() == at
-        if missing:
-            text = text[:at] + "{" + text[at:]
-            repaired = True
-        item, end = _DIRECT_DECODER.raw_decode(text, i)
-        if item.keys() != {"name", "arguments"} or not isinstance(args := item["arguments"], dict):
-            return []
-        if missing and args.keys() & (_CALL_KEYS | {"tool_calls"}):
-            return []
-        if any(_holds_object(v) for v in args.values()) or not _checked_call(item, schemas):
-            return []
-        # Ordinary calls are deduplicated. Here that would return only part of a repaired batch.
-        key = (item["name"], json.dumps(args, sort_keys=True, ensure_ascii=False))
-        if key in seen:
-            return []
-        seen.add(key)
-        calls.append(ToolCall(item["name"], args))
+        opened = closed = True
+        prefix = _MISSING_ITEM.match(text, i)
+        if prefix:
+            item, end = _DIRECT_DECODER.decode(prefix[0] + "{}}"), prefix.end()
+            opened = not text.startswith('"', end)
+            if opened:
+                args, end = _DIRECT_DECODER.raw_decode(text, end)
+            else:
+                flat = _FLAT_ARGS.match(text, end)
+                args = _DIRECT_DECODER.decode("{" + flat[0]) if flat else {}
+                if not flat or args.keys() & (_CALL_KEYS | {"tool_calls"}):
+                    return [], ""
+                end = flat.end()
+            item["arguments"] = args
+            close = _CALL_CLOSE.match(text, end)
+            closed, end = bool(close), close.end() if close else end
+        else:
+            item, end = _DIRECT_DECODER.raw_decode(text, i)
+        if item.keys() != {"name", "arguments"} or not isinstance(item["arguments"], dict):
+            return [], ""
+        repaired = repaired or not opened
+        items.append(item)
         i = _GAP.match(text, end).end()
         if text.startswith("]", i):
-            # Only the original single-item form can end in empty slots (`}}, , ]`).
-            if not repaired or (len(calls) > 1 and "," in text[end:i]):
-                return []
-            return calls if re.fullmatch(r"[ \t\r\n]*(?:\}[ \t\r\n]*)?", text[i + 1:]) else []
+            # Only one item, short of nothing but the `{`, can end in empty slots (`}}, , ]`).
+            slots = "," in text[end:i] and (not closed or len(items) > 1)
+            if not repaired or slots or not _BATCH_TAIL.match(text, i):
+                return [], ""
+            break
         if text[end:i].strip(" \t\r\n") != ",":
-            return []
-    return []
+            return [], ""
+    else:
+        return [], ""
+    schemas = _schemas(tools, unique=True)
+    calls: dict[tuple[str, str], ToolCall] = {}
+    for item in items:
+        call = _offered_call(item, schemas)
+        if call is None:
+            return [], ""
+        key = (call["name"], json.dumps(call["arguments"], sort_keys=True, ensure_ascii=False))
+        if key not in calls:
+            calls[key] = ToolCall(call["name"], call["arguments"])
+    return list(calls.values()), re.sub(r"\n{3,}", "\n\n", text[:head.start()]).strip()
 
 
 def _tagged_head(text: str) -> re.Match[str] | None:
@@ -1307,7 +1439,7 @@ def _tagged_action(prefix: str) -> bool:
         return False
     last = line[line.rfind(". ") + 1:].lstrip()
     if _TAG_STATUS.fullmatch(last):
-        return "n't" not in last
+        return "n't" not in last and not _TAG_MADE.match(last)
     if not intents:
         return False
     # Earlier sentences may be a thought or describe something that isn't working. Don't take them for the intent.
@@ -1740,6 +1872,8 @@ def _json_calls(
                 if marker < stop:
                     direct_end = stop
         read = None if direct_end else _read_object(text, pos, scanner)
+        if pos in scanner.short and not (read and _all_offered(read[1], schemas)):
+            read = None
         keyed = twice = False
         if read and _is_wrapper(read[1]):
             items = _members(text, dict(_members(text, pos, scanner)).get("tool_calls", pos), scanner)
@@ -1788,6 +1922,15 @@ def _json_calls(
             if twice:
                 rejected.append((pos, direct_end, _REPEATED))
             pos = text.find("{", direct_end)
+            continue
+        if read is None and pos in scanner.short:
+            # Nothing in it runs; what follows it is read as if it were not there.
+            end = _batch_end(text, pos)
+            data.append((pos, end))
+            spans.append(data[-1])
+            placed = _starts_statement(text, pos) or _LINE_END.match(text, end)
+            rejected.append((pos, end, _SHORT if placed else _MID_SENTENCE))
+            pos = text.find("{", end)
             continue
         value = read[1] if read else None
         if not envelope and not _is_wrapper(value) and _run_together(text, pos, scanner):
@@ -1846,7 +1989,7 @@ def _json_calls(
             found.extend(_Found(pos, end, name, args) for name, args in calls)
             dropped.extend((pos, end, chain) for chain in chains)
         elif calls or chains:
-            rejected.append((pos, end, "it sits mid-sentence, so it was taken for an example"))
+            rejected.append((pos, end, _MID_SENTENCE))
         pos = text.find("{", end)
     if not runs:
         return found
@@ -1959,8 +2102,8 @@ def _find(
 ) -> tuple[list[_Found], list[tuple[int, int]], list[tuple[int, int, str]], list[tuple[int, int, str]]]:
     """Kept calls in text order, every span of call markup (for content stripping),
     ``(start, end, reason)`` of each call that was found but not kept, and ``(start, end, chain)``
-    of each wrapper call that reached no offered tool. ``pairs`` lets a batch with calls run together in one object
-    be recovered."""
+    of each wrapper call that reached no offered tool. ``pairs`` lets a batch with calls run together in one object,
+    or with any number of calls lacking their own ``}``, be recovered."""
     names = set(tool_names(tools))
     if not names or not text:
         return [], [], [], []
@@ -1968,7 +2111,7 @@ def _find(
     rejected: list[tuple[int, int, str]] = []
     dropped: list[tuple[int, int, str]] = []
     native, native_spans = _native_calls(text, names, schemas)
-    scanner = _Scanner(text)
+    scanner = _Scanner(text, pairs)
     legacy = _legacy_calls(text, names, native_spans, scanner)
     blocked = native_spans + [(f.start, f.end) for f in legacy]
     data: list[tuple[int, int]] = []
@@ -2071,8 +2214,9 @@ def split_tool_calls(text: str, tools: list[OpenAITool], *,
     judged examples stay in the text, and anything there that still looks like a call
     to an offered tool is logged (WARNING); so is a wrapper call that reaches no offered
     tool. When no call is found the text is returned as is, less any ``<tool_call>`` line left unclosed.
-    Batches ending in ``</tool>``, missing an arguments opener or with calls run together in
-    one object (with or without the wrapper) stay intact unless ``allow_missing_args_open`` and every item checks out.
+    Batches ending in ``</tool>``, missing arguments openers or more than :data:`_REPAIRS` calls' own ``}``, or with calls
+    run together in one object (with or without the wrapper) stay intact unless ``allow_missing_args_open`` and every
+    item checks out.
     """
     # Otherwise _balanced appends the missing brace AFTER the tag, and the fallback
     # extracts just the intact siblings. A literal tag in an argument is not a terminator.
@@ -2095,16 +2239,16 @@ def split_tool_calls(text: str, tools: list[OpenAITool], *,
                 return [], text
         except ValueError:
             pass
+    if tools and allow_missing_args_open:
+        try:
+            batch, prose = _missing_args_batch(text, tools)
+        except (ValueError, RecursionError):
+            batch, prose = [], ""
+        if batch and not _shown(prose):
+            return batch, prose
     # With `"arguments":"key":` the item's `}}` looks like the end of the envelope. Even when
     # recovery is disabled, never let the ordinary readers pick out later siblings or nested markup.
-    if tools and (missing := _MISSING_ARGS_OPEN.search(text)) and _CALL_START.search(text):
-        if allow_missing_args_open:
-            try:
-                batch = _missing_args_batch(text, tools, missing.end())
-            except (ValueError, RecursionError):
-                batch = []
-            if batch:
-                return batch, ""
+    if tools and _MISSING_ARGS_OPEN.search(text) and _CALL_START.search(text):
         if names := tool_names(tools):
             _warn_leftovers(text, names, [], [])
         return [], text
@@ -2121,8 +2265,8 @@ def split_tool_calls(text: str, tools: list[OpenAITool], *,
         # A dropped wrapper is reported above; whatever it nests is not reported again.
         _warn_leftovers(text, names, removed + [(start, end) for start, end, _ in dropped], rejected)
     if not calls and not native_spans:
-        repeated = any(why == _REPEATED for _, _, why in rejected)
-        stripped = _strip_lone_openers(text) if names and not repeated else text
+        whole = any(why in (_REPEATED, _SHORT) for _, _, why in rejected)
+        stripped = _strip_lone_openers(text) if names and not whole else text
         if stripped != text:
             return [], re.sub(r"\n{3,}", "\n\n", stripped).strip()
         return [], text

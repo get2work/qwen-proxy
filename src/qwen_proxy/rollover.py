@@ -27,7 +27,9 @@ from typing import TYPE_CHECKING
 
 from .attachments import part_names
 from .errors import AuthError, CaptchaRequired, RateLimited
-from .tools import _ENVELOPE, _NATIVE, _REPEATED, PROSE_LIMIT, _find, _prose_after, _tagged_batch, _tagged_head
+from .tools import (
+    _ENVELOPE, _NATIVE, _REPEATED, _SHORT, PROSE_LIMIT, _find, _missing_args_batch, _prose_after, _tagged_batch, _tagged_head,
+)
 
 if TYPE_CHECKING:
     from .contracts import Message, OpenAITool, StreamEvent
@@ -126,9 +128,14 @@ def _has_tool_call(body: str, tools: list[OpenAITool]) -> bool:
                 return True
         except (ValueError, RecursionError):
             pass
+    try:
+        if _missing_args_batch(body, tools)[0]:  # whatever the prose before it says
+            return True
+    except (ValueError, RecursionError):
+        pass
     calls, markup, rejected, _ = _find(body, tools)
-    # Calls run together that could not be recovered are no summary either, unless they are an example.
-    last = max((end for _, end, why in rejected if why == _REPEATED), default=None)
+    # A broken batch that could not be recovered is no summary either, unless it is an example.
+    last = max((end for _, end, why in rejected if why in (_REPEATED, _SHORT)), default=None)
     return bool(calls) or last is not None and _prose_after(body, last, markup) <= PROSE_LIMIT
 
 

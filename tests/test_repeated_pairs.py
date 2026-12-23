@@ -212,7 +212,7 @@ def test_other_prose_before_the_batch_keeps_it_as_text(prose):
 
 VERBS = ["read", "check", "look at", "look for", "look into", "search", "find", "grep", "open", "view", "inspect", "examine",
          "review", "trace", "verify", "list", "run", "fetch", "get", "gather", "compare", "investigate", "analyze", "update",
-         "edit", "fix", "write", "create", "add"]
+         "edit", "fix", "write", "create", "add", "batch", "query", "decompile"]
 ANNOUNCED = [
     "Let me read `a.em` and `b.em`.", "Now let me check both files.", "Let me look at the tray_show module.", PRESS,
     *(f"Now I need to {verb} the parser's tests." for verb in VERBS),
@@ -236,6 +236,10 @@ ANNOUNCED = [
     # Damage or output alone is ordinary work.
     "Let me fix the broken test.", "Let me read the failed test's output file.", "Let me check the raw socket code.",
     "Let me look at the output handler.", "Let me check the raw response handler.", "Let me check the output of the broken test.",
+    # Several at once, and the verbs of an analysis (live 2026-12-22).
+    "The worker is responsive now \u2014 let me batch the high-value decompilations and function inventory in parallel.",
+    "Let me batch the reads.", "Let me query the worker for its state:", "Let me decompile `sub_140001000`.", "Let me query the call sites.",
+    "Batching the reads now.", "Querying the function list:", "The worker is back. Decompiling the handler.",
     "Let me check why the call failed.", "The reply was malformed. Let me read the parser.", "Let me fix the broken call to `run`.",
     "The test failed because output was empty. Let me read `a.em`.", "Let me read the failed test output.",
 ]
@@ -270,6 +274,11 @@ INTRODUCED = [
     # What these verbs make can be the text that follows.
     "Let me write the leaked text:", "Let me write out the call:", "Now let me write the reply.", "Let me list the calls it made:",
     "Let me create a broken reply:", "Let me add the broken output:", "Let me get the raw message:", "Let me view the reply it sent:",
+    "Let me batch the calls below:", "Let me query the raw reply:", "Let me decompile the example:", "Let me batch the calls:",
+    "Let me query the reply:", "Let me decompile the output:", "Let me batch it below.", "Let me decompile the following reply:",
+    "I'll batch the messages here:", "Let me query, then I'll show the reply:", "Let me batch the reads. The broken output was:",
+    "Batching the calls:", "Batching the calls below:", "Querying the raw reply:", "Decompiling the example:", "Decompiling the output:",
+    "Querying the reply.", "Let me not batch it:", "The batch:", "The query:", "I need to batch the calls:",
     "Let me fix the envelope:", "Let me add it below.", "Let me run through the format:",
     # Captured or broken output.
     "Let me check the reply that leaked:", "Now let me check the reply that leaked:", "Let me find the raw reply:",

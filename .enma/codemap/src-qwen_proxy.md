@@ -536,6 +536,42 @@ quote: "quote:5e83669d0f229a39"
 written: "2026-12-22"
 commit: "b3e709b"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/rollover.py"
+symbol: "_has_tool_call"
+ordinal: 0
+kind: "how"
+text: "summary_problem already rejects a leading _ENVELOPE and native markup. For offered tools, use tools._tagged_head/_tagged_batch for prefixed tagged recoveries, then _missing_args_batch (openers or closing braces missing, whatever prose precedes it), and keep _find even when these fail. A batch that _find rejected as _REPEATED (calls run together, with or without the wrapper) or _SHORT (too many calls without their own }) also counts as a call unless more than PROSE_LIMIT prose follows it (an example). split_tool_calls instead skips _find for tagged ones and may log reply excerpts via _warn_leftovers. Tests: test_rollover.py (714-character raw path via decide, fallback, excerpt suppression, repeated pairs), test_missing_args_open.py -k \"summary or rejected_batch\"."
+evidence: "`if _missing_args_batch(body, tools)[0]:`"
+hash: "span2:c5eac1126c465195"
+quote: "quote:b102219cb4a44d26"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/rollover.py"
+symbol: "_has_tool_call"
+ordinal: 0
+kind: "how"
+text: "summary_problem already rejects a leading _ENVELOPE and native markup. For offered tools, use tools._tagged_head/_tagged_batch for prefixed tagged recoveries, then _missing_args_batch (an arguments { missing, whatever prose precedes it), and keep _find even when these fail. A batch that _find rejected as _REPEATED (calls run together, with or without the wrapper) or _SHORT (too many calls without their own }, where an envelope would run) also counts as a call unless more than PROSE_LIMIT prose follows its end (an example); one quoted inline is _MID_SENTENCE and accepted. split_tool_calls instead skips _find for tagged ones and may log reply excerpts via _warn_leftovers. Tests: test_rollover.py (714-character raw path via decide, fallback, excerpt suppression, repeated pairs), test_missing_args_open.py -k \"summary or rejected\"."
+evidence: "`if _missing_args_batch(body, tools)[0]:`"
+hash: "span2:c5eac1126c465195"
+quote: "quote:b102219cb4a44d26"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
 ---
 
 ---
@@ -693,6 +729,60 @@ quote: "quote:7d51c9bd7b068db5"
 written: "2026-12-22"
 commit: "5cf3cc9"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_Scanner"
+ordinal: 0
+kind: "how"
+text: "One per _find, shared by _legacy_calls and _json_calls. object_end(start) runs _scan forward over _SCANNED once and caches (exclusive end, missing } count) or None (EOF in a string) for repeats of the first start. The second DISTINCT start triggers _build once over the whole reply's quote/backslash/brace positions x (OUT/IN/ESC); later queries use that table. envelope passes failed, guarded and short to _balanced (short: guarded starts rejected because calls lack their own }). repeats(start) finds real repeated name/arguments pairs (_PAIR then _PAIR_AGAIN, also cut inside the second), listed once per reply; pairs inside a closed pair's arguments are skipped as data. Tests: test_tool_envelopes.py -k \"scan_table or long_unclosed\", test_repeated_pairs.py (mention, cut and other-first-key cases)."
+evidence: "`self._first_end = self._scan(start)`"
+hash: "span2:342c629fa8a2ee09"
+quote: "quote:7d51c9bd7b068db5"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_Scanner"
+ordinal: 0
+kind: "how"
+text: "One per _find, shared by _legacy_calls and _json_calls. object_end(start) runs _scan forward over _SCANNED once and caches (exclusive end, missing } count) or None (EOF in a string) for repeats of the first start. The second DISTINCT start triggers _build once over the whole reply's quote/backslash/brace positions x (OUT/IN/ESC); later queries use that table. envelope passes failed, guarded, short and repair to _balanced. repair (= _find's pairs) lets any number of calls lack their own }; short holds the starts that needed more than _REPAIRS brackets, a call's own } among them, whether repaired or not. repeats(start) finds real repeated name/arguments pairs (_PAIR then _PAIR_AGAIN, also cut inside the second), listed once per reply; pairs inside a closed pair's arguments are skipped as data. Tests: test_tool_envelopes.py -k \"scan_table or long_unclosed\", test_repeated_pairs.py (mention, cut and other-first-key cases)."
+evidence: "`self._first_end = self._scan(start)`"
+hash: "span2:7e9510651b4b411d"
+quote: "quote:7d51c9bd7b068db5"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_Scanner"
+ordinal: 0
+kind: "how"
+text: "One per _find, shared by _legacy_calls and _json_calls. object_end(start) runs _scan forward over _SCANNED once and caches (exclusive end, missing } count) or None (EOF in a string) for repeats of the first start. The second DISTINCT start triggers _build once over the whole reply's quote/backslash/brace positions x (OUT/IN/ESC); later queries use that table. envelope passes failed, guarded, short and repair to _balanced. repair (= _find's pairs) lets any number of calls lack their own }; short holds the starts that needed more than _REPAIRS brackets, a call's own } among them, repaired or not; they are not in guarded unless something else guards them. repeats(start) finds real repeated name/arguments pairs (_PAIR then _PAIR_AGAIN, also cut inside the second), listed once per reply; pairs inside a closed pair's arguments are skipped as data. Tests: test_tool_envelopes.py -k \"scan_table or long_unclosed\", test_repeated_pairs.py (mention, cut and other-first-key cases)."
+evidence: "`self._first_end = self._scan(start)`"
+hash: "span2:0bbf17856de857e0"
+quote: "quote:7d51c9bd7b068db5"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
 ---
 
 ---
@@ -719,6 +809,110 @@ hash: "span2:8d3f6467b0652a90"
 written: "2026-12-22"
 commit: "5cf3cc9"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_balanced"
+ordinal: 0
+kind: "how"
+text: "Repairs up to _REPAIRS brackets. With a closed list even a name-only call can lack the outer brace; with a cut inside the list the last call needs arguments/parameters on itself or in its function (propagated in pop). Separately tracks shallow call and function keys: misplaced/duplicate keys mark the batch guarded even if decoding fails. When more than _REPAIRS brackets are needed and one was a call's own } before `, {`, too_many adds the start to guarded AND short, so _json_calls rejects the batch whole instead of running its intact siblings. Only for wrappers whose FIRST key is \"tool_calls\": run on any other start it guards every valid wrapper, so repeated pairs there (and in cuts before the \":\") are found by _Scanner.repeats. Strict salvage reads original text. Tests: test_tool_envelopes.py cut cases, test_agent_envelopes.py, test_repeated_pairs.py, test_missing_args_open.py -k rejected_batch."
+evidence: "`call_open |= pop().call`"
+hash: "span2:e37fe0f18abfa4cb"
+quote: "quote:f4182128b0e3cf0a"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_balanced"
+ordinal: 0
+kind: "how"
+text: "Repairs up to _REPAIRS brackets, and with repair=True any number when every added one is a call's own } (own == added) and at most the envelope's } is missing besides; such a start goes to short and _json_calls then demands that every item checks out. When more is needed and it is not that shape, too_many adds the start to guarded AND short, so the batch is rejected whole instead of running its intact siblings; exception: a reply cut inside the list with at most three short calls, whose whole calls still run as before. With a closed list even a name-only call can lack the outer brace; with a cut inside the list the last call needs arguments/parameters on itself or in its function (propagated in pop). Separately tracks shallow call and function keys: misplaced/duplicate keys mark the batch guarded even if decoding fails. Only for wrappers whose FIRST key is \"tool_calls\": run on any other start it guards every valid wrapper, so repeated pairs there (and in cuts before the \":\") are found by _Scanner.repeats. Strict salvage reads original text. Tests: test_tool_envelopes.py cut cases, test_agent_envelopes.py, test_repeated_pairs.py, test_missing_args_open.py -k \"short_calls or use_tool\"."
+evidence: "`if added > _REPAIRS and not (repair and added == own):`"
+hash: "span2:88822aca34c0d11c"
+quote: "quote:99d1a59b35516a4c"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_balanced"
+ordinal: 0
+kind: "how"
+text: "Repairs up to _REPAIRS brackets, and with repair=True any number when every added one is a call's own } (own == added) and at most the envelope's } is missing besides. short collects a start that needed more than _REPAIRS with a call's own } among them, repaired or not: _json_calls then runs all of it or nothing. Exception: a reply cut inside the list with at most three short calls, whose whole calls still run. On the loop exit, failed also takes the brackets outside the last three, or repeated `{\"tool_calls\": [` lines before a short batch are quadratic (_scratch/multi_open/openers.py). With a closed list even a name-only call can lack the outer brace; with a cut inside the list the last call needs arguments/parameters on itself or in its function (propagated in pop). Separately tracks shallow call and function keys: misplaced/duplicate keys mark the batch guarded even if decoding fails. Only for wrappers whose FIRST key is \"tool_calls\": run on any other start it guards every valid wrapper, so repeated pairs there (and in cuts before the \":\") are found by _Scanner.repeats. Tests: test_tool_envelopes.py cut cases, test_agent_envelopes.py, test_repeated_pairs.py, test_missing_args_open.py -k \"short or use_tool or openers\"."
+evidence: "`failed.update(frame.pos for frame in stack[:-3] if added - frame.added > _REPAIRS)`"
+hash: "span2:707c9c105418f559"
+quote: "quote:7eb4d75ef9dd53e9"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_balanced"
+ordinal: 0
+kind: "how"
+text: "Repairs up to _REPAIRS brackets, and with repair=True any number when every added one is a call's own } (own == added) and at most the envelope's } is missing besides. short collects a start that needed more than _REPAIRS with a call's own } among them, repaired or not (also when a stray closer ends the scan): _json_calls then runs all of it or nothing. Exception: a reply cut inside the list with at most three short calls, whose whole calls still run. On the loop exit, failed also takes the brackets outside the last three, or repeated `{\"tool_calls\": [` lines before a short batch are quadratic (_scratch/multi_open/openers.py). With a closed list even a name-only call can lack the outer brace; with a cut inside the list the last call needs arguments/parameters on itself or in its function (propagated in pop). Separately tracks shallow call and function keys: misplaced/duplicate keys mark the batch guarded even if decoding fails. Only for wrappers whose FIRST key is \"tool_calls\": run on any other start it guards every valid wrapper, so repeated pairs there are found by _Scanner.repeats. _batch_end also calls it on a slice. Tests: test_tool_envelopes.py cut cases, test_agent_envelopes.py, test_repeated_pairs.py, test_missing_args_open.py -k \"short or use_tool or openers or not_certain\"."
+evidence: "`failed.update(frame.pos for frame in stack[:-3] if added - frame.added > _REPAIRS)`"
+hash: "span2:0c07d4e635f66a00"
+quote: "quote:7eb4d75ef9dd53e9"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_batch_end"
+ordinal: 0
+kind: "how"
+text: "End of a rejected short batch: past its list's ] and the envelope's }, closing calls that lack their } on the way. scanner.object_end cannot give it: the missing braces make it run to EOF, which once swallowed a real call after the batch and refused summaries quoting one. Returns len(text) when the batch never closes, another item follows (`, {`, `, null`, `, ]`), a string is not followed by JSON or a quote/backslash follows directly (a lost quote may have put that ] inside a string), unless the whole batch stands in quotes. Tests: test_missing_args_open.py -k \"ends_where or visible_end or quoted_short\"."
+evidence: "`return len(text) if more and not quoted else end`"
+hash: "span2:f7204f490603ea3c"
+quote: "quote:66d05ad18f975a10"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_batch_end"
+ordinal: 0
+kind: "how"
+text: "End of a rejected short batch: past its list's ] and the envelope's }. _json_calls makes everything up to it data, which also blocks native markup in its strings. scanner.object_end cannot give it: the missing braces make it run to EOF. It returns len(text) unless the end is certain: the ] follows a finished item (_LAST_ITEM), the slice up to it is valid JSON once _balanced puts back only calls' own } (null items after a short call removed, empty slots allowed), and no more of the batch follows (_BATCH_MORE: a word, quote, backslash or bracket on the same line, a comma and JSON; without the final }, a next object followed by , ] } or {). A misplaced ] once ended it early and a <function=...> in a later argument string ran. A quote right after is fine when the batch itself stands in quotes. The price: a call after a structurally damaged batch is lost. Tests: test_missing_args_open.py -k \"ends_where or visible_end or not_certain or quoted_short\"; _scratch/multi_open/diff_head.py checks that no call comes from nowhere."
+evidence: "`if ch == \"}\" or not stack or not _LAST_ITEM.match(text, last):`"
+hash: "span2:f32825d1eed12981"
+quote: "quote:0886ff9117cb7efa"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
 ---
 
 ---
@@ -732,6 +926,24 @@ hash: "span2:4bb3504c8aebbeb2"
 quote: "quote:2a336d6048164de1"
 written: "2026-12-22"
 commit: "5cf3cc9"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_find"
+ordinal: 0
+kind: "how"
+text: "Build names + schemas once; native and legacy calls block JSON starts, then _json_calls fills data and between using the same schemas. Native/legacy starts inside data are removed. Closed fences followed by >PROSE_LIMIT prose reject their calls (a fence with less after it runs). Walk non-native call ends from the last: the first with >PROSE_LIMIT prose after (markup and between excluded) rejects all ending there or earlier. Sort by start, add _frames and _surplus markup, then de-duplicate by (name, sorted arguments JSON). Both split_tool_calls and rollover._has_tool_call use _find: split passes pairs=allow_missing_args_open (also the scanner's repair flag), rollover keeps the default True so a recoverable batch is never accepted as a summary. Time grows faster than the text with thousands of separate batches in one reply, intact or not (0.4 s at 400 KB, 1.2 s at 800 KB; _scratch/multi_open/many.py)."
+evidence: "`json_calls = _json_calls(text, names, blocked, rejected, dropped, scanner, data, between, schemas, pairs)`"
+hash: "span2:8213aa48e882a5e6"
+quote: "quote:2a336d6048164de1"
+written: "2026-12-23"
+commit: "e792729"
 by: "coder"
 ---
 
@@ -793,6 +1005,92 @@ quote: "quote:0ad250ed5e5bd65b"
 written: "2026-12-22"
 commit: "b3e709b"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_json_calls"
+ordinal: 0
+kind: "how"
+text: "_ENCODED_BATCH at a brace is skipped before _read_object. A _DIRECT marker inside scanner.object_end selects direct salvage. A parsed wrapper with a guarded start, a misplaced key or an item with calls run together (twice: _run_together on each object directly in its list) tries keyed salvage, then (pairs=True, scanner.repeats, no earlier guarded batch, nothing found or blocked before it, budget left) \"pairs\" salvage; if twice and still unread it is rejected as _REPEATED, and a start in scanner.short (too many calls without their own }) as _SHORT: rollover refuses both as a summary. scanner.repeats also guards an unreadable envelope and a wrapper with another key before \"tool_calls\". Only failed ordinary salvage with a guarded start, no earlier calls/markup and remaining budget retries mixed mode. A guarded rejection runs to the object's end, or to EOF when it never closes. A comma after a rejected keyed or guarded span extends the rejection to EOF. An object WITHOUT the wrapper for which _run_together is true (parsed or not) goes to runs and is never run on its own; after the loop _bare_batches widens runs to their outermost list, calls already found in it are dropped, and _bare_run recovers the FIRST batch (pairs=True, no other call, guarded envelope or earlier markup), else all are rejected as _REPEATED. Tests: test_tool_close_tag.py, test_missing_args_open.py, test_agent_envelopes.py, test_tool_leak_tag.py, test_repeated_pairs.py."
+evidence: "`rejected.append((pos, direct_end, _REPEATED if twice else _SHORT))`"
+hash: "span2:8a74d5bcc29f289f"
+quote: "quote:25e9bea38fab24d4"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_json_calls"
+ordinal: 0
+kind: "how"
+text: "_ENCODED_BATCH at a brace is skipped. A _DIRECT marker inside scanner.object_end selects direct salvage. A start in scanner.short counts as read only when decoded strictly and _all_offered passes; it then follows the placement rules of any envelope (no lead-in guard), else it is guarded. A parsed wrapper with a guarded start, a misplaced key or calls run together in an item (twice: _run_together) tries keyed salvage, then \"pairs\" salvage (pairs=True, scanner.repeats, no earlier guarded batch, nothing found or blocked before it, budget left). Still unread: rejected as _REPEATED (twice) or _SHORT; rollover refuses both as a summary. scanner.repeats also guards an unreadable envelope and a wrapper with another key before \"tool_calls\". Only failed ordinary salvage with a guarded start, no earlier calls/markup and budget left retries mixed mode. A guarded rejection runs to the object's end (EOF when it never closes, or when a comma follows). An object WITHOUT the wrapper for which _run_together is true goes to runs, never runs alone; after the loop _bare_batches widens runs to their outermost list, calls found in it are dropped, _bare_run recovers the FIRST batch (pairs=True, no other call, guarded envelope or earlier markup), else all are _REPEATED. Tests: test_tool_close_tag, test_missing_args_open, test_agent_envelopes, test_tool_leak_tag, test_repeated_pairs."
+evidence: "`if pos in scanner.short and not (read and _all_offered(read[1], schemas)):`"
+hash: "span2:6b2f812ccb022b5c"
+quote: "quote:1a42c4e74dc58c34"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_json_calls"
+ordinal: 0
+kind: "how"
+text: "_ENCODED_BATCH at a brace is skipped. A _DIRECT marker inside scanner.object_end selects direct salvage. A start in scanner.short counts as read only when decoded strictly and _all_offered passes; it then follows the placement rules of any envelope (no lead-in guard). Else, unless ordinary salvage reads it, it is data up to _batch_end and rejected as _SHORT, or _MID_SENTENCE where an envelope would not run; what follows is read normally. A parsed wrapper with a guarded start, a misplaced key or calls run together in an item (twice: _run_together) tries keyed, then \"pairs\" salvage (pairs=True, scanner.repeats, no earlier guarded batch, nothing found or blocked before it, budget left); still unread and twice: _REPEATED. scanner.repeats also guards an unreadable envelope and a wrapper with another key before \"tool_calls\". Failed ordinary salvage with a guarded start, no earlier calls/markup and budget left retries mixed mode. A guarded rejection runs to the object's end (EOF when it never closes, or when a comma follows). An object WITHOUT the wrapper for which _run_together is true goes to runs, never runs alone; afterwards _bare_batches widens runs to their outermost list, calls found in it are dropped, _bare_run recovers the FIRST batch, else all are _REPEATED. Tests: test_tool_close_tag, test_missing_args_open, test_agent_envelopes, test_tool_leak_tag, test_repeated_pairs."
+evidence: "`rejected.append((pos, end, _SHORT if placed else _MID_SENTENCE))`"
+hash: "span2:ddf7ef66284de484"
+quote: "quote:4400fc28f6d554e9"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_missing_args_batch"
+ordinal: 0
+kind: "how"
+text: "Reads the final {\"tool_calls\": [...]} strictly when at least one item lacks the { of its arguments (then they must be flat: _FLAT_ARGS stops at the first } outside a string, no call keys) and/or its own } after complete arguments. Returns ([], \"\") when nothing was missing, so intact batches go the ordinary way. The envelope must be the first _CALL_START of the reply and start its line; only `]`, an optional } and whitespace may follow; empty slots only for a single item short of just the {. Checks run after the whole list was read: _offered_call = _checked_call, except UseTool around a call, which stays UseTool when offered and is taken out (one level, exact names) when not. Exact duplicates collapse. The caller applies _shown to the returned prose; rollover._has_tool_call ignores it. Tests: test_missing_args_open.py; _scratch/multi_open/diff_head.py SEED N, timings.py, red.py."
+evidence: "`repaired = repaired or not (opened and closed)`"
+hash: "span2:e9b3f355f4aa9721"
+quote: "quote:0dc6bdb3a2dea080"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_missing_args_batch"
+ordinal: 0
+kind: "how"
+text: "Reads the final {\"tool_calls\": [...]} strictly when at least one item lacks the { of its arguments (then they must be flat: _FLAT_ARGS stops at the first } outside a string, no call keys); any item may also lack its own } after complete arguments. Returns ([], \"\") when no { was missing: batches lacking only calls' own } are repaired by _balanced in _find, without the lead-in guard. The envelope must be the first _CALL_START of the reply and start its line; only `]`, an optional } and whitespace may follow; empty slots only for a single item short of just the {. Checks run after the whole list was read: _offered_call = _checked_call, except UseTool around a call, which stays UseTool when offered and is taken out (one level, exact names) when not. Exact duplicates collapse. The caller applies _shown to the returned prose; rollover._has_tool_call ignores it. Tests: test_missing_args_open.py; _scratch/multi_open/diff_head.py SEED N, timings.py, red.py."
+evidence: "`repaired = repaired or not opened`"
+hash: "span2:338216c7a30a7d06"
+quote: "quote:be7dc13db8d0865f"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
 ---
 
 ---
@@ -833,6 +1131,24 @@ quote: "quote:32f186c5bd85a8dd"
 written: "2026-12-22"
 commit: "b3e709b"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_tagged_action"
+ordinal: 0
+kind: "how"
+text: "Lead-in gate of _shown (merged calls and batches missing an arguments {; last paragraph) and _tagged_batch/_tag_in_prose (`] </tool>`). Batches lacking only calls' own } skip it. Max PROSE_LIMIT chars. Any tool_call/function_call mention refuses. _TAG_NAME turns code without {}<>\" (brackets only as an index: rows[-1]) and words with a short extension into \"x\"; — or – becomes a comma. The rest must be one line of plain characters ending in . or : and miss _TAG_EXAMPLE, which _shown also applies to earlier paragraphs. It includes _TAG_CAPTURED: a _DAMAGED word up to two words before an _OUTPUT noun, or after it, unless a code noun follows (handler, file). Intent = let me / I'll / I will after a sentence start, comma or connectives, plus up to two _TAG_ADVERB; \"I need to\" only before a verb. An intent matching _TAG_MADE (write/list/get/batch/query/decompile... with reply, call, below; output, message only with a final \":\") refuses. Then the last sentence may be a _TAG_STATUS (Reading..., Batching...; also checked with _TAG_MADE), or every intent in the sentence of the LAST intent needs a _TAG_VERB and no n't after it; earlier sentences may be thoughts. After the last action only _TAG_EXAMPLE checks: \"Let me read the file. The output was:\" runs. Tests: test_repeated_pairs.py ANNOUNCED/INTRODUCED, test_tool_close_tag.py; _scratch/lead_in/last_probe.py."
+evidence: "`return \"n't\" not in last and not _TAG_MADE.match(last)`"
+hash: "span2:df4edc09ac2c06d2"
+quote: "quote:a69eda6933e208a7"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
 ---
 
 ---
@@ -844,6 +1160,42 @@ text: "Before _find, _tagged_head detects candidate </tool> ends (including cut 
 hash: "span2:b3f1ac730cd33754"
 written: "2026-12-22"
 commit: "b3e709b"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "split_tool_calls"
+ordinal: 0
+kind: "how"
+text: "Before _find, _tagged_head detects candidate </tool> ends (including cut tags); only _tag_in_prose sends an intact, schema-checked, unique batch with intervening text and no further call syntax back to ordinary parsing. _tagged_batch and _missing_args_batch handle two all-or-none repairs only when allow_missing_args_open is true; the same flag is passed to _find as pairs (calls run together in one object, with or without the wrapper, recovered in _salvage). _missing_args_batch is tried on every reply that gets this far; its result is used only when _shown is false for the prose before it. If it is not used, a reply matching _MISSING_ARGS_OPEN stays text whole, any other goes to _find. On rejection of a tagged or missing-opener batch the entire reply stays text, even native markup. With no call kept, a lone <tool_call> line is stripped unless _find rejected something as _REPEATED or _SHORT: that reply stays byte for byte. Tests: test_tool_close_tag.py, test_tool_close_delivery.py, test_missing_args_open.py, test_brace_delivery.py, test_repeated_pairs.py."
+evidence: "`if batch and not _shown(prose):`"
+hash: "span2:beddde31c7e96544"
+quote: "quote:092d22c961046dcd"
+written: "2026-12-23"
+commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "split_tool_calls"
+ordinal: 0
+kind: "how"
+text: "Before _find, _tagged_head detects candidate </tool> ends (including cut tags); only _tag_in_prose sends an intact, schema-checked, unique batch with intervening text and no further call syntax back to ordinary parsing. _tagged_batch and _missing_args_batch handle two all-or-none repairs only when allow_missing_args_open is true; the same flag is passed to _find as pairs (calls run together in one object, recovered in _salvage; any number of calls without their own }, repaired in _balanced). _missing_args_batch returns something only when an arguments { is missing, and is used only when _shown is false for the prose before it. If it is not used, a reply matching _MISSING_ARGS_OPEN stays text whole, any other goes to _find. On rejection of a tagged or missing-opener batch the entire reply stays text, even native markup. With no call kept, a lone <tool_call> line is stripped unless _find rejected something as _REPEATED or _SHORT: that reply stays byte for byte. Tests: test_tool_close_tag.py, test_tool_close_delivery.py, test_missing_args_open.py, test_brace_delivery.py, test_repeated_pairs.py."
+evidence: "`if batch and not _shown(prose):`"
+hash: "span2:8c7cb4860ec18dea"
+quote: "quote:092d22c961046dcd"
+written: "2026-12-23"
+commit: "e792729"
 by: "coder"
 ---
 
