@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .. import timing
+from ..account_runtime import DEFAULT_WEB
 from ..attachments import FILE_PARTS, FilePart, file_part, inline_text_files
 from ..contracts import DEFAULT_MODEL
 from ..errors import InvalidRequest, ProjectError, QwenError, classify
@@ -124,30 +125,30 @@ def _iso(epoch: float | None) -> str | None:
     return datetime.fromtimestamp(epoch, timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-def remaining_pct() -> float | None:
-    """The weekly Agent limit's % left at ``usage.USAGE``'s last good read, or None."""
+def remaining_pct(usage: Any = None) -> float | None:
+    """The weekly Agent limit's % left at the last good read of ``usage`` (default ``usage.USAGE``), or None."""
     from ..usage import USAGE
 
-    agent = USAGE.parts.get("agent") or {}
+    agent = (usage or USAGE).parts.get("agent") or {}
     value = agent.get("remaining_percent")
     return float(value) if isinstance(value, (int, float)) else None
 
 
-def remaining_age() -> float | None:
+def remaining_age(usage: Any = None) -> float | None:
     """Seconds since the weekly % was last read successfully, or None."""
     from ..usage import USAGE
 
-    return USAGE.part_age("agent")
+    return (usage or USAGE).part_age("agent")
 
 
-def fresh_pct() -> float | None:
+def fresh_pct(usage: Any = None) -> float | None:
     """:func:`remaining_pct` when it was read within :data:`PCT_MAX_AGE`, else None (unknown)."""
-    age = remaining_age()
-    return remaining_pct() if age is not None and age <= PCT_MAX_AGE else None
+    age = remaining_age(usage)
+    return remaining_pct(usage) if age is not None and age <= PCT_MAX_AGE else None
 
 
 def web_down() -> bool:
-    """The web route has a captcha waiting or a hard block (QWEN_CODE_MODE=fallback)."""
+    """The default account's web route has a captcha waiting or a hard block (QWEN_CODE_MODE=fallback)."""
     from .. import captcha
 
     return bool(captcha.CAPTCHA.pending) or captcha.block_error() is not None
@@ -282,10 +283,12 @@ class CodeState:
 
 
 class CodeRoute:
-    """The route: its login, its gateway client and its state. :data:`CODE` is the server's."""
+    """The route: its login, its gateway client and its state. :data:`CODE` is the default account's. ``web``: the web
+    login (``account_runtime``) with the same weekly limit and projects, whose trouble QWEN_CODE_MODE=fallback is for."""
 
     def __init__(self, auth: CodeAuth | None = None, backend: CodeBackend | None = None, *,
-                 wall: Callable[[], float] = time.time) -> None:
+                 wall: Callable[[], float] = time.time, web: Any = DEFAULT_WEB) -> None:
+        self.web = web
         self.auth = auth or CodeAuth()
         self.backend = backend or CodeBackend(self.auth)
         self.state = CodeState(wall=wall)
@@ -303,7 +306,21 @@ class CodeRoute:
         await self.backend.close()
         await self.auth.close()
 
+    def _web_down(self) -> bool:
+        if self.web is DEFAULT_WEB:
+            return web_down()
+        return bool(self.web.captcha.pending or self.web.captcha.blocked)
+
     # -- deciding -------------------------------------------------------------------
+
+    def may_take(self, body: Mapping[str, Any], *, stalled: bool = False) -> bool:
+        """False when the mode alone keeps this turn off Qwen Code, so nothing need be asked about its login."""
+        mode = current_mode()
+        if mode == "off":
+            return False
+        if str(body.get("model") or "")[: len(PREFIX)].lower() == PREFIX or mode == "prefer":
+            return True
+        return mode == "fallback" and (stalled or self._web_down())
 
     def decide(self, body: Mapping[str, Any], *, transport: Any = None, stalled: bool = False) -> Route:
         """Where this ``/v1/chat/completions`` body goes. Raises InvalidRequest only for a ``code/`` id that
@@ -340,10 +357,10 @@ class CodeRoute:
             return Route("web", f"Qwen Code's weekly limit is used up until {_iso(self.state.exhausted_until)}")
         if self.state.cooling():
             return Route("web", f"Qwen Code is rate-limited until {_iso(self.state.cooldown_until)}")
-        if mode == "fallback" and not (stalled or web_down()):
+        if mode == "fallback" and not (stalled or self._web_down()):
             return Route("web", "the web route is up (QWEN_CODE_MODE=fallback)")
         self._read_usage_if_stale(transport)
-        left, reserve = fresh_pct(), current_reserve()
+        left, reserve = fresh_pct(self.web.usage), current_reserve()
         down = "web route stalled" if stalled else "web route down"
         if left is None:
             if mode == "prefer":
@@ -359,18 +376,15 @@ class CodeRoute:
         return Route("code", f"{why}weekly Agent limit {left:g}% left > {reserve}% reserve", target)
 
     def _read_usage_if_stale(self, transport: Any) -> None:
-        from ..usage import USAGE
-
-        if transport is None or not USAGE.stale_for(USAGE_MAX_AGE):
+        web = self.web
+        if transport is None or not web.usage.stale_for(USAGE_MAX_AGE):
             return
         if self._usage_task is not None and not self._usage_task.done():
             return
 
         async def read() -> None:
-            from ..usage import login_token
-
             try:
-                await USAGE.read(transport, await login_token(transport), refresh=True)
+                await web.usage.read(transport, await web.login_token(transport), refresh=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # the last value stays; the next stale decision tries again
@@ -701,7 +715,7 @@ class CodeRoute:
         from ..server.eventlog import note
 
         async def lookup() -> list[Any]:
-            if web_down():
+            if self._web_down():
                 raise _WebDown("the web route has a captcha or a block")
             found = await project()
             if found is None or not found[0]:
@@ -725,12 +739,11 @@ class CodeRoute:
 
     async def _with_project(self, messages: list[Any], project_id: str, transport: Any,
                             token: str | None) -> list[Any]:
-        from ..projects import PROJECTS
-
-        details = await PROJECTS.details(project_id, transport, token=token)
+        projects = self.web.projects
+        details = await projects.details(project_id, transport, token=token)
         if project_id not in self.state.projects_noted:
             self.state.projects_noted.add(project_id)
-            name = PROJECTS.name_of(project_id) or project_id
+            name = projects.name_of(project_id) or project_id
             log.info("Qwen Code route: project %s's instruction goes in the system message; its files are not "
                      "carried (%d)", name, details.files)
         return inject_instruction(messages, details.instruction) if details.instruction.strip() else messages
@@ -744,14 +757,13 @@ class CodeRoute:
         return [PREFIX + model for model in dict.fromkeys(current_models().values())]
 
     def snapshot(self) -> dict[str, Any]:
-        from ..usage import USAGE
-
+        usage = self.web.usage
         status = self.auth.status()
         exhausted = self.state.exhausted()
         return {
             "mode": current_mode(), "logged_in": status["logged_in"], "plan": status["plan"],
-            "reserve": current_reserve(), "remaining_pct": remaining_pct(), "remaining_read_at": _iso(USAGE.updated_at),
-            "remaining_pct_age_s": None if (age := remaining_age()) is None else round(age),
+            "reserve": current_reserve(), "remaining_pct": remaining_pct(usage), "remaining_read_at": _iso(usage.updated_at),
+            "remaining_pct_age_s": None if (age := remaining_age(usage)) is None else round(age),
             "exhausted_until": _iso(self.state.exhausted_until) if exhausted else None,
             "cooldown_until": _iso(self.state.cooldown_until) if self.state.cooling() else None,
             "requests": self.state.requests, "fallbacks": self.state.fallbacks,

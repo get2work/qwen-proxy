@@ -45,10 +45,11 @@ def _check(url: str) -> None:
 
 async def open_in_chrome(url: str, *, port: int | None = None) -> str:
     """Open ``url`` (a page on https://chat.qwen.ai, else ValueError): ``"chrome"`` (a new window of the proxy's
-    Chrome), ``"browser"`` (the default browser) or ``"none"``. ``port`` defaults to :func:`devtools_port`."""
+    Chrome), ``"browser"`` (the default browser) or ``"none"``. ``port`` defaults to :func:`devtools_port`;
+    0: no Chrome of the proxy, only the default browser."""
     _check(url)
     port = devtools_port() if port is None else port
-    if port is not None:
+    if port:
         try:
             if await _new_window(url, port):
                 log.info("opened the Qwen Code approval page in a new window of the proxy's Chrome")

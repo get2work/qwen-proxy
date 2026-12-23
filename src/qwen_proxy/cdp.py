@@ -244,6 +244,7 @@ class CDPPage:
         self.target_id = target_id
         self.url = url
         self.created = created
+        self.account: Any = None  # the added account (account_runtime.WebAccount) whose tab this is; None = default
         self.closed = True
         self._session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None

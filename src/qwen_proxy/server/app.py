@@ -12,6 +12,9 @@ Streaming (spec §3.3): wait up to :data:`PREFLIGHT_SECONDS` for the first event
 early failures become plain HTTP errors; then commit to SSE, send the role chunk,
 one chunk per event and ``: keep-alive`` after :data:`HEARTBEAT_SECONDS` of upstream
 silence. A failure after that is one ``data: {"error": ...}`` frame and ``[DONE]``.
+
+A request runs on the default account unless it names an added one (``X-Qwen-Account``) or continues a chat of one
+(:func:`_choose`); then everything it does, and what it leaves behind, is that account's (``account_runtime``).
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import contextvars
 import inspect
 import json
 import logging
@@ -34,7 +38,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import UploadFile
 
-from .. import phone_alert
+from .. import accounts, phone_alert
+from ..account_runtime import DEFAULT_WEB, RUNTIMES, Chosen, CodeRuntime, web_of
 from ..attachments import check_messages
 from ..contracts import (
     ASPECT_RATIOS,
@@ -55,6 +60,9 @@ from ..contracts import (
     UsageEvent,
 )
 from ..errors import (
+    AccountConflict,
+    AccountError,
+    AccountForbidden,
     AuthError,
     EmptyReply,
     InvalidRequest,
@@ -63,6 +71,7 @@ from ..errors import (
     ModelUnavailable,
     ProjectError,
     QwenError,
+    UnknownAccount,
     UnsupportedMediaType,
     UpstreamStalled,
     classify,
@@ -216,7 +225,49 @@ def _image_source(value: str) -> UploadSource:
 
 
 # ---------------------------------------------------------------------------
-# Login, refresh and projects
+# Account, login, refresh and projects
+
+
+def _choose(request: Request, body_token: Any = None, conversation_id: str | None = None) -> Chosen:
+    """The accounts this request runs on: the one ``X-Qwen-Account`` names, else the one its ``conversation_id``
+    belongs to, else the default. Raises an AccountError rather than answer with another account."""
+    from ..apikey import request_key
+    from ..chat_log import CHATS
+    from ..mcp.http import _local_request
+    from ..wireguard import trusted
+
+    named = request.headers.getlist("x-qwen-account")
+    record = CHATS.get(conversation_id) if conversation_id else None
+    owner = record.account if record is not None and accounts.is_account_id(record.account) else None
+    if not named and owner is None:
+        return RUNTIMES.choose(None)
+    if len(named) > 1:
+        raise InvalidRequest("X-Qwen-Account may be sent once")
+    settings = get_settings()
+    if not (_local_request(request.scope, settings.port) or trusted(request.scope, settings)):
+        raise AccountForbidden("only a client on this computer or a trusted WireGuard peer may choose an account")
+    if request_key(body_token if isinstance(body_token, str) else None, request.headers.get("authorization"),
+                   request.headers.get("x-api-key")):
+        raise AccountConflict("a request uses an API key or an account, not both")
+    chosen = RUNTIMES.choose(named[0]) if named else None
+    if owner is not None:
+        try:
+            mine = RUNTIMES.choose(None, owner=owner)
+        except UnknownAccount:
+            raise UnknownAccount(f"chat {conversation_id} belongs to an account that was removed ({owner})") from None
+        if chosen is not None and chosen.web is not mine.web:
+            raise AccountConflict(f"chat {conversation_id} belongs to account {mine.label}, not {chosen.label}")
+        chosen = chosen or mine
+    elif record is not None and chosen is not None and not chosen.is_default:
+        raise AccountConflict(f"chat {conversation_id} belongs to the default account, not {chosen.label}")
+    assert chosen is not None
+    return chosen
+
+
+def _note_account(account: Any) -> None:
+    """The account a turn runs on, for the dashboard and the timing line; nothing while no account was added."""
+    if account.id is not None or accounts.configured():
+        note(account=account.id or accounts.DEFAULT, account_label=account.label)
 
 
 @dataclass
@@ -249,6 +300,9 @@ async def _login(request: Request, body_token: Any, backend: ChatBackend) -> _Lo
 
     if body_token is not None and not isinstance(body_token, str):
         raise InvalidRequest("token must be a string")
+    account = web_of(backend)
+    if account.id is not None:
+        return _Login(account=account.id)  # its Chrome's own login; QWEN_API_KEY is the default account's
     key = pick_key(body_token or None, request.headers.get("authorization"), request.headers.get("x-api-key"), get_settings())
     if not key:
         return _Login()
@@ -272,23 +326,24 @@ async def _resolve_project(
     request: Request, ref: ModelRef, messages: list[Message], login: _Login, backend: ChatBackend,
 ) -> str | None:
     """Project id for this request, or None (spec §6). Errors here are 400s before any output."""
-    from ..projects import PROJECTS, project_from_request
+    from ..projects import project_from_request
 
     if ref.project is not None and not ref.project:
         raise ProjectError("the model id ends with '@' but names no project")
+    projects = web_of(backend).projects
     settings = get_settings()
     project = project_from_request(
         header=request.headers.get("x-qwen-project"), suffix=ref.project, messages=messages, settings=settings,
     )
     if project is None:
         return None
-    # PROJECTS.ensure itself falls back to the default project when a prompt-derived name is unusable.
+    # ensure() itself falls back to the default project when a prompt-derived name is unusable.
     project_id = await _with_refresh(
-        login, backend, lambda token: PROJECTS.ensure(project, backend.transport, token=token, account=login.account),
+        login, backend, lambda token: projects.ensure(project, backend.transport, token=token, account=login.account),
     )
     if project_id is not None:
         try:
-            name = PROJECTS.name_of(project_id)
+            name = projects.name_of(project_id)
         except Exception:  # the dashboard's summary is bookkeeping; it never fails a request
             name = None
         note(project=name or project.name or project_id, project_source=project.source)
@@ -296,26 +351,52 @@ async def _resolve_project(
 
 
 async def _code_turn(
-    request: Request, body: dict[str, Any], ref: ModelRef, messages: list[Message], backend: ChatBackend,
-    web: Callable[[dict[str, str] | None, bool], AsyncIterator[str]] | None = None, *, stalled: bool = False,
-    continues: tuple[dict[str, str], bool] | None = None,
+    request: Request, body: dict[str, Any], ref: ModelRef, messages: list[Message], backend: ChatBackend | None,
+    chosen: Chosen, web: Callable[[dict[str, str] | None, bool], AsyncIterator[str]] | None = None, *,
+    stalled: bool = False, continues: tuple[dict[str, str], bool] | None = None,
 ) -> Response | None:
     """The Qwen Code route (QWEN_CODE_MODE) first, BEFORE the web route's login and project lookup: those wait on
     the Chrome tab (a captcha, a block, a relogin), which is what this route is meant to get around. None: the web
     route goes on. ``web``: the web route's turn inside a Qwen Code stream that already began. ``stalled``: asked
-    again after the web route stalled twice (None: the stall stands), ``continues`` in the web route's stream."""
-    from ..code.router import CODE
+    again after the web route stalled twice (None: the stall stands), ``continues`` in the web route's stream.
+    ``backend`` None: a Qwen Code account without a browser account was chosen."""
+    from ..code.router import PREFIX
     from ..projects import project_from_request
+
+    model = _opt_str(body, "model") or DEFAULT_MODEL
+    explicit = model.lower().startswith(PREFIX)
+    if chosen.code is None:  # never the default account's Qwen Code login instead
+        if explicit:
+            raise chosen.no_code(model)
+        note(backend="web", backend_reason="the account has no Qwen Code account")
+        return None
+    sees_web = backend is not None
+    if isinstance(chosen.code, CodeRuntime):
+        if chosen.code.route.may_take(body, stalled=stalled):
+            try:
+                await chosen.code.confirm()
+            except AccountError as exc:
+                by_browser = chosen.web is not None and chosen.label == chosen.web.label
+                if explicit or not (by_browser or stalled):
+                    raise
+                log.warning("Qwen Code route: not used: %s", exc.message)
+                note(backend="web", backend_reason="the linked Qwen Code account has another login or cannot be checked")
+                return None
+        sees_web = chosen.code.sees_web
 
     async def project() -> tuple[str | None, str | None] | None:
         if project_from_request(header=request.headers.get("x-qwen-project"), suffix=ref.project,
                                 messages=messages, settings=get_settings()) is None:
             return None  # no project: nothing is asked of the web route
+        if not sees_web:
+            raise QwenError("no linked browser account that is known to have the same Qwen login")
         login = await _login(request, body.get("token"), backend)
         return await _resolve_project(request, ref, messages, login, backend), login.token
 
-    return await CODE.serve(body, transport=backend.transport, project=project, request=request, web=web,
-                            stalled=stalled, continues=continues)
+    _note_account(chosen.code)
+    return await chosen.code.route.serve(
+        body, transport=backend.transport if sees_web else None, project=project, request=request, web=web,
+        stalled=stalled, continues=continues)
 
 
 # ---------------------------------------------------------------------------
@@ -339,9 +420,7 @@ async def _turn_events(
     yielded = False
     while True:
         if use_cache:
-            from ..chat_cache import CACHE
-
-            events = CACHE.chat(request, backend)
+            events = web_of(backend).cache.chat(request, backend)
         else:
             events = backend.create_chat(request)
         try:
@@ -762,8 +841,13 @@ def _code_health() -> dict[str, Any]:
     return code.snapshot()
 
 
-def _model_cards(ids: list[str], *, with_projects: bool = False) -> list[dict[str, Any]]:
-    from ..model_info import LIVE, model_card, overrides_from
+def _accounts_health() -> dict[str, Any]:
+    found = RUNTIMES.health()
+    return {} if found is None else {"accounts": found}
+
+
+def _model_cards(ids: list[str], backend: ChatBackend | None, *, with_projects: bool = False) -> list[dict[str, Any]]:
+    from ..model_info import model_card, overrides_from
     from ..projects import configured_names
 
     settings = get_settings()
@@ -773,7 +857,8 @@ def _model_cards(ids: list[str], *, with_projects: bool = False) -> list[dict[st
     if with_projects and settings.project_header and settings.list_project_models:
         # Clients such as Enma Studio offer only listed ids, so model@project must be listed to be usable.
         listed += project_variants(ids, configured_names(settings))
-    return [model_card(model_id, LIVE.entry(model_id), overrides=overrides, created=created) for model_id in listed]
+    live = web_of(backend).live
+    return [model_card(model_id, live.entry(model_id), overrides=overrides, created=created) for model_id in listed]
 
 
 def health_body() -> dict[str, Any]:
@@ -830,6 +915,7 @@ def health_body() -> dict[str, Any]:
             "requests": 0, "total": None, "first_byte": None, "waiting": None, "thinking": None, "answer": None,
             "wait": None, "setup": None, "upload": None,
         }),
+        **_health_part("accounts", _accounts_health, {}),  # only once accounts were added
     }
 
 
@@ -874,10 +960,9 @@ async def _start_browser() -> None:
 
 async def _read_usage(backend: ChatBackend) -> None:
     """Qwen's usage and limits once at start, so the dashboard has them (GETs and the plan query). Only logged."""
-    from ..usage import USAGE, login_token
-
+    account = web_of(backend)
     try:
-        await USAGE.read(backend.transport, await login_token(backend.transport))
+        await account.usage.read(backend.transport, await account.login_token(backend.transport))
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -887,15 +972,25 @@ async def _read_usage(backend: ChatBackend) -> None:
 async def _read_account(backend: ChatBackend) -> None:
     """The live model list (context windows, so chat reuse caps are right from the first turn) and the
     account's memory switches. A failure is only logged."""
-    from ..account import ACCOUNT
-
     try:
         await backend.fetch_models()
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         log.warning("could not read the live model list at start: %s", classify(exc).message)
-    await ACCOUNT.check(backend.transport)
+    await web_of(backend).switches.check(backend.transport)
+
+
+async def _first_use(backend: ChatBackend) -> None:
+    """What the start reads for the default account, for an added one when a request first needs it."""
+    try:
+        if await backend.transport.logged_in():
+            await _read_account(backend)
+            await _read_usage(backend)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # the request reports it
+        log.info("account %s is not ready: %s", web_of(backend).label, classify(exc).message)
 
 
 async def _watch_account() -> None:
@@ -969,6 +1064,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
     """Build the server. ``backend_factory`` (sync or async) replaces ``client.get_backend``, for tests."""
 
     mcp = McpEndpoint()
+    first_uses: set[asyncio.Future[None]] = set()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -1008,6 +1104,10 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             with contextlib.suppress(BaseException):
                 await starting
         await phone_alert.close()
+        for reading in list(first_uses):
+            reading.cancel()
+        await asyncio.gather(*first_uses, return_exceptions=True)
+        await RUNTIMES.close()
         try:
             if backend_factory is None:
                 from ..client import close_backend
@@ -1042,6 +1142,31 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         app.state.backend = backend
         return backend
 
+    async def backend_of(chosen: Chosen) -> ChatBackend | None:
+        """The web backend of the chosen account; None for a Qwen Code account without one."""
+        account = chosen.web
+        if account is None:
+            return None
+        if account is DEFAULT_WEB:
+            return await get_backend()
+        first = not account.started
+        backend = account.client()
+        if first:
+            # An empty context: these reads are not the request's.
+            reading = contextvars.Context().run(asyncio.ensure_future, _first_use(backend))
+            first_uses.add(reading)
+            reading.add_done_callback(first_uses.discard)
+        return backend
+
+    async def web_backend(request: Request, body_token: Any = None) -> ChatBackend:
+        """The backend for an endpoint that only the web route has."""
+        chosen = _choose(request, body_token)
+        backend = await backend_of(chosen)
+        if backend is None:
+            raise chosen.no_web()
+        _note_account(chosen.web)
+        return backend
+
     def current_backend() -> ChatBackend | None:
         if backend_factory is not None:
             return app.state.backend
@@ -1056,18 +1181,19 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
     async def health() -> dict[str, Any]:
         return health_body()
 
-    async def model_ids(request: Request) -> list[str]:
-        """Live base model ids, or the built-in list when they cannot be read."""
+    async def model_ids(request: Request) -> tuple[list[str], ChatBackend | None]:
+        """Live base model ids, or the built-in list when they cannot be read, and the backend they came from."""
+        backend = None
         try:
-            backend = await get_backend()
+            backend = await web_backend(request)
             login = await _login(request, None, backend)
             ids = list(await _with_refresh(login, backend, backend.fetch_models))
             if not ids:
                 raise EmptyReply("the live model list is empty")
             if DEFAULT_MODEL not in ids:
                 log.warning("the live model list lacks %s: the account is probably not logged in", DEFAULT_MODEL)
-        except KeyRevoked:
-            raise  # the key is dead: every chat would fail the same way, so say so instead of a stale list
+        except (KeyRevoked, AccountError):
+            raise  # every chat would fail the same way, so say so instead of a stale list
         except AuthError as exc:
             log.warning(
                 "Qwen refused the login while listing models (%s); serving the built-in list. Log in to "
@@ -1079,21 +1205,20 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
                 raise
             log.warning("live model list unavailable (%s); serving the built-in list", classify(exc).message)
             ids = list(FALLBACK_MODELS)
-        return ids
+        return ids, backend
 
     @app.get("/v1/usage")
     async def usage(request: Request) -> dict[str, Any]:
         """Qwen's usage and limits of the server's login, cached 3 min (``?refresh=1`` reads now)."""
-        from ..usage import USAGE, login_token
-
         refresh = (request.query_params.get("refresh") or "").lower() in ("1", "true", "yes")
-        transport = (await get_backend()).transport
-        return await USAGE.read(transport, await login_token(transport), refresh=refresh)
+        backend = await web_backend(request)
+        account, transport = web_of(backend), backend.transport
+        return await account.usage.read(transport, await account.login_token(transport), refresh=refresh)
 
     @app.post("/v1/usage/reset")
     async def usage_reset(request: Request) -> dict[str, Any]:
         """Spend one reset card: only while QWEN_PROXY_ALLOW_API_RESET is on, and with ``confirm: true``."""
-        from ..usage import AGENT_ONLY, USAGE, ResetDisabled, login_token
+        from ..usage import AGENT_ONLY, ResetDisabled
 
         body = await _json_body(request)
         if not get_settings().allow_api_reset:
@@ -1104,24 +1229,25 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         grant_id = _req_str(body, "grant_id")
         if body.get("confirm") is not True:
             raise InvalidRequest("confirm must be true: this spends one of the account's reset cards. " + AGENT_ONLY)
-        transport = (await get_backend()).transport
-        result = await USAGE.use_reset_card(transport, grant_id, await login_token(transport))
+        backend = await web_backend(request)
+        account, transport = web_of(backend), backend.transport
+        result = await account.usage.use_reset_card(transport, grant_id, await account.login_token(transport))
         return {**result, "restored": "the weekly Agent limit only"}
 
     @app.get("/v1/models")
     async def list_models(request: Request) -> dict[str, Any]:
-        return {"object": "list", "data": _model_cards(await model_ids(request), with_projects=True)}
+        return {"object": "list", "data": _model_cards(*await model_ids(request), with_projects=True)}
 
     @app.get("/v1/models/{model_id:path}")
     async def get_model(request: Request, model_id: str) -> dict[str, Any]:
         ref = parse_model_id(model_id)
         if ref.project is not None and not ref.project:
             raise ModelUnavailable(f"model {model_id!r} ends with '@' but names no project")
-        ids = await model_ids(request)
+        ids, backend = await model_ids(request)
         base = ref.base.lower()
         if not any(known.lower() == base for known in ids):
             raise ModelUnavailable(f"model {model_id!r} is not in Qwen's model list")
-        return _model_cards([model_id])[0]
+        return _model_cards([model_id], backend)[0]
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
@@ -1145,10 +1271,14 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         chat_type = explicit_type if explicit_type and explicit_type != "t2t" else ref.chat_type or "t2t"
         effort = _opt_str(body, "reasoning_effort") or ref.reasoning_effort or "medium"
 
-        backend = await get_backend()
+        chosen = _choose(request, body.get("token"), _opt_str(body, "conversation_id"))
+        backend = await backend_of(chosen)
         reasoning = get_settings().reasoning
 
         async def web_turn() -> tuple[AsyncIterator[StreamEvent], _Answering]:
+            if backend is None:
+                raise chosen.no_web()
+            _note_account(chosen.web)
             login = await _login(request, body.get("token"), backend)
             project_id = await _resolve_project(request, ref, messages, login, backend)
             answering = _Answering(ref.base)
@@ -1191,8 +1321,8 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             as the web route marks its own resends); the stall's error frame when Qwen Code does not take it."""
             from ..code.router import _beats
 
-            turn = asyncio.ensure_future(_code_turn(request, body, ref, messages, backend, stalled=True,
-                                                    continues=(head, role)))
+            turn = asyncio.ensure_future(_code_turn(request, body, ref, messages, backend, chosen,
+                                                    stalled=True, continues=(head, role)))
             served = None
             try:
                 async for beat in _beats(turn):
@@ -1220,12 +1350,12 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
         async def after_stall(stall: UpstreamStalled) -> Response:
             """Qwen Code's turn after the web route stalled twice before anything went out; else the stall stands."""
-            served = await _code_turn(request, body, ref, messages, backend, stalled=True)
+            served = await _code_turn(request, body, ref, messages, backend, chosen, stalled=True)
             if served is None:
                 raise stall
             return served
 
-        served = await _code_turn(request, body, ref, messages, backend, web_frames if stream else None)
+        served = await _code_turn(request, body, ref, messages, backend, chosen, web_frames if stream else None)
         if served is not None:
             return served
         events, answering = await web_turn()
@@ -1267,7 +1397,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         note(model=model, stream=stream)
         messages: list[Message] = [{"role": "user", "content": prompt}]
 
-        backend = await get_backend()
+        backend = await web_backend(request, body.get("token"))
         login = await _login(request, body.get("token"), backend)
         project_id = await _resolve_project(request, ref, messages, login, backend)
         answering = _Answering(ref.base)
@@ -1316,7 +1446,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         ref = parse_model_id(_media_model(model))
         note(model=model or ref.base, model_used=ref.base)
         messages: list[Message] = [{"role": "user", "content": prompt}]
-        backend = await get_backend()
+        backend = await web_backend(request, token)
         login = await _login(request, token, backend)
         project_id = await _resolve_project(request, ref, messages, login, backend)
         files: list[UploadedFile] = []
@@ -1397,7 +1527,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         ref = parse_model_id(_media_model(_opt_str(body, "model")))
         note(model=_opt_str(body, "model") or ref.base, model_used=ref.base)
         messages: list[Message] = [{"role": "user", "content": text}]
-        backend = await get_backend()
+        backend = await web_backend(request, body.get("token"))
         login = await _login(request, body.get("token"), backend)
         project_id = await _resolve_project(request, ref, messages, login, backend)
         speech = SpeechRequest(
@@ -1410,7 +1540,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
     @app.get("/v1/audio/voices")
     async def audio_voices(request: Request) -> dict[str, Any]:
-        backend = await get_backend()
+        backend = await web_backend(request)
         login = await _login(request, None, backend)
         return dict(await _with_refresh(login, backend, backend.tts_config))
 

@@ -19,6 +19,7 @@ import logging
 from collections.abc import AsyncIterator
 
 from . import timing as timings
+from .account_runtime import DEFAULT_WEB, DefaultWeb, WebAccount
 from .errors import UpstreamStalled, UpstreamTimeout
 from .sse import ChunkDecoder
 
@@ -30,17 +31,13 @@ TICK = 1.0         # read at use, so tests can shorten it
 WARN_AFTER = 30.0
 
 
-def _captcha_up() -> bool:
-    from . import captcha
-
-    return bool(captcha.CAPTCHA.pending or captcha.CAPTCHA.solving)
-
-
 class StallWatch:
     """One web attempt's silence. ``limit`` 0 (the setting at 0, or a chat type not watched) never ends the stream
-    and logs nothing; only the counts stay."""
+    and logs nothing; only the counts stay. ``account``: whose tab may show a captcha."""
 
-    def __init__(self, limit: float, decoder: ChunkDecoder, timing: timings.Timing, chat_id: str) -> None:
+    def __init__(self, limit: float, decoder: ChunkDecoder, timing: timings.Timing, chat_id: str,
+                 account: DefaultWeb | WebAccount = DEFAULT_WEB) -> None:
+        self.account = account
         self.limit = limit
         self.decoder = decoder
         self.timing = timing
@@ -67,7 +64,8 @@ class StallWatch:
         if self.last is None:
             return
         now = timings.clock()
-        if _captcha_up():
+        captcha = self.account.captcha
+        if captcha.pending or captcha.solving:
             self.last = now
             return
         quiet = now - self.last

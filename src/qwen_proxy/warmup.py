@@ -4,7 +4,8 @@ Public API: warmup.
 
 Starts Chrome with the configured profile or attaches to an existing browser.
 Makes sure a chat.qwen.ai tab is open so the user can log in or finish a
-captcha before the first request needs it.
+captcha before the first request needs it. An added account's Chrome (its own
+profile and port) opens the same way.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
+from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 import aiohttp
@@ -19,6 +21,9 @@ import aiohttp
 from .contracts import QWEN_BASE_URL
 from .errors import TransportError
 from .settings import Settings
+
+if TYPE_CHECKING:
+    from .accounts import BrowserAccount
 
 _LAUNCH_WAIT = 20.0
 
@@ -36,12 +41,12 @@ async def _open_qwen_tab(port: int) -> None:
             resp.raise_for_status()
 
 
-async def warmup(settings: Settings) -> int:
-    """Open chat.qwen.ai in the DevTools browser. Returns an exit code."""
+async def warmup(settings: Settings, account: BrowserAccount | None = None) -> int:
+    """Open chat.qwen.ai in the DevTools browser, or in ``account``'s. Returns an exit code."""
     from .cdp import DEFAULT_PORT, launch_chrome, probe, profile_path
 
-    port = DEFAULT_PORT
-    if not settings.browser:
+    port = DEFAULT_PORT if account is None else account.port
+    if not settings.browser and account is None:
         print("note: QWEN_BROWSER=0, so the server will not use this Chrome", file=sys.stderr)
     running = await probe(port)
     if running:
@@ -53,7 +58,7 @@ async def warmup(settings: Settings) -> int:
         if settings.browser_headless:
             print("note: QWEN_BROWSER_HEADLESS is ignored here; logging in needs a window", file=sys.stderr)
         try:
-            profile = profile_path(settings.browser_profile)
+            profile = profile_path(settings.browser_profile) if account is None else account.path
             await launch_chrome(
                 port=port, profile=profile, headless=False, executable=settings.browser_choice,
             )
@@ -72,5 +77,7 @@ async def warmup(settings: Settings) -> int:
         await _open_qwen_tab(port)
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
         print(f"warning: could not open {QWEN_BASE_URL}/ automatically ({exc}); open it in that window", file=sys.stderr)
-    print(f"Log in at {QWEN_BASE_URL}/ in that window (and finish any captcha), then run `qwen-proxy`.")
+    then = "then run `qwen-proxy`" if account is None else (
+        f"with the Qwen login that account {account.label} is for: the first one the proxy sees there stays its login")
+    print(f"Log in at {QWEN_BASE_URL}/ in that window (and finish any captcha), {then}.")
     return 0

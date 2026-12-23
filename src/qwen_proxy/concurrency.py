@@ -1,7 +1,7 @@
 """The one gate in front of Qwen: how many chat turns run at once (``QWEN_PROXY_MAX_CONCURRENT``) and how fast
 sends start (``QWEN_PROXY_MIN_INTERVAL``, ``QWEN_PROXY_MAX_PER_MINUTE``).
 
-Public API: TurnLimiter, TURNS.
+Public API: TurnLimiter, TURNS, ACROSS.
 
 ``client.QwenClient.create_chat`` holds a slot from its first send to the end of the reply
 (text, image and video sends; a video gives its slot back before the task is polled), and passes
@@ -10,6 +10,10 @@ so a burst of agents or a retry storm reaches Qwen spaced out; a send that creat
 extra gap on top (``QWEN_PROXY_NEWCHAT_JITTER``), so a burst of new chats is not evenly spaced. Turns over the limit and sends that
 must wait wait in arrival order; a waiter that is cancelled (its client left) leaves the queue.
 ``/health``, ``/v1/models``, task polling, chat titles and the dashboard never pass the gate.
+
+:data:`TURNS` is the default account's gate; each added account has its own (``account_runtime``). Between the sends of
+two accounts there is a small gap on top (``QWEN_PROXY_ACCOUNT_GAP``, :data:`ACROSS`); one account alone never sees it.
+A send that its own account's pacing lets go waits for that gap in one queue with the others', in arrival order.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ from typing import Any
 
 from .settings import get_settings
 
-__all__ = ["TurnLimiter", "TURNS"]
+__all__ = ["TurnLimiter", "TURNS", "ACROSS"]
 
 WINDOW = 60.0
 
@@ -54,6 +58,46 @@ class _Slot:
             self._limiter.release()
 
 
+class _LoopLock:
+    """An ``asyncio.Lock`` (FIFO) per event loop."""
+
+    def __init__(self) -> None:
+        self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+    def __call__(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._locks.get(loop)
+        if lock is None:
+            lock = self._locks[loop] = asyncio.Lock()
+        return lock
+
+
+class _Across:
+    """The latest send of any account; ``limiter`` is that account's gate. A send holds :attr:`turn` while it waits for
+    the gap, or an account sending faster than the gap would push the others' wait on for ever."""
+
+    def __init__(self) -> None:
+        self._fixed: float | None = None  # tests
+        self.turn = _LoopLock()
+        self.clear()
+
+    def clear(self) -> None:
+        self._limiter: TurnLimiter | None = None
+        self._start = 0.0
+
+    def wait_for(self, limiter: TurnLimiter, now: float) -> float:
+        if self._limiter is None or self._limiter is limiter:
+            return 0.0
+        gap = float((self._fixed if self._fixed is not None else get_settings().account_gap) or 0)
+        return self._start + gap - now if gap > 0 else 0.0
+
+    def started(self, limiter: TurnLimiter, now: float) -> None:
+        self._limiter, self._start = limiter, now
+
+
+ACROSS = _Across()
+
+
 class TurnLimiter:
     """A FIFO counting limit plus send pacing, both read from the settings at use time unless fixed.
 
@@ -73,7 +117,7 @@ class TurnLimiter:
         self.clock: Callable[[], float] = time.monotonic
         self.sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
         self.jitter: Callable[[float, float], float] = random.uniform
-        self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+        self._lock = _LoopLock()
         self._last_start: float | None = None
         self._starts: deque[float] = deque()
         self._pacing = 0
@@ -138,13 +182,6 @@ class TurnLimiter:
 
     # -- pacing --------------------------------------------------------------
 
-    def _lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        lock = self._locks.get(loop)
-        if lock is None:
-            lock = self._locks[loop] = asyncio.Lock()
-        return lock
-
     def _recent(self, now: float) -> int:
         while self._starts and self._starts[0] <= now - WINDOW:
             self._starts.popleft()
@@ -162,8 +199,8 @@ class TurnLimiter:
 
     async def pace(self, *, new_chat: bool = False) -> float:
         """Wait until a send may start: ``min_interval`` after the last start (for a ``new_chat`` send plus a random
-        0.2-1.5 x ``newchat_jitter``), and under ``per_minute`` starts in the last 60 s. Sends wait one at a time
-        in arrival order (``asyncio.Lock`` is FIFO); a cancelled one leaves its place to the next. Returns the
+        0.2-1.5 x ``newchat_jitter``), and under ``per_minute`` starts in the last 60 s; then for the gap after
+        another account's send. Sends wait one at a time in arrival order (``asyncio.Lock`` is FIFO); a cancelled one leaves its place to the next. Returns the
         seconds waited."""
         started = self.clock()
         self._pacing += 1
@@ -173,10 +210,14 @@ class TurnLimiter:
                 extra = self.jitter(0.2, 1.5) * scale if scale > 0 else 0.0
                 while (wait := self._wait_for(self.clock(), extra)) > 0:
                     await self.sleep(wait)  # settings are read again: a lowered interval takes effect at once
-                now = self.clock()
-                self._last_start = now
-                self._starts.append(now)
-                self._recent(now)
+                async with ACROSS.turn():
+                    while (wait := ACROSS.wait_for(self, self.clock())) > 0:
+                        await self.sleep(wait)
+                    now = self.clock()
+                    self._last_start = now
+                    ACROSS.started(self, now)
+                    self._starts.append(now)
+                    self._recent(now)
         finally:
             self._pacing -= 1
         waited = max(0.0, self.clock() - started)

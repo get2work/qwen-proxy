@@ -1,6 +1,7 @@
 """Logging the Chrome tab back in to chat.qwen.ai by itself (``QWEN_PROXY_AUTO_LOGIN``).
 
-Public API: METHODS, Outcome, ReloginState, RELOGIN, check_method, check_setup, method_of, remember, relogin.
+Public API: METHODS, Outcome, ReloginState, RELOGIN, check_method, check_setup, method_of, remember, signed_in_email,
+relogin.
 
 ``google`` opens the login page (the logged-out chat page's "Log in", else ``/auth``), clicks "Continue with
 Google" and lets the Google session already in the Chrome profile send the tab back: the site does a full-page
@@ -15,6 +16,9 @@ a timeout) goes to the person as a captcha does: the window to the front, a beep
 At most one attempt per logout, then ``_COOLDOWN`` s with none; a password Qwen refused is not sent again until the
 email or password changes. Both hold across restarts and processes: ``relogin_state.json`` next to the config file
 keeps the time of the last attempt and a salted fingerprint of each refused email and password (never either).
+
+An added account (``page.account``) has a state and a state file of its own, and only ``google``: the email and
+password are the default account's.
 """
 
 from __future__ import annotations
@@ -42,7 +46,7 @@ if TYPE_CHECKING:
     from .settings import Settings
 
 __all__ = ["METHODS", "Outcome", "ReloginState", "RELOGIN", "check_method", "check_setup", "method_of", "remember",
-           "relogin"]
+           "signed_in_email", "relogin"]
 
 log = logging.getLogger(__name__)
 
@@ -170,9 +174,11 @@ class ReloginState:
     qwen-proxy on the same config folder honours them. :meth:`clear` forgets only what is in memory.
     """
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time, *,
+                 path: Path | None = None) -> None:
         self._clock = clock
         self._wall = wall
+        self._path = path
         self.email: str | None = None
         self.attempts = 0
         self.last: Outcome | None = None
@@ -181,7 +187,7 @@ class ReloginState:
         self._refused: set[str] = set()
 
     def clear(self) -> None:
-        self.__init__(self._clock, self._wall)
+        self.__init__(self._clock, self._wall, path=self._path)
 
     @property
     def running(self) -> bool:
@@ -193,13 +199,16 @@ class ReloginState:
         """``relogin_state.json`` next to the config file (``$QWEN_PROXY_CONFIG``'s folder, else ``~/.qwen-proxy``)."""
         return config_file_path().parent / "relogin_state.json"
 
+    def _file(self) -> Path:
+        return self._path or self.path()
+
     def _load(self) -> dict[str, Any]:
         try:
-            data = json.loads(self.path().read_text(encoding="utf-8"))
+            data = json.loads(self._file().read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as exc:
-            log.warning("auto-login: could not read %s: %s", self.path(), exc)
+            log.warning("auto-login: could not read %s: %s", self._file(), exc)
             return {}
         return data if isinstance(data, dict) else {}
 
@@ -207,9 +216,9 @@ class ReloginState:
         from .settings_store import _write_atomic
 
         try:
-            _write_atomic(self.path(), json.dumps(data, indent=1) + "\n")
+            _write_atomic(self._file(), json.dumps(data, indent=1) + "\n")
         except OSError as exc:  # this process still holds it in memory
-            log.warning("auto-login: could not write %s: %s", self.path(), exc)
+            log.warning("auto-login: could not write %s: %s", self._file(), exc)
 
     def cooldown(self) -> float:
         """Seconds left in which a logout gets no attempt (this process's, or the state file's)."""
@@ -270,6 +279,12 @@ class ReloginState:
 RELOGIN = ReloginState()
 
 
+def _state(page: CDPPage) -> ReloginState:
+    """The log-in state of the account whose tab ``page`` is. :data:`RELOGIN` is the default account's."""
+    account = getattr(page, "account", None)
+    return RELOGIN if account is None else account.relogin
+
+
 def method_of(settings: Settings) -> str:
     """``QWEN_PROXY_AUTO_LOGIN`` as one of :data:`METHODS`; anything else counts as off."""
     value = str(getattr(settings, "auto_login", None) or "off").strip().lower()
@@ -305,9 +320,13 @@ async def remember(page: CDPPage) -> None:
     """While the tab is logged in: note its Qwen account, so a Google chooser can pick it later (``google`` only)."""
     if method_of(get_settings()) != "google":
         return
+    _seen(page, await _confirm(page, wait=0))
+
+
+async def signed_in_email(page: CDPPage) -> str | None:
+    """The email of the login in the tab, asked from Qwen; None when it did not say. Never logged."""
     info = await _confirm(page, wait=0)
-    if info and info.get("email"):
-        RELOGIN.email = str(info["email"]).strip().lower()
+    return str((info or {}).get("email") or "").strip() or None
 
 
 async def relogin(page: CDPPage, *, base: str = QWEN_BASE_URL, headless: bool = False) -> Outcome:
@@ -320,9 +339,12 @@ async def relogin(page: CDPPage, *, base: str = QWEN_BASE_URL, headless: bool = 
     method = method_of(settings)
     if method == "off":
         return Outcome("off")
-    task = RELOGIN._task
+    state = _state(page)
+    task = state._task
     if task is None or task.done():
-        left = RELOGIN.cooldown()
+        if method == "password" and getattr(page, "account", None) is not None:
+            return Outcome("no_credentials", method, "QWEN_PROXY_LOGIN_EMAIL and its password are the default account's")
+        left = state.cooldown()
         if left:
             log.debug("auto-login: no attempt; the last one ended less than %g s ago", _COOLDOWN)
             return Outcome("cooldown", method, f"the last attempt ended {_COOLDOWN - left:.0f} s ago")
@@ -332,26 +354,27 @@ async def relogin(page: CDPPage, *, base: str = QWEN_BASE_URL, headless: bool = 
         email = password = ""
         if method == "password":
             email, password = str(settings.login_email or "").strip(), str(settings.login_password or "")
-        if method == "password" and RELOGIN.refused(email, password):
+        if method == "password" and state.refused(email, password):
             return Outcome("refused", method, "Qwen refused this QWEN_PROXY_LOGIN_PASSWORD before; it is not sent "
                                               "again until QWEN_PROXY_LOGIN_EMAIL or the password changes")
-        RELOGIN.attempts += 1
-        task = RELOGIN._task = asyncio.ensure_future(_run(page, method, base, headless, email, password))
+        state.attempts += 1
+        task = state._task = asyncio.ensure_future(_run(page, method, base, headless, email, password))
     # Shielded: a request that gives up must not cut the login off half-way.
     return await asyncio.shield(task)
 
 
 async def _run(page: CDPPage, method: str, base: str, headless: bool, email: str, password: str) -> Outcome:
     """:func:`_attempt`, then the cooldown; none after ``already`` (nothing was tried, a real logout may follow)."""
+    state = _state(page)
     outcome: Outcome | None = None
     try:
         outcome = await _attempt(page, method, base, headless, email, password)
         return outcome
     finally:
-        RELOGIN.last = outcome or Outcome("failed", method, "cancelled")
-        if RELOGIN.last.result != "already":
-            RELOGIN._ended = RELOGIN._clock()
-            RELOGIN.note_attempt()
+        state.last = outcome or Outcome("failed", method, "cancelled")
+        if state.last.result != "already":
+            state._ended = state._clock()
+            state.note_attempt()
 
 
 async def _attempt(page: CDPPage, method: str, base: str, headless: bool, email: str, password: str) -> Outcome:
@@ -361,7 +384,7 @@ async def _attempt(page: CDPPage, method: str, base: str, headless: bool, email:
         state = await _probe(page)
         if state.get("host") == host and state.get("token") and await _confirm(page, wait=0):
             return Outcome("already", method)
-        RELOGIN.note_attempt()  # another process meets the cooldown while this one still logs in
+        _state(page).note_attempt()  # another process meets the cooldown while this one still logs in
         log.info("auto-login: the Qwen tab is logged out; logging in (%s)", method)
         reason = None
         try:
@@ -377,14 +400,14 @@ async def _attempt(page: CDPPage, method: str, base: str, headless: bool, email:
         except TransportError as exc:  # the browser went away or refused a command; never a secret in it
             reason = f"the browser failed: {exc.message}"
         if reason is None:
-            _seen(info)
+            _seen(page, info)
             await popups.close(targets=True)
             log.warning("auto-login: logged back in to Qwen (%s)", method)
             return Outcome("logged_in", method)
         await popups.close(targets=False)
         info = await _hand_off(page, host, reason, headless)
         if info is not None:
-            _seen(info)
+            _seen(page, info)
             await popups.close(targets=True)
             log.warning("auto-login: logged in to Qwen by a person")
         return Outcome("by_person" if info is not None else "failed", method, reason)
@@ -392,9 +415,9 @@ async def _attempt(page: CDPPage, method: str, base: str, headless: bool, email:
         await popups.close(targets=False)
 
 
-def _seen(info: dict[str, Any] | None) -> None:
+def _seen(page: CDPPage, info: dict[str, Any] | None) -> None:
     if info and info.get("email"):
-        RELOGIN.email = str(info["email"]).strip().lower()
+        _state(page).email = str(info["email"]).strip().lower()
 
 
 # -- the page ------------------------------------------------------------------------------------
@@ -537,7 +560,7 @@ async def _google_step(page: CDPPage, state: dict[str, Any], picked: bool) -> bo
         raise _Stop("Google says this browser may not be secure")
     accounts = [str(a) for a in state.get("accounts") or []]
     if accounts and not picked:
-        wanted = RELOGIN.email
+        wanted = _state(page).email
         choice = wanted if wanted in accounts else accounts[0] if len(accounts) == 1 and not wanted else None
         if choice is None:
             raise _Stop(f"none of the {len(accounts)} accounts Google offers is the Qwen account last seen logged in"
@@ -590,6 +613,7 @@ class _Popups:
         try:
             self._session = await CDPPage.connect(self._page.ws_url.rsplit("/", 1)[0] + "/" + target,
                                                   _target={"id": target})
+            self._session.account = self._page.account
         except ConnectionLost:
             return None
         return self._session
@@ -648,7 +672,7 @@ async def _password(page: CDPPage, base: str, host: str, email: str, password: s
             if state.get("token"):
                 return
             if state.get("error"):
-                RELOGIN.refuse(email, password)  # never sent again: a retried wrong password can lock the account
+                _state(page).refuse(email, password)  # never sent again: a retried wrong password can lock the account
             await _qwen_trouble(page, state)
         if loop.time() >= deadline:
             raise _Stop(f"no login within {_FLOW_TIMEOUT:g} s of sending the Qwen login form")

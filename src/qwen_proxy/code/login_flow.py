@@ -3,7 +3,7 @@
 Public API: LoginFlow, LOGIN, STATES.
 
 :meth:`LoginFlow.start` asks auth.qwen.ai for a device code, opens the approval page (:mod:`.tab`) and polls in a
-task through :meth:`CodeAuth.login` (its back-off, save and plan check). One flow per process; a second start while
+task through :meth:`CodeAuth.login` (its back-off, save and plan check). One flow per login; a second start while
 one is pending returns that one. The snapshot holds the user code and link only while pending, and never a token or
 the device code.
 """
@@ -16,7 +16,7 @@ import logging
 from typing import Any
 
 from ..errors import QwenError, classify
-from .auth import LOGIN_HINT, CodeAuth, Device, DeviceExpired
+from .auth import CodeAuth, Device, DeviceExpired
 
 __all__ = ["STATES", "LoginFlow", "LOGIN"]
 
@@ -26,10 +26,12 @@ STATES = ("idle", "pending", "ok", "failed", "expired")
 
 
 class LoginFlow:
-    """``auth`` is for tests; by default the login of the server's route (router.CODE.auth, read at start)."""
+    """``auth``: an added account's login; by default that of the server's route (router.CODE.auth, read at start).
+    ``port``: the Chrome its approval page opens in (``tab.open_in_chrome``; None = the proxy's, 0 = none)."""
 
-    def __init__(self, auth: CodeAuth | None = None) -> None:
+    def __init__(self, auth: CodeAuth | None = None, *, port: int | None = None) -> None:
         self._auth = auth
+        self.port = port
         self._task: asyncio.Future[None] | None = None
         self._shown: asyncio.Event | None = None
         self.clear()
@@ -110,7 +112,8 @@ class LoginFlow:
                 from . import tab
 
                 try:
-                    self._opened = await tab.open_in_chrome(device.authorization_url)
+                    chrome = {} if self.port is None else {"port": self.port}
+                    self._opened = await tab.open_in_chrome(device.authorization_url, **chrome)
                 except Exception as exc:  # the link is in the snapshot either way
                     log.debug("could not open the approval page (%s)", type(exc).__name__)
                     self._opened = "none"
@@ -126,11 +129,11 @@ class LoginFlow:
             log.warning("Qwen Code login: %s", exc.message)
         except QwenError as exc:
             self._end("failed", exc.message)
-            log.warning("Qwen Code login failed: %s; to try again, %s", exc.message, LOGIN_HINT)
+            log.warning("Qwen Code login failed: %s; to try again, %s", exc.message, auth.hint)
         except Exception as exc:
             message = classify(exc).message
             self._end("failed", message)
-            log.warning("Qwen Code login failed: %s; to try again, %s", message, LOGIN_HINT)
+            log.warning("Qwen Code login failed: %s; to try again, %s", message, auth.hint)
         else:
             self._state, self._plan, self._device = "ok", plan, None
         finally:

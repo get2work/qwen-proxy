@@ -21,6 +21,10 @@ open, a few mouse movements a minute keep baxia's behaviour log fed (QWEN_PROXY_
 tab, and focus emulation keeps the page reporting focus. Every send records how the tab was (``tab_state``).
 During a captcha hard block nothing is sent: requests fail at once with QwenBlocked.
 A logged-out tab is logged back in by ``relogin`` (QWEN_PROXY_AUTO_LOGIN), when that is on.
+
+An added account (``account_runtime``) has a transport of its own, with its own Chrome profile and port. Before its tab
+is used, and again whenever the tab's login changes, Qwen is asked who is signed in: requests on another login, or on
+one that another account has, are refused, and so is a tab nobody is signed in to (no request runs as a guest).
 """
 
 from __future__ import annotations
@@ -40,9 +44,10 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-from . import captcha, cdp, tab_state, timing as timings
+from . import accounts, captcha, cdp, tab_state, timing as timings
+from .account_runtime import DEFAULT_WEB, DefaultWeb, WebAccount
 from .apikey import REFRESH_MARGIN, jwt_expiry, refusal_details, refusal_text
-from .captcha import CAPTCHA, _NoCaptchaAppeared, block_error, clear_block, is_challenge, visible_captcha, wait_for_human
+from .captcha import _NoCaptchaAppeared, block_error, clear_block, is_challenge, visible_captcha, wait_for_human
 from .cdp import DEFAULT_PORT, CDPPage
 from .contracts import (
     MEMBER_HOST,
@@ -58,6 +63,7 @@ from .contracts import (
     request_url,
 )
 from .errors import (
+    AccountNotSignedIn,
     AuthError,
     CaptchaRequired,
     ConnectionLost,
@@ -71,7 +77,7 @@ from .errors import (
     UpstreamTimeout,
     WafBlocked,
 )
-from .relogin import RELOGIN, relogin, remember
+from .relogin import relogin, remember, signed_in_email
 from .settings import Settings, get_settings
 from .sse import quota_in
 
@@ -278,7 +284,8 @@ class BrowserTransport:
     Chrome is found on ``port`` or launched with the ``QWEN_BROWSER_PROFILE``
     profile (default ``~/.qwen/browser-profile``, so an existing login carries
     over). A closed tab or a restarted Chrome is reconnected on the next call;
-    only safe operations are retried after a lost connection.
+    only safe operations are retried after a lost connection. ``account``: the added
+    account whose profile, login and state this is.
     """
 
     kind: TransportKind = "browser"
@@ -304,9 +311,14 @@ class BrowserTransport:
     _ACTIVITY_OFF_CHECK = 30.0  # QWEN_PROXY_ACTIVITY=0: how often the setting is looked at again
     _ACTIVITY_RECHECK = 1.0   # a tick waits this long, again and again, while a request or a captcha runs
 
-    def __init__(self, settings: Settings | None = None, *, port: int = DEFAULT_PORT) -> None:
+    def __init__(self, settings: Settings | None = None, *, port: int = DEFAULT_PORT,
+                 account: WebAccount | None = None) -> None:
         self._settings = settings
         self.port = port
+        self.account: DefaultWeb | WebAccount = account or DEFAULT_WEB
+        self._who: tuple[str, str] | None = None         # (the tab's token, the email Qwen said it is)
+        self._checked: tuple[str, int] | None = None     # (token, accounts.logins_version()) that passed the check
+        self._who_lock = asyncio.Lock()
         self._page: CDPPage | None = None
         self._proc: Any = None
         self._lock = asyncio.Lock()
@@ -367,7 +379,7 @@ class BrowserTransport:
                 log.info("no browser on DevTools port %s; launching one", self.port)
                 self._stop_process()
                 self._proc = await cdp.launch_chrome(
-                    port=self.port, profile=cfg.browser_profile, headless=cfg.browser_headless,
+                    port=self.port, profile=self.account.profile or cfg.browser_profile, headless=cfg.browser_headless,
                     executable=cfg.browser_choice,
                 )
                 info = await cdp.probe(self.port)
@@ -381,6 +393,7 @@ class BrowserTransport:
                     log.info("tip: keep the chat.qwen.ai tab in a window of its own and do not minimise it: Chrome "
                              "slows down hidden tabs, and Qwen's anti-bot checks run in that tab")
             page = await CDPPage.attach(self.port)
+            page.account = self.account if self.account.id is not None else None
             try:
                 if "chat.qwen.ai" not in page.url:
                     await self._open_qwen(page)
@@ -414,11 +427,11 @@ class BrowserTransport:
         page = self._page
         if self._closed or page is None or page.closed:
             return "unavailable"
-        state = captcha.CAPTCHA
+        state, login = self.account.captcha, self.account.relogin
         if self._humans or state.pending or state.solving:
             return "verification"
         generation, waits, original = state.blocks, state.count, self._block_load
-        if RELOGIN.running or (state.blocked and state.block_started_on(page) is None):
+        if login.running or (state.blocked and state.block_started_on(page) is None):
             return "unavailable"
         try:
             # CDPPage.evaluate grants a user gesture. A status read must not.
@@ -428,8 +441,8 @@ class BrowserTransport:
             snapshot = reply["result"]["value"]
         except Exception:
             return "unavailable"
-        if (not current() or self._closed or self._page is not page or page.closed or RELOGIN.running
-                or state is not captcha.CAPTCHA or state.blocks != generation or self._block_load != original
+        if (not current() or self._closed or self._page is not page or page.closed or login.running
+                or state is not self.account.captcha or state.blocks != generation or self._block_load != original
                 or "exceptionDetails" in reply or not isinstance(snapshot, dict)
                 or snapshot.get("origin") != QWEN_BASE_URL or snapshot.get("ready") is not True):
             return "unavailable"
@@ -560,7 +573,8 @@ class BrowserTransport:
     def _captcha_up(self) -> bool:
         # A stray mouse move during the auto-solver's drag (or a person's) breaks the drag.
         # The auto-login, too: it clicks. Its own state, as a request that gave up leaves it running.
-        return bool(self._humans or CAPTCHA.pending or CAPTCHA.solving or RELOGIN.running)
+        state = self.account.captcha
+        return bool(self._humans or state.pending or state.solving or self.account.relogin.running)
 
     async def _keep_active(self) -> None:
         """Until :meth:`close`: QWEN_PROXY_ACTIVITY mouse movements a minute over the tab, and a focus event
@@ -674,7 +688,7 @@ class BrowserTransport:
             await wait_for_human(page, appear_timeout=0.5 if seen else 5)
         except QwenBlocked:
             self._block_load = self._load
-            self._block_generation = captcha.CAPTCHA.blocks
+            self._block_generation = self.account.captcha.blocks
             raise
         except _NoCaptchaAppeared:
             if not seen:
@@ -733,7 +747,7 @@ class BrowserTransport:
 
     async def _check_block(self, page: CDPPage) -> None:
         """During a captcha hard block nothing goes to Qwen: raise QwenBlocked, unless the tab was reloaded since."""
-        active = captcha.CAPTCHA
+        active = self.account.captcha
         if not active.blocked:
             return
         generation = active.blocks
@@ -741,7 +755,7 @@ class BrowserTransport:
         if self._block_load is not None:
             with contextlib.suppress(TransportError):
                 state = await page.evaluate(BAXIA_READY_JS, await_promise=False, timeout=5)
-                if (isinstance(state, dict) and active is captcha.CAPTCHA and generation == active.blocks
+                if (isinstance(state, dict) and active is self.account.captcha and generation == active.blocks
                         and generation == self._block_generation and active.block_started_on(page) is not None
                         and page is self._page and not page.closed):
                     load = state.get("page")
@@ -749,13 +763,13 @@ class BrowserTransport:
 
     def _check_block_load(self, load: Any) -> None:
         # The cooldown may have elapsed or been replaced while DevTools was answering.
-        error = block_error()
+        error = block_error(self.account.captcha)
         if error is None:
             return
         if _valid_load(self._block_load) and _valid_load(load) and load != self._block_load:
             self._block_load = None
             self._block_generation = None
-            clear_block("the Qwen tab was reloaded")
+            clear_block("the Qwen tab was reloaded", self.account.captcha)
             return
         raise error
 
@@ -821,6 +835,42 @@ class BrowserTransport:
             await self._log_back_in(page)
         elif _expiring(str(token)):
             await self._renew_or_log_in(page)
+        await self._check_who(page)
+
+    async def _check_who(self, page: CDPPage) -> None:
+        """An added account's tab must be signed in with that account's own login (``accounts.check_login``). The
+        default account's login is never refused, only noted while there are added accounts to compare with it."""
+        if not self.account.watches_login():
+            return
+        if self.account.id is not None:
+            await self._compare_login(page)
+            return
+        with contextlib.suppress(TransportError):  # its request goes on, and reports a lost tab itself
+            await self._compare_login(page)
+
+    async def _compare_login(self, page: CDPPage) -> None:
+        account = self.account
+        async with self._who_lock:
+            token = str(await self._call(page, "token") or "")
+            if token and self._checked == (token, accounts.logins_version()):
+                return
+            if token and (self._who is None or self._who[0] != token):
+                if account.captcha.blocked:  # nothing goes to Qwen then, not even this
+                    if account.id is None:
+                        return
+                    await self._check_block(page)
+                email = await signed_in_email(page)
+                self._who = (token, email) if email else None
+            if token and self._who is not None:
+                account.check_login(self._who[1])
+                self._checked = (token, accounts.logins_version())
+            elif account.id is None:
+                self._checked = (token, accounts.logins_version())  # not asked again for this token
+            else:
+                account.switches.logged_in = False
+                what = "Qwen did not confirm who is signed in" if token else "nobody is signed in to chat.qwen.ai"
+                raise AccountNotSignedIn(f"account {account.label}: {what} in its Chrome; "
+                                         f"`qwen-proxy accounts login {account.id}` opens it")
 
     async def _log_back_in(self, page: CDPPage) -> bool:
         """True when the tab is logged in again (by ``relogin`` or a person it called)."""
@@ -1114,8 +1164,12 @@ class BrowserTransport:
 
         page, logged_in = await self._retry_once(op)
         if not logged_in:
-            return await self._log_back_in(page) if relogin else False
-        if RELOGIN.email is None:  # once: this runs before every new chat
+            if not relogin or not await self._log_back_in(page):
+                return False
+            await self._check_who(page)
+            return True
+        await self._check_who(page)
+        if self.account.relogin.email is None:  # once: this runs before every new chat
             with contextlib.suppress(TransportError):
                 await remember(page)
         return True

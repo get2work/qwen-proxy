@@ -247,7 +247,9 @@ else:
 
 
 class CodeAuth:
-    """The proxy's Qwen Code login. ``base``/``path``/``clock``/``sleep`` exist for tests."""
+    """One Qwen Code login; the default account's without arguments. ``path``: an added account's credentials file,
+    ``hint``: how its person logs in again, ``seen``: gets each access and refresh token used, to be masked in logs.
+    ``base``/``clock``/``sleep`` exist for tests."""
 
     def __init__(
         self,
@@ -258,7 +260,11 @@ class CodeAuth:
         session_factory: Callable[[], aiohttp.ClientSession] | None = None,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        hint: str = LOGIN_HINT,
+        seen: Callable[[str, str], None] | None = None,
     ) -> None:
+        self.hint = hint
+        self._seen = seen
         self.base = base.rstrip("/")
         self.client_id = client_id
         self._path = path
@@ -370,7 +376,7 @@ class CodeAuth:
         while True:
             left = device.expires_at - self._clock()
             if left <= 0:
-                raise DeviceExpired(f"the login code expired before it was approved; {LOGIN_HINT} again",
+                raise DeviceExpired(f"the login code expired before it was approved; {self.hint} again",
                                     error="expired_token")
             await self._sleep(min(delay, left))
             if self._clock() >= device.expires_at:
@@ -390,7 +396,7 @@ class CodeAuth:
                     delay = interval
                     continue
                 if exc.error == "expired_token":
-                    raise DeviceExpired(f"the login code expired before it was approved; {LOGIN_HINT} again",
+                    raise DeviceExpired(f"the login code expired before it was approved; {self.hint} again",
                                         error=exc.error, status=exc.status) from None
                 if exc.error == "access_denied":
                     raise CodeAuthError("the login was declined in the browser", error=exc.error,
@@ -463,13 +469,13 @@ class CodeAuth:
             self._flush()
         credentials = self.load()
         if credentials is None:
-            raise NotLoggedIn(f"not logged in to Qwen Code: {LOGIN_HINT}")
+            raise NotLoggedIn(f"not logged in to Qwen Code: {self.hint}")
         if not self._stale(credentials, rejected):
             return credentials.access_token
         async with self._lock(), self._file_lock():
             credentials = self.load(fresh=True)  # whoever held the locks before us may have refreshed already
             if credentials is None:
-                raise NotLoggedIn(f"not logged in to Qwen Code: {LOGIN_HINT}")
+                raise NotLoggedIn(f"not logged in to Qwen Code: {self.hint}")
             if self._stale(credentials, rejected):
                 credentials = await self._refresh(credentials)
             return credentials.access_token
@@ -479,7 +485,7 @@ class CodeAuth:
         async with self._lock(), self._file_lock():
             credentials = self.load(fresh=True)
             if credentials is None:
-                raise NotLoggedIn(f"not logged in to Qwen Code: {LOGIN_HINT}")
+                raise NotLoggedIn(f"not logged in to Qwen Code: {self.hint}")
             return await self._refresh(credentials)
 
     async def _refresh(self, credentials: Credentials) -> Credentials:
@@ -490,8 +496,8 @@ class CodeAuth:
             if exc.error != "invalid_grant":
                 raise
             await asyncio.to_thread(self.clear)
-            log.warning("Qwen Code refused the refresh token; logged out of Qwen Code (%s)", LOGIN_HINT)
-            raise SessionExpired(f"the Qwen Code login expired or was revoked: {LOGIN_HINT}", error=exc.error,
+            log.warning("Qwen Code refused the refresh token; logged out of Qwen Code (%s)", self.hint)
+            raise SessionExpired(f"the Qwen Code login expired or was revoked: {self.hint}", error=exc.error,
                                  status=exc.status) from None
         fresh = self._tokens(data, credentials.member_type)
         # Before anyone uses it: the old refresh token is dead now. In a thread: a held file is retried for ~2 s.
@@ -566,13 +572,19 @@ class CodeAuth:
         if isinstance(data, dict) and data.get("client_id") == self.client_id and data.get("auth_base") == self.base:
             credentials = Credentials.from_file(data)
         self._cache = (key, credentials)
+        self._note(credentials)
         return credentials
+
+    def _note(self, credentials: Credentials | None) -> None:
+        if self._seen is not None and credentials is not None:
+            self._seen(credentials.access_token, credentials.refresh_token)
 
     def save(self, credentials: Credentials) -> bool:
         """Atomic: a temp file (mode 0600 where the OS has modes) renamed over the old one.
 
         When the rename keeps failing (Windows, the file open elsewhere) ``credentials`` stay in memory, win over
         the file, and are saved again at the next token use and at :meth:`close`: False then."""
+        self._note(credentials)
         if self._write(credentials, _REPLACE_WAITS):
             self._unsaved = None
             return True

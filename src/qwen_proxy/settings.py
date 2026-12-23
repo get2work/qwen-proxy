@@ -413,6 +413,10 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROXY_MAX_PER_MINUTE", "int", "max_per_minute", 0,
                 "The most sends to Qwen started in any 60 seconds; more wait (0 = no cap).",
                 off=0, soft=True, minimum=0, unit="per min"),
+    SettingSpec("QWEN_PROXY_ACCOUNT_GAP", "float", "account_gap", 0.5,
+                "With several Qwen accounts, the least time between sends of two different accounts; each account also "
+                "has its own pacing, as above (0 = off).", off=0.5, soft=True, minimum=0, maximum=60, step=0.1,
+                unit="s"),
     SettingSpec("QWEN_PROXY_ALLOW_API_RESET", "bool", "allow_api_reset", False,
                 "Let POST /v1/usage/reset spend a reset card (it restores the weekly Agent limit only)."),
     SettingSpec("QWEN_PROXY_UPDATE_CHECK", "bool", "update_check", True,
@@ -596,6 +600,7 @@ class Settings:
     min_interval: float = 1.0
     newchat_jitter: float = 1.0
     max_per_minute: int = 0
+    account_gap: float = 0.5
     allow_api_reset: bool = False
     update_check: bool = True
     update_repo: str = "https://github.com/get2work/qwen-proxy"

@@ -43,9 +43,10 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _reset_process_state() -> None:
-    from qwen_proxy import account, captcha, client, concurrency, fallback, model_info, relogin, updates, usage
+    from qwen_proxy import account, account_runtime, captcha, client, concurrency, fallback, model_info, relogin, updates, usage
     from qwen_proxy.code import router as code_router
     from qwen_proxy.code.login_flow import LOGIN as code_login
+    from qwen_proxy.server import eventlog
 
     # A hard block would answer every later test's requests with 503. A test's fake state (test_f_server's
     # FakeCaptcha) is still patched in at this teardown and has no block.
@@ -58,6 +59,9 @@ def _reset_process_state() -> None:
     client.REFUSALS.clear()
     model_info.LIVE.clear()
     concurrency.TURNS.clear()
+    concurrency.ACROSS.clear()
+    account_runtime.RUNTIMES.clear()  # the default account's state is the singletons here
+    eventlog._account_secrets.clear()
     relogin.RELOGIN.clear()
     code_router.CODE.clear()
     code_login.clear()
@@ -99,9 +103,15 @@ def no_chat_pause(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def no_turn_pacing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Sends to Qwen are spaced QWEN_PROXY_MIN_INTERVAL apart, new chats QWEN_PROXY_NEWCHAT_JITTER more; tests that
-    check the pacing set it themselves."""
-    from qwen_proxy import concurrency
+    check the pacing set it themselves. An added account's limiter is made at its first use, so it reads these too."""
+    from qwen_proxy import account_runtime, concurrency
 
+    class Unpaced(concurrency.TurnLimiter):
+        def __init__(self) -> None:
+            super().__init__(min_interval=0.0, newchat_jitter=0.0)
+
+    monkeypatch.setattr(account_runtime, "new_limiter", Unpaced)
+    monkeypatch.setattr(concurrency.ACROSS, "_fixed", 0.0)
     monkeypatch.setattr(concurrency.TURNS, "_fixed_interval", 0.0)
     monkeypatch.setattr(concurrency.TURNS, "_fixed_jitter", 0.0)
 

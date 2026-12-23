@@ -18,7 +18,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from . import fallback, timing as timings
-from .concurrency import TURNS
+from .account_runtime import DEFAULT_WEB, DefaultWeb, WebAccount
 from .stall import StallWatch, guarded
 
 from .contracts import (
@@ -215,15 +215,18 @@ async def _teed(chunks: AsyncIterator[str], dump: SseDump | None) -> AsyncIterat
 
 
 class QwenClient:
-    """The ChatBackend: one Qwen chat turn per :meth:`create_chat`, over any Transport."""
+    """The ChatBackend: one Qwen chat turn per :meth:`create_chat`, over any Transport. ``account``: whose limits,
+    pacing, projects and captchas its turns count for (default: the proxy's own login)."""
 
     retry_delay: float = 2.0
     video_timeout: float = 600.0
     video_poll_interval: float = 10.0  # what chat.qwen.ai itself uses
 
-    def __init__(self, transport: Transport, *, settings: Settings | None = None) -> None:
+    def __init__(self, transport: Transport, *, settings: Settings | None = None,
+                 account: WebAccount | None = None) -> None:
         self._transport = transport
         self._settings = settings
+        self.account: DefaultWeb | WebAccount = account or DEFAULT_WEB
         self._background: set[asyncio.Future[None]] = set()
 
     @property
@@ -236,13 +239,13 @@ class QwenClient:
 
     async def close(self) -> None:
         from .apikey import KEYS
-        from .projects import PROJECTS
 
         for task in list(self._background):
             task.cancel()
         # Their background re-checks and refreshes run on this transport.
-        await PROJECTS.close()
-        await KEYS.close()
+        await self.account.projects.close()
+        if self.account.id is None:  # API keys never use an added account's transport
+            await KEYS.close()
         await self._transport.close()
 
     # -- chat --------------------------------------------------------------
@@ -267,9 +270,12 @@ class QwenClient:
         backup while one is left, else once to the same model; a second stall is raised. A model whose limit
         is remembered is skipped without a send. The client gets an error only when no model answered. At most ``fallback.MAX_SENDS`` sends go out per
         request (``request.sends``, shared with the server's 401 re-run); then the last error stands.
-        Image, video and TTS turns never go to another model or chat. The turn holds a
-        ``concurrency.TURNS`` slot.
+        Image, video and TTS turns never go to another model or chat. The turn holds a slot of its account's
+        limiter (``concurrency.TURNS`` for the default account).
         """
+        if self.account.id is not None:
+            request = dataclasses.replace(request, account=self.account.id)  # never recorded as the default login's
+        usage = self.account.usage
         timing = timings.current()
         # A re-run (after a 401): the first run's attempt did not answer. Closed before the uploads below, which
         # count as upload time, not retry time.
@@ -295,13 +301,13 @@ class QwenClient:
         stall = float(getattr(settings, "stall_timeout", 0) or 0) if request.chat_type in STALL_CHAT_TYPES else 0.0
         untitled: dict[str, tuple[ChatRequest, str]] = {}  # chats this request made, not yet titled
         queued = timing.queued  # a re-run's first wait counts too
-        slot = TURNS.slot()
+        slot = self.account.turns.slot()
         await slot.acquire()
         try:
             while True:
                 timing.failed()
                 model = plan.current
-                known = _model_limit(model)  # Qwen said this model's limit is used up: it is not sent
+                known = usage.model_limit(model)  # Qwen said this model's limit is used up: it is not sent
                 if known is None:
                     if not budget.take():
                         # Only a re-run (the server's after a 401) starts with nothing left.
@@ -350,7 +356,8 @@ class QwenClient:
                                 # Before the yield: a consumer may close this generator as soon as it has the DoneEvent.
                                 self._turn_done(event)
                                 self._title_once(untitled, event.conversation_id)
-                                _note_chat_ok(model)
+                                usage.note_chat_ok()
+                                usage.note_model_ok(model)
                                 if target.action == "edit":
                                     REFUSALS.branch_accepted()
                                 if refusals and not info.refused:
@@ -384,12 +391,12 @@ class QwenClient:
                     if rejected and target.action == "edit":
                         REFUSALS.branch_failed(exc)
                     if isinstance(exc, QuotaExhausted):
-                        _note_chat_limit(exc)  # the account's limit: never sent again, no backup model (reason_for)
+                        usage.note_chat_limit(exc)  # the account's limit: never sent again, no backup model (reason_for)
                     elif isinstance(exc, ModelQuotaExhausted):
                         # One model's limit: never sent to it again now; a backup model may take it (reason_for).
                         exc.model = exc.model or _model_key(model)
                         if known is None:
-                            _note_model_limit(exc)
+                            usage.note_model_limit(exc)
                         if requested_limit is None and exc.model == _model_key(plan.requested):
                             requested_limit = exc
                         elif exc.model not in limited_backups and exc.model != _model_key(plan.requested):
@@ -519,7 +526,7 @@ class QwenClient:
         source = ""
         try:
             source = self._title_source(request)
-            CHATS.add(ChatRecord(chat_id, request.account, request.project_id, _project_name(request.project_id),
+            CHATS.add(ChatRecord(chat_id, request.account, request.project_id, self._project_name(request.project_id),
                                  None, request.model, now, now, source))
         except Exception as exc:  # the record is bookkeeping; the turn goes on
             logger.warning("Could not record chat %s: %s", chat_id, exc)
@@ -532,6 +539,9 @@ class QwenClient:
         if request.title_text:
             return (first_line(request.title_text) or "")[:SOURCE_MAX]
         return title_source(request.messages, skip_patterns(getattr(self.settings, "title_skip", "")))
+
+    def _project_name(self, project_id: str | None) -> str | None:
+        return self.account.projects.name_of(project_id)
 
     def _turn_done(self, done: DoneEvent) -> None:
         from .chat_log import CHATS
@@ -550,7 +560,7 @@ class QwenClient:
         request, source = untitled.pop(chat_id)
         try:
             title = chat_title(getattr(self.settings, "chat_title", None), source=source,
-                               project=_project_name(request.project_id), model=request.model)
+                               project=self._project_name(request.project_id), model=request.model)
             if title:
                 task = asyncio.ensure_future(self._set_title(chat_id, title, request.token))
                 self._background.add(task)
@@ -602,7 +612,7 @@ class QwenClient:
         dump = SseDump(folder) if folder else None
         timing = info.timing
         timing.send(thinking_mode_of(payload["messages"][0]["feature_config"]))
-        watch = StallWatch(info.stall, decoder, timing, chat_id)
+        watch = StallWatch(info.stall, decoder, timing, chat_id, self.account)
         raw = self._transport.stream(completion_path(chat_id), payload, token=request.token)
         try:
             chunks = _teed(guarded(raw, watch), dump)
@@ -672,10 +682,10 @@ class QwenClient:
                 raise error from exc
             else:
                 if isinstance(error, QuotaExhausted):
-                    _note_chat_limit(error)
+                    self.account.usage.note_chat_limit(error)
                 elif isinstance(error, ModelQuotaExhausted):
                     error.model = error.model or _model_key(request.model)
-                    _note_model_limit(error)
+                    self.account.usage.note_model_limit(error)
                 if partial:
                     # A partial answer would already have streamed without review. Never retry it.
                     info.output = True
@@ -968,16 +978,14 @@ class QwenClient:
     # -- other endpoints ---------------------------------------------------
 
     async def fetch_models(self, token: str | None = None) -> list[str]:
-        """Live model ids; the raw items are kept in ``model_info.LIVE`` (context windows, reuse caps)."""
-        from .model_info import LIVE
-
+        """Live model ids; the raw items are kept in the account's ``live`` list (context windows, reuse caps)."""
         answer = await self._transport.fetch_json(MODELS_PATH, method="GET", token=token)
         raise_for_answer(answer, "listing models")
         data = answer.get("data")
         items = data.get("data") if isinstance(data, dict) else data
         if not isinstance(items, list):
             raise QwenError(f"unexpected model list: {str(answer)[:300]}")
-        LIVE.remember(items)
+        self.account.live.remember(items)
         return [str(item["id"]) for item in items if isinstance(item, dict) and item.get("id")]
 
     async def logged_in(self, token: str | None = None) -> bool:
@@ -1117,12 +1125,6 @@ def _is_large_result(message: Message) -> bool:
     )
 
 
-def _project_name(project_id: str | None) -> str | None:
-    from .projects import PROJECTS
-
-    return PROJECTS.name_of(project_id)
-
-
 def _note_switch(from_model: str, to_model: str, reason: str) -> None:
     from .server.eventlog import note_switch  # the dashboard's request summary, when a server request runs this
 
@@ -1133,19 +1135,6 @@ def _note_chat(chat: str, chat_id: str) -> None:
     from .server.eventlog import note
 
     note(chat=chat, chat_id=chat_id)
-
-
-def _note_chat_limit(exc: QuotaExhausted) -> None:
-    from .usage import USAGE
-
-    USAGE.note_chat_limit(exc)
-
-
-def _note_chat_ok(model: str) -> None:
-    from .usage import USAGE
-
-    USAGE.note_chat_ok()
-    USAGE.note_model_ok(model)
 
 
 def _raise_model_limit(answer: str, decoder: ChunkDecoder) -> None:
@@ -1188,18 +1177,6 @@ def _model_key(model: str) -> str:
     from .usage import model_key
 
     return model_key(model)
-
-
-def _model_limit(model: str) -> ModelQuotaExhausted | None:
-    from .usage import USAGE
-
-    return USAGE.model_limit(model)
-
-
-def _note_model_limit(exc: ModelQuotaExhausted) -> None:
-    from .usage import USAGE
-
-    USAGE.note_model_limit(exc)
 
 
 def _note_queued(seconds: float) -> None:

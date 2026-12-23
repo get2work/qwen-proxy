@@ -1,0 +1,31 @@
+---
+label: "testing-accounts"
+kind: "testing"
+title: "Several Qwen accounts"
+scope: ["src/qwen_proxy/accounts.py","src/qwen_proxy/account_runtime.py","tests/account_fakes.py","tests/test_accounts*.py"]
+anchors: []
+created: "2026-12-23T17:23:44.860Z"
+origin: "ai"
+by: "coder"
+---
+
+## Which tests, and how to pick them
+
+- test_accounts.py (accounts.json, whose login), test_accounts_state.py (limits, projects, chats, pacing, captcha, relogin, Chrome start/close: real client, transport, captcha and relogin code over fake Chromes), test_accounts_server.py (X-Qwen-Account, /health, log, two Qwen Code accounts through create_app), test_accounts_cli.py. account_fakes.LoginChrome is test_b_browser's FakeChrome that also answers relogin._AUTH_JS. Use account_fakes.local(app), not TestClient: its client address "testclient" is not loopback, so the header is refused. _scratch/accounts/mutants.py undoes each separation in a copy of src. Not covered by any test: a real second Chrome, Qwen's real auth answer, two live logins. <!-- {"id":"id13044","origin":"ai","by":"coder","at":"2026-12-23T17:23:44.860Z"} -->
+
+## Commands
+
+## Where the tests live
+
+## Locks and load
+
+## Checks that cannot pass here
+
+## How to prove a fix
+
+## Known failures and traps
+
+<!-- history
+{"id":"rc46b98","at":"2026-12-23T17:23:44.860Z","origin":"ai","by":"coder","reason":"New area; the main testing guide is full (16000 of 16000 characters)","op":"create","after":"Several Qwen accounts"}
+{"id":"reef799","at":"2026-12-23T17:23:44.860Z","origin":"ai","by":"coder","reason":"New area; the main testing guide is full (16000 of 16000 characters)","op":"add","section":"select","itemId":"id13044","after":"test_accounts.py (accounts.json, whose login), test_accounts_state.py (limits, projects, chats, pacing, captcha, relogin, Chrome start/close: real client, transport, captcha and relogin code over fake Chromes), test_accounts_server.py (X-Qwen-Account, /health, log, two Qwen Code accounts through create_app), test_accounts_cli.py. account_fakes.LoginChrome is test_b_browser's FakeChrome that also answers relogin._AUTH_JS. Use account_fakes.local(app), not TestClient: its client address \"testclient\" is not loopback, so the header is refused. _scratch/accounts/mutants.py undoes each separation in a copy of src. Not covered by any test: a real second Chrome, Qwen's real auth answer, two live logins."}
+-->

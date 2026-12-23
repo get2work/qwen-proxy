@@ -464,7 +464,7 @@ OpenAI clients resend the whole history each turn. When a request continues a co
     a refused stored `QWEN_PROXY_BACKOFF` or `QWEN_REUSE_MAX_CHARS` (a negative number, which turned them off) is
     logged and replaced by 0, which does the same. Messages read `KEY: must be from 0 to 3600 s`,
     `KEY: must be 0 or more`, `KEY: must be one of a, b`.
-  - As built: `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL` (decimal seconds, 0-3600, default 1.0), `QWEN_PROXY_NEWCHAT_JITTER` (decimal seconds, 0-60, default 1.0), `QWEN_PROXY_MAX_PER_MINUTE` (default 0 = no cap), `QWEN_PROXY_ACTIVITY` (0-60 a minute, default 4), `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS` (1-2, default 1), `QWEN_PROXY_REFUSAL_RETRIES` and `QWEN_PROXY_REFUSAL_UNDO` are soft: a value that does not parse, or a negative number, is logged at WARNING when settings load and the default is used; `config set` still refuses it.
+  - As built: `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL` (decimal seconds, 0-3600, default 1.0), `QWEN_PROXY_NEWCHAT_JITTER` (decimal seconds, 0-60, default 1.0), `QWEN_PROXY_MAX_PER_MINUTE` (default 0 = no cap), `QWEN_PROXY_ACCOUNT_GAP` (decimal seconds, 0-60, default 0.5), `QWEN_PROXY_ACTIVITY` (0-60 a minute, default 4), `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS` (1-2, default 1), `QWEN_PROXY_REFUSAL_RETRIES` and `QWEN_PROXY_REFUSAL_UNDO` are soft: a value that does not parse, or a negative number, is logged at WARNING when settings load and the default is used; `config set` still refuses it.
 - **Storage**: `KEY='value'`, single-quoted, dotenv-compatible: `\` is doubled only before `\`, `'` or the end of the value, and `'` is escaped. Rewrite in place, keep other lines, header comment on create.
 - **Masking**: secrets (setting kind secret, or a key matching KEY|TOKEN|SECRET|PASSWORD) show as `***` plus the last 4 chars when longer than 12, else `***`; a key with PASSWORD in it always as `***`.
 - **Live apply** (used by a settings UI): project keys and QWEN_API_KEY update the settings object. Reuse/captcha/dump keys are read from os.environ at use time. Others need a restart.
@@ -480,6 +480,7 @@ qwen-proxy mcp [--mcp-config PATH] list | add NAME [--env K=V]... [--timeout S] 
               | remove NAME | enable NAME | disable NAME | tools NAME [--timeout 20] | path
               | import claude [NAMES...] [--all] [--project DIR]... [--dry-run]
 qwen-proxy warmup [--browser PATH]  # attach on 9222 or launch a visible browser; open chat.qwen.ai
+qwen-proxy accounts list | add browser LABEL | add code LABEL | login ID | rename ID LABEL | enable ID | disable ID | remove ID  # docs/ACCOUNTS.md
 qwen-proxy notify-test             # send one test alert to the configured ntfy topic
 qwen-proxy chats list | prune | retitle [--older-than AGE] [--dry-run] [--yes] | forget ID... | path
 ```

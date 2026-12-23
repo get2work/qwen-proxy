@@ -5,7 +5,7 @@ token (~30 days, not rotated). Accepted forms: ``base64(access|refresh)``,
 ``access|refresh`` or a bare JWT, each optionally prefixed with ``Bearer ``.
 
 Public API: parse_api_key, looks_like_api_key, jwt_expiry, account_id, refusal_details, refusal_text,
-KeyStore, KEYS, pick_key, default_login.
+KeyStore, KEYS, request_key, pick_key, default_login.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ __all__ = [
     "refusal_text",
     "KeyStore",
     "KEYS",
+    "request_key",
     "pick_key",
     "default_login",
 ]
@@ -293,6 +294,16 @@ class KeyStore:
 KEYS = KeyStore()
 
 
+def request_key(body_token: str | None, auth_header: str | None, api_key_header: str | None) -> str | None:
+    """The key a request brings itself: body ``token`` > a Qwen-looking ``Authorization``/``x-api-key``."""
+    if body_token and body_token.strip():
+        return _strip_bearer(body_token)
+    for header in (auth_header, api_key_header):
+        if header and looks_like_api_key(header):
+            return _strip_bearer(header)
+    return None
+
+
 def pick_key(
     body_token: str | None,
     auth_header: str | None,
@@ -304,11 +315,9 @@ def pick_key(
     Headers that do not look like a Qwen key (``sk-...``, ``qwen-proxy``) are ignored,
     since OpenAI clients insist on sending something. None means the browser's own login.
     """
-    if body_token and body_token.strip():
-        return _strip_bearer(body_token)
-    for header in (auth_header, api_key_header):
-        if header and looks_like_api_key(header):
-            return _strip_bearer(header)
+    key = request_key(body_token, auth_header, api_key_header)
+    if key is not None:
+        return key
     configured = settings.effective_api_key
     return configured.strip() if configured and configured.strip() else None
 

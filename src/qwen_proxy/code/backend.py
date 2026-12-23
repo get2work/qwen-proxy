@@ -302,7 +302,7 @@ def dedupe_tool_results(messages: list[Any], *, apply: bool) -> tuple[list[Any] 
     return out, {"chars": total, "duplicate": duplicate, "deduped": removed}
 
 
-def _error_of(status: int, value: Any, retry: str | None = None) -> QwenError:
+def _error_of(status: int, value: Any, retry: str | None = None, hint: str = LOGIN_HINT) -> QwenError:
     detail = value.get("error") if isinstance(value, dict) else None
     detail = detail if isinstance(detail, dict) else {}
     code = detail.get("code") if isinstance(detail.get("code"), str) else None
@@ -322,7 +322,7 @@ def _error_of(status: int, value: Any, retry: str | None = None) -> QwenError:
                 seconds = None
         return CodeRateLimited(text, retry_after=seconds, status=status)
     if status in (401, 403):
-        return CodeAuthError(f"{text}; {LOGIN_HINT}", error=code, status=status)
+        return CodeAuthError(f"{text}; {hint}", error=code, status=status)
     if status == 404:
         return CodeModelUnknown(text, status=status)
     if not detail:
@@ -737,7 +737,7 @@ class CodeBackend:
                 finally:
                     response.release()
                 status = response.status if response.status >= 300 else 502
-                raise _error_of(status, _loads(raw), response.headers.get("Retry-After"))
+                raise _error_of(status, _loads(raw), response.headers.get("Retry-After"), self.auth.hint)
             return response
         raise AssertionError("unreachable")
 

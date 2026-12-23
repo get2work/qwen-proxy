@@ -500,6 +500,8 @@ On the web route, qwen-proxy needs a chat.qwen.ai login. There are three ways to
 
 The [Qwen Code route](#qwen-code-route) has its own login, `qwen-proxy code login`.
 
+To keep more than one Qwen login and choose one per request, see [Several Qwen accounts](docs/ACCOUNTS.md). Using several accounts may be against Qwen's terms.
+
 ### Chrome login (default)
 
 With `QWEN_BROWSER=1` (the default), web chats run inside the attached chat.qwen.ai tab. Both `qwen-proxy warmup` and the server check DevTools port 9222 first. The browser and profile settings apply only when launching a browser.
@@ -1350,6 +1352,7 @@ Grouped as on the dashboard's Settings tab. Click a group to open it.
 | `QWEN_PROXY_MIN_INTERVAL` | `1.0` | Least seconds between the starts of two sends to Qwen, re-sends included; later ones wait in order (`0` = off) |
 | `QWEN_PROXY_NEWCHAT_JITTER` | `1.0` | A send that creates a new chat waits a random 0.2 to 1.5 times this many seconds more after the last send, so a burst of new chats is not evenly spaced; follow-ups are not delayed (`0` = off). See [Running unattended](#running-unattended) |
 | `QWEN_PROXY_MAX_PER_MINUTE` | `0` | Most sends to Qwen started in any 60 seconds; more wait (`0` = no cap) |
+| `QWEN_PROXY_ACCOUNT_GAP` | `0.5` | With [several Qwen accounts](docs/ACCOUNTS.md), least seconds between sends of two different accounts. The four settings above count per account (`0` = off) |
 
 </details>
 
@@ -1471,7 +1474,7 @@ Grouped as on the dashboard's Settings tab. Click a group to open it.
 For the following settings, a bad value that reaches the server another way does not stop it:
 
 - a bad backup-model, refusal, context-length or project-name setting turns that feature off with an error in the log;
-- a bad `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL`, `QWEN_PROXY_NEWCHAT_JITTER`, `QWEN_PROXY_MAX_PER_MINUTE`, `QWEN_PROXY_ACTIVITY`, `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS`, `QWEN_PROXY_REFUSAL_RETRIES` or `QWEN_PROXY_REFUSAL_UNDO` (a word, or a negative number), or a `QWEN_PROXY_AUTO_LOGIN` other than `off`, `google` or `password`, or a `QWEN_PROXY_ROLLOVER` other than `summary` or `full`, or a `QWEN_CODE_MODE`, `QWEN_CODE_RESERVE` or `QWEN_CODE_MODELS` the Qwen Code route cannot use, is logged as a warning and the default is used.
+- a bad `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL`, `QWEN_PROXY_NEWCHAT_JITTER`, `QWEN_PROXY_MAX_PER_MINUTE`, `QWEN_PROXY_ACCOUNT_GAP`, `QWEN_PROXY_ACTIVITY`, `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS`, `QWEN_PROXY_REFUSAL_RETRIES` or `QWEN_PROXY_REFUSAL_UNDO` (a word, or a negative number), or a `QWEN_PROXY_AUTO_LOGIN` other than `off`, `google` or `password`, or a `QWEN_PROXY_ROLLOVER` other than `summary` or `full`, or a `QWEN_CODE_MODE`, `QWEN_CODE_RESERVE` or `QWEN_CODE_MODELS` the Qwen Code route cannot use, is logged as a warning and the default is used.
 
 </details>
 
@@ -1485,6 +1488,10 @@ qwen-proxy [serve] [--browser PATH] [--host HOST] [--wireguard IP/PREFIX] [--por
                    [--project NAME] [--project-id ID] [--[no-]project-from-prompt] [--[no-]project-header]
                    [--projects-allowed A,B] [--project-map 'DIR=NAME;...'] [--fallback-models 'A,B'] [--no-ui]
 qwen-proxy warmup [--browser PATH]
+qwen-proxy accounts {list | add browser LABEL [--profile PATH] [--port N] [--no-open]
+                     | add code LABEL [--credentials PATH] [--link ACCOUNT]
+                     | login ID [--no-browser] | rename ID LABEL | enable ID | disable ID
+                     | remove ID [--delete-profile] [--delete-credentials] [--forget-chats]}
 qwen-proxy tray [install | uninstall]
 qwen-proxy notify-test
 qwen-proxy config {set KEY VALUE [--force] | unset KEY | list [--all] | path | import-portal [--dry-run] [--overwrite]}

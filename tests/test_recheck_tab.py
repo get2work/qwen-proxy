@@ -31,7 +31,6 @@ async def web(chrome, monkeypatch):
     clock = Clock()
     state = captcha.CaptchaState(clock)
     monkeypatch.setattr(captcha, "CAPTCHA", state)
-    monkeypatch.setattr(browser, "CAPTCHA", state)
     monkeypatch.setattr(cdp, "launch_chrome", forbidden)
     monkeypatch.setattr(client, "get_backend", forbidden)
     transport = fast(browser.BrowserTransport(port=chrome.port))

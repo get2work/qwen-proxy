@@ -14,6 +14,24 @@ quote: "quote:eda098259466a4ed"
 written: "2026-12-19"
 commit: "afe2c42"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/code/auth.py"
+symbol: "access_token"
+ordinal: 0
+kind: "trap"
+text: "Refresh rotates the token. access_token skips _flush while a save holds the per-loop lock, tests staleness (expiry <=30 s or rejected token), then re-reads under both asyncio and OS file locks and tests again before refreshing. _refresh clears on invalid_grant and saves the rotated pair in a thread before returning. load() prefers _unsaved when replace failed, and returns None for a file whose auth_base is not this CodeAuth's base (a test must pass base= to read a fake's file). Two accounts must never share a credentials file. Tests: tests/test_code_auth.py (concurrent refresh, rotated pair held in memory)."
+evidence: "`credentials = self.load(fresh=True)  # whoever held the locks before us may have refreshed already`"
+hash: "span2:1187b4e37d009a44"
+quote: "quote:eda098259466a4ed"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
 ---
 
 ---
@@ -94,6 +112,22 @@ hash: "span2:d9e7ab4bb4444485"
 written: "2026-12-17"
 commit: "d970c62"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/code/login_flow.py"
+symbol: "LoginFlow"
+ordinal: 0
+kind: "how"
+text: "LOGIN is the default account's flow and runs CodeAuth.login(show) in a task on router.CODE.auth (read at start, so tests that replace router.CODE are honoured); an added account's (CodeRuntime.flow) gets auth= and port= (its linked browser's Chrome, 0 = the default browser, never the proxy's 9222). No endpoint starts an added account's flow yet, and the flow does NOT check whose login it was (only cli._accounts_code_login does). show() stores the Device and opens tab.open_in_chrome, then sets an Event start() waits on. Idempotent: no await between the task check and the task creation. auth.load() not None -> \"ok\" with no request. Ends: ok, expired (DeviceExpired), failed (any QwenError incl. PlanRequired) with one WARNING carrying auth.hint; cancel -> idle. snapshot() gives user_code/authorization_url/expires_at only while pending. conftest calls LOGIN.clear(). Tests: tests/test_code_login_flow.py (Gate); mutants _scratch/code_login_ui/mutants.py."
+hash: "span2:279dbc063edb8689"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
 ---
 
 ---
@@ -105,6 +139,38 @@ text: "app._code_turn calls CODE.serve before the web route. decide checks code/
 hash: "span2:60bf98ba14d147c6"
 written: "2026-12-20"
 commit: "0156b3d"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/code/router.py"
+symbol: "CodeRoute"
+ordinal: 0
+kind: "how"
+text: "One per Qwen Code login; CODE is the default's, account_runtime.CodeRuntime.route an added one's. self.web is the web account whose weekly %, projects and captcha/block it uses (DEFAULT_WEB, the linked browser account, or NoWeb). app._code_turn calls serve before the web route. decide checks code/ prefix, mode, login, _off_route, configured models, exhaustion and cooldown. Fallback requires _web_down() or stalled; unknown weekly quota sends prefer to web, fallback to Code with one warning per stale period. serve returns None on web or UseWeb (counts fallbacks); stalled=True records why a web stall stands if Code cannot take it. continues=(head, role) continues in the web response via _stream. _attempt marks a relayed stream error on the request summary before sending it. backend.CACHE (prompt-cache markers refused) is still one per process."
+hash: "span2:9c6f27b2cf17b4a4"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/code/router.py"
+symbol: "CodeRoute"
+ordinal: 0
+kind: "how"
+text: "One per Qwen Code login; CODE is the default's, account_runtime.CodeRuntime.route an added one's. self.web is the web account whose weekly %, projects and captcha/block it uses (DEFAULT_WEB, the linked browser account once CodeRuntime.confirm found the same login on both, or NoWeb). app._code_turn calls serve before the web route; may_take tells it whether the mode lets this turn go to Qwen Code at all. decide checks code/ prefix, mode, login, _off_route, configured models, exhaustion and cooldown. Fallback requires _web_down() or stalled; unknown weekly quota sends prefer to web, fallback to Code with one warning per stale period. serve returns None on web or UseWeb (counts fallbacks); stalled=True records why a web stall stands if Code cannot take it. continues=(head, role) continues in the web response via _stream. _attempt marks a relayed stream error on the request summary before sending it. backend.CACHE (prompt-cache markers refused) is still one per process."
+hash: "span2:95138d75711dd8c9"
+written: "2026-12-23"
+commit: "c4b5c00"
 by: "coder"
 ---
 

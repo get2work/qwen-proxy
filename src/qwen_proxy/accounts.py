@@ -1,0 +1,544 @@
+"""The added Qwen accounts: ``~/.qwen-proxy/accounts.json`` and which Qwen login each one is.
+
+Public API: DEFAULT, BROWSER, CODE, BrowserAccount, CodeAccount, Accounts, accounts_path, account_dir, made_for,
+is_account_id, new_id, load, save, changing, configured, known_login, verified, mark_unverified, check_login,
+note_default_login, logins_version.
+
+The file has two lists, ``browser`` and ``code``, and never a token, password or email. Today's login is the
+``default`` account: it is not in the file, and keeps the identity it always had (None, or its API key's hash).
+Every added account has a generated id that never changes; its label is for people.
+
+An added account is one Qwen login for good. The first login seen for it is kept as a fingerprint in
+``accounts/<id>/login.json``; another login, or one that another account has, is refused (:func:`check_login`).
+
+The file can be edited by hand, so a path in it is never proof of whose files are there: :func:`load` refuses paths that
+reach another account's files, and only :func:`made_for` says what may be deleted.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import re
+import secrets
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import Any, ClassVar
+
+from .errors import AccountDisabled, AccountsUnreadable, ConfigError, TransportError, UnknownAccount, WrongLogin
+from .settings import config_dir, get_settings
+
+__all__ = [
+    "DEFAULT", "BROWSER", "CODE", "BrowserAccount", "CodeAccount", "Accounts", "accounts_path", "account_dir",
+    "made_for", "is_account_id", "new_id", "load", "save", "changing", "configured", "known_login", "verified",
+    "mark_unverified", "check_login", "note_default_login", "logins_version",
+]
+
+log = logging.getLogger(__name__)
+
+DEFAULT = "default"
+BROWSER = "browser"
+CODE = "code"
+_VERSION = 1
+_ID = re.compile(r"(browser|code)-[0-9a-f]{12}")
+_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,38}[A-Za-z0-9._-])?")  # an HTTP header value; no @: not an email
+# Files of our own in the config folder that a path must not name.
+_OURS = frozenset({"accounts.json", "accounts.json.lock", "chats.json", "code_credentials.json.lock", "config.env",
+                   "mcp.json", "relogin_state.json"})
+_OWN_FILES = ("login.json", "relogin_state.json")  # in each account's folder
+_LOCK_WAIT = 10.0
+_LOGINS_WAIT = 2.0  # the server waits for it on its event loop; it is held for a few file reads
+
+
+@dataclass(frozen=True)
+class BrowserAccount:
+    """A chat.qwen.ai login in a Chrome of its own. ``profile`` is relative to the config folder, unless
+    ``custom_path``: the person chose the folder."""
+
+    id: str
+    label: str
+    profile: str
+    port: int
+    enabled: bool = True
+    custom_path: bool = False
+
+    kind: ClassVar[str] = BROWSER
+
+    @property
+    def path(self) -> Path:
+        return config_dir() / self.profile
+
+
+@dataclass(frozen=True)
+class CodeAccount:
+    """A Qwen Code login. ``browser`` is the id of the browser account with the same Qwen login, whose weekly limit
+    and projects it then uses."""
+
+    id: str
+    label: str
+    credentials: str
+    browser: str | None = None
+    enabled: bool = True
+    custom_path: bool = False
+
+    kind: ClassVar[str] = CODE
+
+    @property
+    def path(self) -> Path:
+        return config_dir() / self.credentials
+
+
+Account = BrowserAccount | CodeAccount
+
+
+@dataclass(frozen=True)
+class Accounts:
+    browser: tuple[BrowserAccount, ...] = ()
+    code: tuple[CodeAccount, ...] = ()
+
+    def __iter__(self) -> Iterator[Account]:
+        yield from self.browser
+        yield from self.code
+
+    def __bool__(self) -> bool:
+        return bool(self.browser or self.code)
+
+    def find(self, name: str) -> Account | None:
+        """The account with this id or label (any case); disabled ones too."""
+        wanted = name.strip().casefold()
+        return next((a for a in self if wanted in (a.id, a.label.casefold())), None)
+
+    def enabled(self, name: str) -> Account:
+        """:meth:`find` for a request: UnknownAccount or AccountDisabled instead of an account it cannot use."""
+        account = self.find(name)
+        if account is None:
+            raise UnknownAccount(f"no account {name.strip()[:60]!r}; `qwen-proxy accounts list` shows them")
+        if not account.enabled:
+            raise AccountDisabled(f"account {account.label} is disabled; `qwen-proxy accounts enable {account.id}`")
+        return account
+
+
+def accounts_path() -> Path:
+    return config_dir() / "accounts.json"
+
+
+def account_dir(account_id: str) -> Path:
+    """The proxy's own files of one account: its login, its state and, unless chosen otherwise, its profile."""
+    return config_dir() / "accounts" / account_id
+
+
+def made_for(account: Account) -> Path | None:
+    """The profile folder or credentials file the proxy itself made for ``account``: the only one it may delete. None
+    when the account uses another path, or a link leads somewhere else."""
+    name = "browser-profile" if account.kind == BROWSER else "credentials.json"
+    own = account_dir(account.id) / name
+    real = os.path.normcase(config_dir().resolve() / "accounts" / account.id / name).casefold()
+    return own if not account.custom_path and _same(account.path) == _same(own) == real else None
+
+
+def is_account_id(value: Any) -> bool:
+    return isinstance(value, str) and _ID.fullmatch(value) is not None
+
+
+def new_id(kind: str) -> str:
+    return f"{kind}-{secrets.token_hex(6)}"
+
+
+# ---------------------------------------------------------------------------
+# Validation
+
+
+def _same(path: Path) -> str:
+    """One spelling per file: links resolved, and any case, as macOS and Windows find a file by any."""
+    try:
+        return os.path.normcase(path.resolve()).casefold()
+    except (OSError, RuntimeError) as exc:  # a link that leads to itself
+        raise ConfigError(f"{path}: cannot be resolved ({type(exc).__name__})") from None
+
+
+def _within(inner: str, outer: str) -> bool:
+    return inner == outer or inner.startswith(outer.rstrip(os.sep) + os.sep)
+
+
+def _entry(kind: type[Account], raw: Any, where: str) -> Account:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: must be an object")
+    known = {f.name: f for f in fields(kind)}
+    unknown = sorted(set(raw) - set(known))
+    if unknown:
+        # The name only: the value may be a secret someone put here.
+        raise ConfigError(f"{where}: unknown field {str(unknown[0])[:40]!r}")
+    values: dict[str, Any] = {}
+    for name in known:
+        if name not in raw:
+            if name in ("enabled", "custom_path", "browser"):
+                continue
+            raise ConfigError(f"{where}: {name} is missing")
+        value = raw[name]
+        expected = bool if name in ("enabled", "custom_path") else int if name == "port" else str
+        if type(value) is not expected and not (name == "browser" and value is None):
+            words = {bool: "true or false", int: "a number", str: "text"}
+            raise ConfigError(f"{where}: {name} must be {words[expected]}")
+        values[name] = value
+    return kind(**values)
+
+
+def _check_place(account: Account, where: str) -> None:
+    """The account's path must not reach the folder of another account, a removed one's included, or its own records."""
+    name = "profile" if account.kind == BROWSER else "credentials"
+    root, own, path = _same(config_dir() / "accounts"), _same(account_dir(account.id)), _same(account.path)
+    if own != root + os.sep + account.id:
+        raise ConfigError(f"{where}: {account_dir(account.id)} is a link to another place")
+    if _within(root, path):
+        raise ConfigError(f"{where}: {name} {account.path} holds the files of every account")
+    if _within(path, root) and not _within(path, own):
+        raise ConfigError(f"{where}: {name} {account.path} is in another account's folder")
+    if path == own or path in [_same(account_dir(account.id) / file) for file in _OWN_FILES]:
+        raise ConfigError(f"{where}: {name} {account.path} is where qwen-proxy keeps its own files of this account")
+
+
+def _check_path(account: Account, where: str) -> None:
+    given = account.profile if account.kind == BROWSER else account.credentials
+    name = "profile" if account.kind == BROWSER else "credentials"
+    if not given.strip() or any(ord(c) < 32 for c in given):
+        raise ConfigError(f"{where}: {name} is not a path")
+    path, home = Path(given), config_dir().resolve()
+    if account.custom_path:
+        if not path.is_absolute():
+            raise ConfigError(f"{where}: a chosen {name} path must be a full path")
+        return
+    inside = account.path.resolve()
+    if path.is_absolute() or not inside.is_relative_to(home) or inside == home:
+        raise ConfigError(f"{where}: {name} {given!r} is outside {home}; add the account with "
+                          f"`qwen-proxy accounts add {account.kind} LABEL --{name} PATH` to use a folder of your own")
+
+
+def _taken_paths() -> dict[str, str]:
+    """Paths no added account may use, and whose they are."""
+    from .cdp import profile_path
+    from .code.auth import credentials_path
+
+    taken = {_same(config_dir() / name): "a file of qwen-proxy" for name in _OURS}
+    # Sharing a login file would race the rotating refresh token.
+    taken[_same(credentials_path())] = "the default Qwen Code login"
+    taken[_same(Path.home() / ".qwen" / "subscription_credentials.json")] = "Qwen Code's own login"
+    with contextlib.suppress(TransportError):  # a bad QWEN_BROWSER_PROFILE: its own error comes when it is used
+        taken[_same(profile_path(get_settings().browser_profile))] = "the default account's profile"
+    return taken
+
+
+def _check(accounts: Accounts) -> None:
+    """ConfigError unless every account is usable and nothing is shared between two of them."""
+    from .cdp import DEFAULT_PORT
+
+    ids: set[str] = set()
+    labels: dict[str, str] = {}
+    ports: dict[int, str] = {}
+    paths = _taken_paths() if accounts else {}
+    for account in accounts:
+        where = f"{account.kind} account {account.label[:40]!r}"
+        if not is_account_id(account.id) or not account.id.startswith(account.kind + "-"):
+            raise ConfigError(f"{where}: bad id {account.id[:40]!r}")
+        if account.id in ids:
+            raise ConfigError(f"{where}: id {account.id} is used twice")
+        ids.add(account.id)
+        folded = account.label.casefold()
+        if not _LABEL.fullmatch(account.label) or folded == DEFAULT or is_account_id(folded):
+            raise ConfigError(f"{where}: a label has 1-40 letters, digits, spaces, '.', '_' or '-', starts with a "
+                              f"letter or digit, and is not {DEFAULT!r} or shaped like an id")
+        if folded in labels:
+            raise ConfigError(f"{where}: {labels[folded]} already has this label")
+        labels[folded] = account.id
+        _check_path(account, where)
+        _check_place(account, where)
+        path = _same(account.path)
+        if path in paths:
+            raise ConfigError(f"{where}: {account.path} is {paths[path]}")
+        for other, whose in paths.items():
+            if _within(path, other) or _within(other, path):
+                raise ConfigError(f"{where}: {account.path} overlaps {other}, which is {whose}")
+        paths[path] = f"already used by {account.label}"
+        if account.kind == BROWSER:
+            if account.port == DEFAULT_PORT:
+                raise ConfigError(f"{where}: port {DEFAULT_PORT} is the default account's Chrome")
+            if not 1024 <= account.port <= 65535:
+                raise ConfigError(f"{where}: port must be from 1024 to 65535")
+            if account.port in ports:
+                raise ConfigError(f"{where}: port {account.port} is already used by {ports[account.port]}")
+            ports[account.port] = account.label
+    for account in accounts.code:
+        if account.browser is not None and not any(b.id == account.browser for b in accounts.browser):
+            raise ConfigError(f"code account {account.label!r}: no browser account {account.browser[:40]!r}")
+
+
+# ---------------------------------------------------------------------------
+# The file
+
+_cache: tuple[tuple[str, int, int], Accounts] | None = None
+_warned: str | None = None
+
+
+def load() -> Accounts:
+    """The accounts, read again whenever the file changed (no file = none). ConfigError on a file that cannot be
+    used as a whole: a part of it could send a request to the wrong account."""
+    global _cache
+    path = accounts_path()
+    try:
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        if _cache is not None and _cache[0] == key:
+            return _cache[1]
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return Accounts()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"{path}: cannot be read ({type(exc).__name__})") from None
+    try:
+        doc = json.loads(text)
+    except ValueError as exc:
+        raise ConfigError(f"{path}: invalid JSON ({exc})") from None
+    try:
+        accounts = _parse(doc)
+    except ConfigError as exc:
+        raise ConfigError(f"{path}: {exc}") from None
+    _cache = key, accounts
+    return accounts
+
+
+def _parse(doc: Any) -> Accounts:
+    if not isinstance(doc, dict) or doc.get("version") != _VERSION:
+        raise ConfigError(f'needs an object with "version": {_VERSION}')
+    unknown = sorted(set(doc) - {"version", BROWSER, CODE})
+    if unknown:
+        raise ConfigError(f"unknown field {str(unknown[0])[:40]!r}")
+    lists: dict[str, tuple[Any, ...]] = {}
+    for name, kind in ((BROWSER, BrowserAccount), (CODE, CodeAccount)):
+        raw = doc.get(name, [])
+        if not isinstance(raw, list):
+            raise ConfigError(f"{name!r} must be a list")
+        lists[name] = tuple(_entry(kind, item, f"{name} account {i}") for i, item in enumerate(raw, 1))
+    accounts = Accounts(**lists)
+    _check(accounts)
+    return accounts
+
+
+def save(accounts: Accounts) -> None:
+    """Write the file (atomic, readable by its owner only), after the same checks as :func:`load`."""
+    from .settings_store import _write_atomic
+
+    global _cache
+    _check(accounts)
+    doc = {"version": _VERSION, **{
+        name: [{f.name: getattr(a, f.name) for f in fields(a)} for a in getattr(accounts, name)] for name in (BROWSER, CODE)
+    }}
+    _write_atomic(accounts_path(), json.dumps(doc, indent=2) + "\n")
+    _cache = None
+
+
+@contextlib.contextmanager
+def _locked(path: Path, wait: float, busy: str) -> Iterator[None]:
+    """An OS lock (``code.auth``), which the system drops when its holder dies. The lock file stays."""
+    from .code.auth import _try_lock, _unlock
+
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise ConfigError(f"{path}: cannot be locked ({type(exc).__name__})") from None
+    try:
+        deadline = time.monotonic() + wait
+        while not _try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise ConfigError(busy)
+            time.sleep(0.02)
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def changing() -> Iterator[None]:
+    """Hold this around :func:`load`, the change and :func:`save`, and never while a person is waited for: without it
+    two commands at once lose one change. ConfigError when another process keeps it for :data:`_LOCK_WAIT`."""
+    global _cache
+    path = accounts_path()
+    with _locked(path.with_name(path.name + ".lock"), _LOCK_WAIT,
+                 f"another `qwen-proxy accounts` command is changing {path}; nothing was changed, try again"):
+        _cache = None
+        yield
+
+
+def configured() -> bool:
+    """Whether any account was added. A file that cannot be used counts as none here (logged once per problem): it
+    must not stop the default account."""
+    global _warned
+    try:
+        found = bool(load())
+    except ConfigError as exc:
+        if str(exc) != _warned:
+            _warned = str(exc)
+            log.error("the added accounts are off: %s", exc)
+        return False
+    _warned = None
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Which Qwen login an account is
+
+_logins = 0
+
+
+def logins_version() -> int:
+    """Changes whenever this process learns which login an account is, so an earlier check is made again."""
+    return _logins
+
+
+def _fingerprint(account_id: str, email: str) -> str:
+    return hashlib.sha256(f"{account_id}\0{email.strip().lower()}".encode()).hexdigest()
+
+
+def _login_file(account_id: str) -> Path:
+    return account_dir(account_id) / "login.json"
+
+
+def _logins_locked() -> contextlib.AbstractContextManager[None]:
+    """For reading and writing login.json files together: the server and the command line both do."""
+    return _locked(config_dir() / "accounts" / "logins.lock", _LOGINS_WAIT,
+                   "another qwen-proxy is checking a login; try again")
+
+
+def _login_record(account_id: str) -> tuple[str | None, bool]:
+    """``(fingerprint, unverified)``. ConfigError when the file is damaged: taking the next login that comes for the
+    account's own would undo the check."""
+    path = _login_file(account_id)
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        login, unverified = record["login"], record.get("unverified") is True
+    except FileNotFoundError:
+        return None, False
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ConfigError(f"{path}: cannot be read ({type(exc).__name__})") from None
+    if not (isinstance(login, str) and login) and not (login is None and unverified):
+        raise ConfigError(f"{path}: holds no login")
+    return login, unverified
+
+
+def known_login(account_id: str) -> str | None:
+    """The fingerprint of the account's Qwen login, or None before it was first seen. ConfigError on a damaged file."""
+    return _login_record(account_id)[0]
+
+
+def verified(account_id: str) -> bool:
+    """Whether the login the account has now was compared with the others (:func:`check_login`)."""
+    try:
+        login, unverified = _login_record(account_id)
+    except ConfigError:
+        return False
+    return login is not None and not unverified
+
+
+def mark_unverified(account_id: str) -> None:
+    """A new login goes into the account's credentials: :func:`check_login` has yet to see whose. What the account's
+    login was is kept. ConfigError when that is damaged or cannot be written."""
+    with _logins_locked():
+        login, unverified = _login_record(account_id)
+        if unverified:
+            return
+        try:
+            _keep_login(account_id, login, unverified=True)
+        except OSError as exc:
+            raise ConfigError(f"{_login_file(account_id)}: cannot be written ({type(exc).__name__})") from None
+
+
+def _keep_login(account_id: str, login: str | None, *, unverified: bool = False) -> None:
+    from .settings_store import _write_atomic
+
+    global _logins
+    folder = account_dir(account_id)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_atomic(_login_file(account_id), json.dumps({"login": login} | ({"unverified": True} if unverified else {})) + "\n")
+    _logins += 1
+
+
+def note_default_login(email: str) -> None:
+    """The default account may change its login at any time; it is only remembered, for the others' checks."""
+    login = _fingerprint(DEFAULT, email)
+    try:
+        with _logins_locked():
+            with contextlib.suppress(ConfigError):
+                if known_login(DEFAULT) == login:
+                    return
+            _keep_login(DEFAULT, login)
+    except (OSError, ConfigError) as exc:
+        log.warning("could not remember which login the default account has: %s",
+                    exc if isinstance(exc, ConfigError) else type(exc).__name__)
+
+
+def check_login(account: Account, email: str) -> None:
+    """``email`` is signed in where ``account`` works: WrongLogin unless it is this account's login and no other's, and
+    the same as the account linked to it, whichever of the two was seen first. The first login seen becomes the
+    account's. No message names a login."""
+    try:
+        with _logins_locked():
+            _check_login(account, email)
+    except ConfigError as exc:
+        raise AccountsUnreadable(f"account {account.label}: its login cannot be checked: {exc}") from None
+
+
+def _check_login(account: Account, email: str) -> None:
+    try:
+        mine, unverified = _login_record(account.id)
+    except ConfigError as exc:
+        raise WrongLogin(f"account {account.label}: {exc}; its login cannot be checked") from None
+    if mine is not None and mine != _fingerprint(account.id, email):
+        raise WrongLogin(f"account {account.label} is signed in with a different Qwen login than before. Sign in with "
+                         f"its own again (`qwen-proxy accounts login {account.id}`), or add another account for this one")
+    try:
+        known = load()
+    except ConfigError as exc:
+        raise AccountsUnreadable(f"account {account.label}: its login cannot be compared with the others': {exc}") from None
+    others = [a.id for a in known if a.kind == account.kind and a.id != account.id]
+    # A browser's default login is known once it was seen; the default Qwen Code login never tells who it is.
+    for other in [DEFAULT, *others] if account.kind == BROWSER else others:
+        try:
+            taken = known_login(other)
+        except ConfigError as exc:
+            log.warning("account %s cannot be compared with %s: %s", account.label, other, exc)
+            continue
+        if taken == _fingerprint(other, email):
+            named = known.find(other)
+            raise WrongLogin(f"account {account.label} is signed in with the same Qwen login as "
+                             f"{named.label if named else 'the default account'}; every account needs a login of its own")
+    if account.kind == CODE and account.browser is not None:
+        try:
+            linked = known_login(account.browser)
+        except ConfigError as exc:  # it would use that account's weekly limit and projects
+            raise WrongLogin(f"account {account.label} cannot be compared with its linked browser account: {exc}") from None
+        if linked is not None and linked != _fingerprint(account.browser, email):
+            raise WrongLogin(f"account {account.label} is signed in with a different Qwen login than its linked "
+                             "browser account; remove the one with the wrong login and add it again")
+    for code in known.code if account.kind == BROWSER else ():
+        if code.browser != account.id:
+            continue
+        try:
+            linked = known_login(code.id)
+        except ConfigError as exc:  # that account is refused itself
+            log.warning("account %s cannot be compared with %s: %s", account.label, code.label, exc)
+            continue
+        if linked is not None and linked != _fingerprint(code.id, email):
+            raise WrongLogin(f"account {account.label} is signed in with a different Qwen login than the linked Qwen "
+                             f"Code account {code.label}; remove the one with the wrong login and add it again")
+    if mine is None or unverified:
+        try:
+            _keep_login(account.id, _fingerprint(account.id, email))
+        except OSError as exc:
+            raise AccountsUnreadable(f"account {account.label}: cannot remember its login ({type(exc).__name__})") from None

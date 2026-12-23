@@ -3,6 +3,100 @@
 Written through codemap_write. One entry per --- block; values are JSON. Freshness is computed when read, never stored here.
 
 ---
+file: "src/qwen_proxy/account_runtime.py"
+symbol: "CodeRuntime"
+ordinal: 0
+kind: "how"
+text: "confirm() asks auth.qwen.ai userinfo whose login it is, once per access token (about every 15 min in use), before a turn that CodeRoute.may_take says could go to Qwen Code (app._code_turn). Passed: route.web becomes the linked browser account. Until then, and for CONFIRM_AGAIN 60 s after a failed question, route.web is the NoWeb object (no weekly %, no projects; its captcha is the linked account's, for QWEN_CODE_MODE=fallback) and app passes transport=None. Both are needed: NoWeb with the linked transport would read the linked account's data. A wrong login is a 409, except that an automatic turn of the linked BROWSER account goes to the web. Health field \"verified\". Tests: test_accounts_server.py (fixture code: who, asked, gate)."
+hash: "span2:4624135c6f90cdff"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/account_runtime.py"
+symbol: "Runtimes"
+ordinal: 0
+kind: "how"
+text: "RUNTIMES holds one WebAccount / CodeRuntime per ADDED account, made at first use. choose(name, owner=) returns Chosen(web, code): the default pair without a name, else the named account and its linked partner; web or code is None when there is no (enabled) partner and the callers raise no_web()/no_code(), never use the default's. DefaultWeb/DefaultCode are properties reading the module singletons (usage.USAGE, captcha.CAPTCHA, router.CODE, ...) at use, so tests that monkeypatch those names still work. app._choose adds the header, trust, API-key and conversation-owner rules. A changed port or path in accounts.json is not picked up by a runtime that exists (restart). Tests: test_accounts_state.py, test_accounts_server.py; conftest clears RUNTIMES and replaces account_runtime.new_limiter."
+hash: "span2:3cc5b8f16b585815"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/account_runtime.py"
+symbol: "Runtimes"
+ordinal: 0
+kind: "how"
+text: "RUNTIMES holds one WebAccount / CodeRuntime per ADDED account, made at first use. choose(name, owner=) returns Chosen(web, code): the default pair without a name, else the named account and its linked partner; web or code is None when there is no (enabled) partner and the callers raise no_web()/no_code(), never use the default's. choose links the Code runtime to its browser account, but the route sees that only after CodeRuntime.confirm. DefaultWeb/DefaultCode are properties reading the module singletons (usage.USAGE, captcha.CAPTCHA, router.CODE, ...) at use, so tests that monkeypatch those names still work. app._choose adds the header, trust, API-key and conversation-owner rules. A changed port or path in accounts.json is not picked up by a runtime that exists, and a removed or disabled account's Chrome stays open until close() (restart). Tests: test_accounts_state.py, test_accounts_server.py; conftest clears RUNTIMES and replaces account_runtime.new_limiter."
+hash: "span2:47fddce64de30153"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/accounts.py"
+symbol: "changing"
+ordinal: 0
+kind: "how"
+text: "Cross-process lock (accounts.json.lock, code.auth._try_lock: the OS drops it when the holder dies) around load + change + save. Every new writer of accounts.json must load INSIDE it. Not reentrant: a nested command in the same process times out after _LOCK_WAIT 10 s. Never hold it while a person signs in (warmup, device flow run after it). Tests: test_accounts_cli.py starts real processes (_PROCESS, _HOLDER)."
+hash: "span2:16a1561c0bce23a0"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/accounts.py"
+symbol: "check_login"
+ordinal: 0
+kind: "how"
+text: "Which Qwen login an added account is: the first email seen is kept as sha256(id NUL email) in accounts/<id>/login.json; another one, or one another account of the same kind (or, for browsers, the default) has, raises WrongLogin. A Code account must match its linked browser account when that login is known. Callers: WebAccount.check_login from BrowserTransport._check_who (each new tab token, and again after logins_version() changes), and cli._accounts_code_login (Code: ONLY there, a LoginFlow started in the server does not check). The default account is only noted (note_default_login), never refused. Tests: test_accounts.py, test_accounts_state.py."
+hash: "span2:c800d90401c766c6"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/accounts.py"
+symbol: "check_login"
+ordinal: 0
+kind: "how"
+text: "Which Qwen login an added account is: the first email seen is kept as sha256(id NUL email) in accounts/<id>/login.json; another one, or one another account of the same kind (or, for browsers, the default) has, raises WrongLogin. A linked Code/browser pair is compared in BOTH directions, so the one seen second is refused. The work is in _check_login, under accounts/logins.lock (_LOGINS_WAIT 2 s, blocks the caller's event loop: held for file reads only), because the server and the CLI both write login.json. login.json's \"unverified\": true (mark_unverified, set by the CLI before a device flow) is cleared only by a passed check; verified() reads it. Callers: WebAccount.check_login from BrowserTransport._check_who, CodeRuntime.confirm, cli._accounts_code_login. The default account is only noted, never refused; the default Qwen Code login is never compared. Tests: test_accounts.py, test_accounts_server.py."
+hash: "span2:f5fb46bc986ed165"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/accounts.py"
+symbol: "made_for"
+ordinal: 0
+kind: "trap"
+text: "Never delete or overwrite account.path / a path from accounts.json because load() accepted it: the file is edited by hand, and a relative path elsewhere in the config folder is valid. Only made_for(account) (built from the id, compared after resolving links and junctions) may be deleted; None = keep it and say so. load()'s _check_place refuses paths that hold, are or lie in another account's folder, the accounts root, or the account's own records; _check refuses any overlap between two paths. Paths are compared casefolded on every OS. Tests: test_accounts.py bad-file table, test_accounts_cli.py -k \"only_the_folder or link or elsewhere\"."
+evidence: "`return own if not account.custom_path and _same(account.path) == _same(own) == real else None`"
+hash: "span2:3541f5bf9f9489f4"
+quote: "quote:e1c949954e836297"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/apikey.py"
 symbol: "access_token"
 ordinal: 0
@@ -42,6 +136,25 @@ quote: "quote:ad6878a656c2c2d8"
 written: "2026-12-17"
 commit: "58deec6"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/browser.py"
+symbol: "_captcha_up"
+ordinal: 0
+kind: "trap"
+text: "The activity tick also stays idle while an auto-login runs: it checks the account's relogin.running (the shared shielded task), not a _humans counter, because a request that gives up mid-login leaves the login running. State comes from self.account: for the default account that reads captcha.CAPTCHA and relogin.RELOGIN at use, so monkeypatching those module names IS seen here (before the accounts change browser.py imported them by name)."
+evidence: "`return bool(self._humans or state.pending or state.solving or self.account.relogin.running)`"
+see_also: "tests/test_relogin_wiring.py test_the_tick_waits_while_the_tab_logs_in_even_after_the_caller_gave_up"
+hash: "span2:c7ac5412770129d8"
+quote: "quote:1151c379bb0fd5b8"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
 ---
 
 ---
@@ -72,6 +185,25 @@ quote: "quote:29c7859826dcf70c"
 written: "2026-12-17"
 commit: "58deec6"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/browser.py"
+symbol: "_keep_active"
+ordinal: 0
+kind: "trap"
+text: "The activity tick (QWEN_PROXY_ACTIVITY mouseMoved paths a minute + FOCUS_JS every rate-th tick) runs from the first _ensure until close(). It must stay idle during any captcha of its own account: a stray mouse move during the auto-solver's drag or a person's breaks the drag. _captcha_up() checks _humans and the account's captcha pending/solving; it is re-checked before each step of _move. Also waits while _busy. Each tick also reads tab_state.read and skips when tab_state.is_hidden (document hidden OR window minimized; focus emulation does not change document.hidden). A movement already begun when the tab turns hidden finishes (up to 8 inputs). Tests that monkeypatch captcha.CAPTCHA reach it (DEFAULT_WEB reads it at use)."
+evidence: "`while self._busy or self._captcha_up():`"
+see_also: "tests/test_fewer_challenges.py; tests/test_hidden_tab.py"
+hash: "span2:7e80ee85d6b08df7"
+quote: "quote:29c7859826dcf70c"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
 ---
 
 ---
@@ -98,6 +230,22 @@ hash: "span2:b583e3ba9d1cd4a8"
 written: "2026-12-19"
 commit: "afe2c42"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/browser.py"
+symbol: "recheck_captcha"
+ordinal: 0
+kind: "how"
+text: "One Runtime.evaluate without a user gesture returns current origin, ready, performance.timeOrigin and existing verification visibility together. CDPPage.url is only the attach URL. No _ensure, page helper, readiness gate or fetch. The gate's cached load can predate a reload onto a block page (_recover); the dashboard also requires a load later than the actual local block start in milliseconds. No await between revalidating backend, attachment, generation and waiters and the synchronous _check_block_load shared with sends. Captcha and relogin state are self.account's; the dashboard only calls it for the default account. Tests: tests/test_recheck_tab.py (ASGI + FakeChrome; JS simulated)."
+hash: "span2:c6a5dcbbc25d356c"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
 ---
 
 ---
@@ -110,6 +258,22 @@ hash: "span2:5efb04b3583be87d"
 written: "2026-12-19"
 commit: "afe2c42"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "_hard_block"
+ordinal: 0
+kind: "how"
+text: "wait_for_human uses _hard_block to begin the local cooldown on _state(page): the captcha state of the account whose tab it is (page.account, None = module CAPTCHA). block_seconds reads get_settings(), not transport settings. CaptchaState.block records the detecting CDPPage separately from the public snapshot, increments blocks only on a new cooldown, and block_started_on(page) gives the active generation's local start in seconds only on that exact attachment. BrowserTransport._human records the last gate load and generation on QwenBlocked. _check_block checks the active generation again after the DevTools await; _check_block_load obtains a fresh block_error for the decision. Tests: test_recheck_tab.py, test_hidden_tab.py, test_block_cooldown.py, test_accounts_state.py."
+hash: "span2:b2a321a2793e3a73"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
 ---
 
 ---
@@ -121,6 +285,22 @@ text: "This existing task belongs to the wait_for_human flow, not dashboard stat
 hash: "span2:1b7dabe7463b0a2e"
 written: "2026-12-19"
 commit: "afe2c42"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "_solve"
+ordinal: 0
+kind: "how"
+text: "This existing task belongs to the wait_for_human flow, not dashboard status reads. _auto_solve assigns the running task to _state(page)._solve, so waiters join it only within one account; CaptchaState.solving checks that task, independently of pending (the waiter count). BrowserTransport.recheck_captcha checks both flags and does not call wait_for_human. Tests: test_recheck_tab.py for the busy states; test_accounts_state.py for two accounts; test_captcha_solver.py is a separate Chrome suite."
+hash: "span2:22491ea717bdb7bf"
+written: "2026-12-23"
+commit: "c4b5c00"
 by: "coder"
 ---
 
@@ -148,6 +328,22 @@ text: "Carries the captured local expiry and CaptchaState clock into QwenBlocked
 hash: "span2:468550ce3918381d"
 written: "2026-12-19"
 commit: "afe2c42"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "block_error"
+ordinal: 0
+kind: "how"
+text: "Carries the captured local expiry and CaptchaState clock into QwenBlocked. Without an argument it reads the default account's CAPTCHA; BrowserTransport passes self.account.captcha. errors.classify computes the public HTTP/SSE error from this deadline, not the rounded snapshot or the original wait. server.errors.error_response uses the body's seconds for Retry-After. BrowserTransport._check_block can observe a changed page at send time; an earlier queue veto using only block_error() would miss that recovery. Tests: test_block_cooldown.py, test_hidden_tab.py."
+hash: "span2:0ec9d564eddee9a1"
+written: "2026-12-23"
+commit: "c4b5c00"
 by: "coder"
 ---
 
@@ -203,6 +399,25 @@ quote: "quote:180b9eed7dd1d3e1"
 written: "2026-12-19"
 commit: "afe2c42"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/chat_cache.py"
+symbol: "_mismatch"
+ordinal: 0
+kind: "trap"
+text: "Size is checked BEFORE busy: a busy outgrown chat still gets 'too large' (ask() in _roll_over refuses it -> full). The limit comes from _reuse_limit with the cache's own model list (self._live, None = model_info.LIVE). On success only, _mismatch sets plan.chars to the exact checked size (record.chars + suffix); _plan counts full history for every miss including busy and too large. Full rollover keeps counting the whole history; summary uses a reduced count without shortening the key."
+evidence: "`if size > limit:`"
+see_also: "tests/test_cache_speed.py, tests/test_rollover_wiring.py, tests/test_backup_models.py::test_reuse_is_capped_by_the_models_context_window"
+hash: "span2:b6900ce7da2f32dd"
+quote: "quote:180b9eed7dd1d3e1"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
 ---
 
 ---
@@ -210,13 +425,13 @@ file: "src/qwen_proxy/chat_cache.py"
 symbol: "_roll_over"
 ordinal: 0
 kind: "how"
-text: "Entered from chat()'s new-chat path when _plan saw \"too large\". Mode = QWEN_PROXY_ROLLOVER (unknown -> full). The request's fallback.SendBudget (request.sends, or a new one) is shared: ask() runs the summary turn in the OLD chat (tools=None, fallback=True, history=None, sends=_Share(budget) = half of budget.left rounded down, drawn from the same budget), so summary + turn + their backups never exceed MAX_SENDS (8) per client request; the turn gets the rest. A RateLimited (not QuotaExhausted) raised once the share is used up becomes SummaryFailed -> full history, not a 429. Own timing.Timing (only captcha time added to the turn); old.busy while it runs; reply cached in old.asked keyed by old.parent_id (a re-run never asks twice). rollover.decide re-raises AuthError/CaptchaRequired/RateLimited; start(): summary -> reduced messages + _title_text; the old record is deleted at the new chat's reusable DoneEvent, before the yield."
+text: "Entered from chat()'s new-chat path when _plan saw \"too large\". Mode = QWEN_PROXY_ROLLOVER (unknown -> full). The request's fallback.SendBudget (request.sends, or a new one) is shared: ask() runs the summary turn in the OLD chat (tools=None, fallback=True, history=None, sends=_Share(budget) = half of budget.left rounded down, drawn from the same budget), so summary + turn + their backups never exceed MAX_SENDS (8) per client request; the turn gets the rest. A RateLimited (not QuotaExhausted) raised once the share is used up becomes SummaryFailed -> full history, not a 429. Own timing.Timing (only captcha time added to the turn); old.busy while it runs; reply cached in old.asked keyed by old.parent_id (a re-run never asks twice). rollover.decide re-raises AuthError/CaptchaRequired/RateLimited; start(): summary -> reduced messages + _title_text; the old record is deleted at the new chat's reusable DoneEvent, before the yield. The size limit uses the cache's own model list (self._live)."
 evidence: "`share = _Share(budget)`"
 see_also: "tests/test_forwarding.py test_a_rollover_request_sends_at_most_the_budget..., test_a_summary_turn_out_of_its_share...; tests/test_rollover_wiring.py"
-hash: "span2:a93b79c0594f4ce7"
+hash: "span2:1c170c32b0ff23ff"
 quote: "quote:4981fb0b31f90a3b"
-written: "2026-12-18"
-commit: "adeca54"
+written: "2026-12-23"
+commit: "c4b5c00"
 by: "coder"
 ---
 
@@ -227,10 +442,10 @@ ordinal: 0
 kind: "trap"
 text: "Whether the outgrown chat's record is dropped depends on the SETTING (QWEN_PROXY_ROLLOVER), not decision.mode: summary drops it on a reusable done even if the summary failed and the turn fell back to full; full keeps it. turn_plan resets summarized if a summary was asked, else carries old.summarized."
 evidence: "`if (mode == \"summary\" and isinstance(event, DoneEvent) and event.reusable`"
-hash: "span2:a93b79c0594f4ce7"
+hash: "span2:1c170c32b0ff23ff"
 quote: "quote:e904d43394d4b893"
-written: "2026-12-19"
-commit: "afe2c42"
+written: "2026-12-23"
+commit: "c4b5c00"
 by: "coder"
 ---
 
@@ -323,6 +538,24 @@ quote: "quote:66f074f838519aef"
 written: "2026-12-17"
 commit: "4947217"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "_title_once"
+ordinal: 0
+kind: "how"
+text: "Each chat create_chat creates goes into the local `untitled` dict with its title source (computed and stored in chats.json by _record_chat, with the chat's account). It is titled (background _set_title) once: on its DoneEvent, or in create_chat's finally for chats left behind (refusal in a new chat, rejected-turn move, failures, chat limit). The project name comes from the account's own registry (self._project_name). _set_title logs WARNING with exc.status; chats.rename_chat treats data.status false as failure."
+evidence: "`request, source = untitled.pop(chat_id)`"
+hash: "span2:ca4a5239c8c3d493"
+quote: "quote:66f074f838519aef"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
 ---
 
 ---
@@ -334,6 +567,22 @@ text: "One split_tool_calls for the buffered answer. _skip_assist watches raw ch
 hash: "span2:7c095c8389348402"
 written: "2026-12-20"
 commit: "0156b3d"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "_turn"
+ordinal: 0
+kind: "how"
+text: "One split_tool_calls for the buffered answer. _skip_assist watches raw choices even with MLX off (including nameless deltas and truncation); can_repair also needs decoder.answer_finished and no output, native activity or media. Only the new missing arguments opener and MLX repair need that gate. Native calls are merged with ordinary text calls afterwards. A limit met here is noted on self.account.usage, and the StallWatch gets self.account. Tests: test_brace_delivery.py, test_cross_channel_calls.py, test_mlx_repair.py."
+hash: "span2:48e92daa4d4e9416"
+written: "2026-12-23"
+commit: "c4b5c00"
 by: "coder"
 ---
 
@@ -349,6 +598,24 @@ quote: "quote:401dfe37ade3de1c"
 written: "2026-12-20"
 commit: "0156b3d"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "create_chat"
+ordinal: 0
+kind: "trap"
+text: "A remembered model limit (known = usage.model_limit(model) of the client's account, raised without a send) must NOT go through _undo: _undo would make the backup an edit-style branch of a message never sent (reused chat) or return None (client-chosen chat with QWEN_PROXY_REFUSAL_UNDO=0), i.e. no forward and a 429. It uses undo \"again\" (same target). A stall uses \"new_chat\" (Qwen may still write in the stalled chat) or nothing. For an added account request.account is overwritten with its id first, so no caller can record its chat as the default login's. The live 'remembered limit -> 429 in 50 ms, no switch' was the rollover summary turn (chat_cache._roll_over), not this loop. Tests: tests/test_forwarding.py, tests/test_accounts_state.py. _scratch/forwarding/mutants.py's anchor `known = _model_limit(model)` predates the accounts change."
+evidence: "`undo = \"again\"  # nothing was sent: the next model goes where this one would have`"
+hash: "span2:1cc4f5cd20c47e92"
+quote: "quote:401dfe37ade3de1c"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
 ---
 
 ---
@@ -363,6 +630,42 @@ quote: "quote:508676f348019649"
 written: "2026-12-17"
 commit: "de30113"
 by: "researcher"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/concurrency.py"
+symbol: "pace"
+ordinal: 1
+kind: "trap"
+text: "Send pacing applies before EVERY send, re-sends included: QWEN_PROXY_MIN_INTERVAL (default 1.0 s), QWEN_PROXY_MAX_PER_MINUTE, and for a new-chat send (pace(new_chat=True)) an extra random 0.2-1.5 x QWEN_PROXY_NEWCHAT_JITTER, all per account (one TurnLimiter each; TURNS = default). ACROSS adds QWEN_PROXY_ACCOUNT_GAP only when the last send was another limiter's. There must be no await between the last _wait_for check and ACROSS.started, or two accounts could start together. The wait counts from the LAST START, so a lone sequential agent never waits. conftest's autouse no_turn_pacing turns pacing off (TURNS fields, ACROSS._fixed, account_runtime.new_limiter); without it the suite takes ~190 s instead of ~50 s. test_concurrency_pacing.Clock.sleep parks until clock.run(): awaiting pace() directly on it hangs for ever (test_accounts_state.Ticking moves time itself). FIFO order comes from the per-loop asyncio.Lock."
+evidence: "`async with self._lock():`"
+hash: "span2:149879898e0d5781"
+quote: "quote:508676f348019649"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/concurrency.py"
+symbol: "pace"
+ordinal: 1
+kind: "trap"
+text: "Send pacing applies before EVERY send, re-sends included: QWEN_PROXY_MIN_INTERVAL (default 1.0 s), QWEN_PROXY_MAX_PER_MINUTE, and for a new-chat send (pace(new_chat=True)) an extra random 0.2-1.5 x QWEN_PROXY_NEWCHAT_JITTER, all per account (one TurnLimiter each; TURNS = default). Then the send takes ACROSS.turn, one FIFO lock for all accounts, and holds it while it waits QWEN_PROXY_ACCOUNT_GAP after another account's last send: without that lock an account faster than the gap starves the others. The gap is only waited for when the last send was another limiter's. The wait counts from the LAST START, so a lone sequential agent never waits. conftest's autouse no_turn_pacing turns pacing off (TURNS fields, ACROSS._fixed, account_runtime.new_limiter); without it the suite takes ~190 s instead of ~50 s. test_concurrency_pacing.Clock.sleep parks until clock.run(): awaiting pace() directly on it hangs for ever (test_accounts_state.Ticking moves time itself)."
+evidence: "`async with ACROSS.turn():`"
+hash: "span2:1ca6a6a058ee1297"
+quote: "quote:0326f59aa9b83593"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
 ---
 
 ---
@@ -507,6 +810,24 @@ quote: "quote:d0657e7e90edc7c5"
 written: "2026-12-17"
 commit: "58deec6"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/relogin.py"
+symbol: "ReloginState"
+ordinal: 0
+kind: "trap"
+text: "The cooldown and refused passwords are persisted in relogin_state.json next to the config file (an added account: accounts/<id>/relogin_state.json, the path= argument) and re-read on every cooldown()/refused() call; clear() resets only memory and keeps the path. A test (or code) that wants a truly fresh state must also unlink the file. The static ReloginState.path() is the default account's file; _file() is the instance's. cooldown() is max(in-memory monotonic, file wall-clock last_attempt), clamped to _COOLDOWN."
+evidence: "`self.__init__(self._clock, self._wall, path=self._path)`"
+hash: "span2:cc424e1ca8db0a10"
+quote: "quote:1d3f0a89c7cb4bb7"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
 ---
 
 ---
@@ -521,6 +842,25 @@ hash: "span2:000c3031d0c48189"
 quote: "quote:a7be93790997f903"
 written: "2026-12-19"
 commit: "afe2c42"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/relogin.py"
+symbol: "relogin"
+ordinal: 0
+kind: "how"
+text: "With the setting on, joins the running attempt of the page's account (_state(page)._task); otherwise refuses \"password\" for an added account (the credentials are the default's), checks cooldown, setup, refused password and schedules _run, not _attempt directly. asyncio.shield lets the attempt finish even if a waiter leaves. Returns Outcome."
+evidence: "`task = state._task = asyncio.ensure_future(_run(page, method, base, headless, email, password))`"
+see_also: "tests/test_relogin.py, tests/test_relogin_wiring.py, tests/test_accounts_state.py"
+hash: "span2:aff6146ec6bbb92d"
+quote: "quote:1c352ef230fb1dc2"
+written: "2026-12-23"
+commit: "c4b5c00"
 by: "coder"
 ---
 
@@ -680,6 +1020,22 @@ text: "client._turn creates one StallWatch per attempt. guarded checks silence s
 hash: "span2:02b89e53dd04eea3"
 written: "2026-12-19"
 commit: "afe2c42"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/stall.py"
+symbol: "StallWatch"
+ordinal: 0
+kind: "how"
+text: "client._turn creates one StallWatch per attempt, with the client's account. guarded checks silence since the first byte or last decoder.useful event; received counts raw bytes, fed resets on useful chunks, close adds counts to timing. A captcha of THAT account restarts silence. Only a limit above WARN_AFTER logs the 30 s warning; 0 disables both warning and timeout. With a limit, UpstreamTimeout after first byte also raises UpstreamStalled. client._turn calls _stop_later and sets error.output for emitted or buffered review_plain text; create_chat can move a stall before output to a backup or retry once on a new chat. Tests: test_stall_guard.py, test_accounts_state.py."
+hash: "span2:f1f4e29255f5d862"
+written: "2026-12-23"
+commit: "c4b5c00"
 by: "coder"
 ---
 

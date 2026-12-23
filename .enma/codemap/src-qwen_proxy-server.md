@@ -26,6 +26,42 @@ quote: "quote:f93323a5de181606"
 written: "2026-12-18"
 commit: "8258931"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/server/app.py"
+symbol: "_code_turn"
+ordinal: 0
+kind: "trap"
+text: "The Qwen Code decision must stay BEFORE _login/_resolve_project in chat_completions: with a project configured, _resolve_project goes through the Chrome transport (QwenBlocked during a hard block; a captcha or relogin waits minutes), so a hook after it answers 503 and QWEN_CODE_MODE=fallback never triggers. The web login/project lookup runs only inside the lazy project() callable (bounded by router._carry_project) and inside web_frames, never before the decision. Proven by _scratch/code_wiring/mutants.py hook_after_web_login. Also called a second time after the web route stalled twice (stalled=True, from after_stall / code_frames; continues=(head, role)). The route is chosen.code's: None (a browser account without a Qwen Code account) must never fall back to router.CODE, and backend None means a Code account without a browser account."
+evidence: "`return await chosen.code.route.serve(`"
+hash: "span2:bec73e94fb380216"
+quote: "quote:ba762d48c362cd9d"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/server/app.py"
+symbol: "_code_turn"
+ordinal: 0
+kind: "trap"
+text: "The Qwen Code decision must stay BEFORE _login/_resolve_project in chat_completions: with a project configured, _resolve_project goes through the Chrome transport (QwenBlocked during a hard block; a captcha or relogin waits minutes), so a hook after it answers 503 and QWEN_CODE_MODE=fallback never triggers. The web login/project lookup runs only inside the lazy project() callable (bounded by router._carry_project) and inside web_frames, never before the decision. Proven by _scratch/code_wiring/mutants.py hook_after_web_login. Also called a second time after the web route stalled twice (stalled=True, from after_stall / code_frames; continues=(head, role)). The route is chosen.code's: None must never fall back to router.CODE. For an added Code account CodeRuntime.confirm runs first; unless sees_web, neither project() nor transport may reach the linked browser account."
+evidence: "`sees_web = chosen.code.sees_web`"
+hash: "span2:617da7d60e352ff9"
+quote: "quote:d80e67a77bc4f189"
+written: "2026-12-23"
+commit: "c4b5c00"
+by: "coder"
 ---
 
 ---

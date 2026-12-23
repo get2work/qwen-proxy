@@ -1,7 +1,7 @@
 """In-memory server logs and request summaries for the dashboard (``/ui/api/logs``, ``/ui/api/requests``).
 
 Public API: LogLine, LogBuffer, LOGS, RequestSummary, RequestLog, REQUESTS, RequestRecorder, install, uninstall,
-stopping, mask, set_secrets, secret_values, note, note_switch, note_error, timing_line, timing_health.
+stopping, mask, set_secrets, set_account_secrets, secret_values, note, note_switch, note_error, timing_line, timing_health.
 
 :func:`install` (at server start) adds a logging handler that keeps the last :data:`MAX_LINES` lines,
 numbered, with secrets masked (:func:`mask`: ``sse.redact`` plus the configured API keys).
@@ -37,7 +37,7 @@ from ..sse import redact
 
 __all__ = [
     "MAX_LINES", "MAX_REQUESTS", "LogLine", "LogBuffer", "LOGS", "RequestSummary", "RequestLog", "REQUESTS",
-    "RequestRecorder", "install", "uninstall", "stopping", "mask", "set_secrets", "secret_values", "note", "note_switch", "note_error",
+    "RequestRecorder", "install", "uninstall", "stopping", "mask", "set_secrets", "set_account_secrets", "secret_values", "note", "note_switch", "note_error",
     "timing_line", "timing_health",
 ]
 
@@ -60,6 +60,8 @@ def _iso(ts: float) -> str:
 # Masking
 
 _secrets: tuple[str, ...] = ()
+_account_secrets: dict[str, deque[str]] = {}  # an added account's id -> its latest emails and tokens
+ACCOUNT_SECRETS = 8
 
 
 def set_secrets(values: Iterable[str | None]) -> None:
@@ -78,6 +80,15 @@ def set_secrets(values: Iterable[str | None]) -> None:
     _secrets = tuple(sorted(found, key=len, reverse=True))
 
 
+def set_account_secrets(account_id: str, values: Iterable[str]) -> None:
+    """Mask an added account's login in every log line from now on: the last :data:`ACCOUNT_SECRETS` values, as its
+    tokens rotate."""
+    kept = _account_secrets.setdefault(account_id, deque(maxlen=ACCOUNT_SECRETS))
+    for value in values:
+        if value and value not in kept:
+            kept.append(value)
+
+
 def secret_values(settings: Any) -> list[str | None]:
     """For :func:`set_secrets`: the value of every setting declared ``secret`` (API keys, login email and password)."""
     from ..settings import SETTINGS
@@ -89,6 +100,9 @@ def mask(text: str) -> str:
     """``text`` with Bearer values, JWTs, cookies, token fields and the configured API keys hidden."""
     for secret in _secrets:
         text = text.replace(secret, "[redacted]")
+    for kept in list(_account_secrets.values()):
+        for secret in list(kept):
+            text = text.replace(secret, "[redacted]")
     text = redact(text)
     for pattern, replacement in _EXTRA:
         text = pattern.sub(replacement, text)
@@ -282,6 +296,8 @@ class RequestSummary:
     rollover: str | None = None           # "summary" or "full": the conversation outgrew its chat (chat_cache)
     history: dict[str, int] | None = None  # Qwen Code turns: {chars, duplicate, deduped} (QWEN_CODE_DEDUPE)
     tab: dict[str, Any] | None = None    # the Qwen tab at the last send (browser.py, tab_state)
+    account: str | None = None            # once accounts were added: the id ("default" too) and label it ran on
+    account_label: str | None = None
     started: float = field(default_factory=time.monotonic, repr=False)
     timing: timings.Timing = field(default_factory=timings.Timing, repr=False)
 
@@ -293,6 +309,8 @@ class RequestSummary:
     def as_dict(self) -> dict[str, Any]:
         row = asdict(self)
         del row["started"]
+        if self.account is None:
+            del row["account"], row["account_label"]
         row["timing"] = self.chat_timing
         return row
 
@@ -360,7 +378,7 @@ def timing_line(summary: RequestSummary) -> str | None:
     when the turn uploaded files (their count goes in the brackets, and ``not attached N`` for files Qwen's
     per-message caps left out), ``setup`` from 0.05 s on (chat creation, a
     captcha on ``chats/new``); ``stalls N`` goes in the brackets when the stall guard ended an attempt. ``other`` is what no phase covers (the login and project lookup, the end of the
-    response), as on the page. None for a request that sent no chat turn."""
+    response), as on the page. ``account LABEL (ID)`` ends the brackets once accounts were added. None for a request that sent no chat turn."""
     times = summary.chat_timing
     if times is None:
         return None
@@ -379,6 +397,7 @@ def timing_line(summary: RequestSummary) -> str | None:
     uploads += f", stalls {times['stalls']}" if times["stalls"] else ""
     mode = f", mode {times['thinking_mode']}" if times["thinking_mode"] else ""
     mode += f", rollover {summary.rollover}" if summary.rollover else ""
+    mode += f", account {summary.account_label} ({summary.account})" if summary.account else ""
     return (f"timing {where}: total {s['total_ms']:.1f}s = wait {s['queued_ms']:.1f}{retry} + first byte "
             f"{s['first_byte_ms']:.1f} + waiting {s['waiting_ms']:.1f} + thinking {s['thinking_ms']:.1f} + answer "
             f"{s['answer_ms']:.1f} + other {other:.1f} (attempts {times['attempts']}{uploads}, captcha "

@@ -1,4 +1,5 @@
-"""The qwen-proxy command: serve (default), config, mcp, warmup, chats, doctor, usage, update, code, tray, notify-test.
+"""The qwen-proxy command: serve (default), config, mcp, warmup, accounts, chats, doctor, usage, update, code, tray,
+notify-test.
 
 Public API: main, pick_port, settings_from_args.
 
@@ -14,6 +15,7 @@ import ipaddress
 import json
 import logging
 import re
+import shutil
 import socket
 import sys
 import time
@@ -21,6 +23,7 @@ from collections import deque
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from copy import copy
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -39,9 +42,12 @@ from .terminal import banner as _banner
 if TYPE_CHECKING:
     import uvicorn
 
+    from .accounts import Account, Accounts, BrowserAccount, CodeAccount
+
 SERVER_APP = "qwen_proxy.server.app:app"
 PORT_SEARCH = 100
-_COMMANDS = ("serve", "config", "mcp", "warmup", "chats", "doctor", "usage", "update", "code", "tray", "notify-test")
+FIRST_ACCOUNT_PORT = 9223  # 9222 is the default account's Chrome
+_COMMANDS = ("serve", "config", "mcp", "warmup", "accounts", "chats", "doctor", "usage", "update", "code", "tray", "notify-test")
 _LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "trace")
 
 
@@ -148,6 +154,38 @@ def _build_parser() -> argparse.ArgumentParser:
     mimp.add_argument("--all", action="store_true", help="every new server")
     mimp.add_argument("--project", action="append", default=[], type=Path, metavar="DIR")
     mimp.add_argument("--dry-run", action="store_true")
+
+    acc = sub.add_parser("accounts", help="more Qwen accounts next to the default one (accounts.json; docs/ACCOUNTS.md)")
+    asub = acc.add_subparsers(dest="action", metavar="{list,add,login,rename,enable,disable,remove}", required=True)
+    asub.add_parser("list", help="the accounts, their ids and where each one's login is kept")
+    aadd = asub.add_parser("add", help="add an account: browser LABEL | code LABEL")
+    kinds = aadd.add_subparsers(dest="kind", metavar="{browser,code}", required=True)
+    abrowser = kinds.add_parser("browser", help="a chat.qwen.ai login in a Chrome of its own, opened to sign in")
+    abrowser.add_argument("label")
+    abrowser.add_argument("--profile", metavar="PATH", help="use this Chrome profile folder instead of a new one")
+    abrowser.add_argument("--port", type=int, dest="devtools_port", help="DevTools port (default: a free one)")
+    abrowser.add_argument("--no-open", action="store_true", help="do not open Chrome now")
+    _add_browser_flag(abrowser)
+    acode = kinds.add_parser("code", help="a Qwen Code login of its own")
+    acode.add_argument("label")
+    acode.add_argument("--credentials", metavar="PATH", help="keep the login in this file")
+    acode.add_argument("--link", metavar="ACCOUNT", help="the browser account (id or label) with the same Qwen login")
+    alogin = asub.add_parser("login", help="sign in: opens the account's Chrome, or runs Qwen Code's device flow")
+    alogin.add_argument("account", metavar="ID")
+    alogin.add_argument("--no-browser", action="store_true", help="Qwen Code: only print the link")
+    _add_browser_flag(alogin)
+    arename = asub.add_parser("rename", help="change an account's label; its id stays")
+    arename.add_argument("account", metavar="ID")
+    arename.add_argument("label")
+    for name in ("enable", "disable"):
+        asub.add_parser(name, help=f"{name} an account").add_argument("account", metavar="ID")
+    aremove = asub.add_parser("remove", help="forget an account; its files and chats stay unless a flag says otherwise")
+    aremove.add_argument("account", metavar="ID")
+    aremove.add_argument("--delete-profile", action="store_true", help="browser: also delete its Chrome profile folder")
+    aremove.add_argument("--delete-credentials", action="store_true",
+                         help="code: also revoke the login and delete its file")
+    aremove.add_argument("--forget-chats", action="store_true",
+                         help="browser: also drop its chats from chats.json (they stay on chat.qwen.ai)")
 
     chats = sub.add_parser("chats", help="list or delete the Qwen chats qwen-proxy created (chats.json)")
     chsub = chats.add_subparsers(dest="action", metavar="{list,prune,retitle,forget,path}", required=True)
@@ -699,6 +737,282 @@ def _mcp_import(args: argparse.Namespace, path: Path, mcp_config) -> int:
 
 
 # ---------------------------------------------------------------------------
+# accounts
+
+
+def _accounts(args: argparse.Namespace) -> int:
+    from . import accounts
+
+    set_settings(settings_from_args(args))
+    if args.action == "list":
+        return _accounts_list(accounts.load())
+    if args.action == "add":
+        return _accounts_add_browser(args) if args.kind == accounts.BROWSER else _accounts_add_code(args)
+    if args.action == "remove":
+        return _accounts_remove(args)
+    if args.action == "login":
+        known = accounts.load()
+        account = _account_named(known, args.account)
+        return 1 if account is None else _accounts_login(args, account, known)
+    with accounts.changing():
+        known = accounts.load()
+        account = _account_named(known, args.account)
+        if account is None:
+            return 1
+        if args.action == "rename":
+            changed = replace(account, label=args.label)
+            done = f"renamed {account.id}: {account.label} -> {args.label}"
+        else:
+            changed = replace(account, enabled=args.action == "enable")
+            done = f"{args.action}d {account.label} ({account.id})"
+        accounts.save(_with(known, account.id, changed))
+    print(done)
+    return 0
+
+
+def _account_named(known: Accounts, name: str) -> Account | None:
+    account = known.find(name)
+    if account is None:
+        _err(f"no account {name!r} (qwen-proxy accounts list)")
+    return account
+
+
+def _with(known: Accounts, account_id: str, changed: Account | None) -> Accounts:
+    """``known`` with one account replaced, or left out (None)."""
+    def swap(items: tuple) -> tuple:
+        return tuple(changed if a.id == account_id else a for a in items if changed is not None or a.id != account_id)
+
+    return replace(known, browser=swap(known.browser), code=swap(known.code))
+
+
+def _accounts_list(known: Accounts) -> int:
+    from . import accounts
+    from .code.auth import CodeAuth
+
+    print("default  the login qwen-proxy always had (`qwen-proxy doctor`, `qwen-proxy code status`)")
+    if not known:
+        print(f"no accounts added ({accounts.accounts_path()}); `qwen-proxy accounts add browser LABEL`")
+        return 0
+    for account in known:
+        state = "on" if account.enabled else "off"
+        if account.kind == accounts.BROWSER:
+            try:
+                seen = "signed in before" if accounts.known_login(account.id) else "not signed in yet"
+            except ConfigError as exc:
+                seen = str(exc)
+            where = f"port {account.port}, profile {account.path}"
+        else:
+            seen = "logged in" if CodeAuth(path=account.path).status()["logged_in"] else "not logged in"
+            if seen == "logged in" and not accounts.verified(account.id):
+                seen += ", unverified (whose login it is was not checked; the server does at its first use)"
+            linked = next((b.label for b in known.browser if b.id == account.browser), None)
+            where = f"credentials {account.path}" + (f", linked to {linked}" if linked else "")
+        print(f"{account.id}  {state:<3}  {account.label}: {seen}; {where}")
+    return 0
+
+
+def _own_folder(account_id: str) -> None:
+    from . import accounts
+
+    accounts.account_dir(account_id).mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def _account_port(known: Accounts, settings: Settings) -> int:
+    taken = {b.port for b in known.browser} | {settings.port}
+    for port in range(FIRST_ACCOUNT_PORT, FIRST_ACCOUNT_PORT + PORT_SEARCH):
+        if port not in taken and _port_free("127.0.0.1", port):
+            return port
+    raise ConfigError(f"ports {FIRST_ACCOUNT_PORT}-{FIRST_ACCOUNT_PORT + PORT_SEARCH - 1} are all in use; pass --port")
+
+
+def _chosen_path(given: str) -> str:
+    return str(Path(given).expanduser().absolute())
+
+
+def _accounts_add_browser(args: argparse.Namespace) -> int:
+    from . import accounts
+    from .settings import get_settings
+
+    account_id = accounts.new_id(accounts.BROWSER)
+    with accounts.changing():
+        known = accounts.load()
+        account = accounts.BrowserAccount(
+            account_id, args.label,
+            _chosen_path(args.profile) if args.profile else f"accounts/{account_id}/browser-profile",
+            args.devtools_port if args.devtools_port is not None else _account_port(known, get_settings()),
+            custom_path=bool(args.profile))
+        accounts.save(replace(known, browser=(*known.browser, account)))
+        _own_folder(account_id)
+    print(f"added browser account {account.label} ({account.id}), port {account.port}, profile {account.path}")
+    print("note: using several accounts may be against Qwen's terms, and Qwen could restrict them")
+    if args.no_open:
+        print(f"sign in with: qwen-proxy accounts login {account.id}")
+        return 0
+    return _accounts_open(account)
+
+
+def _accounts_add_code(args: argparse.Namespace) -> int:
+    from . import accounts
+
+    account_id = accounts.new_id(accounts.CODE)
+    with accounts.changing():
+        known = accounts.load()
+        linked = None
+        if args.link:
+            linked = known.find(args.link)
+            if linked is None or linked.kind != accounts.BROWSER:
+                _err(f"no browser account {args.link!r} (qwen-proxy accounts list)")
+                return 1
+        account = accounts.CodeAccount(
+            account_id, args.label,
+            _chosen_path(args.credentials) if args.credentials else f"accounts/{account_id}/credentials.json",
+            linked.id if linked else None, custom_path=bool(args.credentials))
+        if _foreign_file(account):
+            return 1
+        accounts.save(replace(known, code=(*known.code, account)))
+        _own_folder(account_id)
+    print(f"added Qwen Code account {account.label} ({account.id}), credentials {account.path}")
+    print("note: using several accounts may be against Qwen's terms, and Qwen could restrict them")
+    print(f"log in with: qwen-proxy accounts login {account.id}")
+    return 0
+
+
+def _accounts_open(account: BrowserAccount) -> int:
+    from .settings import get_settings
+    from .warmup import warmup
+
+    code = asyncio.run(warmup(get_settings(), account))
+    if code:
+        _err(f"the account is added; try again with: qwen-proxy accounts login {account.id}")
+    return code
+
+
+def _code_auth(account: CodeAccount):
+    from .code.auth import CodeAuth
+
+    return CodeAuth(path=account.path, hint=f"run `qwen-proxy accounts login {account.id}`")
+
+
+def _foreign_file(account: CodeAccount) -> bool:
+    """Says so when a login would overwrite a file that is not one of the proxy's credentials files."""
+    from . import accounts
+
+    if accounts.made_for(account) is not None or not account.path.exists():
+        return False
+    try:
+        record = json.loads(account.path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        record = None
+    if isinstance(record, dict) and {"auth_base", "client_id", "tokens"} <= set(record):
+        return False
+    _err(f"{account.path} exists and is not a Qwen Code login of qwen-proxy; logging in would overwrite it")
+    return True
+
+
+def _accounts_login(args: argparse.Namespace, account: Account, known: Accounts) -> int:
+    from . import accounts
+
+    if account.kind == accounts.BROWSER:
+        return _accounts_open(account)
+    if _foreign_file(account):
+        return 1
+    linked = next((b for b in known.browser if b.id == account.browser), None)
+    return asyncio.run(_accounts_code_login(args, account, linked.port if linked else 0))
+
+
+async def _accounts_code_login(args: argparse.Namespace, account: CodeAccount, port: int) -> int:
+    """The device flow into the account's own file, then whose login it is: one that another account has is dropped."""
+    from . import accounts
+    from .errors import AccountError, QwenError
+
+    later = "the login is kept as unverified; the server checks it at its first use"
+    accounts.mark_unverified(account.id)  # before the new login is saved: this process may be stopped any time
+    auth = _code_auth(account)
+    code = await _code_run(args, auth, port=port)
+    if code:
+        return code
+    try:
+        email = str((await auth.userinfo()).get("email") or "").strip()
+        if not email:
+            _err(f"note: not checked: Qwen did not say whose login this is. {later}")
+            return 0
+        accounts.check_login(account, email)
+        return 0
+    except AccountError as exc:
+        try:
+            await auth.logout()
+        except QwenError as failed:
+            _err(f"revoking the login failed: {failed.message}")
+        _err(f"error: {exc.message}; this login was removed again")
+        return 1
+    except QwenError as exc:
+        _err(f"note: not checked: could not ask whose login this is ({exc.message}). {later}")
+        return 0
+    finally:
+        await auth.close()
+
+
+def _accounts_remove(args: argparse.Namespace) -> int:
+    from . import accounts
+    from .chat_log import CHATS
+
+    with accounts.changing():
+        known = accounts.load()
+        account = _account_named(known, args.account)
+        if account is None:
+            return 1
+        browser = account.kind == accounts.BROWSER
+        if args.delete_credentials if browser else args.delete_profile or args.forget_chats:
+            raise UsageError(f"{account.label} is a {account.kind} account: that flag is for the other kind")
+        problem = _keep_reason(account) if args.delete_profile or args.delete_credentials else None
+        if problem:
+            _err(f"nothing was removed: {problem}")
+            return 1
+        left = _with(known, account.id, None)
+        unlinked = [c for c in left.code if c.browser == account.id]
+        accounts.save(replace(left, code=tuple(replace(c, browser=None) if c in unlinked else c for c in left.code)))
+        for name in ("login.json", "relogin_state.json"):  # only about an account that is gone
+            (accounts.account_dir(account.id) / name).unlink(missing_ok=True)
+    print(f"removed {account.label} ({account.id}) from {accounts.accounts_path()}; a running qwen-proxy takes no more "
+          "requests for it")
+    for code in unlinked:
+        print(f"Qwen Code account {code.label} is no longer linked to a browser account")
+    own = accounts.made_for(account)  # looked at again right before it goes
+    if not browser:
+        if args.delete_credentials and own is not None:
+            return asyncio.run(_code_run(argparse.Namespace(action="logout"), _code_auth(account)))
+        if account.path.exists():
+            print(f"left: the Qwen Code login, still valid: {account.path}")
+        return 0
+    if args.delete_profile and own is not None:
+        shutil.rmtree(own, ignore_errors=True)
+        print(f"{'could not delete all of' if own.exists() else 'deleted'} the Chrome profile {own}")
+    else:
+        print(f"left: the Chrome profile, still signed in: {account.path}")
+    chats = [r.id for r in CHATS.records() if r.account == account.id]
+    if args.forget_chats:
+        print(f"dropped {CHATS.remove(chats) if chats else 0} chat(s) from {CHATS.path}; they are still on chat.qwen.ai")
+    elif chats:
+        print(f"left: {len(chats)} chat(s) recorded in {CHATS.path}, and on chat.qwen.ai")
+    return 0
+
+
+def _keep_reason(account: Account) -> str | None:
+    """Why the account's profile folder or credentials file must not be deleted now."""
+    from . import accounts
+    from .cdp import probe
+
+    what = "folder" if account.kind == accounts.BROWSER else "file"
+    if account.custom_path:
+        return f"{account.path} is a {what} of your own; delete it yourself"
+    if accounts.made_for(account) is None:
+        return f"{account.path} is not the {what} qwen-proxy made for this account; delete it yourself"
+    if account.kind == accounts.BROWSER and asyncio.run(probe(account.port)) is not None:
+        return f"a browser is running on its port {account.port}; close it first"
+    return None
+
+
+# ---------------------------------------------------------------------------
 # chats
 
 
@@ -717,10 +1031,24 @@ def _age(seconds: float) -> str:
     return f"{seconds / 60:.0f}m"
 
 
+def _whose(account: str | None) -> str:
+    from . import accounts
+
+    if account is None:
+        return "browser"
+    if not accounts.is_account_id(account):
+        return f"key {account[:6]}"
+    try:
+        found = accounts.load().find(account)
+    except ConfigError:
+        found = None
+    return found.label if found else account
+
+
 def _chat_line(record, now: float, *, show_login: bool = False) -> str:
     login = ""
     if show_login:
-        login = f"{'browser' if record.account is None else 'key ' + record.account[:6]:<10}  "
+        login = f"{_whose(record.account):<10}  "
     project = record.project or record.project_id or "-"
     return f"{_age(now - record.last_used):>5}  {record.id[:8]}  {login}{project[:20]:<20}  {record.title or '(no title)'}"
 
@@ -1129,7 +1457,8 @@ def _code(args: argparse.Namespace) -> int:
     return asyncio.run(_code_run(args))
 
 
-async def _code_run(args: argparse.Namespace, auth=None) -> int:
+async def _code_run(args: argparse.Namespace, auth=None, *, port: int | None = None) -> int:
+    """``auth`` and ``port``: an added account's login, and the Chrome to approve it in (0: none of the proxy's)."""
     from .code.auth import CodeAuth
     from .errors import QwenError
 
@@ -1158,7 +1487,8 @@ async def _code_run(args: argparse.Namespace, auth=None) -> int:
         async def show(device) -> None:
             from .code.tab import open_in_chrome
 
-            opened = None if getattr(args, "no_browser", False) else await open_in_chrome(device.authorization_url)
+            chrome = {} if port is None else {"port": port}
+            opened = None if getattr(args, "no_browser", False) else await open_in_chrome(device.authorization_url, **chrome)
             if opened == "chrome":
                 print("Opened the approval page in a new Chrome window.")
             elif opened == "browser":
@@ -1251,6 +1581,8 @@ def main(argv: list[str] | None = None) -> int:
             return _config(args)
         if args.command == "mcp":
             return _mcp(args, command)
+        if args.command == "accounts":
+            return _accounts(args)
         if args.command == "chats":
             return _chats(args)
         if args.command == "doctor":
@@ -1274,7 +1606,7 @@ def main(argv: list[str] | None = None) -> int:
         _err(f"error: {exc}")
         return 1
     except OSError as exc:
-        if args.command not in ("chats", "doctor", "usage", "code"):
+        if args.command not in ("accounts", "chats", "doctor", "usage", "code"):
             raise
         _err(f"error: {exc}")
         return 1

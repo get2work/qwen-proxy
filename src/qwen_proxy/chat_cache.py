@@ -37,6 +37,7 @@ from .errors import QuotaExhausted, RateLimited
 
 if TYPE_CHECKING:
     from .contracts import ChatBackend, ChatRequest, Message, OpenAITool, StreamEvent
+    from .model_info import LiveModels
 
 __all__ = ["REUSABLE_CHAT_TYPES", "message_key", "ChatCache", "CACHE"]
 
@@ -228,9 +229,12 @@ class _Plan:
 
 
 class ChatCache:
-    """An LRU of Qwen chats this proxy answered, keyed by conversation hash chain."""
+    """An LRU of Qwen chats this proxy answered, keyed by conversation hash chain. The key names no login, so each added
+    account has a cache of its own (``account_runtime``); ``live`` is that account's model list, None: model_info.LIVE."""
 
-    def __init__(self, max_chats: int = 256, idle_seconds: float = 7200, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, max_chats: int = 256, idle_seconds: float = 7200, *, clock: Callable[[], float] = time.monotonic,
+                 live: LiveModels | None = None) -> None:
+        self._live = live
         self.max_chats = max_chats
         self.idle_seconds = idle_seconds
         self._clock = clock
@@ -319,8 +323,7 @@ class ChatCache:
         plan.chars = sum(_chars(m) for m in turns)
         return plan
 
-    @staticmethod
-    def _mismatch(plan: _Plan, record: _Record, suffix: list[Message]) -> str | None:
+    def _mismatch(self, plan: _Plan, record: _Record, suffix: list[Message]) -> str | None:
         from .settings import get_settings
 
         if record.model != plan.model:
@@ -336,7 +339,7 @@ class ChatCache:
         if not suffix or any(m.get("role") not in ("user", "tool") for m in suffix):
             return "not a user or tool turn"
         size = record.chars + sum(_chars(m) for m in suffix)
-        limit, why = _reuse_limit(plan.model_id, get_settings())
+        limit, why = _reuse_limit(plan.model_id, get_settings(), self._live)
         if size > limit:
             log.info("Chat reuse: chat %s would hold %d characters, over the %d limit (%s); starting a new chat",
                      record.chat_id, size, limit, why)
@@ -562,8 +565,8 @@ class ChatCache:
             events = start(rollover.Rollover("full", list(request.messages), None))
         else:
             events = rollover.roll_over(
-                request.messages, plan.new, limit=_reuse_limit(plan.model_id, get_settings())[0], ask=ask, start=start,
-                chat_id=old.chat_id, tools=request.tools, recent=old.summarized,
+                request.messages, plan.new, limit=_reuse_limit(plan.model_id, get_settings(), self._live)[0], ask=ask,
+                start=start, chat_id=old.chat_id, tools=request.tools, recent=old.summarized,
             )
         try:
             async for event in events:
@@ -620,13 +623,13 @@ def _title_text(request: ChatRequest) -> str:
     return title_source(request.messages, skip_patterns(getattr(get_settings(), "title_skip", ""))) or " "
 
 
-def _reuse_limit(model_id: str, settings: Any) -> tuple[int, str]:
+def _reuse_limit(model_id: str, settings: Any, live: LiveModels | None = None) -> tuple[int, str]:
     """QWEN_REUSE_MAX_CHARS, or the model's own cap (``model_info.reuse_limit``) when smaller; and why."""
     from .model_info import LIVE, context_for, overrides_from, reuse_limit
 
     configured = settings.reuse_max_chars
     overrides = overrides_from(settings)
-    entry = LIVE.entry(model_id)
+    entry = (live or LIVE).entry(model_id)
     cap = reuse_limit(model_id, entry, overrides=overrides)
     if cap < configured:
         if context_for(model_id, entry, overrides=overrides).source == "default":

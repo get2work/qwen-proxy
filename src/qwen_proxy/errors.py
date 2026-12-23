@@ -8,6 +8,11 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 | InvalidRequest        | 400  | invalid_request_error | invalid_request          |
 | UnsupportedMediaType  | 415  | invalid_request_error | unsupported_media_type   |
 | ProjectError (+subs)  | 400  | invalid_request_error | project_error / ...      |
+| UnknownAccount        | 400  | invalid_request_error | unknown_account          |
+| AccountNotSignedIn    | 401  | authentication_error  | account_not_signed_in    |
+| AccountDisabled, AccountForbidden | 403 | invalid_request_error | account_disabled / account_forbidden |
+| AccountConflict, WrongLogin | 409 | invalid_request_error | account_conflict / account_wrong_login |
+| AccountsUnreadable    | 503  | server_error          | accounts_unreadable      |
 | AuthError, KeyExpired | 401  | authentication_error  | invalid_api_key          |
 | KeyRevoked            | 401  | authentication_error  | key_revoked              |
 | ModelUnavailable      | 404  | invalid_request_error | model_not_found          |
@@ -55,6 +60,14 @@ __all__ = [
     "ProjectNotFound",
     "ProjectLimitReached",
     "ProjectRoutingDisabled",
+    "AccountError",
+    "UnknownAccount",
+    "AccountDisabled",
+    "AccountForbidden",
+    "AccountConflict",
+    "WrongLogin",
+    "AccountNotSignedIn",
+    "AccountsUnreadable",
     "ConfigError",
     "BindError",
     "ErrorInfo",
@@ -247,6 +260,58 @@ class ProjectLimitReached(ProjectError):
 
 class ProjectRoutingDisabled(ProjectError):
     code = "project_routing_disabled"
+
+
+class AccountError(QwenError):
+    """The request cannot run on the account it names or belongs to. Never answered by another account instead."""
+
+    http_status = 400
+    error_type = "invalid_request_error"
+    code = "account_error"
+
+
+class UnknownAccount(AccountError):
+    code = "unknown_account"
+
+
+class AccountDisabled(AccountError):
+    http_status = 403
+    code = "account_disabled"
+
+
+class AccountForbidden(AccountError):
+    """A caller that is neither local nor a trusted WireGuard peer named an account."""
+
+    http_status = 403
+    code = "account_forbidden"
+
+
+class AccountConflict(AccountError):
+    """The request names one account and carries something of another (a chat, an API key)."""
+
+    http_status = 409
+    code = "account_conflict"
+
+
+class WrongLogin(AccountError):
+    """The account's Chrome (or Qwen Code login) is signed in with another Qwen login than the account's."""
+
+    http_status = 409
+    code = "account_wrong_login"
+
+
+class AccountNotSignedIn(AccountError, AuthError):
+    http_status = 401
+    error_type = "authentication_error"
+    code = "account_not_signed_in"
+
+
+class AccountsUnreadable(AccountError):
+    """accounts.json cannot be used, so nothing can be said about the account a request names."""
+
+    http_status = 503
+    error_type = "server_error"
+    code = "accounts_unreadable"
 
 
 class ConfigError(Exception):
