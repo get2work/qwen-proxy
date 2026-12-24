@@ -366,12 +366,9 @@ def test_a_well_formed_envelope_does_what_it_did_at_head(where, caplog):
 SAME_LINE = RESUME + " " + ENVELOPE + "}"
 
 
-def test_a_closer_after_a_same_line_envelope_keeps_it_an_example_as_at_head(caplog):
-    # At HEAD the `}` after it means the envelope does not end its line: mid-sentence, an example.
-    got, left, warnings = split(SAME_LINE, caplog)
-    assert (got, left) == ([], SAME_LINE)
-    [warning] = warnings
-    assert "mid-sentence" in warning
+def test_a_closer_after_a_same_line_envelope_does_not_make_it_an_example(caplog):
+    # It did until 2026-12-23 (live twice that day): the `}` after it meant that the envelope did not end its line.
+    assert split(SAME_LINE, caplog) == (SPAWN, RESUME, [])
 
 
 # --- surplus closers: removed only when they end the reply and close nothing before the envelope

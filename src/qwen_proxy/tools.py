@@ -151,8 +151,9 @@ _LINE_END = re.compile(r"[ \t]*(?:```[ \t]*)?(?:\r?\n|\Z)")
 _SPACE = re.compile(r"\s*")
 _GAP = re.compile(r"[\s,]*")
 _ITEM_GAP = re.compile(r"[\s,\]}]*")
-# Closers that end the reply after an envelope: Qwen wrote `]}}`, `}]` and a lone `}` line (live 2026-12-18).
-_SURPLUS = re.compile(r"\s*[}\]][\s}\]]*\Z")
+# Closers that end the reply, or its last fence, after an envelope: Qwen wrote `]}}`, `}]` and a lone `}` line
+# (live 2026-12-18).
+_SURPLUS = re.compile(r"(\s*[}\]](?:[\s}\]]*[}\]])?)\s*(```\s*)?\Z")
 _FENCE_END = re.compile(r"```[ \t]*\s*\Z")
 _JSON_FENCE = re.compile(r"```(?:json\w*)?[ \t]*", re.IGNORECASE)
 _BRACKET = re.compile(r"[{}\[\]]")
@@ -1254,8 +1255,9 @@ def _shown(prefix: str) -> bool:
     return not _tagged_action(last.strip()) or any(_INTRODUCES.search(part) or _TAG_EXAMPLE.search(part) for part in said)
 
 
-def _brackets_closed(text: str, end: int, skip: list[tuple[int, int]]) -> bool:
-    """Whether ``text[:end]``, less the ``skip`` spans (parsed calls), closes every ``{`` and ``[`` it opens, in order."""
+def _brackets_closed(text: str, end: int, skip: list[tuple[int, int]], *, strays: bool = False) -> bool:
+    """Whether ``text[:end]``, less the ``skip`` spans (parsed calls), closes every ``{`` and ``[`` it opens, in order.
+    With ``strays``, a closer that closes nothing does not count."""
     stack: list[str] = []
     cursor = 0
     for start, stop in [*sorted(span for span in skip if span[0] < end), (end, end)]:
@@ -1263,7 +1265,9 @@ def _brackets_closed(text: str, end: int, skip: list[tuple[int, int]]) -> bool:
             ch = match.group()
             if ch in _CLOSER:
                 stack.append(_CLOSER[ch])
-            elif not stack or stack.pop() != ch:
+            elif stack and stack[-1] == ch:
+                stack.pop()
+            elif not strays:
                 return False
         cursor = max(cursor, stop)
     return not stack
@@ -2392,8 +2396,10 @@ def _json_calls(
             pos = text.find("{", end)
             continue
         # The wrapper is the format the prompt asks for: after prose on the same line it still counts
-        # when it ends the line (qwen4-max wrote "...conventions: {"tool_calls": [...]}", 2026-12-17).
-        if _starts_statement(text, pos) or (_is_wrapper(value) and _LINE_END.match(text, end)):
+        # when it ends the line (qwen4-max wrote "...conventions: {"tool_calls": [...]}", 2026-12-17), or the reply but for
+        # closers too many (live 2026-12-23).
+        if _starts_statement(text, pos) or _is_wrapper(value) and (
+                _LINE_END.match(text, end) or _surplus(text, pos, end, blocked, data) and _loads(text[pos:end]) is not None):
             found.extend(_Found(pos, end, name, args) for name, args in calls)
             dropped.extend((pos, end, chain) for chain in chains)
         elif calls or chains:
@@ -2450,13 +2456,16 @@ def _frames(text: str, spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return out
 
 
-def _surplus(text: str, loose: list[_Found], markup: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """The closers after the last kept envelope when they end the reply and close nothing in the text before it
-    (live 2026-12-18: `}]` and a lone `}` line after a parsed envelope)."""
-    last = max(loose, key=lambda c: c.end, default=None)
-    if last is None or not _ENVELOPE.match(text, last.start) or not _SURPLUS.match(text, last.end):
+def _surplus(text: str, start: int, end: int, markup: list[tuple[int, int]], data: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The closers after the envelope at ``start``..``end`` when they end the reply and close nothing in the text before it,
+    less ``markup`` and the ``data`` that ends there (live 2026-12-18: `}]` and a lone `}` line after a parsed envelope)."""
+    closers = _SURPLUS.match(text, end)
+    if not closers or not _ENVELOPE.match(text, start):
         return []
-    return [(last.end, len(text))] if _brackets_closed(text, last.start, markup) else []
+    if closers[2] and _loads(text[start:end]) is None:
+        return []  # before a fence, the closers of a damaged envelope stay
+    skip = markup + [span for span in data if span[1] <= start]
+    return [closers.span(1)] if _brackets_closed(text, start, skip, strays=True) else []
 
 
 def _strip_lone_openers(text: str) -> str:
@@ -2548,7 +2557,8 @@ def _find(
 
     calls.sort(key=lambda c: c.start)
     markup += _frames(text, sorted({(c.start, c.end) for c in calls if not c.native}))
-    markup += _surplus(text, [c for c in calls if not c.native], markup)
+    if last := max((c for c in calls if not c.native), key=lambda c: c.end, default=None):
+        markup += _surplus(text, last.start, last.end, markup, data)
     unique: list[_Found] = []
     seen: set[tuple[str, str]] = set()
     for call in calls:
