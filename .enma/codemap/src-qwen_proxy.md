@@ -1475,6 +1475,20 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/send_log.py"
+symbol: "_open"
+ordinal: 0
+kind: "trap"
+text: "On Windows this os.open is TEXT mode (no os.O_BINARY): the C runtime removes a final Ctrl+Z (0x1A) from a file opened read/write in text mode, so a sends.db whose last byte is 0x1A loses that byte at the next write. SQLite reads the short page zero-filled: quick_check says ok, integrity_check says \"row N missing from index\", and a later DELETE/prune fails with \"database disk image is malformed\" (seen once in test_over_its_size_a_limit_that_still_holds…). Shown 2026-12-23 with _scratch/moving_review (damaged_sends.db is the failed test's file, one byte short; appending 0x1A makes integrity_check ok; _open on that repaired copy cuts it again). True of HEAD c598d28 and the working tree."
+evidence: "`os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))`"
+hash: "span2:1d753de916a0e1bc"
+quote: "quote:62aa19e590caae47"
+written: "2026-12-24"
+commit: "c598d28"
+by: "reviewer"
+---
+
+---
+file: "src/qwen_proxy/send_log.py"
 symbol: "_over"
 ordinal: 0
 kind: "how"

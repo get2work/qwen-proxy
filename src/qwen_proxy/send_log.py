@@ -466,7 +466,8 @@ def _connect(path: Path) -> sqlite3.Connection:
 def _open(path: Path) -> sqlite3.Connection:
     """The file with a write transaction begun, made (for its owner only) when it is not there."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+    # O_BINARY: in text mode Windows cuts a last byte of 0x1A off the file, which damages the database.
+    os.close(os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600))
     db = _connect(path)
     try:
         if not path.stat().st_size:

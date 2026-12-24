@@ -775,6 +775,14 @@ def test_a_file_of_a_newer_version_is_left_alone(tmp_path, wall, caplog):
         record.report(30)
 
 
+def test_opening_the_file_never_cuts_its_last_byte(tmp_path):
+    path = tmp_path / "sends.db"
+    path.write_bytes(b"\0" * 4095 + b"\x1a")  # Windows ends a text file at 0x1A
+    with pytest.raises(sqlite3.DatabaseError):  # no database, but opened as one
+        send_log._open(path)
+    assert path.stat().st_size == 4096
+
+
 _WRITER = """
 import sys
 from pathlib import Path
