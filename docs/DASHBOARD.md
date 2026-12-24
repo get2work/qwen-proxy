@@ -23,6 +23,8 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   when it is solved, and then offers the next one that waits. `/ui#verify` is the default account's page; while that one
   needs nothing it shows whichever account does. So it is for an unknown id and for a viewer that is not shown the
   added accounts.
+- **With several accounts** the usage strip, the Overview's *Weekly Agent limit* and the Usage dialog say that they are about the default account.
+- **Settings.** The limits that move a turn (`QWEN_PROXY_ROTATE_ON`) also have a checkbox each; they write the list into the text field, and *Save* stores it.
 - **Per-model limits.** Qwen can stop one model (say Qwen4-Max) while the account's chat limit and the other models
   are fine; the usage object lists those in `models` (see `GET /ui/api/usage`). While one is listed the strip says so in
   the warning colour beside "Chat available" ("Qwen4-Max limit reached · back in 11h 10m", "reset time unknown", or
@@ -42,7 +44,9 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   request refused with `model_quota_exhausted` shows "model limit" in its status cell and Qwen's message, not a bare 429.
   Each row's timing bar is split into the `timing` segments above; the details add the request's
   *Web stream* (`bytes`, `empty_chunks`, `alternative_chunks`), *Stall guard* (`stalls`, whose time is in retry) and
-  a *stalled* badge on the row. The summary line counts stalled requests too.
+  a *stalled* badge on the row. The summary line counts stalled requests too. Once accounts were added, *Account* says which
+  one the request used (the last one, if it moved), and *Moved* from which account to which, and why. The text filter finds
+  these with "moved".
 - **Models.** Each id of a limited model has a "limit reached · back in ..." badge with the message and reset time.
 - **Modes and appearance.** Light, dark, or the system's setting, and an accent colour: six named accents (the old
   rt_ui theme names, Tundra by default) or a custom colour that is moved in lightness until its text and fills reach
@@ -200,7 +204,7 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   | `queued_ms` | as above |
   | `retry_ms` | attempts that did not answer (429 re-sends, backup models, refusal re-sends, attempts the stall guard ended, the run before a 401 re-run) and the waits between them, pacing excluded |
   | `rollover_ms` | asking the outgrown chat for a handoff summary before the new chat's turn (`QWEN_PROXY_ROLLOVER`); 0 when the conversation did not move or `QWEN_PROXY_ROLLOVER` is `full` (a summary that failed still counts the time it took). That turn's sends are not counted in `attempts`; a captcha in it is in `captcha_ms` |
-  | `upload_ms`, `uploads` | uploading the turn's tool results over 30 000 characters and its images, summed over the request (re-uploads for a move to a new chat included), and how many uploads were made. A request that met Qwen's daily upload limit also has, outside `timing`, `upload_limit: {daily, recovers_at, inlined, shortened, left_out_chars, missing, uploads}`: the daily limit or a short one, the reset time, the files that went into the prompt as text, how many of them were shortened to fit and by how many characters, the older files only named in it (the last three only when it happened), and the uploads made; the details show it as *Upload limit* |
+  | `upload_ms`, `uploads` | uploading the turn's tool results over 30 000 characters and its images, summed over the request (re-uploads for a move to a new chat included), and how many uploads were made. A request that met Qwen's daily upload limit also has, outside `timing`, `upload_limit: {daily, recovers_at, inlined, shortened, left_out_chars, missing, uploads}`: the daily limit or a short one, the reset time, the files that went into the prompt as text, how many of them were shortened to fit and by how many characters, the older files only named in it (the last three only when it happened), and the uploads made; the details show it as *Upload limit*. A turn that [moved](ACCOUNTS.md#moving-at-a-limit) has, also outside `timing`, `moves: [{from, to, event, ms}]` (account ids; `route: "code"` for one between Qwen Code accounts, `backup: true` when a backup model then answered, `project`: what was done about the project there); the details show it as *Moved* |
   | `attempts` | sends of the turn to Qwen |
   | `setup_ms` | the answering attempt: from its start (after pacing) to its completion request: creating the chat when there is none yet (with a captcha on `chats/new`), the prompt and payload; on a follow-up and on the Qwen Code route about 0 |
   | `first_byte_ms` | the answering attempt: from its completion request to Qwen's first SSE data line (in browser mode the tab's login check and readiness gate before the in-page fetch included) |
@@ -247,7 +251,8 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   first stall is in `"switches"` as `{"from": M, "to": M, "reason": "stall"}`.
   `"rollover"` **(addition)**: `"summary"` or `"full"` when the conversation outgrew its chat and this request
   moved it to a new one (with a handoff summary, or with the whole history: `QWEN_PROXY_ROLLOVER=full`, a failed
-  summary, or a summary asked fewer than 3 turns before), else null.
+  summary, or a summary asked fewer than 3 turns before), else null. Also `"summary"` when the conversation went to another
+  account or a smaller backup model with one (`QWEN_PROXY_HANDOFF`); `rollover_ms` has the time it took.
   `"tokens"`: `{"prompt", "completion"}` from the upstream's usage, plus `"cached"` **(addition)** on the Qwen Code
   route when the gateway reports `prompt_tokens_details.cached_tokens` (the prompt tokens its prompt cache served,
   see `QWEN_CODE_CACHE`); set back to null when an empty Qwen Code reply is dropped.
