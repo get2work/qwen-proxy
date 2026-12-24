@@ -173,7 +173,9 @@ _LIST_END = re.compile(r"[ \t}\]]*(?:\r?\n|\Z)")
 # How a batch puts blanks after a colon and a comma. Other blanks before a string with stray quotes can be its own start:
 # its first quote was lost, and a later one took its place.
 _SPACING = re.compile(r'"name"\s*:([ \t]*)"[^"\\]*"\s*,([ \t]*)"')
-# In a string with stray quotes: a key and its value, also with one of the key's quotes lost or a character too many, or
+# In a string with stray quotes: a colon with no key before it, which was lost.
+_KEY_LOST = re.compile(r'"\s*[,:]\s*:|:\s*,\s*"')
+# The same: a key and its value, also with one of the key's quotes lost or a character too many, or
 # a quote that can be the string's real first one.
 _KEY_INSIDE = re.compile(r'\A\s+"|"\s*:\s*(?:["{\[\d-]|true|false|null)|"[\s}\]]*,[\s{]*"[^"\n]{0,64}:\s*"')
 # The same for a list item, or for a key that no schema names: a quote where a string could start or end.
@@ -200,6 +202,17 @@ _ITEM_AFTER = re.compile(r"\s*[,\]]")
 _TOKEN = re.compile(r'[ \t\r\n]*("[^"\\\x00-\x1f]*(?:\\.[^"\\\x00-\x1f]*)*"|'
                     r"(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)(?![\w.+-])|[{}\[\],:])")
 _MARKS = frozenset("{}[],:")
+_JSON_TYPES = frozenset(("array", "object", "string", "integer", "number", "boolean"))
+# After a batch's end: its next call, or what is left of one. Another batch is none of it.
+_GOES_ON = re.compile(r'[\s}\]]*,[\s,}\]]*(?:"|\{(?!\s*"tool_calls"))|[ \t}\]]*(?:"(?:name|arguments)"|\{\s*"name")')
+_NEXT_ENVELOPE = re.compile(r'\{[\s,]*"tool_calls"\s*:')
+# The end of a batch in the text after a quote that never closes: that quote's string lost its end, the reply was not cut.
+_BATCH_ENDS = re.compile(r"\}[\s,]*\][ \t,}\]]*(?:</tool>)?[ \t\r]*(?=\n|\Z)")
+_CUT_VALUE = re.compile(r"-|-?\d[\d.eE+-]*|[.eE][\deE+-]*|t(?:ru?)?|f(?:a(?:ls?)?)?|n(?:ul?)?|\\?[uU]?[\da-fA-F]{0,4}")
+_BATCH_CLOSE = re.compile(r"\][ \t,}\]]*(?:</tool>)?[ \t\r]*(?=\n|\Z)")
+_ARGUMENTS_WORD = re.compile(r"\barguments\b")
+# A string, a mark or a plain value of JSON that decodes.
+_PIECE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[{}\[\],:]|[^\s{}\[\],:"]+', re.DOTALL)
 _BLANK_LINE = re.compile(r"\n\s*\n")
 _QUOTES = re.compile("[\"'`]*")
 _MORE = re.compile(r'["{}\[\]]')
@@ -232,7 +245,8 @@ _SHORT = "its calls lack their closing brace, and it is not one batch that check
 _QUOTED = "it is not valid JSON, and its quotes do not leave exactly one reading that checks out"
 _SEPARATOR = "it is not valid JSON: a comma or colon is missing, and it is not one batch that checks out at the reply's end"
 _TORN = "a call beside it is damaged, and the batch has no single reading that checks out"
-_WHOLE = (_REPEATED, _SHORT, _QUOTED, _SEPARATOR)  # a batch rejected as one piece
+_MISREAD = "it is not valid JSON, and with its brackets or commas repaired it does not check out"
+_WHOLE = (_REPEATED, _SHORT, _QUOTED, _SEPARATOR, _MISREAD)  # a batch rejected as one piece
 _MID_SENTENCE = "it sits mid-sentence, so it was taken for an example"
 
 
@@ -514,6 +528,7 @@ class _Scanner:
         self.failed: set[int] = set()
         self.guarded: set[int] = set()  # broken batches that must not be rescanned item by item
         self.short: set[int] = set()  # batches with calls that lack their }, past _REPAIRS: all of one or nothing
+        self.repaired = ""  # the last envelope read, with the brackets put back
         self.steps = _QUOTE_STEPS
         self._closing: list[int] | None = None
         self._first_start: int | None = None
@@ -871,6 +886,7 @@ def _read_object(text: str, start: int, scanner: _Scanner | None = None) -> tupl
         if balanced is None:
             return None
         end, raw = balanced
+        scanner.repaired = raw
         if start in scanner.short:
             try:
                 value = _DIRECT_DECODER.decode(raw)
@@ -1674,7 +1690,7 @@ def _inner_quotes(text: str, start: int, names: set[str], schemas: dict[str, dic
         return []
     value, reading, keys, known = only
     alt = "|".join(re.escape(key) for key in keys)
-    swallowed = re.compile(rf'"(?:[\s}}\]]*,[\s,{{}}\[\]]*|\s+)(?:"(?:{alt})\b|(?:{alt})")|"(?:tool_calls|arguments|parameters)"'
+    swallowed = re.compile(rf'"(?:[\s}}\]]*,[\s,{{}}\[\]]*|\s+)(?:"(?:{alt})\b|(?:{alt})\s*[":])|"(?:tool_calls|arguments|parameters)"'
                            rf'|"\s*"(?:{alt})"\s*(?:{_VALUE.pattern})')
     blanks = dict(zip(":,", spacing.groups() if (spacing := _SPACING.search(text, start)) else "  ")) | {"[": ""}
     for a, b, listed in _spans(reading):
@@ -1692,6 +1708,9 @@ def _inner_quotes(text: str, start: int, names: set[str], schemas: dict[str, dic
             if any(m[1] and m[1].strip() == "," and (m[1] != "," or not blanks[","]) for m in _LITERAL.finditer(inside)):
                 return []
             inside = _ESCAPE.sub("_", inside)  # an escaped quote is text for certain
+            # A single one at one end can be the string's own, twice.
+            if inside.count('"') == 1 < len(inside) and '"' in (inside[0], inside[-1]) or _KEY_LOST.search(inside):
+                return []
             if (_KEY_INSIDE.search(inside) or swallowed.search(inside)
                     or (listed or not known) and _ITEM_INSIDE.search(inside) or listed and _ITEM_SEAM.search(text, a, b)):
                 return []
@@ -2150,9 +2169,215 @@ def _only_reading(text: str, tools: list[OpenAITool], quiet: bool = False) -> tu
     return [ToolCall(name, args) for name, args in calls], re.sub(r"\n{3,}", "\n\n", prose)
 
 
-def _torn_apart(text: str, start: int, spans: list[tuple[int, int]], names: set[str]) -> tuple[int, int] | None:
+def _repairs(raw: str, repaired: str) -> Iterator[list[tuple[tuple[Any, ...], str]]]:
+    """For each item of an envelope's list that is not in ``raw`` as it is in ``repaired`` (:func:`_balanced`): the path of
+    each object or list in it that did not close (``"}"``), or has an empty slot (``","``) or the same key twice
+    (``"twice"``). A comma before a closer counts as a slot of an object only. Nothing for an item that is as written."""
+    i = _GAP.match(repaired, _SPACE.match(repaired, _ENVELOPE.match(repaired).end()).end() + 1).end()
+    shift = 0  # brackets put back so far
+    while i < len(repaired) and repaired[i] != "]":
+        try:
+            end = _DECODER.raw_decode(repaired, i)[1]
+        except ValueError:
+            end = 0
+        if end and raw[i - shift:end - shift] == repaired[i:end]:
+            yield []
+            i = _GAP.match(repaired, end).end()
+            continue
+        marks: dict[tuple[int, str], tuple[Any, ...]] = {}
+        stack: list[list[Any]] = []  # opener, (the parent's path, key), its key or index now, its keys, where it starts
+        last = ""
+
+        def mark(what: str) -> None:
+            _, at, *_, start = stack[-1]
+            if (start, what) not in marks:
+                path = []
+                while at:
+                    at, key = at
+                    path.append(key)
+                marks[start, what] = tuple(reversed(path))
+
+        for piece in _PIECE.finditer(repaired, i):
+            token = piece[0]
+            if token in ("}", "]"):
+                if last == "," and token == "}":
+                    mark(",")
+                if not raw.startswith(token, piece.start() - shift):
+                    mark("}")
+                    shift += 1
+                stack.pop()
+            elif token == ",":
+                if last in ("{", "[", ","):
+                    mark(",")
+            elif token == ":":
+                key = json.loads(last, strict=False)
+                if key in stack[-1][3]:
+                    mark("twice")
+                stack[-1][3].add(key)
+                stack[-1][2] = key
+            else:
+                if stack and stack[-1][0] == "[":
+                    stack[-1][2] += 1
+                if token in _CLOSER:
+                    stack.append([token, (stack[-1][1], stack[-1][2]) if stack else None, -1, set(), piece.start()])
+            last = token
+            if not stack:
+                break
+        yield [(path, what) for (_, what), path in marks.items()]
+        i = _GAP.match(repaired, piece.end()).end()
+
+
+def _whole(raw: str) -> bool:
+    try:
+        _DECODER.decode(raw)
+    except ValueError:
+        return False
+    return True
+
+
+def _whole_calls(text: str, i: int) -> bool:
+    """Whether whole calls, a comma before each, and closers are all that follows at ``i``, up to a line end."""
+    while text.startswith("{", at := _ITEM_GAP.match(text, i).end()):
+        try:
+            call, end = _DECODER.raw_decode(text, at)
+        except ValueError:
+            return False
+        if not text[i:at].rstrip().endswith(",") or not _name_args(call, bare=True):
+            return False
+        i = end
+    return at == len(text) or "\n" in text[i:at] and "," not in text[i:at]
+
+
+def _misread(raw: str, repaired: str, value: dict[str, Any], names: set[str], schemas: dict[str, dict[str, Any] | None]) -> bool:
+    """Whether the repair of an envelope's brackets and commas can have made other calls of one that lost more. Only a call
+    whose own text it changed is looked at, and there only what the damage can have done: whatever Qwen wrote whole counts
+    as in an intact batch, however it fits the schema."""
+    touched = False
+    try:
+        for item, marks in zip(value["tool_calls"], _repairs(raw, repaired)):
+            if isinstance(item, (dict, list, str)) and item and not _name_args(item, bare=False):
+                return True  # what is left of a call, or one in a list of its own
+            touched = touched or bool(marks)
+            if marks and (call := _call_schema(item, names, schemas)) and (
+                    _damaged(item, call, marks) or any(what == "}" for _, what in marks) and _moved(item, call, frozenset(), frozenset())):
+                return True
+    except RecursionError:
+        return True
+    return touched and value.keys() != {"tool_calls"}  # what it closed too early left the rest beside it
+
+
+def _call_schema(item: Any, names: set[str], schemas: dict[str, dict[str, Any] | None], levels: int = _UNWRAP) -> dict[str, Any] | None:
+    """The schema of a whole list item: its call's arguments, those of a call wrapped in it too. None when it runs nothing."""
+    call = _name_args(item, bare=False)
+    if not call:
+        return None
+    known = _resolve(call[0], names, quiet=True)
+    schema = schemas.get(known) if known else None
+    if levels and known in (None, "UseTool") and _nested_call(call[1]):
+        schema = _call_schema(call[1], names, schemas, levels - 1) or known and {"properties": {"name": {}, "arguments": {}}}
+    if not schema and not known:
+        return None
+    fields = {"arguments": schema, "parameters": schema}
+    none = bool(schema) and schema.get("properties") == {} or isinstance(item.get("function"), dict) or "parameters" in item
+    return {"properties": {**fields, "function": {"properties": fields}}, "required": [] if none else ["arguments"]}
+
+
+def _branches(prop: Any) -> list[dict[str, Any]]:
+    """A schema and what its ``anyOf``/``oneOf`` allow."""
+    if not isinstance(prop, dict):
+        return []
+    return [prop, *(b for key in ("anyOf", "oneOf") if isinstance(prop.get(key), list) for b in prop[key] if isinstance(b, dict))]
+
+
+def _part(prop: Any, key: Any) -> Any:
+    """The schema of an object's argument, or of a list's items (an index)."""
+    for branch in _branches(prop):
+        part = branch.get("items") if isinstance(key, int) else (_arguments_of(branch) or {}).get(key)
+        if part:
+            return part
+    return None
+
+
+def _arguments_of(prop: Any) -> dict[str, Any] | None:
+    """The arguments an object's schema declares; None when it does not say."""
+    return next((props for branch in _branches(prop) if isinstance(props := branch.get("properties"), dict) and props), None)
+
+
+def _shape(value: Any) -> str:
+    return "array" if isinstance(value, list) else "object" if isinstance(value, dict) else ""
+
+
+def _misshapen(value: Any, prop: Any) -> bool:
+    """Whether a list or object stands where the schema wants a plain value, or the other way round, also in its lists: what a
+    bracket too few or too many makes. Another type says nothing: Qwen writes ``"30"`` for a number."""
+    kinds = {kind.lower() for branch in _branches(prop) for kind in _types(branch)} & _JSON_TYPES
+    if kinds and value is not None and _shape(value) not in {kind if kind in ("array", "object") else "" for kind in kinds}:
+        return True
+    return isinstance(value, list) and any(_misshapen(part, _part(prop, 0)) for part in value)
+
+
+def _damaged(item: Any, call: dict[str, Any], marks: list[tuple[tuple[Any, ...], str]]) -> bool:
+    """Whether something is missing where the repair was made, or stands there that a lost or extra bracket explains."""
+    closed = any(what == "}" for _, what in marks)
+    for path, what in marks:
+        value, prop = item, call
+        for key in path:
+            value, prop = value[key], _part(prop, key)
+        if isinstance(value, list):
+            if what == "," and value or _misshapen(value, prop):
+                return True
+            continue
+        required = prop.get("required") if isinstance(prop, dict) else None
+        if closed and what == "twice" or isinstance(required, list) and any(key not in value for key in required):
+            return True
+        if what == "}" and value:
+            key, last = next(reversed(value.items()))
+            if path and _misshapen(last, _part(prop, key)):
+                return True
+    return False
+
+
+def _moved(value: Any, prop: Any, missing: frozenset[str], needed: frozenset[str]) -> bool:
+    """Whether an object holds the next call, or an argument that belongs to an object around it: that one declares it
+    (``missing``) or requires it (``needed``) and lacks it, and the object itself does not know it."""
+    if isinstance(value, list):
+        return any(_moved(part, _part(prop, 0), missing, needed) for part in value if isinstance(part, (dict, list)))
+    known = _arguments_of(prop)
+    if {"name", "arguments"} <= value.keys() and "arguments" not in (known or ()):
+        return True
+    if any(key not in known and key in missing if known else key in needed for key in value):
+        return True
+    if known:
+        required = prop.get("required")
+        missing |= known.keys() - value.keys()
+        needed |= set(required if isinstance(required, list) else ()) - value.keys()
+    return any(_moved(part, _part(prop, key), missing, needed) for key, part in value.items() if isinstance(part, (dict, list)))
+
+
+def _cut_off(text: str, start: int, finished: bool) -> bool:
+    """Whether the text ends inside the batch at ``start`` and nothing before that is damaged. A last string that lost its
+    closing quote reads the same: the end of a batch in it tells, at the end of the text only when the reply was ``finished``."""
+    if _NEXT_ENVELOPE.search(text, start + 1):
+        return False
+    try:
+        _DECODER.raw_decode(text, start)
+    except json.JSONDecodeError as exc:
+        if exc.msg.startswith("Unterminated string"):
+            end = _BATCH_ENDS.search(text, exc.pos)
+            return not end or not finished and not text[end.end():].strip()
+        # Or in a number, a word or an escape: what is left of it, not a word of prose that begins there.
+        rest = text[exc.pos:].rstrip()
+        return not rest or bool(_CUT_VALUE.fullmatch(rest)) and (exc.msg.startswith(("Expecting value", "Invalid")) or not text[exc.pos - 1].isspace())
+    except (ValueError, RecursionError):
+        pass
+    return False
+
+
+def _torn_apart(text: str, start: int, spans: list[tuple[int, int]], names: set[str], finished: bool) -> tuple[int, int] | None:
     """The span of the batch at ``start`` when its strings are whole and only some of its calls were read (at ``spans``). One
     to a tool that is not offered doesn't count: it is dropped from an intact batch too."""
+    if _cut_off(text, start, finished):
+        return None  # its whole calls run
     tokens, _ = _tokens(text, start)
     # A blank line after a bracket ends it.
     ends = (i for i in range(1, len(tokens)) if tokens[i - 1][0] in ("}", "]") and text.count("\n", tokens[i - 1][3], tokens[i][2]) > 1)
@@ -2160,6 +2385,9 @@ def _torn_apart(text: str, start: int, spans: list[tuple[int, int]], names: set[
     while tokens and tokens[-1][0] not in ("}", "]"):
         tokens.pop()
     end = tokens[-1][3] if tokens else start
+    more = _MORE.search(text, _QUOTES.match(text, end).end())
+    if more and not _BLANK_LINE.search(text, end, more.start()):
+        return _hidden_call(text, start, spans)
     first, last = bisect.bisect_right(spans, (start, len(text))), bisect.bisect_left(spans, (end,))
     if first == last or last < len(spans) and text.find('"tool_calls"', end, spans[last][0]) < 0:
         return None  # none of its calls was read, or it can go on after the blank line
@@ -2168,20 +2396,35 @@ def _torn_apart(text: str, start: int, spans: list[tuple[int, int]], names: set[
         closers += 1
     if all(token[0] != "]" for token in tokens[len(tokens) - closers:]):
         return None  # one without its ] was cut, or is a mention
-    more = _MORE.search(text, _QUOTES.match(text, end).end())
-    if more and not _BLANK_LINE.search(text, end, more.start()):
-        return None  # a damaged string hides the rest of it
     left, at = [], first
-    for raw, _, i, _ in tokens:
+    for k, (raw, _, i, _) in enumerate(tokens):
         while at < last and spans[at][1] <= i:
             at += 1
         if raw not in _MARKS and (at == last or i < spans[at][0]):
-            left.append(raw)
+            left.append(raw if raw != '"name"' or [t[0][0] for t in tokens[k + 1:k + 3]] == [":", '"'] else "")
     # The name and keys of a UseTool whose call was read don't count either, also when its "name" is gone.
     called = [name[1:-1] for key, name, after in zip(left, left[1:], [*left[2:], ""])
-              if key == '"name"' and name[0] == '"' and name != '"arguments"' or name == '"UseTool"' and after == '"arguments"']
+              if key == '"name"' and name[:1] == '"' and name != '"arguments"' or name == '"UseTool"' and after == '"arguments"']
     known = sum(name != "UseTool" and _resolve(name, names, quiet=True) is not None for name in called)
-    return (start, end) if known or left.count('"arguments"') > len(called) else None
+    return (start, end) if known or left.count('"arguments"') != len(called) or "" in left else None
+
+
+def _hidden_call(text: str, start: int, spans: list[tuple[int, int]]) -> tuple[int, int] | None:
+    """The span of the batch at ``start``, whose end a damaged string hides, when it holds a call that was not read beside
+    those that were (``spans``). None when its list does not close: a reply that was cut keeps its whole calls."""
+    following = _NEXT_ENVELOPE.search(text, start + 1)
+    limit = following.start() if following else len(text)
+    ends = [match.end() for match in _BATCH_CLOSE.finditer(text, start, limit)]
+    # A blank line after it ends it.
+    limit = next((end for end in ends if _BLANK_LINE.match(text, end)), limit)
+    read = [span for span in spans if start < span[0] < limit]
+    if not ends or not read:
+        return None
+    left, at = [], start
+    for a, b in read:
+        left.append(text[at:a])
+        at = max(at, b)
+    return (start, min(ends[-1], limit)) if _ARGUMENTS_WORD.search("\n".join([*left, text[at:limit]])) else None
 
 
 def _name_args(obj: Any, *, bare: bool) -> tuple[str, dict[str, Any]] | None:
@@ -2564,6 +2807,7 @@ def _json_calls(
                 read = None
         elif envelope and read is None and scanner.repeats(pos):
             scanner.guarded.add(pos)
+        repaired = scanner.repaired if read and envelope else ""
         if read is None and salvages < _SALVAGES and envelope:
             if fences is None:
                 fences = [m.span() for m in _FENCE.finditer(text)]
@@ -2671,6 +2915,19 @@ def _json_calls(
             rejected.append((pos, read[0], _SHORT))
             pos = text.find("{", read[0])
             continue
+        mended = bool(repaired) and not (_is_wrapper(value) and _whole(text[pos:read[0]]))
+        misread = mended and _is_wrapper(value) and _misread(text[pos:read[0]], repaired, value, names, schemas)
+        # More of the batch after its end: a bracket too many closed it early. Whole calls there run beside its own.
+        early = mended and _GOES_ON.match(text, read[0]) and (
+            misread or not _is_wrapper(value) or not _starts_statement(text, pos) or not _whole_calls(text, read[0]))
+        if early or misread:
+            following = _NEXT_ENVELOPE.search(text, read[0]) if early else None
+            end = read[0] if not early else following.start() if following else len(text)
+            data.append((pos, end))
+            spans.append(data[-1])
+            rejected.append((pos, end, _MISREAD))
+            pos = text.find("{", end)
+            continue
         if not envelope and not _is_wrapper(value) and _run_together(text, pos, scanner):
             scanned_end = scanner.object_end(pos)
             runs.append((pos, scanned_end[0] if scanned_end else len(text)))
@@ -2687,7 +2944,7 @@ def _json_calls(
             # nothing, or a real call after it would leak.
             close = None
             torn = torn or bool(_CALL_START.match(text, pos))
-            if envelope and pairs:
+            if envelope:
                 unwhole.append(pos)
             if pos >= broken[1] and _CALL_START.match(text, pos):
                 raw_ends = _raw_ends(text) if raw_ends is None else raw_ends
@@ -2734,9 +2991,11 @@ def _json_calls(
         elif calls or chains:
             rejected.append((pos, end, _MID_SENTENCE))
         pos = text.find("{", end)
+    # Markup on the line of an unread batch stands in one of its strings.
+    data.extend(span for span in blocked if unwhole and span[0] > unwhole[0] and text[text.rfind("\n", 0, span[0]) + 1:span[0]].strip())
     # All calls of a batch or none.
-    calls_at = sorted((f.start, f.end) for f in found) if unwhole else []
-    if apart := [span for start in (unwhole if found else ()) if (span := _torn_apart(text, start, calls_at, names))]:
+    calls_at = sorted([(f.start, f.end) for f in found] + blocked) if unwhole else []
+    if apart := [span for start in (unwhole if calls_at else ()) if (span := _torn_apart(text, start, calls_at, names, pairs))]:
         found = [f for f in found if (k := bisect.bisect_right(apart, (f.start, len(text))) - 1) < 0 or f.start >= apart[k][1]]
         data.extend(apart)
         rejected.extend((*span, _TORN) for span in apart)
@@ -2870,8 +3129,15 @@ def _find(
     between: list[tuple[int, int]] = []
     json_calls = _json_calls(text, names, blocked, rejected, dropped, scanner, data, between, schemas, pairs)
     # Markup in a JSON string is what an argument says (a file that documents the native form), not a call.
-    native_spans = [span for span in native_spans if not _inside(span[0], data)]
-    calls = [c for c in native + legacy if not _inside(c.start, data)] + json_calls
+    if native_spans or legacy:
+        ends: list[int] = []  # the furthest end of the first, the first two, ... spans of data
+        for _, end in sorted(data):
+            ends.append(max(end, ends[-1]) if ends else end)
+        starts = sorted(start for start, _ in data)
+        read = lambda at: bool(k := bisect.bisect_right(starts, at)) and at < ends[k - 1]
+        native_spans = [span for span in native_spans if not read(span[0])]
+        native, legacy = [c for c in native if not read(c.start)], [c for c in legacy if not read(c.start)]
+    calls = native + legacy + json_calls
     markup = native_spans + [(f.start, f.end) for f in calls]
 
     for start, end in _fences(text):

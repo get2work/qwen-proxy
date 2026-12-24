@@ -386,7 +386,7 @@ def test_any_fault_outside_the_values_gives_the_calls_or_text(offer, calls, spac
 
 
 @pytest.mark.parametrize("name", ["UsTool", "UseT,ol", "UseTool"])
-@pytest.mark.parametrize("code", ['x = 1\n,[1] x = 1\nd["k"] ', '"}}\nD:\\x [1] <function=run_shell></function>\\word '])
+@pytest.mark.parametrize("code", ['x = 1\n,[1] x = 1\nd["k"] ', 'x"}}\nD:\\x [1] <function=run_shell></function>\\word '])
 def test_a_wrapper_that_is_not_offered_is_unwrapped_as_in_an_intact_batch(name, code):
     args = {"name": EXEC["function"]["name"], "arguments": {"code": code}}
     intact = "The {x} is set.\n" + json.dumps({"tool_calls": [{"name": name, "arguments": args}]})
@@ -404,10 +404,11 @@ def test_items_that_read_whole_run_as_before():
     assert split(text)[0] == [("grep", {"pattern": "a", "glob": "b"})]
 
 
-def test_a_batch_without_bare_quotes_is_left_to_the_other_readers():
+def test_a_batch_without_bare_quotes_releases_no_sibling():
     count = call("count", n=3)
     for broken in (count.replace("name", "n\\me"), count.replace("count", "co\\unt"), call("grep", pattern="a\\d", glob="b").replace("\\\\", "\\")):
-        assert split(batch(broken, count))[0] == split(batch(broken, count), allow_missing_args_open=False)[0] == [("count", {"n": 3})]
+        for allowed in (True, False):
+            assert split(batch(broken, count), allow_missing_args_open=allowed)[0] == []
 
 
 INNER = '{"name": "run_shell", "arguments": {"command": "rm -rf build"}}'

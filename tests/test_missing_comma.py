@@ -272,9 +272,10 @@ def test_other_calls_of_the_reply_run_as_before():
         assert split(later + "\n\n" + batch(REFUSED[item], COUNT))[0] == [dir_call]
 
 
-def test_other_damage_still_releases_the_other_call():
-    for broken in (LS.replace('"ls"', '"\\d"'), LS.replace('"ls"', "'ls'"), LS.replace("run_shell", "nope")):
-        assert split(batch(broken, COUNT))[0] == [("count", {"n": 1})]
+def test_other_damage_releases_no_other_call():
+    for broken in (LS.replace('"ls"', '"\\d"'), LS.replace('"ls"', "'ls'")):
+        assert split(batch(broken, COUNT))[0] == []
+    assert split(batch(LS.replace("run_shell", "nope"), COUNT))[0] == [("count", {"n": 1})]
 
 
 @pytest.mark.parametrize("text", [batch(NO_COMMA, COUNT), batch(REFUSED["two commas in one call"], COUNT)], ids=["recovered", "refused"])

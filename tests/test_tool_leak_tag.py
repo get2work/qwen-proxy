@@ -738,7 +738,7 @@ def test_an_example_in_list_position_in_a_broken_string_does_not_run(caplog):
 
 ITEM_A = json.dumps({"name": "read_file", "arguments": {"path": "a"}})
 ITEM_C = json.dumps({"name": "read_file", "arguments": {"path": "c"}})
-# The middle item of a three-call envelope, broken: HEAD ran the whole items around it, and so does the parser now.
+# The middle item of a three-call envelope, broken: the whole items around it ran until 2026-12-24.
 BROKEN_MIDDLE = {
     "a value that lost a quote": ', {"name": "read_file", "arguments": {"path": b"}}, ',
     # Not prose after the first call: it lies between two calls of the list.
@@ -747,10 +747,10 @@ BROKEN_MIDDLE = {
 
 
 @pytest.mark.parametrize("middle", BROKEN_MIDDLE.values(), ids=BROKEN_MIDDLE.keys())
-def test_whole_calls_around_a_broken_item_still_run(middle, caplog):
-    # The sentence after it: a call that only closers follow runs anyway.
-    text = THINKING + "\n\n" + '{"tool_calls": [' + ITEM_A + middle + ITEM_C + "]}\nThen I compare them."
-    assert split(text, caplog)[0] == [("read_file", {"path": "a"}), ("read_file", {"path": "c"})]
+def test_no_call_runs_around_a_broken_item(middle, caplog):
+    for after in ("", "\nThen I compare them."):
+        text = THINKING + "\n\n" + '{"tool_calls": [' + ITEM_A + middle + ITEM_C + "]}" + after
+        assert split(text, caplog)[:2] == ([], text)
 
 
 def test_no_call_runs_around_one_that_only_lost_its_brace(caplog):
