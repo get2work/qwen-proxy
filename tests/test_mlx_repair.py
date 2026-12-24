@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from fakes import FakeTransport, collect
-from qwen_proxy import mlx_repair, mlx_review, mlx_support, timing
+from qwen_proxy import mlx_repair, mlx_review, mlx_support, timing, tools
 from qwen_proxy.client import QwenClient
 from qwen_proxy.contracts import ContentEvent, DoneEvent, ErrorEvent, ReasoningEvent, ToolCallsEvent, UsageEvent
 from qwen_proxy.errors import ModelQuotaExhausted, UpstreamStalled, UpstreamTimeout
@@ -26,6 +26,7 @@ SCHEMA = {"type": "object", "properties": PROPS, "required": ["query"], "additio
 LOOKUP = {"type": "function", "function": {"name": "lookup", "description": "secret-description", "parameters": SCHEMA}}
 BAD = '{"tool_calls":[{"name":"lookup" "arguments":{"query":"a" "limit":2}}]}'
 GOOD = '{"tool_calls":[{"name":"lookup","arguments":{"query":"a","limit":2}}]}'
+UNSURE = GOOD.replace('"query":"a"', '"query" "limit"')  # the parser leaves it: "limit" can be a value or the next key
 MASK = '{"tool_calls":[{"name":"A","arguments":{"B":"C","D":"E"}}]}'
 WARNING = "[proxy warning]"
 DONE = DoneEvent("chat-0001", "resp-1", True)
@@ -33,10 +34,17 @@ USAGE = {"usage": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6}}
 
 
 @pytest.fixture
-def local(monkeypatch):
+def model(monkeypatch):
     model = SimpleNamespace(suggest=AsyncMock(return_value=MASK), record=Mock(), review_answer=AsyncMock(return_value=None))
     monkeypatch.setattr(mlx_support, "MLX", model)
     monkeypatch.setattr(mlx_review, "review_answer", model.review_answer)
+    return model
+
+
+@pytest.fixture
+def local(model, monkeypatch):
+    # The parser reads all of these batches on its own (test_only_reading.py). What it can't read must still reach the model.
+    monkeypatch.setattr(tools, "_only_reading", lambda *args, **kwargs: ([], ""))
     return model
 
 
@@ -52,6 +60,17 @@ def stream(*chunks, tools=(LOOKUP,), mode="external", review="off", transport=No
     req = request(tools=list(tools), conversation_id="chat-0001", token="secret-token",
                   messages=[{"role": "user", "content": "secret-history"}], **kwargs)
     return QwenClient(transport, settings=settings).create_chat(req)
+
+
+async def test_the_model_is_asked_only_about_what_the_parser_leaves(model):
+    calls, done = await collect(stream(content(BAD)))
+    assert calls.calls[0].arguments == {"query": "a", "limit": 2} and done == DONE
+    model.suggest.assert_not_awaited()
+    assert split_tool_calls(UNSURE, [LOOKUP], allow_missing_args_open=True) == ([], UNSURE)
+    calls, done = await collect(stream(content(UNSURE)))
+    assert calls.calls[0].arguments == {"query": "limit", "limit": 2} and done == DONE
+    model.suggest.assert_awaited_once()
+    model.record.assert_called_once_with(True)
 
 
 @pytest.mark.parametrize("key", ["query", "limit", "arguments", "name"])

@@ -96,7 +96,7 @@ def test_never_guess_ambiguous_or_non_drive_paths(path):
 
 
 @pytest.mark.parametrize("bad", [
-    X, "null", "{}", X[:-1], SHORT[:-1], SHORT + "}}", SHORT.replace("UseTool", "data"),
+    X, "null", "{}", X[:-1], SHORT.replace("UseTool", "data"),
     X.replace("lookup", "unknown"), X.replace('"x"', '"x","q":"z"'), X.replace('"x"', "true"),
     X.replace('"x"', '"x",'), X.replace('"x"', r'"\ud800"'), X.replace('"x"', "NaN"),
     X.replace('"q":"x"', ''), X.replace('"q"', '"other"'), X.replace('"q":', '"q":"x","extra":'),
@@ -110,9 +110,7 @@ def test_bad_item_rejects_every_sibling(bad):
 
 
 def test_only_trailing_slots_and_no_ambiguous_missing_nested_brace():
-    stays(batch(X, "", Y))
-    stays(batch("", Y))
-    stays(batch(X + Y))
+    stays(batch(X, "null", Y))
     data = {"name": "UseTool", "arguments": {"name": "store", "arguments": {"data": json.loads(Y)}}}
     check(batch(json.dumps(data)), [data], tools=[USE_TOOL, LOOKUP])
     stays(batch(json.dumps(data)[:-1], X), [USE_TOOL, LOOKUP])
@@ -136,7 +134,7 @@ def test_shown_or_embedded_batch_never_runs(where):
     stays(where.replace("@", batch(SHORT, X)))
 
 
-@pytest.mark.parametrize("end", [" </tool>", ", </tool>", "} </tool>", "]} extra </tool>", "]] </tool>",
+@pytest.mark.parametrize("end", [" </tool>", ", </tool>", "} </tool>", "]} extra </tool>",
                                  "] </tool> extra", "] </tool></tool>", "] , </tool>"])
 def test_no_partial_or_extra_tail(end):
     stays(batch(X, SHORT, Y, end=end))

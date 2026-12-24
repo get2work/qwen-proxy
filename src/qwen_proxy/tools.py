@@ -24,11 +24,12 @@ import json
 import logging
 import math
 import re
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from functools import partial
-from typing import Any
+from typing import Any, NamedTuple
 
 from .contracts import Message, OpenAITool, ToolCall
 
@@ -150,6 +151,7 @@ _FENCE_OPENER = re.compile(r"[ \t]*```[\w+-]*[ \t]*")
 _LINE_END = re.compile(r"[ \t]*(?:```[ \t]*)?(?:\r?\n|\Z)")
 _SPACE = re.compile(r"\s*")
 _GAP = re.compile(r"[\s,]*")
+_SLOTS = re.compile(r"\s*[ \t\r\n,]*")
 _ITEM_GAP = re.compile(r"[\s,\]}]*")
 # Closers that end the reply, or its last fence, after an envelope: Qwen wrote `]}}`, `}]` and a lone `}` line
 # (live 2026-12-18).
@@ -194,6 +196,13 @@ _SCALAR = re.compile(r"-?\d[\d.eE+-]*|true|false|null|NaN|-?Infinity")
 _FIRST_NAME = re.compile(r'(?P<batch>\{[\s,]*"tool_calls"\s*:\s*\[[\s,]*)?\{\s*"name"\s*:\s*"(?P<name>[^"\\]+)"')
 _IDENTIFIER = re.compile(r"[A-Za-z_][\w.-]*", re.ASCII)
 _ITEM_AFTER = re.compile(r"\s*[,\]]")
+# A whole JSON string, a plain value, or a mark. Anything else, a stray quote too, is damage that marks alone don't repair.
+_TOKEN = re.compile(r'[ \t\r\n]*("[^"\\\x00-\x1f]*(?:\\.[^"\\\x00-\x1f]*)*"|'
+                    r"(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)(?![\w.+-])|[{}\[\],:])")
+_MARKS = frozenset("{}[],:")
+_BLANK_LINE = re.compile(r"\n\s*\n")
+_QUOTES = re.compile("[\"'`]*")
+_MORE = re.compile(r'["{}\[\]]')
 _SALVAGES = 4
 """Broken envelopes per reply read call by call: each read may run to the end of the text."""
 
@@ -208,12 +217,21 @@ _READINGS = 16
 """Readings of one such batch that are looked at; one with more stays text."""
 _SHORT_LITERAL = 200
 """Characters between two bare quotes that can be one literal in code; longer ones are more likely text."""
+_EDITS = 6
+"""Marks put in or left out to read a damaged batch; one that needs more stays text."""
+_MARGIN = 2
+"""A second reading with at most this many edits more makes the first one a guess."""
+_READING_STEPS = 12_000
+"""Work per reply on such a batch; one that needs more stays text."""
+_READING_TOKENS = 4_000
+"""Strings, values and marks of the longest batch that is read this way."""
 _CLOSER = {"{": "}", "[": "]"}
 _ARGUMENT_KEYS = ("arguments", "parameters", "function")
 _REPEATED = "it gives a name or arguments twice in one object, and it is not one batch that checks out"
 _SHORT = "its calls lack their closing brace, and it is not one batch that checks out"
 _QUOTED = "it is not valid JSON, and its quotes do not leave exactly one reading that checks out"
 _SEPARATOR = "it is not valid JSON: a comma or colon is missing, and it is not one batch that checks out at the reply's end"
+_TORN = "a call beside it is damaged, and the batch has no single reading that checks out"
 _WHOLE = (_REPEATED, _SHORT, _QUOTED, _SEPARATOR)  # a batch rejected as one piece
 _MID_SENTENCE = "it sits mid-sentence, so it was taken for an example"
 
@@ -612,6 +630,7 @@ def _strip_commas(raw: str, *, slots: bool = False) -> str:
     out: list[str] = []
     in_string = escaped = False
     last = ""  # the last character kept outside whitespace
+    closer = 0  # where the one is that the last dropped comma stands before
     for i, ch in enumerate(raw):
         if in_string:
             out.append(ch)
@@ -625,10 +644,11 @@ def _strip_commas(raw: str, *, slots: bool = False) -> str:
         if ch == '"':
             in_string = True
         elif ch == ",":
-            rest = raw[i + 1:].lstrip()
-            if slots:
-                rest = rest.lstrip(" \t\r\n,")
-            if rest[:1] in ("}", "]") or (slots and last in ("[", "{", ",")):
+            if i < closer or slots and last in ("[", "{", ","):
+                continue
+            stop = (_SLOTS if slots else _SPACE).match(raw, i + 1).end()
+            if raw[stop:stop + 1] in ("}", "]"):
+                closer = stop if slots else 0
                 continue
         out.append(ch)
         if not ch.isspace():
@@ -1858,6 +1878,312 @@ def _tagged_batch(text: str, tools: list[OpenAITool], head: re.Match[str]) -> tu
     return [], text
 
 
+def _tokens(text: str, start: int, most: float = math.inf) -> tuple[list[tuple[str, Any, int, int]], int]:
+    """``(as written, value, start, end)`` of each string, plain value and mark of the batch at ``start``, and where they
+    stop: at anything else, at the next batch, or after ``most`` of them."""
+    tokens: list[tuple[str, Any, int, int]] = []
+    end = start
+    while len(tokens) < most and (match := _TOKEN.match(text, end)):
+        raw, value = match[1], None
+        if raw == '"tool_calls"' and tokens[-1][0] in ("{", ",") and len(tokens) > 2:
+            break
+        if raw not in _MARKS:
+            try:
+                value = _DIRECT_DECODER.decode(raw)
+            except ValueError:
+                break
+        end = match.end()
+        tokens.append((raw, value, match.start(1), end))
+    return tokens, end
+
+
+class _Level(NamedTuple):
+    """An object or list that is open while a damaged batch is read."""
+
+    kind: str                              # batch, list, call, inner (a call in UseTool), object, array
+    last: str = ""                         # what came last in it: a key, ":", a value, "," or nothing yet
+    keys: frozenset[str] = frozenset()
+    key: str = ""
+    tool: str = ""
+    schema: int = 0
+
+
+class _Readings:
+    """The ways to read a damaged batch with marks (``{ } [ ] , :``) put in or left out. Every string and value stays, in
+    its order; each step is checked against the offered tools."""
+
+    def __init__(self, tokens: list[tuple[str, Any, int, int]], schemas: dict[str, dict[str, Any] | None]) -> None:
+        self.tokens = tokens
+        self.schemas = schemas
+        self.names = set(schemas)
+        self.parts: dict[int, dict[str, Any]] = {}  # by id()
+        self.last = max(i for i, token in enumerate(tokens) if token[0] not in _MARKS)
+        self.wrapped = any(token[1] == "UseTool" for token in tokens)
+        self.end = max((i for i, token in enumerate(tokens) if token[0] == "]"), default=0)  # of the list of calls
+        self.slots = any(a[0] in ("[", ",") and b[0] == "," for a, b in zip(tokens, tokens[1:]))
+        self.compact = not any(a[0] == "," and a[3] < b[2] for a, b in zip(tokens, tokens[1:]))
+
+    def only(self) -> tuple[list[str], list[tuple[str, dict[str, Any]]]] | None:
+        """The pieces and calls of the reading with the fewest edits, when no other one is within _MARGIN edits of it."""
+        tokens = self.tokens
+        nodes: dict[tuple[int, str], int] = {}  # what was written so far: the node before it, and a piece
+        path: list[tuple[int, str]] = [(0, "")]
+        seen: dict[Any, list[int]] = {}
+        found: dict[int, tuple[bool, list[str], list[tuple[str, dict[str, Any]]]]] = {}
+        # By edits; of equally many, those with a doubtful one last.
+        ranks: list[list[Any]] = [[] for _ in range(2 * (_EDITS + _MARGIN + 2))]
+        stop, steps = 2 * (_EDITS + 1), 0
+
+        def reach(rank: int, i: int, stack: tuple[_Level, ...], node: int, raw: str, beside: int) -> None:
+            if raw and (node := nodes.setdefault(key := (node, raw), len(path))) == len(path):
+                path.append(key)
+            ranks[rank].append((i, stack, node, beside))
+
+        reach(0, 1, (_Level("batch"),), 0, "{", 0)
+        for rank, reached in enumerate(ranks):
+            if rank >= stop:
+                break
+            for i, stack, node, beside in reached:  # it grows meanwhile
+                # Two different beginnings that go on alike are two readings if one is: more of them add nothing.
+                begun = seen.setdefault((i, stack, beside), [])
+                if node in begun or len(begun) > 1:
+                    continue
+                begun.append(node)
+                steps += 1
+                if steps > _READING_STEPS:
+                    return None
+                if i == len(tokens) and not stack:
+                    pieces, at = [], node
+                    while at:
+                        at, raw = path[at]
+                        pieces.append(raw)
+                    if node not in found and (calls := self._calls("".join(reversed(pieces)))):
+                        if found or rank < 2:  # an undamaged one was turned down for another reason
+                            return None
+                        found[node] = bool(rank % 2), pieces, calls
+                        stop = 2 * (rank // 2 + _MARGIN + 1)
+                    continue
+                more = rank + 2
+                if i < len(tokens):
+                    raw, value = tokens[i][:2]
+                    after = self._after(stack, raw, value) if stack else None
+                    if after is not None:
+                        reach(rank | self._suspect(stack[-1], raw, value), i + 1, after, node, raw, 2 if beside == 1 and raw not in _MARKS else 0)
+                    if raw in _MARKS:
+                        reach(more | self._lossy(stack, i, after is not None), i + 1, stack, node, "", beside)
+                for mark in self._marks(stack[-1]) if stack else "":
+                    after = self._after(stack, mark)
+                    if after is not None:
+                        reach(more | self._doubtful(stack[-1], i, mark, beside), i, after, node, mark, int(mark in ",:"))
+        for doubtful, pieces, calls in found.values():
+            return None if doubtful else (pieces, calls)
+        return None
+
+    def _calls(self, text: str) -> list[tuple[str, dict[str, Any]]]:
+        try:
+            return _checked_calls(_DIRECT_DECODER.decode(text)["tool_calls"], self.names, self.schemas)
+        except (ValueError, RecursionError):
+            return []
+
+    def _marks(self, level: _Level) -> str:
+        """The marks that can come next."""
+        listed = level.kind in ("list", "array")
+        close = "]" if listed else "}"
+        return {"": close + "{[" * listed, "key": ":", ":": "{[", "value": "," + close, ",": "{[" * listed}[level.last]
+
+    def _after(self, stack: tuple[_Level, ...], raw: str, value: Any = None) -> tuple[_Level, ...] | None:
+        """What is open after one more token, or None where it cannot stand."""
+        level, rest = stack[-1], stack[:-1]
+        listed = level.kind in ("list", "array")
+        if raw not in _MARKS:
+            if not listed and level.last in ("", ","):
+                if not isinstance(value, str) or value in level.keys or value not in self._keys(level):
+                    return None
+                return *rest, level._replace(last="key", key=value, keys=level.keys | {value})
+            if level.last not in (("", ",") if listed else (":",)):
+                return None
+            if level.kind in ("call", "inner"):
+                tool = self._tool(level, value)
+                return (*rest, level._replace(last="value", tool=tool)) if tool is not None else None
+            if level.kind not in ("object", "array"):
+                return None
+            return (*rest, level._replace(last="value")) if _checked_value(value, self._slot(level)) else None
+        if raw not in self._marks(level):
+            return None
+        if raw in ",:":
+            return *rest, level._replace(last=raw)
+        if raw in "{[":
+            inner = self._opened(level, raw)
+            return (*rest, level._replace(last="value"), inner) if inner else None
+        needed: Any = {"batch": ("tool_calls",), "call": ("name", "arguments"), "inner": ("name", "arguments")}.get(level.kind, ())
+        if level.kind == "object":
+            needed = self.parts[level.schema].get("required") or ()
+        return rest if level.keys.issuperset(needed) and (level.kind != "list" or level.last) else None
+
+    def _keys(self, level: _Level) -> Any:
+        if level.kind == "object":
+            return self.parts[level.schema]["properties"]
+        return ("tool_calls",) if level.kind == "batch" else ("name", "arguments", "id", "type")
+
+    def _tool(self, level: _Level, value: Any) -> str | None:
+        """The tool of a call object after one more plain value in it."""
+        if not isinstance(value, str) or level.key == "arguments":
+            return None
+        if level.key != "name":
+            return level.tool
+        return value if self.schemas.get(value) or value == "UseTool" and level.kind == "call" else None
+
+    def _slot(self, level: _Level) -> Any:
+        part = self.parts[level.schema]
+        return part["items"] if level.kind == "array" else part["properties"].get(level.key)
+
+    def _opened(self, level: _Level, mark: str) -> _Level | None:
+        """The object or list a mark opens here. None also when the schema does not say what belongs in it: then nothing
+        would tell a wrong reading from the right one."""
+        if level.kind == "batch":
+            return _Level("list") if mark == "[" else None
+        if level.kind == "list":
+            return _Level("call") if mark == "{" else None
+        if level.kind in ("call", "inner"):
+            if level.key != "arguments" or not level.tool or mark != "{":
+                return None
+            if level.tool == "UseTool" and level.kind == "call":
+                return _Level("inner")
+            slot = self.schemas[level.tool]
+        else:
+            slot = self._slot(level)
+        kind, inside = ("object", "properties") if mark == "{" else ("array", "items")
+        if not isinstance(slot, dict):
+            return None
+        fits = [part for part in slot.get("anyOf") or slot.get("oneOf") or [slot] if kind in _types(part)]
+        if len(fits) != 1 or not isinstance(fits[0].get(inside), dict):
+            return None
+        self.parts[id(fits[0])] = fits[0]
+        return _Level(kind, schema=id(fits[0]))
+
+    def _suspect(self, level: _Level, raw: str, value: Any) -> bool:
+        """Whether a token can stand there as written, but damage could hide in it: an empty list that lost its only item,
+        two numbers of a list that became one (`[10,1]`), or an "id" of the call that was an argument."""
+        if level.kind == "array":
+            return raw == "]" and not level.last or self.compact and raw[-1].isdigit() and len(raw.lstrip("-")) > 1
+        return level.kind in ("call", "inner") and level.last in ("", ",") and value in ("id", "type")
+
+    def _doubtful(self, level: _Level, i: int, mark: str, beside: int) -> bool:
+        """Whether putting ``mark`` in before token ``i`` is more than a lost mark: a string or value can be lost too.
+        ``beside`` is 2 after a string that already has a new comma or colon before it."""
+        if mark == "}":
+            return not level.last
+        if mark in "[]":  # a list can have lost items with it, or the reply was cut in it
+            return True
+        if mark == "{":
+            # Without a key after it all it held is gone. A second call run together with one in UseTool can have been meant
+            # for UseTool too.
+            return self.tokens[min(i, self.last + 1)][0] in _MARKS or level.kind not in ("list", "call", "inner") or level.kind == "list" and self.wrapped
+        if beside == 2 or i == len(self.tokens) or level.kind == "array":
+            return True
+        left, right = self.tokens[i - 1], self.tokens[i]
+        if left[0] in _MARKS or right[0] in _MARKS:
+            return False
+        # Without a blank between them they can be one string with a quote in it.
+        return left[3] == right[2] or mark == ":" and (right[1] in self._keys(level) or right[1] in ("name", "arguments"))
+
+    def _lossy(self, stack: tuple[_Level, ...], i: int, fits: bool) -> bool:
+        """Whether leaving token ``i`` out hides more than a surplus mark. An empty slot is one only between whole calls: in
+        arguments, or where they can have ended, it can be a lost value."""
+        level = stack[-1] if stack else _Level("")
+        raw = self.tokens[i][0]
+        after = self.tokens[i + 1][0] if i + 1 < len(self.tokens) else "}"
+        if raw == ",":
+            slot = i
+            while self.tokens[slot - 1][0] == ",":
+                slot -= 1
+            before = self.tokens[slot - 1][0]
+            return level.kind not in ("batch", "list") or before not in ("{", "[", "}") or before == "}" and slot == i and after not in ("}", "]", ",")
+        if raw == ":":  # "name": "x": "arguments"
+            return level.kind not in ("call", "inner") or level.key != "name" or level.last != "value" or after != '"arguments"'
+        if raw == "}" and i < self.end:  # where a call belongs, or beside an empty slot, it can be all that is left of one
+            first = i
+            while self.tokens[first - 1][0] == "}":
+                first -= 1
+            if self.slots or self.tokens[first - 1][0] in ("[", ","):
+                return True
+        return raw in "{[" or i < self.last and fits
+
+
+def _only_reading(text: str, tools: list[OpenAITool], quiet: bool = False) -> tuple[list[ToolCall], str]:
+    """The calls of a batch that ends the reply and lost or gained marks, when exactly one reading of it checks out, and
+    the prose before it (:class:`_Readings`). Asked last, after every other reader left the batch as text.
+
+    It must be the reply's first call, with nothing after it, and with no prose or an announced action before it
+    (:func:`_shown`): on the line of that prose (then without a ``</tool>``), or on a line of its own that is not indented.
+    A string that looks as if it was never escaped, or the same call twice, keeps it text."""
+    end = len(text.rstrip())
+    tagged = text.endswith("</tool>", 0, end)
+    if tagged:
+        end = len(text[:end - len("</tool>")].rstrip())
+    first = _CALL_START.search(text) if text.endswith(("]", "}"), 0, end) else None
+    if not first or not _ENVELOPE.match(text, first.start()):
+        return [], ""
+    prose = text[:first.start()]
+    if tagged and (lead := prose.rstrip("\r\n")).endswith("<tool>"):
+        prose = lead.removesuffix("<tool>")
+    line = prose.rpartition("\n")[2]
+    if line.isspace() or line and tagged:
+        return [], ""
+    tokens, stop = _tokens(text, first.start(), _READING_TOKENS)
+    if stop != end or any(raw[0] == '"' and "\\" in raw and _NOT_ESCAPED.search(raw[1:-1]) for raw, *_ in tokens):
+        return [], ""
+    # Its closers can belong to a bracket that is open in the prose.
+    if _shown(prose := prose.strip()) or not _brackets_closed(prose, len(prose), [], strays=True):
+        return [], ""
+    only = _Readings(tokens, _schemas(tools, unique=True)).only()
+    if not only:
+        return [], ""
+    pieces, calls = only
+    if len({(name, json.dumps(args, sort_keys=True)) for name, args in calls}) < len(calls):
+        return [], ""
+    if not quiet:
+        now, was = (Counter(raw for raw in raws if raw in _MARKS) for raws in (pieces, (token[0] for token in tokens)))
+        marks = [f'{n} {what} "{mark}"' for what, some in (("missing", now - was), ("surplus", was - now)) for mark, n in some.items()]
+        log.info("read a damaged tool batch the only way that checks out (%s): %s", ", ".join(marks) or "misplaced marks",
+                 ", ".join(name for name, _ in calls))
+    return [ToolCall(name, args) for name, args in calls], re.sub(r"\n{3,}", "\n\n", prose)
+
+
+def _torn_apart(text: str, start: int, spans: list[tuple[int, int]], names: set[str]) -> tuple[int, int] | None:
+    """The span of the batch at ``start`` when its strings are whole and only some of its calls were read (at ``spans``). One
+    to a tool that is not offered doesn't count: it is dropped from an intact batch too."""
+    tokens, _ = _tokens(text, start)
+    # A blank line after a bracket ends it.
+    ends = (i for i in range(1, len(tokens)) if tokens[i - 1][0] in ("}", "]") and text.count("\n", tokens[i - 1][3], tokens[i][2]) > 1)
+    tokens = tokens[:next(ends, len(tokens))]
+    while tokens and tokens[-1][0] not in ("}", "]"):
+        tokens.pop()
+    end = tokens[-1][3] if tokens else start
+    first, last = bisect.bisect_right(spans, (start, len(text))), bisect.bisect_left(spans, (end,))
+    if first == last or last < len(spans) and text.find('"tool_calls"', end, spans[last][0]) < 0:
+        return None  # none of its calls was read, or it can go on after the blank line
+    closers = 0
+    while tokens[-1 - closers][0] in ("}", "]", ",", ":"):
+        closers += 1
+    if all(token[0] != "]" for token in tokens[len(tokens) - closers:]):
+        return None  # one without its ] was cut, or is a mention
+    more = _MORE.search(text, _QUOTES.match(text, end).end())
+    if more and not _BLANK_LINE.search(text, end, more.start()):
+        return None  # a damaged string hides the rest of it
+    left, at = [], first
+    for raw, _, i, _ in tokens:
+        while at < last and spans[at][1] <= i:
+            at += 1
+        if raw not in _MARKS and (at == last or i < spans[at][0]):
+            left.append(raw)
+    # The name and keys of a UseTool whose call was read don't count either, also when its "name" is gone.
+    called = [name[1:-1] for key, name, after in zip(left, left[1:], [*left[2:], ""])
+              if key == '"name"' and name[0] == '"' and name != '"arguments"' or name == '"UseTool"' and after == '"arguments"']
+    known = sum(name != "UseTool" and _resolve(name, names, quiet=True) is not None for name in called)
+    return (start, end) if known or left.count('"arguments"') > len(called) else None
+
+
 def _name_args(obj: Any, *, bare: bool) -> tuple[str, dict[str, Any]] | None:
     """``(name, arguments)`` of a call-shaped object, whatever the name.
 
@@ -2201,6 +2527,7 @@ def _json_calls(
     encoded = r'\"tool_calls\"' in text
     later = -1  # a batch at the end that is read on its own
     torn = False  # after an object that was not read: what follows can stand in one of its strings
+    unwhole: list[int] = []  # where a batch starts that did not parse
     pos = text.find("{")
     while pos != -1:
         # Escaped quotes can make every brace inside this string look open through EOF.
@@ -2360,6 +2687,8 @@ def _json_calls(
             # nothing, or a real call after it would leak.
             close = None
             torn = torn or bool(_CALL_START.match(text, pos))
+            if envelope and pairs:
+                unwhole.append(pos)
             if pos >= broken[1] and _CALL_START.match(text, pos):
                 raw_ends = _raw_ends(text) if raw_ends is None else raw_ends
                 close = raw_ends.get(pos)
@@ -2405,6 +2734,12 @@ def _json_calls(
         elif calls or chains:
             rejected.append((pos, end, _MID_SENTENCE))
         pos = text.find("{", end)
+    # All calls of a batch or none.
+    calls_at = sorted((f.start, f.end) for f in found) if unwhole else []
+    if apart := [span for start in (unwhole if found else ()) if (span := _torn_apart(text, start, calls_at, names))]:
+        found = [f for f in found if (k := bisect.bisect_right(apart, (f.start, len(text))) - 1) < 0 or f.start >= apart[k][1]]
+        data.extend(apart)
+        rejected.extend((*span, _TORN) for span in apart)
     if not runs:
         return found
     # All of a batch or nothing: also the calls of its list that were already read.
@@ -2543,7 +2878,7 @@ def _find(
         inside = [c for c in calls if start <= c.start and c.end <= end]
         if inside and _prose_after(text, end, markup) > PROSE_LIMIT:
             rejected += [(c.start, c.end, "it is in a fenced example followed by prose") for c in inside]
-            calls = [c for c in calls if c not in inside]
+            calls = [c for c in calls if not (start <= c.start and c.end <= end)]
 
     # Each JSON call, not only the last: an example mid-answer ran beside a real call at the end (before 2026-12-18).
     # Prose after a call only grows towards the start, so the first late one from the end makes all before it late.
@@ -2552,7 +2887,7 @@ def _find(
         if _prose_after(text, last, markup + between) > PROSE_LIMIT:
             late = [c for c in loose if c.end <= last]
             rejected += [(c.start, c.end, f"more than {PROSE_LIMIT} chars of prose follow it") for c in late]
-            calls = [c for c in calls if c not in late]
+            calls = [c for c in calls if c.native or c.end > last]
             break
 
     calls.sort(key=lambda c: c.start)
@@ -2678,8 +3013,8 @@ def split_tool_calls(text: str, tools: list[OpenAITool], *,
                 calls, content = _tagged_batch(text, tools, head)
             except (ValueError, RecursionError):
                 calls = []
-            if calls:
-                return calls, content
+            if calls or (only := _only_reading(text, tools))[0]:
+                return (calls, content) if calls else only
         if names := tool_names(tools):
             _warn_leftovers(text, names, [], [])
         return [], text
@@ -2701,11 +3036,15 @@ def split_tool_calls(text: str, tools: list[OpenAITool], *,
     # With `"arguments":"key":` the item's `}}` looks like the end of the envelope. Even when
     # recovery is disabled, never let the ordinary readers pick out later siblings or nested markup.
     if tools and _MISSING_ARGS_OPEN.search(text) and _CALL_START.search(text):
+        if allow_missing_args_open and (only := _only_reading(text, tools))[0]:
+            return only
         if names := tool_names(tools):
             _warn_leftovers(text, names, [], [])
         return [], text
     calls, markup, rejected, dropped = _find(text, tools, pairs=allow_missing_args_open)
     native_spans = [s for s in markup if _NATIVE.fullmatch(text, *s)]
+    if tools and allow_missing_args_open and not calls and not native_spans and (only := _only_reading(text, tools))[0]:
+        return only
     # Every kept call and every duplicate of one; a call the guards dropped stays as text.
     kept_out = {(start, end) for start, end, _ in rejected}
     removed = sorted({s for s in markup if s not in kept_out})

@@ -76,7 +76,11 @@ def test_a_missing_colon():
     for item in (LS.replace('"arguments": ', '"arguments" '), LS.replace('"name": ', '"name" '), LS.replace('"timeout": ', '"timeout"')):
         assert split(PROSE + " " + batch(item, COUNT)) == (TWO, PROSE)
         assert split(batch(COUNT, item)) == (TWO[::-1], "")
-        stays(PROSE + " " + batch(item, item.replace("ls", "dir"), COUNT))
+        twice = PROSE + " " + batch(item, item.replace("ls", "dir"), COUNT)
+        if '"timeout"5' in item:  # without a blank it can be one string
+            stays(twice)
+        else:
+            assert split(twice) == ([TWO[0], ("run_shell", {"command": "dir", "timeout": 5}), TWO[1]], PROSE)
         assert split(batch(item, COUNT), allow_missing_args_open=False) == ([], batch(item, COUNT))
     item = nested("set_notes", {"entries": [{"label": "a", "text": "b"}]}).replace('"text": ', '"text" ')
     assert split(batch(item, COUNT)) == ([("set_notes", {"entries": [{"label": "a", "text": "b"}]}), TWO[1]], "")
@@ -92,9 +96,7 @@ REFUSED = {
     "a comma and the colon of the next key": LS.replace('"run_shell", "arguments": ', '"run_shell" "arguments" '),
     "the same on a new line": LS.replace('"run_shell", "arguments": ', '"run_shell"\n "arguments"\n '),
     "the same between arguments": LS.replace('"ls", "timeout": ', '"ls" "timeout" '),
-    "a comma and a colon": LS.replace('"run_shell", ', '"run_shell" ').replace('"timeout": ', '"timeout" '),
     "two commas in one call": call("run_script", lang="python", code="x", timeout_ms=5).replace(", ", " "),
-    "a comma and a brace": NO_COMMA[:-1],
     "a comma, then a colon": LS.replace('"ls", "timeout": ', '"ls" "timeout": 5, "x" '),
     "a comma, then a bare word": LS.replace('"ls", "timeout": 5', '"ls" "timeout": five'),
     "a comma, then a bare quote": call("run_shell", timeout=5, command='say "hi" now').replace("5, ", "5 "),
@@ -122,7 +124,6 @@ def test_no_call_of_the_batch_runs_when_the_comma_is_in_a_later_one():
         stays(batch(COUNT, REFUSED[item]))
         stays(batch(COUNT, REFUSED[item], LS))
     assert split(batch(NO_COMMA, COUNT), allow_missing_args_open=False) == ([], batch(NO_COMMA, COUNT))
-    assert split(batch(NO_COMMA, NO_COMMA.replace("ls", "dir"))) == ([], batch(NO_COMMA, NO_COMMA.replace("ls", "dir")))
 
 
 def test_a_batch_that_already_ran_whole_gives_the_same_calls():

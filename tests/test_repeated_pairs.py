@@ -141,7 +141,7 @@ def test_a_bad_member_rejects_the_whole_batch(bad):
 @pytest.mark.parametrize("sibling", [
     "null", "7", "[]", "{}", f"[{item(A)}]", f"[{item(B, C)}]", '{"name": "read_file"}',
     '{"name": "read_file", "arguments": {}}', '{"name": "unknown", "arguments": {}}', item(D)[:-1],
-    '{"name": "read_file", "arguments": {"path": "z"}, "why": "x"}', '{"name": "read_file": "arguments": {"path": "z"}}',
+    '{"name": "read_file", "arguments": {"path": "z"}, "why": "x"}',
     '{"name": "read_file": {"path": "z"}}', '{"name": "set_list", "arguments": {"updates": [' + item(A, B) + ']}}',
 ])
 def test_a_bad_sibling_rejects_the_whole_batch(sibling):
@@ -158,13 +158,12 @@ def test_needs_every_tool_offered_with_a_schema():
 
 
 @pytest.mark.parametrize("text", [
-    batch(item(A, B), item(D)).replace("}, {", gap) for gap in ("},, {", "} {", "}: {", "}, null, {")
+    batch(item(A, B), item(D)).replace("}, {", gap) for gap in ("}: {", "}, null, {")
 ] + [
     batch(item(A, B), item(D), tail=tail) for tail in (
-        "", ",", ", ]", ", , ]}", "}", "}}", "]]", "]}}", "]}]", "]},", "]} done", "]}\nThen I compare them.",
+        "", ",", "}", "}}", "]},", "]} done", "]}\nThen I compare them.",
         "], " + item(C) + "]}", "]}, " + item(C), "] " + item(C), ', "why": 1]}', '], "why": 1}')
-] + [batch(item(A, B)).replace("[", "[, ", 1), batch(item(A, B)).replace("{", "{, ", 1),
-     batch(item(A, B)).replace("{", '{"id": 1, ', 1)])
+] + [batch(item(A, B)).replace("{", '{"id": 1, ', 1)])
 def test_only_the_wrappers_own_brace_may_be_missing(text):
     stays(text)
 
@@ -306,8 +305,17 @@ def test_a_lead_in_that_shows_something_stays_text(prose, run):
         stays(prose + gap + run)
 
 
+ANNOUNCED = ["Reading them now: ", "Now let me read `a.em`: "]
+
+
+@pytest.mark.parametrize("prose", ANNOUNCED)
+def test_an_announced_action_on_the_line_of_the_batch(prose):
+    assert split(prose + RUN) == ([A, B, D], prose.strip())  # tests/test_only_reading.py
+    assert split(prose + RUN, allow_missing_args_open=False) == ([], prose + RUN)
+
+
 @pytest.mark.parametrize("where", [
-    *SHOWN.values(), "Now let me read `a.em`.\n\n```json\n@\n```", "Now let me read `a.em`: @", "Now let me read `a.em`:\n\n> @",
+    *(where for where in SHOWN.values() if where.removesuffix("@") not in ANNOUNCED), "Now let me read `a.em`.\n\n```json\n@\n```", "Now let me read `a.em`:\n\n> @",
     "```json\n@\n```", "```json\n@", "```\n@", "```\nnotes\n\n@", "~~~json\n@", "~~~\nnotes\n\n@",
     "Mind the ` here:\n```\n@",
     "Done. @", "> @", '"@"', "'@'", '"\n@', "`\n@", "> Quoted\n@", "Example:\n@", "For example:\n\n@",

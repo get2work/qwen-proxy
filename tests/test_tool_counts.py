@@ -141,10 +141,10 @@ async def test_code_counts_the_calls_in_the_reply_not_the_gateway_fragments(fake
 
 
 async def test_a_repaired_call_counts_once_alongside_ordinary_calls(monkeypatch):
-    from test_mlx_repair import BAD, LOOKUP as REPAIR_TOOL, MASK, answer, sse
+    from test_mlx_repair import LOOKUP as REPAIR_TOOL, MASK, UNSURE, answer, sse
 
     monkeypatch.setattr(mlx_support, "_external", AsyncMock(return_value=MASK))
-    async with serve(qwen_sse(BATCH), sse(answer(BAD)), mlx_mode="external") as http:
+    async with serve(qwen_sse(BATCH), sse(answer(UNSURE)), mlx_mode="external") as http:
         assert returned(await http.post(CHAT, json=BODY), False) == 2
         await check_total(http, 2)
         repaired = await http.post(CHAT, json={**BODY, "tools": [REPAIR_TOOL]})
