@@ -329,6 +329,17 @@ def test_the_verdict_is_the_error_of_the_account_that_is_back_first():
     assert model_limit().usable_at is None                                # the class itself is untouched
 
 
+def test_a_block_that_ends_first_is_told_as_the_limit_of_another_account():
+    now = time.time()
+    block = Trouble("block", QwenBlocked("blocked", retry_after=300, retry_at=now + 300), now + 300)
+    limits = {A: Trouble("chat_limit", quota(now + 7200), now + 7200), B: block, C: Trouble("model_limit", model_limit(now + 3600), now + 3600)}
+    answer = error_response(rotation.verdict("g", limits, A))
+    assert answer.status_code == 429 and b"model_quota_exhausted" in answer.body and 298 <= int(answer.headers["Retry-After"]) <= 300
+    for others in ({}, {A: Trouble("captcha", CaptchaRequired("x"))}, {A: Trouble("disabled", QwenError("off"))}):
+        blocked = error_response(rotation.verdict("g", {**others, B: block}, A))
+        assert blocked.status_code == 503 and b"qwen_blocked" in blocked.body
+
+
 def test_an_unknown_time_counts_as_a_quarter_of_an_hour_and_a_captcha_comes_last():
     now = time.time()
     one = turn(A, B, rules=ALL)

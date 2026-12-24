@@ -123,3 +123,14 @@ async def test_with_rotation_off_the_whole_history_goes_to_the_web_as_ever(world
     [sent] = world.a.sent
     assert rollover.SUMMARY_LABEL not in text_of(sent) and prompt_chars(text_of(sent)) > CAP
     assert asked(codes) == (1, 0, 0) and world.b.sent == [] and "moves" not in row()
+
+
+@BOTH
+async def test_a_limit_here_and_a_block_there_are_one_429_with_the_time_the_block_ends(world, stream):  # noqa: F811
+    world.a.chat_out = True
+    web(ID_B).captcha.block(300, "300")
+    for _ in range(2):                                                              # found now, then known
+        reply = await ask(world, stream=stream)
+        assert (reply.status_code, error(reply)["code"]) == (429, "quota_exhausted"), reply.text
+        assert 0 < int(reply.headers["Retry-After"]) <= 300 and "two until" in reply.text
+    assert len(world.a.sent) == 1 and world.b.sent == []

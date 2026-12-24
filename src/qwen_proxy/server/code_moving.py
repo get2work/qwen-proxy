@@ -34,7 +34,9 @@ from ..code import router
 from ..code.backend import CodeQuotaExhausted
 from ..code.router import Instruction, Unserved, WebStream, current_mode, fresh_pct, in_time, note_route, wanted
 from ..contracts import DEFAULT_MODEL, ChatBackend, ErrorEvent, StreamEvent
-from ..errors import AccountDisabled, AccountError, AccountsUnreadable, AuthError, ConversationTooLong, ProjectError, QwenError
+from ..errors import (
+    AccountDisabled, AccountError, AccountsUnreadable, AuthError, ConversationTooLong, ProjectError, QwenBlocked, QwenError,
+)
 from ..model_info import prompt_chars
 from ..models import parse_model_id
 from ..projects import ProjectDetails, ProjectRef
@@ -160,7 +162,7 @@ class _NextToWeb:
         back = exc.usable_at or rotation._back_at(exc, now)
         here = {replace(m, label=f"{m.label} (Qwen Code)"): t for m, t in self.troubles.items()}
         first = min((t.back_at for t in here.values() if t.back_at is not None), default=None)
-        if first is not None and (back is None or first < back):
+        if first is not None and (back is None or first < back or isinstance(exc, QwenBlocked)):
             met = dict(self.web.turn.troubles) if self.web is not None else {}
             own = Member(web.id or accounts.DEFAULT, web.label)
             return rotation.verdict(self.group, {**(met or {own: Trouble(event or "too_long", exc, back)}), **here})

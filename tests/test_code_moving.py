@@ -384,8 +384,9 @@ async def test_fallback_needs_every_web_account_of_the_group_to_be_down(world, c
         yield
 
     world.a.stream = refuses
-    reply = await ask(world, *talk("y"), stream=stream)                             # nobody is left: the block, back first
-    assert error(reply)["code"] == "qwen_blocked" and 0 < int(reply.headers["Retry-After"]) <= 300
+    reply = await ask(world, *talk("y"), stream=stream)                             # nobody is left: the block ends first
+    assert (reply.status_code, error(reply)["code"]) == (429, "insufficient_quota"), reply.text
+    assert 0 < int(reply.headers["Retry-After"]) <= 300
     assert asked(codes) == (1, 2, 0) and world.a.sent == []
 
 

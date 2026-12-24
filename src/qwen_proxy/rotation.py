@@ -438,14 +438,18 @@ def _back_order(trouble: Trouble) -> float:
 def verdict(group: str, troubles: Mapping[Member, Trouble], own: Member | None = None,
             clock: Callable[[], float] = time.time) -> QwenError:
     """The error of the account that is back first, of its own class and with that time (``usable_at``), naming what keeps
-    the others. ``own``: whose error is told when nobody knows a time."""
+    the others. ``own``: whose error is told when nobody knows a time. A block that ends first is told as the limit of another
+    account, when one is at a limit: the group as a whole is not blocked, and a client treats a 429 as something to wait for."""
     if not troubles:
         return AccountError(f"group {group} has no account for this request")
     chosen = min(troubles.values(), key=_back_order)
     if chosen.back_at is None and own in troubles:
         chosen = troubles[own]
+    back = chosen.back_at
+    if isinstance(chosen.error, QwenBlocked):
+        chosen = min((t for t in troubles.values() if isinstance(t.error, RateLimited)), key=_back_order, default=chosen)
     error = _copy(chosen.error)
-    error.usable_at = chosen.back_at
+    error.usable_at = back
     if len(troubles) > 1:
         each = ", ".join(f"{m.label} {_says(t, clock())}" for m, t in troubles.items())
         error.message += f"; no account of group {group} can take it now ({each})"
