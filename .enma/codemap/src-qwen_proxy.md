@@ -546,6 +546,34 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/captcha.py"
+symbol: "_Way"
+ordinal: 0
+kind: "how"
+text: "Two per account (CaptchaState._window, _phone), each on its own: when the person was last told of which captcha (tab id and kind). due(): a new captcha at once; never while one is on its way; the same one after _TELL_EVERY (3 minutes) when it got through, after _TELL_AGAIN (15 s) when it failed; a request that just begins to wait (came) tries a failed one at once, and tells once more when the captcha's time ran out since. Only a task that ends in exactly True counts as got through; start(None) means there is nothing to send (no topic) and counts too. The window's task never returns True: FRONT.came sets reached. The sound has no such limit. CaptchaState.gone() starts afresh: solved, blocked, browser closed, or look_again. Tests: test_captcha_told.py."
+hash: "span2:dee25b78c102e302"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "_Way"
+ordinal: 0
+kind: "how"
+text: "Two per account (CaptchaState._window, _phone), each on its own: when the person was last told of which captcha (tab id and kind). due(): a new captcha at once; never while one is on its way; the same one after _TELL_EVERY (3 minutes) when it got through, after _TELL_AGAIN (15 s) when it failed; a request that just begins to wait (came) tries a failed one at once, and tells once more when the captcha's time ran out since. Only a task that ends in exactly True counts as got through; start(None) means there is nothing to send (no topic) and counts too. For the window FRONT.came sets reached, as _tell's own task (_raise) returns nothing. The sound has no such limit. CaptchaState.gone() starts afresh: solved, blocked, browser closed, or look_again. Tests: test_captcha_told.py."
+hash: "span2:dee25b78c102e302"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
 symbol: "_hard_block"
 ordinal: 0
 kind: "how"
@@ -634,6 +662,18 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/captcha.py"
+symbol: "_tell"
+ordinal: 0
+kind: "how"
+text: "The one place that raises the window and alerts the phone for a captcha; called by a request that begins to wait (came=True), then again and again by the keeper, or by the waiting request itself when there is none. Both go out in tasks of their own in an empty context, so a client that leaves at once cuts nothing off. The tab is known by target_id: a new connection to it is no new captcha. A window that another account's covered since (FRONT.covered) is raised for a new request although it is not due; one that is not due still claims its place in FRONT. No phone alert for a block. A login has its own path (relogin.py). Tests: test_captcha_told.py, test_captcha_chain.py."
+hash: "span2:051245ec09a1f6f4"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
 symbol: "_verdict"
 ordinal: 0
 kind: "trap"
@@ -658,6 +698,24 @@ hash: "span2:b6ce30dd631b1e6b"
 quote: "quote:244f51524ec90b05"
 written: "2026-12-24"
 commit: "389bc71"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "attend"
+ordinal: 0
+kind: "how"
+text: "A request that has only the person attends until leave(); one that goes on elsewhere (`now`, or `wait` with another account to go to) does not. For a left_over captcha (its 3 minutes are over and nobody waits) it wakes the keeper, whose sound starts again. The window and the phone are not its work: wait_for_human calls _tell(came=True) right after it. After the wait the captcha is only kept again and gives the front free. Tests: test_captcha_again.py, for every way in and out."
+evidence: "`if self.left_over and self._calls is not None:`"
+hash: "span2:70b64ab642260491"
+quote: "quote:1b1de6723046d073"
+written: "2026-12-24"
+commit: "d621e8e"
 by: "coder"
 ---
 
@@ -715,6 +773,22 @@ hash: "span2:247b9201801b4468"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "hand_to_human"
+ordinal: 0
+kind: "how"
+text: "begin resets _handed only at zero waiters; hand_to_human returns True and increments handed_to_human once per episode. wait_for_human uses the return to note the captcha at BREAKER, and to tell the person also for a turn that leaves for another account (_tell for `handed or how is None`). How often the window and the phone are used is not decided here but by _Way.due: clients that give up and ask again begin a new episode each time, of the same captcha. Tests: test_phone_alert.py, test_captcha_told.py."
+hash: "span2:247b9201801b4468"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
 ---
 
 ---
@@ -726,6 +800,34 @@ text: "Only with QWEN_PROXY_ROTATE on and QWEN_PROXY_ROTATE_CAPTCHA not `never` 
 hash: "span2:dc9eb29e4a5f12f4"
 written: "2026-12-24"
 commit: "389bc71"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "keep"
+ordinal: 0
+kind: "how"
+text: "Only with QWEN_PROXY_ROTATE on and QWEN_PROXY_ROTATE_CAPTCHA not `never` (_kept()): a task (_keep) counts as a waiter until the captcha is gone, so CaptchaState.pending stays True after the requests left (also seen by QWEN_CODE_MODE=fallback and the stall guard). While there is one, it alone sounds, and tells the person again when it is due (_tell), until the time is over and nobody waits. A keeper whose tab is gone is replaced (_dismiss, which keeps what the person was told). BrowserTransport.close ends it through forget(), which forgets that too. With `never` there is no task: each request sounds and calls _tell itself, over the same per-account _Way. Tests: test_moving_captcha.py, test_captcha_again.py, test_captcha_told.py."
+hash: "span2:579a0420fff055aa"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "look_again"
+ordinal: 0
+kind: "how"
+text: "Called by BrowserTransport._start right before each request to Qwen. When clients gave up, nobody watches the captcha they left; without this look a new captcha of the same kind in the same tab would count as the one already told, and stay silent for up to 3 minutes. Only when something was told and nobody watches (not pending, or left_over), so an ordinary send costs no evaluate. It only reads the page, and a look that fails neither stops the request nor forgets anything. Tests: test_captcha_told.py -k \"nobody_saw or look_that_fails\"."
+hash: "span2:1241489318767216"
+written: "2026-12-24"
+commit: "d621e8e"
 by: "coder"
 ---
 
@@ -1455,6 +1557,22 @@ hash: "span2:4505e5eee9f8e5a8"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/front_window.py"
+symbol: "Front"
+ordinal: 0
+kind: "how"
+text: "notify.focus_chrome asks claim(); when it is not that account's turn, _follow raises it later (_raised, notify.bring_forward; it registers its task at the captcha's _Way, so a request that comes meanwhile starts no second one). _need ranks: 2 a captcha or login the person can solve, 1 a hard block or a captcha that is only kept any more (CaptchaState.left_over), 0 nothing. The one in front stays until it is over or another ranks higher. asked=True (Show the browser) always wins. came(): bring_forward says the window is really there, which starts the captcha's 3-minute pause, for a click too; covered(): another account's came since. What only brings a tab forward without needing the person asks free(). conftest clears FRONT. Tests: test_front_window.py, test_captcha_again.py, test_captcha_told.py."
+hash: "span2:02ec156341a42712"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
 ---
 
 ---
@@ -1493,6 +1611,58 @@ see_also: "tests/test_keep.py (test_every_split, test_split_wrapper_whitespace_i
 hash: "span2:dc4c006249087688"
 written: "2026-12-20"
 commit: "29392b1"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/live_check.py"
+kind: "where"
+text: "The live-test kit for a person with two real accounts: `python3 -m qwen_proxy.live_check CHECK`, guide docs/LIVE_TEST.md. CHECKS maps each command to its Kit method; `all` does PLAN. A client of the running proxy over HTTP that nothing in the server imports. Kit.send asks Qwen through the proxy and stops everything at the first limit or captcha; allow() asks the person before each step that sends; every message begins with MARK, by which `undo` finds the chats again (our_chats). It changes no setting itself: click() says what to click on the dashboard and looks whether it is so. Whose login answered is never taken from the proxy alone: the person looks in each Chrome (in_chrome), and a check with eyes=True cannot pass without that. Tests: test_live_check.py."
+hash: "shape2:78f9d9db603b63eb"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/live_check.py"
+symbol: "add"
+ordinal: 0
+kind: "trap"
+text: "`text` goes into the file to send as it stands: only `values` pass harmless(). So text (also of good, bad, unsure, note, either, asked, and of Stop) must be a sentence written out in this file, never an f-string or anything read from the proxy, a page or the person. test_every_sentence_of_a_result_is_written_out_in_the_source looks at every call by its syntax tree; it knows the methods by name (TEXTS there), so a new method that makes a line must be added to it. What the person alone may see goes to mine() (Stop: mine=)."
+evidence: "`shown = {name: harmless(value) for name, value in values.items()}`"
+hash: "span2:ba553776d39790b2"
+quote: "quote:20644fea99aacab9"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/live_check.py"
+symbol: "harmless"
+ordinal: 0
+kind: "how"
+text: "The only gate for a value into the text that the person sends: numbers under 10 million (a longer one could be a phone number or an id), datetime objects, yes/no, lists of these, and exactly the words of HARMLESS (error codes, setting names, model ids, events). Everything else is shown as OTHER. An allow list, so nothing is cleaned or cut out. A time from the proxy goes through moment() first, as its text would be refused. A new word that a result needs goes into HARMLESS, never around it. Tests: test_live_check.py -k \"harmless or nothing_private\"."
+evidence: "`return value if isinstance(value, str) and value in HARMLESS else OTHER`"
+hash: "span2:86de204108ee1b5c"
+quote: "quote:815b54c140ce77c3"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/live_check.py"
+symbol: "save"
+ordinal: 0
+kind: "how"
+text: "Writes two files after every step: send-this-*.txt from text() (the head, each check's result and its lines), and only-for-you-*.txt from Check.own, which also has names, addresses and error texts. only-for-you-state.json beside them keeps the chats that were made, the old values of changed settings and whose account is whose between two starts. text() must never read Check.own."
+evidence: "`_write_atomic(self.to_send, self.text() + \"\\n\")`"
+hash: "span2:6f6b1a579d630053"
+quote: "quote:965b0346f8b9ddc0"
+written: "2026-12-24"
+commit: "d621e8e"
 by: "coder"
 ---
 
@@ -1559,6 +1729,18 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/notify.py"
+symbol: "bring_forward"
+ordinal: 0
+kind: "how"
+text: "Three answers: True, the window was raised (FRONT.came, which starts the pause before the person is told again); False, the system is known not to have done it (tried again after 15 s, or by the next request); None, another window took the front meanwhile, so nothing was tried and nothing failed (Front._follow does not repeat it). focus_chrome drops the answer: a caller that needs to know calls this one. In _focus_in_order only an exact False of _focus_os_window counts as failed, so a fake that returns None is a success. Tests: test_front_window.py, test_captcha_told.py, test_b_notify.py."
+hash: "span2:f24845e4d031f07f"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/payload.py"
 symbol: "_tool_clarification"
 ordinal: 0
@@ -1580,6 +1762,30 @@ hash: "span2:cc8ee0645396b11b"
 written: "2026-12-19"
 commit: "afe2c42"
 by: "core"
+---
+
+---
+file: "src/qwen_proxy/phone_alert.py"
+symbol: "schedule"
+ordinal: 0
+kind: "how"
+text: "Starts send() in a task of its own and returns it: True once the ntfy server took the alert (2xx), False otherwise, never an exception; None when there is no topic (or no task could be made). captcha._tell waits for that result to know whether to try again; relogin.py ignores it. No retry here. app.shutdown cancels what is still out (close). Tests: test_phone_alert.py, test_captcha_told.py."
+hash: "span2:b402cb37bbdf0844"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/phone_alert.py"
+symbol: "send"
+ordinal: 0
+kind: "how"
+text: "The alert goes through somebody else's server: title and body are fixed sentences, and the link (_click, only with a WireGuard tunnel and the dashboard on) names an added account by its opaque id, never by label or email. Neither an exception nor the server's answer is logged. No redirects, cookies or proxy settings of the system; 4 s in all. Tests: test_phone_alert.py, test_captcha_chain.py."
+hash: "span2:e19649731a6db045"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
 ---
 
 ---
@@ -2345,6 +2551,24 @@ quote: "quote:7d51c9bd7b068db5"
 written: "2026-12-23"
 commit: "ce96ca2"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_Scanner"
+ordinal: 0
+kind: "how"
+text: "One per _find, shared by _legacy_calls and _json_calls. object_end(start) runs _scan forward over _SCANNED once and caches (exclusive end, missing } count) or None (EOF in a string) for repeats of the first start. The second DISTINCT start triggers _build once over the whole reply's quote/backslash/brace positions x (OUT/IN/ESC); later queries use that table. envelope passes failed, guarded, short and repair to _balanced. repair (= _find's pairs) lets any number of calls lack their own }; short holds the starts that needed more than _REPAIRS brackets, a call's own } among them, repaired or not; they are not in guarded unless something else guards them. repaired is the text of the LAST envelope _read_object read, with the brackets put back: _json_calls takes it right after that read, for _misread. repeats(start) finds real repeated name/arguments pairs (_PAIR then _PAIR_AGAIN, also cut inside the second), listed once per reply; pairs inside a closed pair's arguments are skipped as data. closing() lists once every unescaped quote before , } or ]; steps is the work left for _quote_readings, shared by all envelopes of the reply. Tests: test_tool_envelopes.py -k \"scan_table or long_unclosed\", test_repeated_pairs.py, test_inner_quotes.py -k \"time or quick\"."
+evidence: "`self.repaired = \"\"  # the last envelope read, with the brackets put back`"
+hash: "span2:94282ddd5d7d5dd9"
+quote: "quote:444536980e44ab30"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
 ---
 
 ---
@@ -2479,6 +2703,32 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/tools.py"
+symbol: "_cut_off"
+ordinal: 0
+kind: "how"
+text: "Whether the reply simply ends inside the batch (token limit, cut stream), so that its whole calls run. It goes by the message of the strict decoder's error: an unterminated string, nothing left, or the rest of a number, word or escape (_CUT_VALUE). Prose after a damaged batch is no cut. A last string that lost its closing quote looks the same: the end of a batch inside it tells them apart, at the very end of the text only for a finished reply. Never when another envelope follows. Tests: test_wrong_calls.py -k \"cut_anywhere or no_cut or without_its_end\"."
+evidence: "`if exc.msg.startswith(\"Unterminated string\"):`"
+hash: "span2:e0634a4023f53684"
+quote: "quote:85c2abb45fb6df85"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_damaged"
+ordinal: 0
+kind: "how"
+text: "Looks at each mark of _repairs, only at the object or list it names: an empty slot in a list that has items, a list/object where the schema wants a plain value or the reverse (_misshapen; any other type mismatch says nothing, Qwen writes \"30\" for a number), a required argument missing in the damaged object, a key twice when a bracket was put back too, or a misshapen last value in an object that did not close. Price: a required argument that Qwen left out itself refuses the batch when a stray comma stands in that same object. Tests: test_wrong_calls.py."
+hash: "span2:3cf3795ea9916d1d"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
 symbol: "_find"
 ordinal: 0
 kind: "how"
@@ -2525,6 +2775,24 @@ quote: "quote:2a336d6048164de1"
 written: "2026-12-24"
 commit: "fab794a"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_find"
+ordinal: 0
+kind: "how"
+text: "Build names + schemas once; native and legacy calls block JSON starts, then _json_calls fills data and between using the same schemas. Native/legacy calls that start inside data are removed (a bisect over the sorted spans, as a reply can have thousands of both). Closed fences followed by >PROSE_LIMIT prose reject their calls (a fence with less after it runs). Walk non-native call ends from the last: the first with >PROSE_LIMIT prose after (markup and between excluded) rejects all ending there or earlier. Sort by start, add _frames and _surplus markup, then de-duplicate by (name, sorted arguments JSON). Both split_tool_calls and rollover._has_tool_call use _find: split passes pairs=allow_missing_args_open (also the scanner's repair flag and _torn_apart's `finished`), rollover keeps the default True so a recoverable batch is never accepted as a summary. It never calls _only_reading: both callers do. `rejected` can hold _TORN (calls that were read but taken back because one beside them is damaged) and _MISREAD (a repaired batch that can hold other calls than were written)."
+evidence: "`json_calls = _json_calls(text, names, blocked, rejected, dropped, scanner, data, between, schemas, pairs)`"
+hash: "span2:21e06d78a9e26d8e"
+quote: "quote:2a336d6048164de1"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
 ---
 
 ---
@@ -2552,6 +2820,18 @@ hash: "span2:6f9deb6da3e43a3d"
 quote: "quote:02f82b72d1ad4ac6"
 written: "2026-12-18"
 commit: "2280c41"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_hidden_call"
+ordinal: 0
+kind: "how"
+text: "For a batch whose end cannot be found by tokens because a string is damaged. It takes everything up to the last line that ends in a list's ] (or to the next envelope, or to a blank line after such a ]) and gives that span back when the bare word \"arguments\" stands outside the calls that were read: some call there was not. None, so the read calls run, when no list closes or none was read. Tests: test_wrong_calls.py."
+hash: "span2:aabab451616f19f6"
+written: "2026-12-24"
+commit: "d621e8e"
 by: "coder"
 ---
 
@@ -2674,6 +2954,24 @@ hash: "span2:1967908e1eed3161"
 quote: "quote:3d8ceb863643806e"
 written: "2026-12-23"
 commit: "c4b5c00"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_inner_quotes"
+ordinal: 0
+kind: "how"
+text: "Envelope that ends the reply and whose only damage is unescaped \" in argument strings; _json_calls calls it when nothing else read it. _quote_readings lists every reading, bounded by _QUOTE_STEPS per reply and _READINGS; one without a stray quote: None (other damage). Readings that _lacks refuses are dropped; exactly one may remain. Refused then: a string with blanks before it unlike the batch's own (_SPACING) or after it (_BLANK_END), or that looks never escaped (_never_escaped); a damaged string that holds only a comma between two quotes, a single stray quote at its start or end (it can be the string's own, twice), a colon whose key was lost (_KEY_LOST), a key and its value (_KEY_INSIDE), a known key after a string end (without its first quote only before a \" or :) or right between two quotes; in a list, or where some object has no declared properties (_declared), any quote where a string could start or end (_ITEM_INSIDE, _ITEM_SEAM). Reason: a second fault breaks the intended reading, and a string that swallowed structure is the only one left. Price: {\"a\": 1} in code stays text. Returns calls, [] (text, _QUOTED; _with_separator may still read it) or None. _items_whole turns [] into None when every item reads on its own. Tests: test_inner_quotes.py, test_wrong_calls.py."
+evidence: "`or (listed or not known) and _ITEM_INSIDE.search(inside) or listed and _ITEM_SEAM.search(text, a, b)):`"
+hash: "span2:502e6ff224d73b02"
+quote: "quote:3d8ceb863643806e"
+written: "2026-12-24"
+commit: "d621e8e"
 by: "coder"
 ---
 
@@ -2851,6 +3149,38 @@ quote: "quote:4400fc28f6d554e9"
 written: "2026-12-24"
 commit: "fab794a"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_json_calls"
+ordinal: 0
+kind: "how"
+text: "Order for an envelope. A _DIRECT marker inside object_end selects direct salvage. A start in scanner.short counts only when _all_offered passes; else, unless salvage reads it, it is data up to _batch_end. A parsed wrapper with a guarded start, a misplaced key or calls run together tries keyed, then \"pairs\" salvage; else _REPEATED. Unread: _inner_quotes (unless _later_batch finds a whole one at the end), then _with_separator, which needs an announcing lead-in (_shown). Read: _SHORT when _two_places finds a second place for a lost }; then, when brackets or commas were repaired (mended), _misread, and `early`: more of the batch after its end (_GOES_ON) means a bracket too many closed it, and only _whole_calls after it may run beside it. Either rejects the batch as _MISREAD, up to the next envelope when early. torn: after any unread call-shaped object no separator is put back. An envelope nobody read goes to unwhole: its items may still be read one by one, native markup on its line becomes data, and at the end _torn_apart takes the calls back (_TORN). An object WITHOUT the wrapper with _run_together goes to runs; _bare_batches widens them, _bare_run recovers the FIRST batch, else _REPEATED. Tests: test_missing_args_open, test_agent_envelopes, test_repeated_pairs, test_inner_quotes, test_missing_comma, test_only_reading, test_wrong_calls."
+evidence: "`rejected.append((pos, end, _MISREAD))`"
+hash: "span2:69bcaec182141a5b"
+quote: "quote:6bac6a840abc3c4a"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_misread"
+ordinal: 0
+kind: "how"
+text: "Whether a repaired batch can hold other calls than were written. It judges what the repair changed, not the values: only an item whose own text _repairs reports as changed is looked at (_damaged, and _moved when a bracket was put back), against the schema from _call_schema (also through a wrapped call). Sloppy values, unknown arguments and arguments left out elsewhere count as in an intact batch. An item that is no call at all (a rest, or a call in a list of its own), or keys beside tool_calls after a repair, refuse the batch. Rejected as _MISREAD it gives no call, so _only_reading is asked next and can still find the one right reading. Tests: test_wrong_calls.py."
+evidence: "`return touched and value.keys() != {\"tool_calls\"}  # what it closed too early left the rest beside it`"
+hash: "span2:24d1997fee0a215d"
+quote: "quote:f0e744349abee128"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
 ---
 
 ---
@@ -2882,6 +3212,18 @@ hash: "span2:338216c7a30a7d06"
 quote: "quote:be7dc13db8d0865f"
 written: "2026-12-23"
 commit: "e792729"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_moved"
+ordinal: 0
+kind: "how"
+text: "Asked only when a bracket was put back: does a nested object hold the next call (name and arguments together), or an argument of an object around it? missing = what the outer objects declare and lack, needed = what they require and lack. An object with declared properties is refused for a key it does not know that is in missing; a free-form one only for a key in needed, as it may hold anything. Tests: test_wrong_calls.py."
+hash: "span2:2085edcd2ad4f642"
+written: "2026-12-24"
+commit: "d621e8e"
 by: "coder"
 ---
 
@@ -2924,6 +3266,32 @@ hash: "span2:f4b7737133f0e5f9"
 quote: "quote:13e4dc9711a8ec6d"
 written: "2026-12-24"
 commit: "fab794a"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_repairs"
+ordinal: 0
+kind: "how"
+text: "Walks the written envelope and _balanced's repaired one side by side (shift = brackets put back so far) and yields per list item the marks of what differs: (path of the object or list, \"}\" not closed | \",\" empty slot | \"twice\" same key again). An item that decodes and stands in both as it is yields []. A comma before a closer is a slot in an object only: [1, ] is harmless. _damaged and _moved read the marks."
+hash: "span2:f4aeee80b8c88041"
+written: "2026-12-24"
+commit: "d621e8e"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_repairs"
+ordinal: 0
+kind: "trap"
+text: "Quadratic on a long line: this strict decode fails for every item that needs a repair, and each JSONDecodeError counts lines and columns from the start of the text. Four rare shapes grow like that since 740e377, here, in _whole_calls and in _hidden_call: every call short of its } with an empty slot (0.1 s at 100 KB, 4.5 s at 1 MB, 14.6 s at 2 MB; before: 1.2 s), many unclosed envelopes with calls between (12.7 s at 2 MB), many repaired batches each followed by \", {\" (8.7 s), many cut batches on lines (5.6 s). Older and slower: many repaired batches on lines (38 s before and after). Measured with _scratch/repair_review/time3.py on this very tools.py; ordinary batches stay linear. No test covers it."
+evidence: "`end = _DECODER.raw_decode(repaired, i)[1]`"
+hash: "span2:f4aeee80b8c88041"
+quote: "quote:0a52cef5925b8eb3"
+written: "2026-12-24"
+commit: "d621e8e"
 by: "coder"
 ---
 
@@ -2996,6 +3364,24 @@ hash: "span2:66432ec315ef72ca"
 quote: "quote:4adb22592b36a726"
 written: "2026-12-24"
 commit: "fab794a"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_torn_apart"
+ordinal: 0
+kind: "how"
+text: "All calls of a batch or none, for a batch that did not parse as a whole but whose items were read one by one; also for unfinished replies. Returns the batch's span (then _json_calls drops every call in it, reason _TORN) when, outside the calls that were read, a name of an offered tool, a \"name\" without a string after it, or an \"arguments\" key without a name (or a name without one) is left. When a damaged string hides the rest, _hidden_call decides. None, so the read calls still run: the reply was only cut (_cut_off), no call was read, the list has no ] (cut, or a mention), or only a call to a tool that is not offered is left (an intact batch drops that one too). A blank line after a bracket ends the batch. The name and keys of a UseTool whose inner call was read do not count, also when its \"name\" is gone. Tests: test_only_reading.py -k \"beside_an_unreadable or holds_no_call_back\", test_tool_leak_tag.py -k only_lost_its_brace, test_wrong_calls.py."
+evidence: "`return (start, end) if known or left.count('\"arguments\"') != len(called) or \"\" in left else None`"
+hash: "span2:fe4451058e06a973"
+quote: "quote:9e0c9cd31d91d82d"
+written: "2026-12-24"
+commit: "d621e8e"
 by: "coder"
 ---
 
