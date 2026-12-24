@@ -1,0 +1,125 @@
+"""What several parts of rotation do together (QWEN_PROXY_ROTATE): a turn that Qwen Code cannot take and the web accounts of its
+group take over, with a summary where it is too long (code_moving, moving, handoff), out of one budget of sends."""
+
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+
+from account_fakes import ID_A, ID_B
+from qwen_proxy import fallback, rollover
+from qwen_proxy.errors import QuotaExhausted
+from qwen_proxy.model_info import prompt_chars
+from test_code_moving import IDS, asked, codes, out, runtime, says  # noqa: F401 (fixture: codes)
+from test_file_parts import fresh  # noqa: F401 (autouse)
+from test_handoff import CAP, FACT, NEWEST, REFUSAL, SYSTEM, TASK, WORDS, past, small, text_of, world  # noqa: F401 (fixture: world)
+from test_moving import BOTH, WORK, ask, error, row, said, use, web
+
+LONG = [*past(7), NEWEST]
+
+
+def both_out(codes, first: float = 400) -> None:  # noqa: F811
+    codes.one.chat, codes.two.chat = [out(first)], [out(7000)]
+
+
+def web_sends(world) -> int:  # noqa: F811
+    return len(world.a.sent) + len(world.b.sent) + len(world.c.sent)
+
+
+def check_summarized(qwen) -> str:
+    """The one turn of ``qwen`` has the task, a summary with every fact, and the newest question; its chat's id."""
+    [turn] = qwen.turns
+    prompt = text_of(turn)
+    assert all(prompt.count(m["content"]) == 1 for m in (SYSTEM, TASK, NEWEST)) and prompt.count(rollover.SUMMARY_LABEL) == 1
+    assert {f"FACT-{word}" for word in WORDS[:7]} <= set(FACT.findall(prompt)) and "FACT-zero some words" not in prompt
+    assert all(prompt_chars(text_of(p)) <= CAP for p in qwen.sent)
+    return turn["chat_id"]
+
+
+@BOTH
+async def test_a_conversation_from_qwen_code_too_long_for_the_web_goes_on_there_with_a_summary(world, codes, stream):  # noqa: F811
+    small(ID_A, "qwen4-max")
+    both_out(codes)
+    reply = said(await ask(world, *LONG, stream=stream))
+    chat, asks = check_summarized(world.a), len(world.a.asks)
+    assert asked(codes) == (1, 1, 0) and asks and web_sends(world) == asks + 1 <= fallback.MAX_SENDS and world.b.sent == []
+    assert (row()["rollover"], row()["account"], row()["backend"]) == ("summary", ID_A, "web")
+    # The next turn goes on in that chat, with the new message alone.
+    history = [*LONG, {"role": "assistant", "content": reply}, {"role": "user", "content": "and then"}]
+    reply = said(await ask(world, *history, stream=stream))
+    assert world.a.sent[-1]["chat_id"] == chat and len(world.a.asks) == asks and "FACT" not in text_of(world.a.sent[-1])
+    # Qwen Code is back: it has no chats, so it gets everything, and never the summary.
+    for name in IDS:
+        runtime(name).route.state.clear()
+    codes.one.chat = [says("code")]
+    history += [{"role": "assistant", "content": reply}, {"role": "user", "content": "LAST"}]
+    reply = await ask(world, *history, stream=stream)
+    assert reply.status_code == 200 and reply.headers["X-Qwen-Backend"] == "code"
+    body = json.dumps(codes.one.chat_bodies[-1]["messages"])
+    assert all(f"FACT-{word} some words" in body for word in WORDS[:7]) and rollover.SUMMARY_LABEL not in body
+
+
+@BOTH
+@pytest.mark.parametrize("limit", ["known", "met by the summary", "met by the turn"])
+async def test_the_first_web_account_is_at_its_limit_too_and_all_of_it_is_one_budget(world, codes, limit, stream, monkeypatch):  # noqa: F811
+    if limit != "met by the turn":
+        small(ID_A, "qwen4-max")
+    if limit == "known":
+        web(ID_A).usage.note_chat_limit(QuotaExhausted("limit", recovers_at=time.time() + 600))
+    made, real = [], fallback.SendBudget.__init__
+
+    def counted(self, *args) -> None:
+        made.append(type(self))
+        real(self, *args)
+
+    monkeypatch.setattr(fallback.SendBudget, "__init__", counted)
+    both_out(codes)
+    world.a.chat_out = True
+    assert said(await ask(world, *LONG, stream=stream)).startswith("b-")
+    check_summarized(world.b)
+    assert asked(codes) == (1, 1, 0) and len(world.a.sent) == (0 if limit == "known" else 1)
+    assert web_sends(world) <= fallback.MAX_SENDS and made.count(fallback.SendBudget) == 1 and len(made) == 2  # and the summaries' share
+    assert [(m["from"], m["to"], m["event"]) for m in row()["moves"]][1:] == [(ID_A, ID_B, "chat_limit")]
+
+
+@BOTH
+@pytest.mark.parametrize("why", ["off", "refused"])
+async def test_without_a_summary_nothing_too_long_goes_out_and_the_limit_is_told(world, codes, why, stream):  # noqa: F811
+    small(ID_A, "qwen4-max")
+    both_out(codes)
+    if why == "off":
+        use(code_mode="prefer", handoff="off")
+    world.a.summary = REFUSAL
+    reply = await ask(world, *LONG, stream=stream)
+    assert (reply.status_code, error(reply)["code"]) == (429, "insufficient_quota"), reply.text
+    assert 380 <= int(reply.headers["Retry-After"]) <= 401 and "one cannot take a conversation this long" in reply.text
+    assert world.a.turns == world.b.sent == [] and len(world.a.asks) == (0 if why == "off" else 1)
+
+
+@BOTH
+async def test_the_projects_instruction_that_qwen_code_was_sent_counts_on_the_web(world, codes, stream):  # noqa: F811
+    use(code_mode="prefer", projects_allowed=("work",))
+    small(ID_A, "qwen4-max")
+    instruction = "Speak Latin. " * 1500
+    world.a.project("work", instruction=instruction)
+    history = [*past(5), NEWEST]
+    assert CAP - prompt_chars(instruction) < sum(prompt_chars(m["content"]) for m in history) < CAP
+    both_out(codes)
+    said(await ask(world, *history, headers=WORK, stream=stream))
+    [turn] = world.a.turns
+    assert rollover.SUMMARY_LABEL in text_of(turn) and prompt_chars(text_of(turn)) + prompt_chars(instruction) <= CAP
+    said(await ask(world, *history, stream=stream))                                 # in no project all of it fits
+    assert rollover.SUMMARY_LABEL not in text_of(world.a.sent[-1])
+
+
+@BOTH
+async def test_with_rotation_off_the_whole_history_goes_to_the_web_as_ever(world, codes, stream):  # noqa: F811
+    use(code_mode="prefer", rotate=False)
+    small(ID_A, "qwen4-max")
+    both_out(codes)
+    said(await ask(world, *LONG, stream=stream))
+    [sent] = world.a.sent
+    assert rollover.SUMMARY_LABEL not in text_of(sent) and prompt_chars(text_of(sent)) > CAP
+    assert asked(codes) == (1, 0, 0) and world.b.sent == [] and "moves" not in row()

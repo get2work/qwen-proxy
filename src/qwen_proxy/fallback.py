@@ -259,12 +259,19 @@ def is_client_rejection(exc: BaseException) -> bool:
 
 class SendBudget:
     """The upstream sends one client request may still make (:data:`MAX_SENDS`); shared by its re-runs. ``posted``: how
-    many turns really went out, as a send also counts when its new chat could not be made."""
+    many turns really went out, as a send also counts when its new chat could not be made. ``until``: when the request
+    may wait no longer for anything but its answer (monotonic; None: nobody said), and ``summary_until`` the same for its
+    summaries, set at the first (``handoff``). ``summaries``: the sends of all its summaries. ``stopped``: the accounts (id)
+    where a captcha or a block met one of them, with that error: nothing more is asked there (``QwenClient.create_chat``)."""
 
     def __init__(self, limit: int = MAX_SENDS) -> None:
         self.limit = limit
         self.used = 0
         self.posted = 0
+        self.until: float | None = None
+        self.summary_until: float | None = None
+        self.summaries: SendBudget | None = None
+        self.stopped: dict[str, QwenError] = {}
         self.last_error: QwenError | None = None
 
     @property

@@ -19,7 +19,7 @@ import json
 import re
 import unicodedata
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal, NotRequired, Protocol, TypedDict, Union, runtime_checkable
@@ -505,7 +505,10 @@ class ChatRequest:
     takes the turn with the same model. ``all_files``: the turn came from another account, whose chat has every file of
     the conversation, so one that cannot be attached is an error, not a note in the prompt, and so is a prompt that is too
     long. ``preface`` is system text of the proxy's own at the start of every new chat's prompt, never of a follow-up; it
-    is not one of ``messages``, by which chat reuse knows the conversation.
+    is not one of ``messages``, by which chat reuse knows the conversation. ``carry`` (from ``server.moving``) gives what a new
+    chat gets instead of ``messages`` when the conversation comes with a summary (``handoff.Handoff``; None: it goes whole). ``smaller`` (from chat
+    reuse) gives the turn with a summary for a backup model that is not sent the whole of it, and what to call once it goes, or
+    None. ``kind`` names a turn of the proxy's own in the record of sends.
     """
 
     model: str
@@ -534,6 +537,9 @@ class ChatRequest:
     hold: Callable[[QwenError], bool] | None = field(default=None, compare=False, repr=False)
     all_files: bool = False
     preface: str | None = None
+    carry: Callable[[], Awaitable[Any]] | None = field(default=None, compare=False, repr=False)
+    smaller: Callable[[str], Awaitable[tuple[ChatRequest, Callable[[], None]] | None]] | None = field(default=None, compare=False, repr=False)
+    kind: str | None = None
 
     def __post_init__(self) -> None:
         if not self.model:

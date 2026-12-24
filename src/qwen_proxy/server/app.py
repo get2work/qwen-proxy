@@ -1525,19 +1525,19 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         async def prepared(backend: ChatBackend, answering: _Answering | None = None, member: Member | None = None,
                            home: Member | None = None, carried: moving.Carried | None = None) -> moving.Prepared:
             """The turn for one account: its login and its project. ``home``: the account it moves to ``member`` from."""
-            login = await _login(request, body.get("token"), backend)
+            login, left = await _login(request, body.get("token"), backend), None
             if member is None or home is None:
                 project_id = await _resolve_project(request, ref, messages, login, backend)
                 project = moving.Placed(project_id, None if member is None else web_of(backend).projects.name_of(project_id))
             else:
                 await moving.signed_in(member, backend, login)
                 there = await backend_on(home)
-                project = await _moved_project(request, ref, messages, carried, (
-                    there, await _login(request, body.get("token"), there)), (backend, login))
+                left = there, await _login(request, body.get("token"), there)
+                project = await _moved_project(request, ref, messages, carried, left, (backend, login))
             answering = answering or _Answering(ref.base)
             chat = asked_turn(token=login.token, account=login.account, project_id=project.id, on_model=answering)
             use_cache = chat.chat_type in _REUSABLE_CHAT_TYPES and not chat.files and not chat.conversation_id
-            return moving.Prepared(backend, login, chat, use_cache, answering, project)
+            return moving.Prepared(backend, login, chat, use_cache, answering, project, left)
 
         def run(ready: moving.Prepared) -> AsyncIterator[StreamEvent]:
             return _turn_events(ready.backend, ready.login, ready.chat, use_cache=ready.use_cache)
@@ -1565,7 +1565,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             turn = moving.Moving(chosen, rules, Ask(ref.base, backup=_has_backup(ref.base, chat_type)), messages,
                                  request=asked_turn, prepare=prepared_on, run=run, enter=lambda member: _note_account(member.runtime))
             if of_group is not None:
-                of_group.web = turn
+                of_group.web, turn.from_code = turn, of_group.from_code()
             await turn.begin()
             return turn.events(), turn.answering
 

@@ -19,6 +19,7 @@ from qwen_proxy.errors import CaptchaRequired, QuotaExhausted, QwenBlocked, Upst
 from qwen_proxy.server import app as server_app
 from qwen_proxy.server import eventlog
 from qwen_proxy.settings import Settings, set_settings
+from summary_corpus import BAD, GOOD
 from test_integration_chat import LOOKUP, FakeQwen, fresh_state, qwen_sse, serve  # noqa: F401  (fresh_state is autouse)
 
 CAP = 100_000
@@ -60,6 +61,12 @@ class RollQwen(FakeQwen):
 
     def turns(self) -> list[dict]:
         return [s["payload"] for s in self.called("stream") if ASK not in s["payload"]["messages"][0]["content"]]
+
+
+@pytest.fixture(autouse=True)
+def records_in_time(monkeypatch) -> None:
+    """A busy disk must not add its own WARNING at the shutdown to the one these tests count."""
+    monkeypatch.setattr(server_app, "RECORDS_SECONDS", 30)
 
 
 @pytest.fixture(autouse=True)
@@ -131,6 +138,27 @@ def test_a_conversation_over_the_cap_rolls_over_once_with_a_summary(caplog):
     [record] = CACHE._records.values()
     assert record.chat_id == "chat-0002" and record.handoff == SUMMARY and record.tail == 1
     assert record.chars < CAP * 3 // 4
+
+
+@pytest.mark.parametrize("key", ["policy_we", "rules_against", "zh_cannot_support"])
+@pytest.mark.parametrize("tools", [None, [LOOKUP]], ids=["no tools", "tools"])
+def test_a_summary_that_names_a_policy_or_a_limit_opens_the_new_chat(key, tools, caplog):
+    """It is asked twice: the check of ordinary turns (client) takes such a reply for a refusal and sends the turn again."""
+    qwen = RollQwen(GOOD[key])
+    with caplog.at_level(logging.INFO), serve(qwen) as http:
+        history = [SYSTEM, FIRST]
+        history.append(reply_of(post(http, history, tools=tools)))
+        history.append(user("SECOND-ASK now the tests. " + "y" * 45_000))
+        history.append(reply_of(post(http, history, tools=tools)))
+        history.append(user("NEXT"))
+        post(http, history, tools=tools)
+        health = http.get("/health").json()["chat_reuse"]
+    opened, last = (t["messages"][0]["content"] for t in qwen.turns()[1:])
+    assert GOOD[key].strip() in opened and "FIRST-ASK" not in opened
+    assert last.startswith("[User]\nNEXT") and "SECOND-ASK" not in last  # with tools their format follows
+    assert health["rollovers"] == {"summary": 1, "full": 0} and [p["chat_id"] for p in qwen.asks()] == ["chat-0001"] * 2
+    [warning] = warnings(caplog)
+    assert "refused the request; sending the turn to qwen4-max as an edit" in warning
 
 
 def test_health_reports_rollovers_from_the_start_and_in_its_fallback(monkeypatch):
@@ -284,6 +312,18 @@ def test_a_failed_summary_sends_the_whole_history_once_with_one_warning(summary,
     assert "chat chat-0001" in warning and why in warning and "whole history" in warning
     assert health["rollovers"] == {"summary": 0, "full": 1}
     assert [r.chat_id for r in CACHE._records.values()] == ["chat-0002"]
+
+
+def test_a_refusal_is_not_the_summary(caplog):
+    qwen = RollQwen(BAD["refusal_en"])
+    with caplog.at_level(logging.INFO), serve(qwen) as http:
+        cross_the_cap(http)
+        health = http.get("/health").json()["chat_reuse"]
+    assert len(qwen.asks()) == 2 and len(qwen.turns()) == 2       # asked again once, as any refused turn
+    opened = qwen.turns()[-1]["messages"][0]["content"]
+    assert "FIRST-ASK" in opened and rollover.SUMMARY_LABEL not in opened and "keylogger" not in opened
+    assert health["rollovers"] == {"summary": 0, "full": 1}
+    assert "the reply is a refusal" in warnings(caplog)[-1]
 
 
 def test_a_busy_old_chat_is_not_asked(caplog):

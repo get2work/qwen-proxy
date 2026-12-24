@@ -15,6 +15,9 @@ the new chat gets a handoff summary and the latest messages, and its record is k
 but counts only what the chat holds, so later turns continue it; the outgrown chat's record goes. With ``full`` the
 new chat gets the whole history and the outgrown chat's record stays, as before the setting existed.
 
+A conversation that a limit sends elsewhere comes with a summary the same way (``handoff``, QWEN_PROXY_HANDOFF): from
+another account in ``ChatRequest.carry``, for a smaller backup model through ``ChatRequest.smaller``.
+
 Public API: message_key, ChatCache, CACHE.
 """
 
@@ -28,12 +31,13 @@ import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from . import fallback, rollover, timing as timings
+from . import fallback, handoff, rollover, timing as timings
 from .attachments import without_data
-from .contracts import ContentEvent, DoneEvent, ErrorEvent, ToolCallsEvent
-from .errors import QuotaExhausted, RateLimited
+from .contracts import ContentEvent, DoneEvent, ToolCallsEvent
+from .errors import AuthError, CaptchaRequired, QuotaExhausted, QwenError, WafBlocked
 
 if TYPE_CHECKING:
     from .contracts import ChatBackend, ChatRequest, Message, OpenAITool, StreamEvent
@@ -164,6 +168,17 @@ def _named_results(assistant: Message, suffix: list[Message]) -> list[Message]:
     ]
 
 
+def _chained(request: ChatRequest) -> tuple[list[Message], list[str]]:
+    """The non-system messages, and the hash chain up to each."""
+    # The prompt style is part of the key, so one chat never mixes styles; labeled keys are as before it existed.
+    turns = [m for m in request.messages if m.get("role") not in _SYSTEM_ROLES]
+    chains, chain = [], _style_seed(request.prompt_style)
+    for message in turns:
+        chain = _link(chain, message_key(message))
+        chains.append(chain)
+    return turns, chains
+
+
 def _tools_signature(tools: list[OpenAITool] | None) -> str:
     return hashlib.sha256(_canonical(tools).encode("utf-8")).hexdigest() if tools else ""
 
@@ -181,6 +196,7 @@ class _Share(fallback.SendBudget):
     def __init__(self, budget: fallback.SendBudget) -> None:
         super().__init__(budget.left // 2)
         self.budget = budget
+        self.stopped = budget.stopped
 
     def take(self) -> bool:
         return self.budget.left > 0 and super().take() and self.budget.take()
@@ -201,6 +217,7 @@ class _Record:
     answered: str | None = None    # the model that wrote the last reply (a backup model after a fallback)
     handoff: str | None = None     # the summary a rollover opened this chat with...
     tail: int = 0                  # ...and the client's first non-system message it holds word for word
+    task: tuple[int, ...] | None = None  # rollover.Reduced.task, for a chat a handoff opened
     asked: tuple[str | None, str] | None = None  # (parent_id, reply) of the summary asked here: asked once
     summarized: int | None = None  # turns answered since the conversation last asked for a summary (None: never)
 
@@ -220,8 +237,10 @@ class _Plan:
     key: str | None = None         # the matched record's key, when reusing
     record: _Record | None = None
     suffix: list[Message] | None = None
-    handoff: str | None = None     # what the chat was opened with, for the record (_Record.handoff/tail)
+    handoff: str | None = None     # what the chat was opened with, for the record (_Record.handoff/tail/task)
     tail: int = 0
+    task: tuple[int, ...] | None = None
+    messages: list[Message] | None = None  # the client's whole history
     rollover: _Record | None = None  # the chat this conversation outgrew ("too large")...
     rollover_key: str | None = None
     new: int = 0                   # ...and how many of the request's messages follow its last reply
@@ -239,6 +258,9 @@ class ChatCache:
         self.idle_seconds = idle_seconds
         self._clock = clock
         self._records: OrderedDict[str, _Record] = OrderedDict()
+        # The summary a chat was opened with, by its project and the chain it was opened at, with its login and time: a
+        # reply that is asked for again finds no record, as its chat has gone on.
+        self._openings: OrderedDict[tuple[str | None, str], tuple[handoff.Known, str | None, float]] = OrderedDict()
         self.reused = 0
         self.new = 0
         self.rollovers = dict.fromkeys(rollover.MODES, 0)
@@ -250,6 +272,7 @@ class ChatCache:
     def clear(self) -> None:
         """Forget every chat and reset the counters."""
         self._records.clear()
+        self._openings.clear()
         self.reused = self.new = 0
         self.rollovers = dict.fromkeys(rollover.MODES, 0)
         self.last_reason = None
@@ -264,6 +287,20 @@ class ChatCache:
         cutoff = self._clock() - self.idle_seconds
         for key in [k for k, r in self._records.items() if r.used < cutoff and not r.busy]:
             del self._records[key]
+        for key in [k for k, (_, _, used) in self._openings.items() if used < cutoff]:
+            del self._openings[key]
+
+    def _open_with(self, plan: _Plan, made: handoff.Handoff) -> None:
+        """The turn goes into a new chat that ``made`` opens."""
+        plan.chars, plan.handoff, plan.tail, plan.task = made.chars, made.known.text, made.known.tail, made.known.task
+        self._remember(plan, made.known)
+
+    def _remember(self, plan: _Plan, known: handoff.Known) -> None:
+        key = plan.project_id, plan.end
+        self._openings[key] = known, plan.account, self._clock()
+        self._openings.move_to_end(key)
+        while len(self._openings) > self.max_chats:
+            self._openings.popitem(last=False)
 
     def _eligible(self, request: ChatRequest) -> bool:
         return (
@@ -284,14 +321,9 @@ class ChatCache:
         return "follow-up"
 
     def _plan(self, request: ChatRequest) -> _Plan:
-        turns = [m for m in request.messages if m.get("role") not in _SYSTEM_ROLES]
-        # The prompt style is part of the key, so one chat never mixes styles; labeled keys are as before it existed.
-        chains, chain = [], _style_seed(request.prompt_style)
-        for message in turns:
-            chain = _link(chain, message_key(message))
-            chains.append(chain)
+        turns, chains = _chained(request)
         plan = _Plan(
-            end=chain,
+            end=chains[-1] if chains else _style_seed(request.prompt_style),
             chars=0,
             model=f"{request.model}|{request.chat_type}",
             model_id=request.model,
@@ -299,13 +331,10 @@ class ChatCache:
             project_id=request.project_id,
             tools=_tools_signature(request.tools),
             system=_system_chain(request.messages),
+            messages=request.messages,
         )
         self._expire()
-        match = next(
-            (i for i in range(len(turns) - 1, -1, -1)
-             if turns[i].get("role") == "assistant" and chains[i] in self._records),
-            None,
-        )
+        match = self._match(turns, chains)
         if match is None:
             self.last_reason = "no cached chat"
         else:
@@ -315,13 +344,45 @@ class ChatCache:
             reason = self._mismatch(plan, record, suffix)
             if reason is None:
                 plan.key, plan.record, plan.suffix = key, record, _named_results(turns[match], suffix)
-                plan.handoff, plan.tail, plan.summarized = record.handoff, record.tail, record.summarized
+                plan.handoff, plan.tail, plan.task = record.handoff, record.tail, record.task
+                plan.summarized = record.summarized
                 return plan
             self.last_reason = reason
             if reason == "too large":
                 plan.rollover, plan.rollover_key, plan.new = record, key, len(suffix)
         plan.chars = sum(_chars(m) for m in turns)
         return plan
+
+    def _match(self, turns: list[Message], chains: list[str]) -> int | None:
+        return next((i for i in range(len(turns) - 1, -1, -1)
+                     if turns[i].get("role") == "assistant" and chains[i] in self._records), None)
+
+    def holding(self, request: ChatRequest) -> tuple[_Record, int] | None:
+        """The chat of ``request``'s login that holds the most of its conversation, and how many of its messages are newer:
+        for a summary, not for a turn, so another model, tools or size do not matter."""
+        from .payload import prompt_style
+
+        self._expire()
+        turns, chains = _chained(dataclasses.replace(request, prompt_style=prompt_style(request)))
+        match = self._match(turns, chains)
+        record = None if match is None else self._records[chains[match]]
+        if record is None or record.account != _account(request):
+            return None
+        return record, len(turns) - 1 - match
+
+    def handoff_of(self, request: ChatRequest, *, any_project: bool = False) -> handoff.Known | None:
+        """The summary that the chat of ``request``'s conversation was opened with, also when that chat has gone on since. Not
+        one of a chat in another project, unless ``any_project``: a turn on its way to another account has no project here."""
+        from .payload import prompt_style
+
+        held = self.holding(request)
+        if held is not None and (any_project or held[0].project_id == request.project_id):
+            return handoff.Known(held[0].handoff, held[0].tail, held[0].task) if held[0].handoff is not None else None
+        chains = _chained(dataclasses.replace(request, prompt_style=prompt_style(request)))[1]
+        at = {chain: n for n, chain in enumerate(chains)}
+        kept = [(at[end], known) for (project, end), (known, account, _) in reversed(self._openings.items())
+                if end in at and account == _account(request) and (any_project or project == request.project_id)]
+        return max(kept, key=lambda found: found[0])[1] if kept else None
 
     def _mismatch(self, plan: _Plan, record: _Record, suffix: list[Message]) -> str | None:
         from .settings import get_settings
@@ -358,7 +419,7 @@ class ChatCache:
         if record is None:
             record = _Record(done.conversation_id, done.parent_id, plan.model, plan.account, plan.project_id,
                              plan.tools, plan.system, chars, self._clock(), handoff=plan.handoff, tail=plan.tail,
-                             summarized=plan.summarized)
+                             task=plan.task, summarized=plan.summarized)
         else:
             record.parent_id, record.chars, record.used = done.parent_id, chars, self._clock()
         record.answered = done.model
@@ -371,6 +432,9 @@ class ChatCache:
 
     async def _run(self, request: ChatRequest, backend: ChatBackend, plan: _Plan, *, reusing: bool) -> AsyncIterator[StreamEvent]:
         record = plan.record if reusing else None
+        if handoff.enabled():
+            request = dataclasses.replace(request, sends=request.sends or fallback.SendBudget())
+            request.smaller = partial(self._smaller, request, backend, plan)
         held: ToolCallsEvent | None = None
         text: list[str] = []
         events = backend.create_chat(request)
@@ -391,7 +455,7 @@ class ChatCache:
                         if moved:
                             log.info("Chat reuse: chat %s was left for chat %s", record.chat_id, event.conversation_id)
                             if self.last_reason not in _LEFT_REASONS:
-                                self.last_reason = "follow-up rejected"
+                                self.last_reason = "too large for a backup model" if plan.suffix is None else "follow-up rejected"
                         self._store(plan, event, reply, previous=plan.key if reusing else None,
                                     record=None if moved else record)
                     elif reusing and plan.key:
@@ -451,7 +515,7 @@ class ChatCache:
                 self.last_reason = reason
 
             # A chat opened with a summary moves as it is (summary + tail + since), never as the whole history.
-            history = (rollover.rebuild(request.messages, record.handoff, record.tail) if record.handoff
+            history = (rollover.rebuild(request.messages, record.handoff, record.tail, record.task) if record.handoff
                        else list(request.messages))
             followup = dataclasses.replace(
                 request, messages=list(plan.suffix), followup=True,
@@ -479,7 +543,14 @@ class ChatCache:
         self.new += 1
         _note_chat("new", None)
         log.info("Chat reuse: new chat (%s)", self.last_reason)
-        if plan.rollover is not None:
+        made = None
+        if request.carry is not None and (plan.rollover is None or request.all_files):  # its own old chat writes a newer one
+            made = await request.carry()
+        if made is not None:
+            self._open_with(plan, made)
+            events = self._run(dataclasses.replace(request, messages=made.messages, title_text=_title_text(request)),
+                               backend, plan, reusing=False)
+        elif plan.rollover is not None:
             events = self._roll_over(request, backend, plan)
         else:
             events = self._run(request, backend, plan, reusing=False)
@@ -488,6 +559,59 @@ class ChatCache:
                 yield event
         finally:
             await events.aclose()
+
+    async def _smaller(self, request: ChatRequest, backend: ChatBackend, plan: _Plan, model: str,
+                       ) -> tuple[ChatRequest, Callable[[], None]] | None:
+        """``ChatRequest.smaller``: the turn for a new chat of ``model`` with a summary, and what to call once it goes there;
+        None when there is no summary to be had. Like a rollover's, it is not asked again for :data:`rollover.SUMMARY_GAP` turns."""
+        from .account_runtime import web_of
+
+        if plan.messages is None or plan.summarized is not None and plan.summarized < rollover.SUMMARY_GAP:
+            return None
+        web = web_of(backend)
+        whole = dataclasses.replace(request, messages=plan.messages, followup=False, conversation_id=None, parent_id=None,
+                                    history=None, smaller=None)
+        leaving = handoff.Leaving(whole, request.sends, web, backend, but=request.model, mine=plan.record is not None)
+        if plan.handoff:
+            leaving.known = handoff.Known(plan.handoff, plan.tail, plan.task)
+        carry = leaving.carry(handoff.web_target(web, dataclasses.replace(whole, model=model), backend))
+        if carry is None:
+            return None
+        try:
+            made = await carry()
+        except (AuthError, CaptchaRequired, QuotaExhausted, WafBlocked):
+            raise  # the backup model would meet it too
+        except QwenError:
+            plan.summarized = 0
+            if plan.record is not None:
+                plan.record.summarized = 0
+            return None
+
+        def goes() -> None:
+            self._open_with(plan, made)
+            plan.suffix = None
+            if made.asked:
+                plan.summarized = 0
+
+        return dataclasses.replace(whole, messages=made.messages, title_text=_title_text(whole)), goes
+
+    async def ask(self, old: _Record, turn: ChatRequest, backend: ChatBackend, prompt: str, share: fallback.SendBudget, *,
+                  mine: bool = False) -> str:
+        """The reply to ``prompt`` as the next message of chat ``old``, under its last reply; ``turn`` says how it is sent.
+        Asked once per reply. ``mine``: the turn that keeps the chat busy is the one asking."""
+        if old.asked is not None and old.asked[0] == old.parent_id:
+            return old.asked[1]  # a re-run of this turn: the old chat already answered
+        if old.busy and not mine:
+            raise rollover.SummaryFailed("the old chat is busy with another turn")
+        turn = dataclasses.replace(turn, messages=[{"role": "user", "content": prompt}], followup=True, history=None,
+                                   conversation_id=old.chat_id, parent_id=old.parent_id, title_text=None, sends=share)
+        old.busy = True
+        try:
+            text = await handoff.answer(backend, turn, share)
+        finally:
+            old.busy = mine
+        old.asked = (old.parent_id, text)
+        return text
 
     async def _roll_over(self, request: ChatRequest, backend: ChatBackend, plan: _Plan) -> AsyncIterator[StreamEvent]:
         """The turn of a conversation that outgrew chat ``plan.rollover``, in a new chat: with a summary asked in the
@@ -503,43 +627,13 @@ class ChatCache:
         request = dataclasses.replace(request, sends=budget)
 
         async def ask(prompt: str) -> str:
-            if old.asked is not None and old.asked[0] == old.parent_id:
-                return old.asked[1]  # a re-run of this turn: the old chat already answered
-            if old.busy:
-                raise rollover.SummaryFailed("the old chat is busy with another turn")
-            share = _Share(budget)
             turn = dataclasses.replace(
-                request, messages=[{"role": "user", "content": prompt}], tools=None, followup=True,
+                request, tools=None,
                 # Backups on: the requested model's remembered limit must not fail the turn here (any model can
                 # summarize); history=None keeps every resend in this chat.
-                conversation_id=old.chat_id, parent_id=old.parent_id, history=None, title_text=None, fallback=True,
-                on_model=None, on_leave=None, sends=share, hold=None,
+                fallback=True, on_model=None, on_leave=None, hold=None, smaller=None,
             )
-            outer, own = timings.current(), timings.Timing()
-            token = timings.CURRENT.set(own)  # its attempts and stamps are not the turn's
-            old.busy = True
-            text: list[str] = []
-            events = backend.create_chat(turn)
-            try:
-                async for event in events:
-                    if isinstance(event, ErrorEvent):
-                        raise event.error
-                    if isinstance(event, ToolCallsEvent):
-                        raise rollover.SummaryFailed("the reply contains a tool call")
-                    if isinstance(event, ContentEvent):
-                        text.append(event.text)
-            except RateLimited as exc:
-                # Out of its share on a 429 (a model's limit): the turn still has sends, and models not tried here.
-                if share.left or isinstance(exc, QuotaExhausted):
-                    raise
-                raise rollover.SummaryFailed(f"its {share.limit} send(s) went on 429s: {exc.message}") from exc
-            finally:
-                old.busy = False
-                await _aclose(events)
-                timings.CURRENT.reset(token)
-                outer.captcha += own.captcha
-            old.asked = (old.parent_id, "".join(text))
-            return old.asked[1]
+            return await self.ask(old, turn, backend, prompt, budget.summaries or _Share(budget))
 
         async def start(decision: rollover.Rollover) -> AsyncIterator[StreamEvent]:
             self.rollovers[decision.mode] += 1
@@ -550,6 +644,7 @@ class ChatCache:
                 turn = dataclasses.replace(request, messages=decision.messages, title_text=_title_text(request))
                 turn_plan = dataclasses.replace(turn_plan, chars=decision.chars, handoff=decision.summary,
                                                 tail=decision.dropped)
+                self._remember(plan, handoff.Known(decision.summary or "", decision.dropped))
             events = self._run(turn, backend, turn_plan, reusing=False)
             try:
                 async for event in events:

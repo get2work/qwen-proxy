@@ -31,7 +31,7 @@ SELECTS = [s for s in SETTINGS if s.input_type == "select"]
 # Settings with a fixed set of values: each must be a select.
 FIXED = ("QWEN_CODE_MODE", "QWEN_PROXY_AUTO_LOGIN", "QWEN_PROXY_PROMPT_STYLE", "QWEN_PROXY_MCP_LOG_LEVEL",
          "QWEN_PROXY_REFUSAL_DETECT", "QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS", "QWEN_PROXY_ROLLOVER",
-         "QWEN_PROXY_ROTATE_CAPTCHA", "QWEN_PROXY_ROTATE_ORDER")
+         "QWEN_PROXY_ROTATE_CAPTCHA", "QWEN_PROXY_ROTATE_ORDER", "QWEN_PROXY_HANDOFF")
 # On/off settings: a toggle, since a bool select's "1"/"0" choices would refuse nothing a toggle accepts.
 ON_OFF = ("QWEN_PROXY_REASONING", "QWEN_PROXY_UPDATE_CHECK", "QWEN_BROWSER", "QWEN_CODE_CACHE", "QWEN_CODE_DEDUPE")
 
@@ -259,6 +259,8 @@ def test_every_setting_sits_in_one_described_group():
     chats = next(g for g in groups if g["name"] == "Chats")
     assert [row["key"] for row in chats["settings"]][:3] == ["QWEN_REUSE_CHATS", "QWEN_REUSE_MAX_CHARS",
                                                             "QWEN_PROXY_ROLLOVER"]
+    moving = next(g for g in groups if g["name"] == "Accounts")
+    assert [row["key"] for row in moving["settings"]] == [*(k for k in SPECS_BY_KEY if k.startswith("QWEN_PROXY_ROTATE")), "QWEN_PROXY_HANDOFF"]
 
 
 def test_rollover_is_a_select_of_summary_and_full_that_applies_live():

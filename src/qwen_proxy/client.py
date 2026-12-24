@@ -220,6 +220,8 @@ def _visible_text(request: ChatRequest) -> bool:
 
 def _send_kind(request: ChatRequest) -> str:
     """What a turn is for (send_log): one of the two internal ones above, or a client's."""
+    if request.kind is not None:
+        return request.kind
     if not request.fallback:
         return "speech"
     return "summary" if request.followup and request.history is None else "turn"
@@ -301,6 +303,9 @@ class QwenClient:
         Image, video and TTS turns never go to another model or chat. The turn holds a slot of its account's
         limiter (``concurrency.TURNS`` for the default account).
         """
+        stop = request.sends.stopped.get(self.account.id or accounts.DEFAULT) if request.sends is not None else None
+        if stop is not None:
+            raise stop
         if self.account.id is not None:
             request = dataclasses.replace(request, account=self.account.id)  # never recorded as the default login's
         usage = self.account.usage
@@ -499,6 +504,8 @@ class QwenClient:
                     else:
                         undo = self._undo(target, can_leave)
                 next_model = plan.next(reason) if reason and undo and budget.left else None
+                if next_model is not None and (smaller := await self._smaller(request, target, next_model, slot)) is not None:
+                    whole, undo = smaller, "new_chat"
                 if next_model is None:
                     failure = error or QwenError("the reply was a refusal and could not be sent again")
                     if requested_limit is not None and reason:
@@ -553,6 +560,27 @@ class QwenClient:
             request, messages=list(request.history or request.messages), followup=False, conversation_id=None,
             parent_id=None, history=None,
         ))
+
+    async def _smaller(self, request: ChatRequest, target: _Target, model: str, slot: Any) -> ChatRequest | None:
+        """The turn, prepared for a new chat with a summary of its earlier part, when the backup ``model`` is sent less at
+        most than the one asked for and the conversation is longer than that. None: it goes to ``model`` as it is."""
+        if (request.smaller is None or self._prompt_cap(model) >= self._prompt_cap(request.model)
+                or self._over(dataclasses.replace(target.request, model=model)) <= 0):
+            return None
+        timings.current().failed()  # the summary has a time of its own
+        slot.release()  # its turns need one
+        made = await request.smaller(model)
+        await slot.acquire()
+        if made is None:
+            return None
+        turn, goes = made
+        try:
+            turn = await self._prepare(turn)
+        except QwenError as exc:
+            logger.warning("The files of the conversation could not go to a new chat of %s (%s)", model, exc.message)
+            return None
+        goes()
+        return turn
 
     async def _prepare(self, request: ChatRequest) -> ChatRequest:
         return await self._attach_parts(request)
@@ -1131,6 +1159,10 @@ class QwenClient:
                         UploadSource(data=content.encode("utf-8"), filename=name, content_type="text/plain"), request.token,
                     ))
                 except RateLimited as exc:
+                    if request.kind == "summary":  # one of a cut result would lack its end without a word
+                        from .handoff import UploadRefused
+
+                        raise UploadRefused(exc.message) from exc
                     limit = exc
             if limit is not None:
                 messages.append(message)

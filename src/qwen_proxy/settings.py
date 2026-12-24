@@ -454,6 +454,18 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_PROXY_ROTATE_RESERVE", "bool", "rotate_reserve", True,
                 "Count Qwen Code's reserve as a limit, so the next account's allowance is used before anyone's reserve.",
                 soft=True),
+    SettingSpec("QWEN_PROXY_HANDOFF", "str", "handoff", "auto",
+                "What happens when a limit sends a conversation to another account or a backup model that cannot take all of "
+                "it. Without a value it follows account rotation (QWEN_PROXY_ROTATE): summarize while that is on, off while it "
+                "is off. Set to summarize it also works with rotation off, for a backup model with a smaller context window.",
+                off="off", soft=True, choices=(
+                    Choice("auto", "Like rotation", "Summarize while account rotation is on, else off."),
+                    Choice("summarize", "Summarize",
+                           "It goes on there with a summary of its earlier part and the latest messages. The summary costs a "
+                           "few sends."),
+                    Choice("off", "Off", "It stays with its account and gets the limit error, or goes to the backup model as "
+                                         "it is."),
+                )),
     SettingSpec("QWEN_PROXY_ALLOW_API_RESET", "bool", "allow_api_reset", False,
                 "Let POST /v1/usage/reset spend a reset card (it restores the weekly Agent limit only)."),
     SettingSpec("QWEN_PROXY_SEND_LOG", "bool", "send_log", True,
@@ -647,6 +659,7 @@ class Settings:
     rotate_order: str = "list"
     rotate_return: bool = False
     rotate_reserve: bool = True
+    handoff: str = "auto"
     allow_api_reset: bool = False
     send_log: bool = True
     update_check: bool = True

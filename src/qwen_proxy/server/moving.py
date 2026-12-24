@@ -8,7 +8,7 @@ client sent. Nothing of one account is carried to another but the text, the clie
 instruction.
 
 Moves now: the chat limit, a model's limit and the upload limit, to accounts whose Chrome runs and is signed in. Starting a
-Chrome, captchas and blocks, and a conversation that needs a summary come later. Qwen Code: ``code_moving``.
+Chrome, captchas and blocks come later. Qwen Code: ``code_moving``. A conversation too long for an account: ``handoff``.
 """
 
 from __future__ import annotations
@@ -18,9 +18,10 @@ import time
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 
-from .. import accounts, rotation
+from .. import accounts, handoff, rotation
 from ..account_runtime import DEFAULT_WEB, RUNTIMES, Chosen, web_of
 from ..accounts import BROWSER
 from ..attachments import IMAGE_PARTS, file_part
@@ -123,6 +124,7 @@ class Prepared:
     use_cache: bool
     answering: Any
     project: Placed = Placed()
+    left: tuple[ChatBackend, Any] | None = None  # the account it comes from, and the login there
 
 
 class Moving:
@@ -146,12 +148,14 @@ class Moving:
         self.turn = Turn(self.group, rotation.ordered(everyone, rules, home), ask, rules, home=home, look=self._look)
         self._files = any(map(_binary, _parts(messages)))
         self._size: int | None = None
+        self._leaving: handoff.Leaving | None = None  # the conversation, when it goes on with a summary
         self._posted = 0  # turns posted before the current account got this one
         self._request = request
         self._prepare = prepare
         self._run = run
         self._enter = enter
         self._ready: Prepared | None = None
+        self.from_code: int | None = None  # Qwen Code could not take the turn: what the project's instruction adds to it
         self._on = self.turn.own
         self._answering: Any = None
         self._started = time.monotonic()
@@ -213,17 +217,46 @@ class Moving:
             return
 
     def _address(self, member: Member, ready: Prepared) -> None:
-        """What the turn gets from this module for ``member``. A ConversationTooLong when an account it would move to is not
-        sent that much: the whole prompt with what the project there adds to it."""
+        """What the turn gets from this module for ``member``. A ConversationTooLong when an account it would move to, or come
+        to from Qwen Code, is not sent that much: the whole prompt with what the project there adds to it."""
         moved, carried = member != self.turn.own, ready.project.carried
         if not moved and self._carried is not None and self._carried.project == ready.project.name:
             carried = self._carried
         ready.chat = replace(ready.chat, sends=self.budget, hold=self._holds, all_files=moved,
                              preface=carried.instruction if carried else None)
-        if moved:
+        arrives = not moved and self.from_code is not None and self.turn.home is None and not _has_chat(ready)
+        more = self.from_code or 0 if arrives else prompt_chars(ready.project.instruction)
+        if moved or arrives:
+            ready.chat.carry = self._carry(member, ready, more)
+        elif ready.use_cache and handoff.enabled():
+            ready.chat.carry = partial(handoff.again, member.runtime, ready.chat, more)
+        if (moved or arrives) and ready.chat.carry is None:
             from ..client import new_chat_chars
 
-            self._must_fit(member, ready.chat.model, new_chat_chars(ready.chat) + prompt_chars(ready.project.instruction))
+            self._must_fit(member, ready.chat.model, new_chat_chars(ready.chat) + more)
+
+    def _carry(self, member: Member, ready: Prepared, more: int) -> Callable[[], Awaitable[Any]] | None:
+        """``ChatRequest.carry``: the summary the conversation has already goes along, and one is made when it is too long."""
+        if not (ready.use_cache and handoff.enabled()):
+            return None
+        if self._leaving is None:
+            assert self.turn.own is not None
+            backend, login = ready.left or (None, None)
+            asked = self._request()
+            if login is not None:
+                asked = replace(asked, token=login.token, account=login.account)
+            self._leaving = handoff.Leaving(asked, self.budget, self.turn.own.runtime if backend else None, backend,
+                                             any_project=True)
+        return self._leaving.carry(handoff.web_target(member.runtime, ready.chat, ready.backend, more=more))
+
+    def _summary_fits(self, member: Member, more: int = 0) -> bool:
+        """Whether an account that is not sent the whole conversation (and ``more`` with it) can go on with a summary."""
+        if not handoff.enabled():
+            return False
+        own = self.turn.own.runtime  # type: ignore[union-attr]
+        asked = replace(self._request(), account=own.id)
+        return handoff.Leaving(asked, self.budget, own, any_project=True).carry(
+            handoff.web_target(member.runtime, asked, more=more)) is not None
 
     def _must_fit(self, member: Member, model: str, size: int) -> None:
         most = prompt_cap(model, member.runtime.live, get_settings())
@@ -279,8 +312,18 @@ class Moving:
         try:
             self._must_fit(member, ask.model, self._size)
         except ConversationTooLong as exc:
-            return Trouble("too_long", exc)
+            if not self._summary_fits(member):
+                return Trouble("too_long", exc)
         return None
+
+
+def _has_chat(ready: Prepared) -> bool:
+    from ..payload import prompt_style
+
+    if not ready.use_cache:
+        return False
+    plan = web_of(ready.backend).cache._plan(replace(ready.chat, prompt_style=prompt_style(ready.chat)))
+    return plan.record is not None or plan.rollover is not None
 
 
 def _parts(messages: Sequence[Mapping[str, Any]]) -> list[Any]:

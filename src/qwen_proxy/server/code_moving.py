@@ -28,7 +28,7 @@ from functools import partial
 from typing import Any
 
 from .. import accounts, rotation, send_log
-from ..account_runtime import DEFAULT_CODE, DEFAULT_WEB, RUNTIMES, Chosen, CodeRuntime, WebAccount, web_of
+from ..account_runtime import DEFAULT_CODE, DEFAULT_WEB, RUNTIMES, Chosen, CodeRuntime, WebAccount
 from ..accounts import BROWSER, CODE
 from ..code import router
 from ..code.backend import CodeQuotaExhausted
@@ -128,29 +128,15 @@ class _NextToWeb:
         first."""
         try:
             events, answering = await web_turn()
-            self._measure()
         except QwenError as exc:
             raise self._told(exc)
         return self._events(events) if self.troubles else events, answering
 
-    def _measure(self) -> None:
-        """A ConversationTooLong when the web account the turn begins on is not sent that much. ``moving`` measures only the
-        accounts a turn goes to: its own one has the conversation in a chat, but not one that was on Qwen Code so far."""
-        web = self.web
-        if web is None or not self.troubles or web._ready is None:
-            return
-        member, ready = web.turn.current, web._ready
-        if member != web.turn.own or web.turn.home is not None or (ready.use_cache and _has_chat(ready)):
-            return
-        from ..client import new_chat_chars
-
-        assert member is not None
-        there = prompt_chars(self._instruction.text) if self._instruction is not None else 0
-        try:
-            web._must_fit(member, ready.chat.model, new_chat_chars(ready.chat) + there)
-        except ConversationTooLong as exc:
-            web.turn.may_leave(exc, sent=False)  # noted; it is told below
-            raise
+    def from_code(self) -> int | None:
+        """``Moving.from_code``: None when no limit of Qwen Code sends the turn to the web."""
+        if not self.troubles:
+            return None
+        return prompt_chars(self._instruction.text) if self._instruction is not None else 0
 
     async def _events(self, events: AsyncIterator[StreamEvent]) -> AsyncIterator[StreamEvent]:
         began = False
@@ -464,13 +450,6 @@ def _at_reserve(member: Member, found: Trouble) -> Trouble:
 
 def _said(project: ProjectRef, details: ProjectDetails) -> Instruction:
     return Instruction(project.name or project.id or "", details.instruction, details.files)
-
-
-def _has_chat(ready: moving.Prepared) -> bool:
-    from ..payload import prompt_style
-
-    plan = web_of(ready.backend).cache._plan(replace(ready.chat, prompt_style=prompt_style(ready.chat)))
-    return plan.record is not None or plan.rollover is not None
 
 
 async def _recent_sends(ids: list[str], model: str) -> dict[str, int] | None:

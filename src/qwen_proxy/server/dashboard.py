@@ -116,7 +116,7 @@ _GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
       "QWEN_PROXY_MAX_PER_MINUTE", "QWEN_PROXY_ACCOUNT_GAP")),
     ("Accounts", "How the accounts of a group (docs/ACCOUNTS.md) stand in for each other at a limit.",
      ("QWEN_PROXY_ROTATE", "QWEN_PROXY_ROTATE_ON", "QWEN_PROXY_ROTATE_CAPTCHA", "QWEN_PROXY_ROTATE_ORDER",
-      "QWEN_PROXY_ROTATE_RETURN", "QWEN_PROXY_ROTATE_RESERVE")),
+      "QWEN_PROXY_ROTATE_RETURN", "QWEN_PROXY_ROTATE_RESERVE", "QWEN_PROXY_HANDOFF")),
     ("Chats", "How conversations map to Qwen chats: reuse, titles and how the history is written.",
      ("QWEN_REUSE_CHATS", "QWEN_REUSE_MAX_CHARS", "QWEN_PROXY_ROLLOVER", "QWEN_PROXY_CHAT_TITLE",
       "QWEN_PROXY_TITLE_SKIP", "QWEN_PROXY_PROMPT_STYLE")),

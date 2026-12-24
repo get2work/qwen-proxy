@@ -1395,6 +1395,7 @@ These settings are for [groups of accounts](docs/ACCOUNTS.md#groups). So far onl
 | `QWEN_PROXY_ROTATE_ORDER` | `list` | *Later:* `least_used`. `list` = the order of the group, `least_used` = the account with the fewest sends of the model in 24 hours |
 | `QWEN_PROXY_ROTATE_RETURN` | `0` | *Later.* Bring a conversation that moved back to the first account once that works again; its whole history is then sent again |
 | `QWEN_PROXY_ROTATE_RESERVE` | `1` | *Later.* `QWEN_CODE_RESERVE` counts as a limit, so the next account is used before anyone's reserve |
+| `QWEN_PROXY_HANDOFF` | `auto` | A conversation too long for the account that a limit sends it to, or for a smaller [backup model](#backup-models-and-refusals), goes on there with a summary of its earlier part. `auto` = `summarize` while `QWEN_PROXY_ROTATE` is on, else `off`. `summarize` also works with rotation off, for a smaller backup model. `off` = it stays and gets the limit error, or goes to the backup model as it is. Needs `QWEN_REUSE_CHATS` |
 
 </details>
 
@@ -1517,7 +1518,7 @@ These settings are for [groups of accounts](docs/ACCOUNTS.md#groups). So far onl
 For the following settings, a bad value that reaches the server another way does not stop it:
 
 - a bad backup-model, refusal, context-length or project-name setting turns that feature off with an error in the log;
-- a bad `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL`, `QWEN_PROXY_NEWCHAT_JITTER`, `QWEN_PROXY_MAX_PER_MINUTE`, `QWEN_PROXY_ACCOUNT_GAP`, a `QWEN_PROXY_ROTATE` setting, `QWEN_PROXY_ACTIVITY`, `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS`, `QWEN_PROXY_REFUSAL_RETRIES` or `QWEN_PROXY_REFUSAL_UNDO` (a word, or a negative number), or a `QWEN_PROXY_AUTO_LOGIN` other than `off`, `google` or `password`, or a `QWEN_PROXY_ROLLOVER` other than `summary` or `full`, or a `QWEN_CODE_MODE`, `QWEN_CODE_RESERVE` or `QWEN_CODE_MODELS` the Qwen Code route cannot use, is logged as a warning and the default is used.
+- a bad `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL`, `QWEN_PROXY_NEWCHAT_JITTER`, `QWEN_PROXY_MAX_PER_MINUTE`, `QWEN_PROXY_ACCOUNT_GAP`, a `QWEN_PROXY_ROTATE` setting, `QWEN_PROXY_HANDOFF`, `QWEN_PROXY_ACTIVITY`, `QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS`, `QWEN_PROXY_REFUSAL_RETRIES` or `QWEN_PROXY_REFUSAL_UNDO` (a word, or a negative number), or a `QWEN_PROXY_AUTO_LOGIN` other than `off`, `google` or `password`, or a `QWEN_PROXY_ROLLOVER` other than `summary` or `full`, or a `QWEN_CODE_MODE`, `QWEN_CODE_RESERVE` or `QWEN_CODE_MODELS` the Qwen Code route cannot use, is logged as a warning and the default is used.
 
 </details>
 

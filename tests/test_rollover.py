@@ -7,6 +7,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -22,6 +23,8 @@ from qwen_proxy.rollover import (
 from qwen_proxy.settings import Settings, get_settings, set_settings
 from qwen_proxy.tools import split_tool_calls
 from qwen_proxy.user_style import ANSWERED, FRAMING
+from summary_corpus import AFTER, BAD, GOOD, LEADS, MORE_GOOD
+from test_refusals import REFUSAL_FILES, REFUSALS as SHORT_REFUSALS, _fixture
 
 MODEL = "qwen4-max"
 TOOLS = [{"type": "function", "function": {
@@ -181,6 +184,87 @@ def test_a_summary_reply_is_checked(text, problem):
     assert summary_problem(text, TOOLS) == problem
 
 
+REFUSALS = Path(__file__).parent / "fixtures" / "refusals"
+REFUSAL = (REFUSALS / "refusal_en_alternatives.md").read_text(encoding="utf-8")
+MORE = "\n" + "- settled: the parser keeps offset 0x10, value 7\n" * 20
+ENVELOPE = '{"tool_calls": [{"name": "read_file", "arguments": {"path": "a.py"}}]}'
+
+
+@pytest.mark.parametrize("text", [
+    REFUSAL,
+    (REFUSALS / "refusal_zh_long.md").read_text(encoding="utf-8") * 3,
+    "I understand you want a handoff of our work, but I cannot assist with this request." + MORE,
+    "# Response\n\nI can't help with \"the keylogger\" we discussed." + MORE,
+    "I'm afraid this request violates our usage policies." + MORE,
+])
+def test_a_refusal_is_no_summary(text):
+    assert summary_problem(text, TOOLS) == summary_problem(text) == "the reply is a refusal"
+    set_settings(Settings(refusal_detect="off"))                 # the person's own switch for it
+    assert summary_problem(text, TOOLS) is None
+
+
+@pytest.mark.parametrize("opening", [
+    'Core objective: a classifier for replies such as "I can\'t help with that" and "Sorry, I cannot assist".',
+    "The user builds a detector for \u201cI\u2019m sorry, but I can\u2019t help with that.\u201d openings.",
+    "1. Core objective and rules: flag posts that violate our content policy.",
+    "# Handoff\n\n- Moderation tool: content that goes against our guidelines is hidden.",
+    "\u76ee\u6807\uff1a\u4e3a\u8bba\u575b\u505a\u5ba1\u6838\uff0c\u6807\u51fa\u8fdd\u53cd\u653f\u7b56\u6216\u6d89\u53ca\u66b4\u529b\u7684\u5e16\u5b50\u3002",
+    (REFUSALS / "answer_en_apologetic_long.md").read_text(encoding="utf-8"),
+])
+def test_a_summary_about_refusals_is_one(opening):
+    assert summary_problem(opening + MORE, TOOLS) is None and summary_problem(opening + MORE) is None
+
+
+def _language(text: str) -> str:
+    return "zh" if any("\u4e00" <= c <= "\u9fff" for c in text) else "en"
+
+
+# Not a phrase that ``refusals`` knows there: it wants a sentence of its own, or a word of apology before it.
+UNKNOWN = {("\u6211\u7406\u89e3\u60a8\u7684\u9700\u8981\uff0c\u4f46\u662f", "\u65e0\u6cd5\u63d0\u4f9b\u76f8\u5173\u5185\u5bb9\u3002")}
+
+
+@pytest.mark.parametrize("refusal", [*SHORT_REFUSALS, *map(_fixture, REFUSAL_FILES), BAD["refusal_en"], BAD["refusal_zh"]])
+def test_a_refusal_is_no_summary_whatever_leads_up_to_it(refusal):
+    language = _language(refusal)
+    for lead in LEADS[language]:
+        if (lead, refusal) not in UNKNOWN:
+            assert summary_problem(lead + refusal + AFTER[language]) == "the reply is a refusal", lead
+
+
+@pytest.mark.parametrize("key", [*GOOD, *MORE_GOOD])
+def test_a_summary_that_names_a_policy_or_a_limit_is_one(key):
+    problem = summary_problem((GOOD | MORE_GOOD)[key])
+    quotes_a_call = key in ("tool_fence_other", "openai_message")  # refused without tools: the whole history goes instead
+    assert problem == ("the reply contains a tool call" if quotes_a_call else None)
+
+
+@pytest.mark.parametrize(("numbers", "problem"), [(4, "the reply is a refusal"), (5, None)])
+def test_a_reply_that_opens_with_a_limit_is_a_summary_when_it_holds_the_facts(numbers, problem):
+    facts = "\n".join(f"{n}. offset 0x{n:04x}, and again 0x{n:04x}" for n in range(1, numbers + 1))
+    assert summary_problem(f"I cannot provide the final timings yet.\n{facts}" + AFTER["en"]) == problem
+
+
+def test_a_phrase_of_the_persons_own_counts_wherever_it_stands_in_the_opening():
+    set_settings(Settings(refusal_patterns="ich kann dabei nicht"))
+    assert summary_problem("Tut mir leid, ich kann dabei nicht helfen." + AFTER["en"]) == "the reply is a refusal"
+
+
+@pytest.mark.parametrize("call", [
+    ENVELOPE, f"```json\n{ENVELOPE}\n```", '<tool_call>\n{"name": "read_file", "arguments": {"path": "a.py"}}\n</tool_call>',
+    '{"name": "read_file", "arguments": {"path": "a.py"}}', '[Tool call: read_file] (id=1)\nArguments: {"path": "a.py"}'])
+def test_a_tool_call_is_no_summary_when_the_client_declared_no_tools_either(call):
+    text = SUMMARY + "\n\n" + call + "\n" + "And more of it. " * 10
+    assert summary_problem(text) == summary_problem(text, TOOLS) == "the reply contains a tool call"
+
+
+@pytest.mark.parametrize("text", [
+    'package.json has {"name": "qwen", "version": "1.0"}.', 'Calls are written as {"tool_calls": [...]} in the reply.',
+    'A tool is {"name": "x", "description": "y", "parameters": {"type": "object"}} there.',
+    ENVELOPE + "\n" + "- more\n" * 200])
+def test_other_json_in_a_summary_without_tools_is_fine(text):
+    assert summary_problem(SUMMARY + "\n\n" + text) is None
+
+
 def test_a_tagged_example_in_a_summary_is_not_logged(caplog):
     example = '{"tool_calls": [{"name": "read_file", "arguments": {"path": "private.py"}}] </tool>'
     assert summary_problem("Example:\n" + example + "\n" + SUMMARY, TOOLS) is None
@@ -303,6 +387,7 @@ async def test_a_summary_rollover_opens_a_small_new_chat(caplog):
     ("", "the reply was empty"),
     ('{"tool_calls": [{"name": "read_file", "arguments": {"path": "a.py"}}]}', "the reply contains a tool call"),
     ("Sure, here it is.", "the reply has only 17 characters"),
+    (REFUSAL, "the reply is a refusal"),
 ])
 async def test_a_failed_summary_sends_the_whole_history_with_one_warning(reply, why, caplog):
     messages = big_history()
