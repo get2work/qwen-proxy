@@ -45,16 +45,23 @@ const unread = new Set(); // ids whose list could not be read, so nothing says t
 let several = false; // whether the last list held more than the default accounts
 let lists = 0; // read so far
 let unnamed = null; // what an id without a label is; null: the server never listed the accounts, so the id is shown
+let told = new Map(); // the labels in the last status, for a server without GET /accounts
+let unlisted = false; // whether this server is one
+
+const known = (id) => names.get(id) ?? (unread.has(id) ? null : unnamed) ?? (unlisted ? told.get(id) : null);
 
 /** The label of an account id, or what is known about one without. */
-export const nameOf = (id) => names.get(String(id)) ?? (unread.has(String(id)) ? null : unnamed) ?? (id ? String(id) : "unknown account");
+export const nameOf = (id) => known(String(id)) ?? (id ? String(id) : "unknown account");
+
+const listedIn = (data) => [data?.browser, data?.code].flat().filter((account) => account?.id);
 
 /** Remembers the labels in a GET /accounts body. With an error in it the list is not the whole one. */
 export function learn(data) {
   lists++;
+  unlisted = false;
   unread.clear();
   if (Array.isArray(data?.browser)) unnamed = data.error ? "another account" : "a removed account";
-  const listed = [data?.browser, data?.code].flat().filter((account) => account?.id);
+  const listed = listedIn(data);
   several = listed.some((account) => account.id !== DEFAULT);
   if (unnamed && !data.error) {
     names.clear(); // so an account removed meanwhile is one everywhere
@@ -63,6 +70,12 @@ export function learn(data) {
   for (const account of listed) {
     if (account.label) names.set(String(account.id), String(account.label));
   }
+}
+
+/** Remembers the labels in a status (`health.accounts`, absent without added accounts). An unreadable accounts.json tells nothing new. */
+export function learnStatus(accounts) {
+  if (accounts?.error) return;
+  told = new Map(listedIn(accounts).filter(({ label }) => label).map(({ id, label }) => [String(id), String(label)]));
 }
 
 /** Reads the labels when `ids` holds one the page does not know, once per id: a removed account has none any more.
@@ -79,10 +92,11 @@ export async function learnFor(ids) {
     return true;
   } catch (error) {
     for (const id of missing) {
-      unread.add(id); // the ids are shown instead
+      unread.add(id); // the ids are shown instead, or the status's labels
       if (error.status !== 404) asked.delete(id); // asked again at the next draw; an older server has no list
     }
-    return false;
+    if (error.status === 404) unlisted = true;
+    return unlisted && missing.some((id) => told.has(id));
   }
 }
 
@@ -90,7 +104,7 @@ export async function learnFor(ids) {
 export function requestAccount(req) {
   if (!req.account || (unnamed !== null && !several)) return null;
   // A server without the accounts route still sends the label the account had.
-  return names.get(String(req.account)) ?? (unread.has(String(req.account)) ? null : unnamed) ?? req.account_label ?? String(req.account);
+  return known(String(req.account)) ?? req.account_label ?? String(req.account);
 }
 
 // ---- a request's moves (eventlog.RequestSummary.moves) ----

@@ -8,6 +8,7 @@ import { createStatus } from "./status.js";
 import { createVerify } from "./verify.js";
 import { createChat } from "./chat.js";
 import { createRequests } from "./requests.js";
+import { learnStatus } from "./rotation.js";
 import { createLogs } from "./logs.js";
 import { createProjects } from "./projects.js";
 import { createChats } from "./chats.js";
@@ -414,8 +415,9 @@ async function beat() {
   }
   if (current === "verify") return;
   try {
-    status.update(data);
     const others = data.health?.accounts;
+    learnStatus(others);
+    status.update(data);
     usage.setSeveral(Boolean(others?.browser?.length || others?.code?.length));
     tabs.mcp.updateEndpoint(data.health?.mcp_url);
     const version = data.server?.version ?? getVersion();
