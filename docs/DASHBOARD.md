@@ -192,7 +192,8 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   An `after` beyond the newest line (the server restarted) starts again from the oldest.
 - `GET /ui/api/logs/stream?after=` → SSE, one line object per `data:` event, `: keep-alive` after 15 s of
   silence. It ends when the client leaves and when the server stops (also on Ctrl+C while the page is open).
-- `GET /ui/api/requests?limit=(1-200)` → `{"requests": [...]}` newest first, fields as in the contract plus
+- `GET /ui/api/requests?limit=(1-200)` (once there are accounts, a caller that `/health` does not tell of them gets no `account`, `account_label`,
+  `moves` or `backend_reason`, and of `error` only the code) → `{"requests": [...]}` newest first, fields as in the contract plus
   `"queued_ms"` **(addition)**: time spent waiting for a concurrency slot and for send pacing, summed over every
   send of the request (re-sends and the re-run after a 401 included), and `"timing"` **(addition)**: null for a
   request that sent no chat turn to Qwen, else, in ms on a monotonic clock (`qwen_proxy/timing.py`, measured in

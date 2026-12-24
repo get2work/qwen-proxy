@@ -403,9 +403,17 @@ class Turn:
     def final(self, exc: QwenError) -> QwenError:
         """What the client gets when the turn ends with ``exc`` on the current account: a limit after others is the
         verdict. Any other failure is told as it is: it is what happened to the turn, and asking again can work. Not so
-        when the turn may go on (:meth:`may_leave`) and only its sends are used up: that account was never asked."""
+        when the turn may go on (:meth:`may_leave`) and only its sends are used up: that account was never asked. A block that
+        the turn stays at is the verdict too when every other account is known to be out and one of them is at a limit."""
+        event = event_of(exc, self.current.kind) if self.current is not None else None
+        if event == "block" and self.rules.on and not (self.began or self._may_go):
+            others = {m: self._look(m, self.ask) for m in self._queue}
+            if all(others.values()) and any(isinstance(t.error, RateLimited) for t in others.values() if t is not None):
+                for member, trouble in others.items():
+                    if trouble is not None:
+                        self._note(member, trouble, self.ask.model)
         troubles = self.troubles
-        told = self.current is None or (event_of(exc, self.current.kind) is None and not self._may_go)
+        told = self.current is None or (event is None and not self._may_go)
         if self.began or len(troubles) < 2 or told:
             return exc
         return verdict(self.group, troubles, self._own, self._clock)

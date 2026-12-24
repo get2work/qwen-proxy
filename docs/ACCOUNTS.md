@@ -178,7 +178,7 @@ curl http://127.0.0.1:8090/v1/chat/completions -H "X-Qwen-Account: work" \
 | Qwen Code rate limit (429) | Error, or the web route, as without a group. Moves only if you add it | `code_rate` in `QWEN_PROXY_ROTATE_ON` | stays |
 | Qwen Code's reserve reached, or weekly % not known | Turns that you did not ask for with a `code/` id move. A `code/` id may use the reserve | `QWEN_PROXY_ROTATE_RESERVE`, `QWEN_CODE_RESERVE` | `1`, `20` |
 | Conversation too long for where it would go | Goes on there with a summary. [More](#what-is-kept) | `QWEN_PROXY_HANDOFF` | `auto`: on with moving |
-| Every account of the group is out | One error with the time the first account is back (`Retry-After`): a 429 as soon as one of them is at a limit, a 503 only when none is and one is blocked | | |
+| Every account of the group is out | One error with the time the first account is back (`Retry-After`): a 429 when at least one of them is at a limit, also when the others are blocked; a 503 when none is. A captcha that nobody solved on the conversation's own web account is told as a captcha (503) while Qwen Code is not at a limit too | | |
 | Captcha or hard block | As without a group: the request waits for you, or fails | | |
 | Plain rate limit, stall, other Qwen error | No move. Retries and backup models work as without a group | | |
 
@@ -208,7 +208,7 @@ curl http://127.0.0.1:8090/v1/chat/completions -H "X-Qwen-Account: work" \
 **A group with one usable Qwen Code account** has nowhere to move a Qwen Code turn: it runs as without a group, login problems included. These still follow the group:
 
 - `fallback` looks at the group's web account, not at the linked one.
-- With two or more web accounts, a conversation that Qwen Code cannot take now is measured before it goes to the first of them, as in the last point above. Without a summary (`QWEN_PROXY_HANDOFF=off`) one that is too long gets the 429, where without a group it would be sent all the same. When all web accounts are at their limits, `Retry-After` counts the Qwen Code account too.
+- With two or more web accounts, a conversation that Qwen Code cannot take now is measured, with its project's instruction, before it goes to the first of them, as in the last point above. Without a summary (`QWEN_PROXY_HANDOFF=off`) one that is too long gets the 429, where without a group it would be sent all the same. When all web accounts are at their limits, `Retry-After` counts the Qwen Code account too.
 - In a group without a web account, a `prefer` turn gets the 429 with the time Qwen Code is back.
 
 ## What never moves
@@ -240,7 +240,7 @@ Not kept: the old Qwen chat itself (it stays in the old account), that account's
 - When only the model is limited, another model of the old account writes the summary in the old chat, which still holds everything: with qwen4-max used up, qwen3.8-max summarizes and qwen4-max of the next account goes on. Only the model you asked for, your backup models and qwen3.8-max are asked.
 - When the whole old account is limited, or the conversation comes from Qwen Code, the next account writes it itself, from pieces that each fit it. Each piece is a chat of its own there, titled "Handoff summary 1 of 2"; **these chats stay in that account's history**.
 - A conversation that has a summary already takes that one along, and nothing is asked. The next turns go on in the new chat without another one.
-- Summaries take at most half of the messages the request has left, and at most 3 minutes. A reply in which the model refuses to write one is not used. One that names five or more numbers, files or settings of the conversation can pass for a summary.
+- Summaries take at most half of the messages the request has left, and at most 3 minutes. A reply in which the model refuses to write one is not used. One that lists five or more files, numbers or settings, spread over at least three lines, still passes for a summary. A real summary that opens with something its writer "cannot" do and has its facts on fewer lines is taken for a refusal.
 - Without a usable summary the turn does not move: you get the limit error.
 - When a captcha appears while a summary is written, that account is asked nothing more for this request: the next account writes it, or you get the captcha error (503) if no other can.
 - Kept summaries are in memory. After a restart, or 2 hours without a turn, the conversation starts at the group's first account again, with a new summary if that one cannot take the whole.
@@ -250,7 +250,7 @@ Not kept: the old Qwen chat itself (it stays in the old account), that account's
 ## How to see it
 
 - **Dashboard** (`/ui`): the details of a request name its account, and *Moved* says from which account to which, and why. Filter for "moved".
-- **`/health`**: `accounts`, and `rotation` when moving is on. Only for this computer and trusted WireGuard peers.
+- **`/health`**: `accounts`, and `rotation` when moving is on. Only for this computer and trusted WireGuard peers. For anybody else the dashboard's request list also leaves the accounts out, and shows of an error only its code.
 - **The reply**: the `X-Qwen-Account` header and the `qwen_account` field name the account by id when a group was used. In a stream the header names the account at the start, the last chunk the one that answered. A reply of Qwen Code has the header only.
 - **Log**: one line per move.
 - **Terminal**: `qwen-proxy accounts list`; `qwen-proxy usage history`, where the send that moved is a `move` and one that asked for a summary a `summary`.

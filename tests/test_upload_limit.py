@@ -131,9 +131,10 @@ def assert_upload_limited(response, hours: float | None = 5) -> dict:
 
 
 def warnings(caplog) -> list[str]:
-    # The fake has no route for chat titles, which is a warning of its own.
+    # The fake has no route for chat titles, which is a warning of its own, and so is a disk that is slow at the shutdown.
     return [m for m in (r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
-            if "chat title" not in m and "title of chat" not in m and "are not UUIDs" not in m]
+            if "chat title" not in m and "title of chat" not in m and "are not UUIDs" not in m
+            and "not on disk yet" not in m]
 
 
 # -- 1. large tool results --------------------------------------------------------------------

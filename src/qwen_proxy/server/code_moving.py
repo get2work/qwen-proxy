@@ -37,7 +37,6 @@ from ..contracts import DEFAULT_MODEL, ChatBackend, ErrorEvent, StreamEvent
 from ..errors import (
     AccountDisabled, AccountError, AccountsUnreadable, AuthError, ConversationTooLong, ProjectError, QwenBlocked, QwenError,
 )
-from ..model_info import prompt_chars
 from ..models import parse_model_id
 from ..projects import ProjectDetails, ProjectRef
 from ..rotation import CAPTCHA, RESERVE, Ask, Member, Rules, Trouble, Turn
@@ -133,12 +132,6 @@ class _NextToWeb:
         except QwenError as exc:
             raise self._told(exc)
         return self._events(events) if self.troubles else events, answering
-
-    def from_code(self) -> int | None:
-        """``Moving.from_code``: None when no limit of Qwen Code sends the turn to the web."""
-        if not self.troubles:
-            return None
-        return prompt_chars(self._instruction.text) if self._instruction is not None else 0
 
     async def _events(self, events: AsyncIterator[StreamEvent]) -> AsyncIterator[StreamEvent]:
         began = False

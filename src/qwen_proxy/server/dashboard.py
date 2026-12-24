@@ -770,7 +770,12 @@ def install_dashboard(
     @router.get("/ui/api/requests")
     async def requests(request: Request) -> dict[str, Any]:
         limit = _int_param(request, "limit", eventlog.MAX_REQUESTS, 1, eventlog.MAX_REQUESTS)
-        return {"requests": [r.as_dict() for r in eventlog.REQUESTS.recent(limit)]}
+        from .. import accounts
+        from .app import _trusted_caller
+
+        told = _trusted_caller(request, reads=True)
+        never = not accounts.accounts_path().exists()  # nothing to hide
+        return {"requests": [r.as_dict(accounts=told or (never and r.account is None)) for r in eventlog.REQUESTS.recent(limit)]}
 
     @router.get("/ui/api/projects")
     async def projects() -> dict[str, Any]:

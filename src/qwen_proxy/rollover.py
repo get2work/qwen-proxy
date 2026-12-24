@@ -59,7 +59,8 @@ SUMMARY_GAP = 3              # turns after a summary was asked before another is
 _RESULT_ROLES = ("tool", "function")
 _CALLED = re.compile(r'(?:"name"\s*:\s*"|\[Tool call:\s*)([^"\\\s\]]{1,100})')
 _QUOTED = re.compile(r'"[^"\n]*"|“[^”\n]*”|「[^」\n]*」|`[^`\n]*`')
-_FACTS = 5  # different ones: a refusal has hardly any, a summary of a long conversation has more
+_FACTS = 5  # different ones: a refusal has hardly any, a summary of a long conversation has more...
+_FACT_LINES = 3  # ...on this many lines: a refusal names what it will not touch in a sentence
 _FACT = re.compile(r"(?a:\b(?=[\w./:-]*(?:\d|\w_\w|\w\w\.\w))\w(?:[\w./:-]*\w)?)")  # a number, a file, a setting
 _NUMBERED = re.compile(r"^\W*\d+[.)]", re.MULTILINE)
 # What may stand above the first sentence: a heading, a bold line, a label.
@@ -164,12 +165,14 @@ def _has_tool_call(body: str, tools: list[OpenAITool]) -> bool:
 def _is_refusal(body: str) -> bool:
     """Whether the model refused to write one: a phrase of ``refusals`` (as QWEN_PROXY_REFUSAL_DETECT and _PATTERNS say) opens
     the reply, or follows words in which the writer speaks of itself or of the request. A summary may name what a policy
-    forbids or what "we cannot" do. One that holds :data:`_FACTS` names and numbers is taken whatever its first words are."""
+    forbids or what "we cannot" do. One that holds :data:`_FACTS` names and numbers on :data:`_FACT_LINES` lines is taken whatever its
+    first words are."""
     from .client import _detection
     from .settings import get_settings
 
     detect, patterns = _detection(get_settings())
-    if detect != "all" or len(set(_FACT.findall(_NUMBERED.sub("", body)))) >= _FACTS:
+    facts = [set(_FACT.findall(line)) for line in _NUMBERED.sub("", body).splitlines()]
+    if detect != "all" or len(set().union(*facts)) >= _FACTS and sum(map(bool, facts)) >= _FACT_LINES:
         return False
     text, above = _QUOTED.sub(" ", body), ""
     while text != above:

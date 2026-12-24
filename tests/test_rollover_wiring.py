@@ -105,9 +105,10 @@ def cross_the_cap(http) -> list[dict]:
 
 
 def warnings(caplog) -> list[str]:
-    """WARNINGs about the turn: not the fake's missing rename route or its non-UUID chat ids."""
+    """WARNINGs about the turn: not the fake's missing rename route or its non-UUID chat ids, or a slow disk
+    at the shutdown."""
     return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING and r.name.startswith("qwen_proxy")
-            and "title" not in r.getMessage() and r.name != "qwen_proxy.chat_log"]
+            and "title" not in r.getMessage() and "not on disk yet" not in r.getMessage() and r.name != "qwen_proxy.chat_log"]
 
 
 def chat_ids(qwen: RollQwen) -> list[str]:

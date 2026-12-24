@@ -314,16 +314,19 @@ class RequestSummary:
         """The timing object, for requests that sent a chat turn to Qwen; None for the rest."""
         return self.timing.as_dict(self.duration_ms) if self.timing.attempts else None
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(self, *, accounts: bool = True) -> dict[str, Any]:
+        """``accounts`` False: for a caller who may not know of them. Texts name them too, so an error is only its code then."""
         row = asdict(self)
         del row["started"]
-        if self.account is None:
+        if not accounts:
+            row["backend_reason"], row["error"] = None, self.error and self.error.split(":", 1)[0]
+        if self.account is None or not accounts:
             del row["account"], row["account_label"]
         if self.upload_limit is None:
             del row["upload_limit"]
         else:
             row["upload_limit"]["uploads"] = self.timing.uploads  # here too: a refused request has no timing
-        if not self.moves:
+        if not self.moves or not accounts:
             del row["moves"]
         row["timing"] = self.chat_timing
         return row

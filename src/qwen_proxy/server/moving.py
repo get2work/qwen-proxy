@@ -155,7 +155,7 @@ class Moving:
         self._run = run
         self._enter = enter
         self._ready: Prepared | None = None
-        self.from_code: int | None = None  # Qwen Code could not take the turn: what the project's instruction adds to it
+        self.from_code = False  # Qwen Code could not take the turn
         self._on = self.turn.own
         self._answering: Any = None
         self._started = time.monotonic()
@@ -204,7 +204,7 @@ class Moving:
             try:
                 ready = await self._prepare(member, self._answering, None if member == self.turn.own else self.turn.own,
                                             self._carried)
-                self._address(member, ready)
+                await self._address(member, ready)
             except QwenError as exc:
                 if not self.turn.may_leave(exc, sent=False):
                     raise self.turn.final(exc)
@@ -216,7 +216,7 @@ class Moving:
                 self._moved(member, ready.project.said)
             return
 
-    def _address(self, member: Member, ready: Prepared) -> None:
+    async def _address(self, member: Member, ready: Prepared) -> None:
         """What the turn gets from this module for ``member``. A ConversationTooLong when an account it would move to, or come
         to from Qwen Code, is not sent that much: the whole prompt with what the project there adds to it."""
         moved, carried = member != self.turn.own, ready.project.carried
@@ -224,8 +224,8 @@ class Moving:
             carried = self._carried
         ready.chat = replace(ready.chat, sends=self.budget, hold=self._holds, all_files=moved,
                              preface=carried.instruction if carried else None)
-        arrives = not moved and self.from_code is not None and self.turn.home is None and not _has_chat(ready)
-        more = self.from_code or 0 if arrives else prompt_chars(ready.project.instruction)
+        arrives = not moved and self.from_code and self.turn.home is None and not _has_chat(ready)
+        more = prompt_chars(await _instruction(ready) if arrives else ready.project.instruction)
         if moved or arrives:
             ready.chat.carry = self._carry(member, ready, more)
         elif ready.use_cache and handoff.enabled():
@@ -315,6 +315,18 @@ class Moving:
             if not self._summary_fits(member):
                 return Trouble("too_long", exc)
         return None
+
+
+async def _instruction(ready: Prepared) -> str:
+    """What the project of a turn on its own account puts before the chat, for its size; nothing when Qwen does not say."""
+    if not ready.project.id:
+        return ""
+    try:
+        details = await web_of(ready.backend).projects.details(ready.project.id, ready.backend.transport, token=ready.login.token)
+    except QwenError as exc:
+        log.info("the instruction of project %s is not counted: %s", ready.project.name, exc.message)
+        return ""
+    return details.instruction
 
 
 def _has_chat(ready: Prepared) -> bool:

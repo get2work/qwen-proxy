@@ -1565,7 +1565,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             turn = moving.Moving(chosen, rules, Ask(ref.base, backup=_has_backup(ref.base, chat_type)), messages,
                                  request=asked_turn, prepare=prepared_on, run=run, enter=lambda member: _note_account(member.runtime))
             if of_group is not None:
-                of_group.web, turn.from_code = turn, of_group.from_code()
+                of_group.web, turn.from_code = turn, bool(of_group.troubles)
             await turn.begin()
             return turn.events(), turn.answering
 

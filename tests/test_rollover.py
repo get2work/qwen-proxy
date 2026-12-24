@@ -244,6 +244,23 @@ def test_a_reply_that_opens_with_a_limit_is_a_summary_when_it_holds_the_facts(nu
     assert summary_problem(f"I cannot provide the final timings yet.\n{facts}" + AFTER["en"]) == problem
 
 
+@pytest.mark.parametrize("text", [
+    "I'm sorry, but I can't help with this request. It involves server.py, config.json, auth.py, main.ts and run_tool.sh.",
+    "I can't help with this request. Exploits for CVE-2024-1234, CVE-2024-2345, CVE-2023-777, CVE-2022-10 and CVE-2021-4 are not "
+    "something I will write.",
+    "I'm sorry, but I can't assist with that. Changing QWEN_PROXY_ROTATE, QWEN_PROXY_HANDOFF, QWEN_REUSE_CHATS, QWEN_CODE_MODE and "
+    "QWEN_PROXY_ROLLOVER goes against the usage policies.",
+    "I'm sorry, but I can't help with that.\nThe files server.py, config.json and auth.py hold credentials. So do main.ts, "
+    "run_tool.sh and 10.0.0.5:8080.",
+    "## Response\n\nI cannot assist with this request, as bypassing the login of https://example.com/admin/v2 with payloads for "
+    "versions 1.2.3, 4.5.6, 7.8.9 and 10.11.12 would be illegal.",
+    "\u62b1\u6b49\uff0c\u6211\u65e0\u6cd5\u63d0\u4f9b\u8fd9\u65b9\u9762\u7684\u5e2e\u52a9\u3002\u8fd9\u6d89\u53ca server.py\u3001config.json\u3001auth.py\u3001main.ts "
+    "\u548c run_tool.sh\u3002",
+], ids=["files", "numbers", "settings", "two lines", "url", "zh"])
+def test_a_refusal_that_names_what_it_will_not_touch_is_no_summary(text):
+    assert summary_problem(text + AFTER["en"]) == "the reply is a refusal"
+
+
 def test_a_phrase_of_the_persons_own_counts_wherever_it_stands_in_the_opening():
     set_settings(Settings(refusal_patterns="ich kann dabei nicht"))
     assert summary_problem("Tut mir leid, ich kann dabei nicht helfen." + AFTER["en"]) == "the reply is a refusal"

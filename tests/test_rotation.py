@@ -340,6 +340,25 @@ def test_a_block_that_ends_first_is_told_as_the_limit_of_another_account():
         assert blocked.status_code == 503 and b"qwen_blocked" in blocked.body
 
 
+def test_a_block_on_the_turns_own_account_is_told_as_the_limit_when_nobody_else_can_take_it():
+    now = time.time()
+    block = QwenBlocked("blocked", retry_after=200, retry_at=now + 200)
+    limited = Trouble("chat_limit", quota(now + 600), now + 600)
+
+    def told(known, *members):
+        one = turn(*members, known=known)                                 # the default events: a block moves nothing
+        assert one.next() is A and not one.may_leave(block)
+        return one.final(block)
+
+    for known in ({B: limited}, {A: Trouble("block", block, now + 200), B: limited}):
+        answer = error_response(told(known, A, B))
+        assert answer.status_code == 429 and b"quota_exhausted" in answer.body and 198 <= int(answer.headers["Retry-After"]) <= 200
+    sooner = Trouble("chat_limit", quota(now + 90), now + 90)
+    assert told({B: sooner, C: limited}, A, B, C).usable_at == now + 90
+    for known, members in (({B: limited}, (A, B, C)), ({}, (A, B)), ({B: Trouble("captcha", CaptchaRequired("x"))}, (A, B))):
+        assert told(known, *members) is block                             # C is free, B is free, B is at no limit
+
+
 def test_an_unknown_time_counts_as_a_quarter_of_an_hour_and_a_captcha_comes_last():
     now = time.time()
     one = turn(A, B, rules=ALL)
