@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+from typing import TYPE_CHECKING
 
 import aiohttp
 
 from . import wireguard
 from .ntfy_config import validate_topic
 from .settings import Settings
+
+if TYPE_CHECKING:
+    from .account_runtime import WebAccount
 
 __all__ = ["send", "schedule", "close"]
 
@@ -19,7 +23,8 @@ _TIMEOUT = 4.0
 _tasks: set[asyncio.Task[bool]] = set()
 
 
-def _click(settings: Settings) -> str | None:
+def _click(settings: Settings, account: WebAccount | None = None) -> str | None:
+    """The verification page of ``account``, which only its id names: the text goes through somebody else's server."""
     if settings.ntfy_target == "jump":
         return "https://app.jumpdesktop.com/"
     if settings.ntfy_target != "verify" or not settings.ui:
@@ -31,20 +36,23 @@ def _click(settings: Settings) -> str | None:
         tunnel = wireguard.interface(settings.wireguard)
     except ValueError:
         return None
-    return f"http://{tunnel.ip}:{port}/ui#verify" if tunnel else None
+    page = "verify" if account is None else f"verify/{account.id}"
+    return f"http://{tunnel.ip}:{port}/ui#{page}" if tunnel else None
 
 
-async def send(settings: Settings, *, test: bool = False) -> bool:
-    """Publish once. Neither a transport exception nor a server reply is safe to log."""
+async def send(settings: Settings, account: WebAccount | None = None, *, test: bool = False, login: bool = False) -> bool:
+    """Publish once. ``account``: the added one that needs the person; ``login``: to log in, not for a captcha. Neither a
+    transport exception nor a server reply is safe to log."""
     try:
         topic = validate_topic(settings.ntfy_url)
         if not topic:
             return False
-        headers = {"Title": "CAPTCHA test" if test else "CAPTCHA needed"}
-        click = _click(settings)
+        headers = {"Title": "CAPTCHA test" if test else "Login needed" if login else "CAPTCHA needed"}
+        click = _click(settings, account)
         if click:
             headers["Click"] = click
-        body = "Test notification. No action needed." if test else "Please complete verification in Chrome."
+        body = ("Test notification. No action needed." if test else "Please log in to Qwen in Chrome." if login
+                else "Please complete verification in Chrome.")
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_TIMEOUT), trust_env=False,
                                          cookie_jar=aiohttp.DummyCookieJar(), auto_decompress=False,
                                          skip_auto_headers={"User-Agent", "Accept-Encoding"}) as http:
@@ -54,11 +62,11 @@ async def send(settings: Settings, *, test: bool = False) -> bool:
         return False
 
 
-def schedule(settings: Settings) -> None:
+def schedule(settings: Settings, account: WebAccount | None = None, *, login: bool = False) -> None:
     """Detach from the waiter and its request context, including on cancellation."""
     if not getattr(settings, "ntfy_url", ""):
         return
-    work = send(settings)
+    work = send(settings, account, login=login)
     try:
         task = contextvars.Context().run(asyncio.create_task, work)
     except Exception:

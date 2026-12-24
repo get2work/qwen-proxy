@@ -3,6 +3,7 @@
 import { get, post, session, getVersion, onConnection, lastAnswerAt } from "./api.js";
 import { el, setText, poller, fmtTime, fmtSpan, syncDashboard } from "./dom.js";
 import { icon } from "./icons.js";
+import { createCaptchas } from "./captchas.js";
 import { createStatus } from "./status.js";
 import { createVerify } from "./verify.js";
 import { createChat } from "./chat.js";
@@ -33,6 +34,10 @@ const panels = Object.fromEntries(TABS.map((id) => [id, $(`panel-${id}`)]));
 let current = null;
 let online = null;
 let captchaNow = null;
+let captchaOwn = null; // the default account's, which the chat tab's replies wait for
+let captchaOf = { id: null, label: null, others: [] };
+let lastHealth = null;
+let opened = null; // the added account in the verification page's address
 const captchaListeners = new Set();
 
 // ---- banners ----
@@ -41,6 +46,7 @@ const captchaSlot = $("banner-captcha");
 const offlineSlot = $("banner-offline");
 
 const HUMAN_HEADLINE = "Qwen wants a captcha solved in the browser window.";
+const LOGIN_HEADLINE = "Qwen needs you to log in in the browser window.";
 const SOLVER_HEADLINE = "Qwen wants a captcha solved; the proxy is dragging the slider itself.";
 const BLOCK_HEADLINE = "Verification blocked the proxy's web session.";
 const STILL_PAUSED = "The local cooldown is still active.";
@@ -53,24 +59,30 @@ const captchaWait = el("span", { class: "banner-sub" });
 const retryTime = el("span", { class: "num", role: "timer", "aria-live": "off" });
 const webHelp = el("span", { class: "banner-sub" });
 const captchaNote = el("span", { class: "banner-note" });
+const captchas = createCaptchas();
+const captchaOthers = el("span", { class: "banner-sub" });
+const captchaAsides = el("span", {}, captchaNote, captchaOthers);
 const focusButton = el("button", { class: "btn btn-primary btn-sm", type: "button", text: "Show the browser", onclick: showBrowser });
 const recheckButton = el("button", { class: "btn btn-sm", type: "button", text: "Recheck proxy tab", hidden: true,
   title: "Check again after you complete verification and refresh the proxy's Qwen tab", onclick: recheckTab });
 const clearNotice = el("div", { class: "banner" },
   el("span", { class: "banner-text", text: `No local cooldown. ${WEB_CHECK}` }),
   el("button", { class: "btn btn-sm", type: "button", text: "Dismiss", onclick: () => clearNotice.remove() }));
-const bannerText = el("div", { class: "banner-text" }, captchaHeadline, " ", captchaWait, retryTime, webHelp, captchaNote);
+const bannerText = el("div", { class: "banner-text" }, captchaHeadline, " ", captchaWait, retryTime, webHelp, captchaAsides);
+const captchaLink = el("a", { class: "btn-link verify-link", href: "#verify", text: "Verification page" });
 const bannerActions = el("div", { class: "banner-actions" }, focusButton, recheckButton);
 const captchaBanner = el("div", { class: "banner banner-warn" },
-  el("span", { class: "banner-icon" }, icon("alert", { size: 18 })), bannerText, bannerActions,
-  el("a", { class: "btn-link verify-link", href: "#verify", text: "Verification page" }));
+  el("span", { class: "banner-icon" }, icon("alert", { size: 18 })), bannerText, bannerActions, captchaLink);
 const verifyPanel = $("verify");
-const verify = createVerify(verifyPanel, { focusButton, recheckButton, note: captchaNote, refresh: () => heartbeat.now() });
+const verify = createVerify(verifyPanel, { focusButton, recheckButton, note: captchaAsides, refresh: () => heartbeat.now() });
 
 const offlineSince = el("span", { class: "banner-sub" });
 const offlineBanner = el("div", { class: "banner banner-bad" },
   el("span", { class: "banner-icon" }, icon("bolt", { size: 18 })),
   el("div", { class: "banner-text" }, el("strong", { text: "qwen-proxy is not responding." }), " ", offlineSince));
+
+const whose = () => (captchaOf.id ? { account: captchaOf.id } : {});
+const headline = (text) => setText(captchaHeadline, captchaOf.label ? `Account ${captchaOf.label}: ${text}` : text);
 
 async function showBrowser() {
   if (focusButton.disabled || focusButton.hidden || (!captchaNow?.pending && !captchaNow?.blocked)) return;
@@ -78,7 +90,7 @@ async function showBrowser() {
   focusButton.disabled = recheckButton.disabled = true;
   setText(captchaNote, "Bringing Chrome to the front…");
   try {
-    const result = await post("/captcha/focus").catch(() => null);
+    const result = await post("/captcha/focus", whose()).catch(() => null);
     if (generation !== cooldownGeneration) return;
     setText(captchaNote, result?.ok ? "The browser window should be in front now." : "Could not bring the browser window to the front.");
   } finally {
@@ -93,7 +105,7 @@ async function recheckTab() {
   const checked = captchaNow;
   const generation = cooldownGeneration;
   try {
-    const result = await post("/captcha/recheck").catch(() => null);
+    const result = await post("/captcha/recheck", whose()).catch(() => null);
     if (generation !== cooldownGeneration) return;
     // Without a generation identifier, defer to any newer snapshot.
     if (checked !== captchaNow && checked.blocks == null && checked.blocked.since == null && checked.blocked.until == null) {
@@ -103,7 +115,7 @@ async function recheckTab() {
     if (result?.state === "clear") {
       const cleared = { ...captchaNow, blocked: null };
       updateCaptcha(cleared);
-      status.showCaptcha(cleared);
+      if (!captchaOf.id) status.showCaptcha(cleared);
       if (!cleared.pending) captchaSlot.append(clearNotice);
     } else {
       setText(captchaNote, result?.state === "cooldown" ? STILL_PAUSED
@@ -116,27 +128,52 @@ async function recheckTab() {
   }
 }
 
-function updateCaptcha(captcha, code) {
+function updateCaptchas(health) {
+  lastHealth = health;
+  const next = captchas.pick(health, opened);
+  updateCaptcha(next.captcha, next.id ? null : health?.code, next);
+}
+
+function listOthers() {
+  const also = captchaNow?.pending || captchaNow?.blocked ? " Also waiting for you:" : " Now waiting for you:";
+  const key = JSON.stringify([also, ...captchaOf.others.map(({ id, label }) => [id, label])]);
+  if (captchaOthers.dataset.key === key) return; // a poll must not take the focus off a button
+  captchaOthers.dataset.key = key;
+  captchaOthers.replaceChildren(...(captchaOf.others.length ? [also] : []),
+    ...captchaOf.others.flatMap(({ id, label }) => [" ", el("button", { class: "btn-link", type: "button", text: label, onclick() {
+      captchas.choose(id);
+      if (current === "verify") select("verify", { account: id });
+      updateCaptchas(lastHealth);
+      focusButton.focus();
+      heartbeat.now();
+    } })]));
+}
+
+function updateCaptcha(captcha, code, who = captchaOf) {
   const previous = captchaNow?.blocked;
   const blocked = captcha?.blocked ?? null;
-  if (captchaNow?.pending !== captcha?.pending || captchaNow?.since !== captcha?.since
+  if (who.id !== captchaOf.id || captchaNow?.pending !== captcha?.pending || captchaNow?.since !== captcha?.since
       || Boolean(previous) !== Boolean(blocked) || captchaNow?.blocks !== captcha?.blocks
       || previous?.since !== blocked?.since || previous?.until !== blocked?.until) {
     cooldownGeneration++;
-    setText(captchaNote, "");
+    setText(captchaNote, who.left && who.id !== captchaOf.id ? `Account ${who.left}: solved.` : "");
   }
   stopCooldown?.();
   stopCooldown = null;
   captchaNow = captcha ?? null;
-  for (const listener of captchaListeners) listener(captchaNow);
+  captchaOf = who;
+  captchaOwn = who.id || captcha?.login ? who.own ?? null : captchaNow;
+  captchaLink.href = who.id ? `#verify/${who.id}` : "#verify";
+  listOthers();
+  for (const listener of captchaListeners) listener(captchaOwn);
   const pending = Boolean(captcha?.pending);
   recheckButton.hidden = !blocked;
-  if (current === "verify") verify.update(captcha);
+  if (current === "verify") verify.update(captcha, who);
   if (blocked || pending) clearNotice.remove();
   const className = blocked ? "banner banner-bad" : "banner banner-warn";
   if (captchaBanner.className !== className) captchaBanner.className = className;
   if (blocked) {
-    setText(captchaHeadline, BLOCK_HEADLINE);
+    headline(BLOCK_HEADLINE);
     const exhausted = typeof code?.exhausted_until === "string" ? Date.parse(code.exhausted_until) : null;
     stopCooldown = watchWebCooldown(blocked.remaining, (left) => {
       if (current === "verify") verify.countdown(left);
@@ -152,7 +189,7 @@ function updateCaptcha(captcha, code) {
     setText(webHelp, "");
     // No solver key (app.py's fallback snapshot) reads as not solving: the human banner, unchanged.
     const solving = Boolean(captcha.solver?.solving);
-    setText(captchaHeadline, solving ? SOLVER_HEADLINE : HUMAN_HEADLINE);
+    headline(captcha.login ? LOGIN_HEADLINE : solving ? SOLVER_HEADLINE : HUMAN_HEADLINE);
     const parts = [];
     if (captcha.waited) parts.push(`Waiting ${fmtSpan(captcha.waited)}`);
     if (captcha.remaining) parts.push(`the request gives up in ${fmtSpan(captcha.remaining)}`);
@@ -215,7 +252,7 @@ const status = createStatus(panels.status, {
 const chat = createChat(panels.chat, {
   onCaptcha: (listener) => {
     captchaListeners.add(listener);
-    listener(captchaNow);
+    listener(captchaOwn);
   },
   onBusy(busy) {
     $("chat-busy").hidden = !busy;
@@ -239,10 +276,21 @@ const tabs = {
   settings: createSettings(panels.settings, { code }),
 };
 
-function select(id, { focus = false } = {}) {
+/** `account`: the added one whose verification page it is. */
+function select(id, { focus = false, account = null } = {}) {
   const verifying = id === "verify";
   if (!verifying && !TABS.includes(id)) id = "status";
-  if (id === current) return;
+  const other = verifying && account !== opened;
+  opened = verifying ? account : null;
+  if (verifying) captchas.choose(account);
+  const hash = opened ? `${id}/${opened}` : id;
+  if (id === current) {
+    if (!other) return;
+    if (location.hash.slice(1) !== hash) history.replaceState(null, "", `#${hash}`);
+    if (lastHealth) updateCaptchas(lastHealth);
+    heartbeat.now();
+    return;
+  }
   const leaving = current === "verify";
   if (current) tabs[current].hide();
   current = id;
@@ -259,7 +307,7 @@ function select(id, { focus = false } = {}) {
     verifyPanel.scrollIntoView({ block: "start" });
   } else if (leaving) {
     focusButton.classList.add("btn-primary");
-    bannerText.append(captchaNote);
+    bannerText.append(captchaAsides);
     bannerActions.append(focusButton, recheckButton);
     focusButton.hidden = false;
     recheckButton.hidden = !captchaNow?.blocked;
@@ -274,7 +322,7 @@ function select(id, { focus = false } = {}) {
   // In the narrow top bar the tabs scroll sideways: keep the chosen one in view.
   if (!verifying && narrow.matches) $(`tab-${id}`).scrollIntoView({ block: "nearest", inline: "nearest" });
   if (focus || leaving) $(`tab-${id}`).focus();
-  if (location.hash.slice(1) !== id) history.replaceState(null, "", `#${id}`);
+  if (location.hash.slice(1) !== hash) history.replaceState(null, "", `#${hash}`);
   // replaceState, unlike back/forward, does not fire hashchange.
   if (verifying || leaving) syncDashboard();
   document.title = `${verifying ? "Verification" : $(`tab-${id}`).dataset.label} · qwen-proxy`;
@@ -296,7 +344,13 @@ tabButtons.forEach((button, index) => {
   });
 });
 
-window.addEventListener("hashchange", () => select(location.hash.slice(1)));
+/** The tab in the address, and in "#verify/<id>" the account. */
+function route() {
+  const [id, account] = location.hash.slice(1).split("/");
+  select(id, { account: account || null });
+}
+
+window.addEventListener("hashchange", route);
 
 // Matches the 900px breakpoint in app.css where the rail turns into a top bar.
 const narrow = window.matchMedia("(max-width: 900px)");
@@ -354,7 +408,7 @@ async function beat() {
   if (revision !== statusRevision) return;
   // The captcha state first and on its own: a reply in the chat waits on it, whatever the overview makes of the rest.
   try {
-    updateCaptcha(data.health?.captcha, data.health?.code);
+    updateCaptchas(data.health);
   } catch (error) {
     console.error("could not show the captcha state", error);
   }
@@ -401,5 +455,5 @@ session().then(() => {
 });
 
 initTheme();
-select(location.hash.slice(1));
+route();
 if (!document.hidden) heartbeat.start();

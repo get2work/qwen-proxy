@@ -1710,6 +1710,8 @@ async def _code_run(args: argparse.Namespace, auth=None, *, port: int | None = N
                 print("Opened the approval page in a new Chrome window.")
             elif opened == "browser":
                 print("Opened the approval page in your browser.")
+            elif opened == "none" and port is not None:
+                print("Open this link yourself where you are signed in as this account, or in a private window:")
             elif opened == "none":
                 print("Could not open a browser; open this link yourself:")
             print(f"Open {device.authorization_url}")

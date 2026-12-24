@@ -410,6 +410,7 @@ class BrowserTransport:
                              "slows down hidden tabs, and Qwen's anti-bot checks run in that tab")
             page = await CDPPage.attach(self.port)
             page.account = self.account if self.account.id is not None else None
+            page.process = self._proc
             try:
                 if "chat.qwen.ai" not in page.url:
                     await self._open_qwen(page)
@@ -435,7 +436,7 @@ class BrowserTransport:
             return False
         from .notify import focus_chrome
 
-        await focus_chrome(page)
+        await focus_chrome(page, asked=True)
         return True
 
     async def recheck_captcha(self, current: Callable[[], bool]) -> str:

@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from . import tab_state
 from .contracts import CaptchaSnapshot
 from .errors import CaptchaRequired, QwenBlocked
+from .front_window import FRONT
 from .settings import get_settings
 
 if TYPE_CHECKING:
@@ -310,6 +311,12 @@ def _state(page: CDPPage) -> CaptchaState:
     return CAPTCHA if account is None else account.captcha
 
 
+def _chrome(page: CDPPage) -> str:
+    """For an error text. Only a caller that may use the added accounts ever waits in the tab of one."""
+    account = getattr(page, "account", None)
+    return "Chrome" if account is None else f"the Chrome of account {account.label}"
+
+
 async def visible_captcha(page: CDPPage) -> CaptchaKind | None:
     """Which captcha the page shows right now, if any."""
     kind = await page.evaluate(_VISIBLE_JS, await_promise=False, timeout=10)
@@ -433,7 +440,7 @@ async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: f
             if await _hard_block(page, kind):
                 raise _blocked(captcha)
         if captcha.hand_to_human() and kind != "block" and not captcha.blocked:
-            phone_alert.schedule(get_settings())
+            phone_alert.schedule(get_settings(), getattr(page, "account", None))
         if notify.focus_enabled():
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(notify.focus_chrome(page), _FOCUS_TIMEOUT)
@@ -448,7 +455,7 @@ async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: f
                     raise _blocked(captcha)
             if loop.time() >= deadline:
                 outcome = "timeout"
-                raise CaptchaRequired(f"a {kind} captcha is waiting in Chrome and was not solved within {timeout:g} s")
+                raise CaptchaRequired(f"a {kind} captcha is waiting in {_chrome(page)} and was not solved within {timeout:g} s")
             await asyncio.sleep(_POLL)
         outcome = "solved"
     except QwenBlocked:
@@ -492,7 +499,7 @@ async def _solve(page: CDPPage, attempts: int) -> str:
     loop = asyncio.get_running_loop()
     result = "no_widget"
     try:
-        if notify.focus_enabled():
+        if notify.focus_enabled() and FRONT.free(page):
             with contextlib.suppress(Exception):
                 await page.send("Page.bringToFront", timeout=5)
         while captcha._drags < attempts:

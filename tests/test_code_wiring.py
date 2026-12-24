@@ -72,7 +72,7 @@ async def code(fake, monkeypatch):
     monkeypatch.setattr(captcha, "CAPTCHA", captcha.CaptchaState())
     USAGE.parts["agent"] = {"remaining_percent": 80.0, "resets_at": None, "member_type": "pro", "low": None,
                             "low_credits": None}
-    USAGE.read_at, USAGE.updated_at = time.monotonic(), time.time()
+    USAGE.read_at, USAGE.updated_at = USAGE._clock(), time.time()
     USAGE.parts_at["agent"] = USAGE.read_at
     eventlog.REQUESTS.clear()
     PROJECTS.clear()

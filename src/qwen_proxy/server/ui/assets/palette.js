@@ -1,6 +1,6 @@
 // The command palette (Ctrl+K): jump to a tab or run an action by typing. Modules add actions with register().
 
-import { el } from "./dom.js";
+import { el, verifying } from "./dom.js";
 import { icon } from "./icons.js";
 
 const actions = [];
@@ -25,7 +25,7 @@ function score(action, words) {
 }
 
 export function openPalette() {
-  if (activeDialog?.open || location.hash === "#verify") return;
+  if (activeDialog?.open || verifying()) return;
   const opener = document.activeElement;
   const input = el("input", { class: "palette-input", type: "text", placeholder: "Go to a tab or run an action", autocomplete: "off",
     spellcheck: "false", role: "combobox", "aria-expanded": "true", "aria-controls": "palette-list", "aria-autocomplete": "list",
@@ -85,7 +85,7 @@ export function openPalette() {
 
   function run(index) {
     const action = shown[index];
-    if (!action || !dialog.open || location.hash === "#verify") return;
+    if (!action || !dialog.open || verifying()) return;
     dialog.close();
     action.run();
   }

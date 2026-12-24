@@ -372,7 +372,7 @@ async def test_a_code_accounts_limit_is_its_own(world, code):
 def weekly(usage, left: float) -> None:
     usage.parts["agent"] = {"remaining_percent": left, "resets_at": None, "member_type": "pro", "low": None,
                             "low_credits": None}
-    usage.read_at, usage.updated_at = time.monotonic(), time.time()
+    usage.read_at, usage.updated_at = usage._clock(), time.time()
     usage.parts_at["agent"] = usage.read_at
 
 

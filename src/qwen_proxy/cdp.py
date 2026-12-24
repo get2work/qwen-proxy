@@ -35,6 +35,8 @@ DEFAULT_PORT = 9222
 _HOST = "127.0.0.1"
 _LAUNCH_WAIT = 20.0
 _HTTP_TIMEOUT = aiohttp.ClientTimeout(total=5)
+_SAVE_WAIT = 5.0  # for Chrome to save its profile and go; with _KILL_WAIT under app.SHUTDOWN_SECONDS
+_KILL_WAIT = 0.5
 
 BROWSER_NAMES = ("chrome", "chromium", "edge", "brave")
 """Short names for QWEN_PROXY_BROWSER_PATH, in auto-detection order."""
@@ -229,9 +231,16 @@ async def launch_chrome(
 
 
 def _terminate(proc: subprocess.Popen) -> None:
+    """End a browser that the proxy started: asked first, so that it can save its profile, then for good. On Windows asking
+    already ends it."""
     with contextlib.suppress(Exception):
         proc.terminate()
-        proc.wait(timeout=5)
+        try:
+            proc.wait(timeout=_SAVE_WAIT)
+        except subprocess.TimeoutExpired:
+            log.warning("the browser the proxy started did not close within %g s; ending it", _SAVE_WAIT)
+            proc.kill()
+            proc.wait(timeout=_KILL_WAIT)
 
 
 class CDPPage:
@@ -249,6 +258,7 @@ class CDPPage:
         self.url = url
         self.created = created
         self.account: Any = None  # the added account (account_runtime.WebAccount) whose tab this is; None = default
+        self.process: subprocess.Popen | None = None  # its Chrome, when the proxy started that
         self.closed = True
         self._session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None

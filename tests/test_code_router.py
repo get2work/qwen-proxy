@@ -64,7 +64,7 @@ async def code(fake, monkeypatch):
 def set_left(percent: float | None) -> None:
     USAGE.parts["agent"] = {"remaining_percent": percent, "resets_at": None, "member_type": "pro", "low": None,
                             "low_credits": None}
-    USAGE.read_at = USAGE.parts_at["agent"] = time.monotonic()
+    USAGE.read_at = USAGE.parts_at["agent"] = USAGE._clock()
     USAGE.updated_at = time.time()
 
 
@@ -304,13 +304,13 @@ async def test_a_stale_weekly_percent_is_read_again_once_in_the_background(code,
         reads.append(refresh)
 
     monkeypatch.setattr(USAGE, "read", read)
-    USAGE.read_at = time.monotonic() - router.USAGE_MAX_AGE - 1
+    USAGE.read_at = USAGE._clock() - router.USAGE_MAX_AGE - 1
     body = {"model": "qwen4-max", "messages": USER}
     assert code.decide(body, transport=FakeTransport()).backend == "code"  # the last value decides meanwhile
     code.decide(body, transport=FakeTransport())
     await code._usage_task
     assert reads == [True]
-    USAGE.read_at = time.monotonic()
+    USAGE.read_at = USAGE._clock()
     code.decide(body, transport=FakeTransport())
     assert reads == [True]
 
@@ -365,7 +365,7 @@ async def test_no_token_reaches_a_log_line_or_an_answer(fake, code, caplog, caps
 
 
 def age_reading(seconds: float) -> None:
-    USAGE.parts_at["agent"] = time.monotonic() - seconds
+    USAGE.parts_at["agent"] = USAGE._clock() - seconds
 
 
 class LoggedOutTab:
@@ -384,7 +384,7 @@ async def test_a_weekly_percent_whose_reads_keep_failing_goes_stale(code):
     """3 days old, 60 % left, every read since failed: prefer must not keep spending past the reserve."""
     set_left(60.0)
     age_reading(3 * 86400)
-    USAGE.read_at = time.monotonic() - 3 * 86400
+    USAGE.read_at = USAGE._clock() - 3 * 86400
     body = {"model": "qwen4-max", "messages": USER}
     first = code.decide(body, transport=LoggedOutTab())
     await code._usage_task

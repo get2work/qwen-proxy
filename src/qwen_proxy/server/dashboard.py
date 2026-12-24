@@ -1069,26 +1069,36 @@ def install_dashboard(
         return _server_row(_mcp_entry(name)[1])
 
     @router.post("/ui/api/captcha/focus", dependencies=writes)
-    async def captcha_focus() -> dict[str, Any]:
+    async def captcha_focus(request: Request) -> dict[str, Any]:
+        from . import attention
+
         try:
-            transport = (await get_backend()).transport
+            account = await attention.named(request)
+            backend = await get_backend() if account is None else attention.in_use(account)
+            transport = backend.transport if backend is not None else None
             focus = getattr(transport, "focus", None)
-            ok = transport.kind == "browser" and callable(focus) and bool(await focus())
+            ok = getattr(transport, "kind", None) == "browser" and callable(focus) and bool(await focus())
         except Exception as exc:  # best effort, like the captcha flow's own focus
             log.info("dashboard: could not bring the browser to the front: %s", classify(exc).message)
             ok = False
         return {"ok": ok}
 
     @router.post("/ui/api/captcha/recheck", dependencies=writes)
-    async def captcha_recheck() -> dict[str, str]:
+    async def captcha_recheck(request: Request) -> dict[str, str]:
         from ..browser import BrowserTransport
+        from . import attention
 
         try:
-            backend = current_backend()
+            account = await attention.named(request)
+
+            def existing() -> ChatBackend | None:
+                return current_backend() if account is None else attention.in_use(account)
+
+            backend = existing()
             transport = backend.transport if backend is not None else None
             if isinstance(transport, BrowserTransport):
                 def current() -> bool:
-                    return current_backend() is backend and backend.transport is transport
+                    return existing() is backend and backend.transport is transport
 
                 result = await transport.recheck_captcha(current)
                 if result in ("clear", "cooldown", "verification"):

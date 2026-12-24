@@ -48,6 +48,9 @@ export function createVerify(panel, { focusButton, recheckButton, note, refresh 
     el("div", { class: "verify-foot" },
       el("a", { href: "#status", class: "btn-link" }, icon("overview", { size: 16 }), "Dashboard"), updated)));
 
+  let who = "";
+  let waiting = false; // for other accounts
+
   function render(state, title, text) {
     panel.dataset.state = state;
     setText(heading, title);
@@ -55,7 +58,8 @@ export function createVerify(panel, { focusButton, recheckButton, note, refresh 
     const blocked = state === "cooldown";
     if (!blocked) setText(timer, "");
     const manual = blocked || state === "waiting";
-    focusButton.hidden = start.hidden = steps.hidden = feedback.hidden = !manual;
+    focusButton.hidden = start.hidden = steps.hidden = !manual;
+    feedback.hidden = !manual && !waiting;
     recheckButton.hidden = !blocked;
     refreshButton.hidden = blocked || state === "connecting";
     refreshButton.disabled = false;
@@ -65,6 +69,8 @@ export function createVerify(panel, { focusButton, recheckButton, note, refresh 
   }
 
   function connecting() {
+    who = "";
+    waiting = false;
     setText(updated, "");
     render("connecting", "Connecting…", "Checking the proxy for a verification request.");
   }
@@ -77,16 +83,21 @@ export function createVerify(panel, { focusButton, recheckButton, note, refresh 
     connecting();
   }
 
-  function update(captcha) {
+  /** `label`: the account it is about, when there are several; `solved`: that one is done; `others` wait too. */
+  function update(captcha, { label = null, solved = false, others = [] } = {}) {
+    who = label ? `Account ${label}. ` : "";
+    waiting = others.length > 0;
     setText(updated, `Updated ${fmtTime(new Date())}`);
     if (captcha?.blocked) {
-      render("cooldown", "Web cooldown", "The proxy paused web requests. Check Chrome for a verification prompt.");
+      render("cooldown", "Web cooldown", `${who}The proxy paused web requests. Check Chrome for a verification prompt.`);
     } else if (captcha?.solver?.solving) {
-      render("checking", "Check in progress", "Wait for the proxy to finish. This page will tell you if it needs your help.");
+      render("checking", "Check in progress", `${who}Wait for the proxy to finish. This page will tell you if it needs your help.`);
     } else if (captcha?.pending === true) {
-      render("waiting", "Waiting for you", "Show Chrome on your Mac, then open Jump Desktop.");
+      render("waiting", "Waiting for you", `${who}${captcha.login ? "Qwen needs you to log in. " : ""}Show Chrome on your Mac, then open Jump Desktop.`);
+    } else if (solved) {
+      render("solved", "Solved", `${who}There is nothing left to do for it.`);
     } else if (captcha?.pending === false) {
-      render("idle", "No verification pending", `No local cooldown. ${WEB_CHECK}`);
+      render("idle", "No verification pending", `${who}No local cooldown. ${WEB_CHECK}`);
     } else {
       render("unknown", "Status unknown", "The proxy didn’t report a verification state. Checking again in 5 seconds.");
     }
@@ -94,7 +105,7 @@ export function createVerify(panel, { focusButton, recheckButton, note, refresh 
 
   function countdown(left) {
     if (panel.dataset.state !== "cooldown") return;
-    if (left === "now") render("elapsed", "Cooldown elapsed", WEB_CHECK);
+    if (left === "now") render("elapsed", "Cooldown elapsed", `${who}${WEB_CHECK}`);
     else setText(timer, left ? `Retry in ${left}` : "Retry time unknown");
   }
 

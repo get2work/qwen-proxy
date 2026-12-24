@@ -55,7 +55,7 @@ def fast(monkeypatch):
     monkeypatch.setattr(relogin, "RELOGIN", ReloginState())
     beeps: list[int] = []
     monkeypatch.setattr(notify, "beep", lambda: beeps.append(1))
-    monkeypatch.setattr(notify, "_focus_os_window", lambda title: None)
+    monkeypatch.setattr(notify, "_focus_os_window", lambda title, page: None)
     notify.set_focus(False)
     yield beeps
     notify.set_focus(None)

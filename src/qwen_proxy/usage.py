@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlencode
 
+from .clocks import age_clock
 from .contracts import ENTITLEMENT_HOST, MEMBER_HOST, Transport
 from .errors import (AuthError, InvalidRequest, ModelQuotaExhausted, QuotaExhausted, QwenError, UploadQuotaExhausted,
                      UpstreamRejected)
@@ -263,7 +264,7 @@ def _message(exc: BaseException) -> str:
 class UsageState:
     """The last read of each part (kept when a later read of it fails) and the chat limit."""
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time) -> None:
+    def __init__(self, *, clock: Callable[[], float] = age_clock, wall: Callable[[], float] = time.time) -> None:
         self._clock = clock
         self._wall = wall
         self._locks: dict[int, asyncio.Lock] = {}

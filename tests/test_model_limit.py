@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from pathlib import Path
 
@@ -30,6 +31,14 @@ FIXTURE = Path(__file__).parent / "fixtures" / "model_limit" / "qwen4_max_limit.
 CAPTURED_MS = 1797639152000  # the recovery_time in the capture (2026-12-18 19:12:32 -05:00)
 SENTENCE = "You've reached the limit for Qwen4-Max. Quota resets: {time}. Switch to another model to continue."
 LIMIT_WORDS = "reached the limit for Qwen4-Max"
+
+
+@pytest.fixture(autouse=True)
+def a_slow_machine_changes_no_status(monkeypatch):
+    """After PREFLIGHT_SECONDS a stream is a 200 with the error in it: a busy PC must not get there."""
+    from qwen_proxy.server import app
+
+    monkeypatch.setattr(app, "PREFLIGHT_SECONDS", 30)
 
 
 def soon_ms(seconds: float = 3600) -> int:
@@ -94,7 +103,8 @@ def ask(http, model="qwen4-max", *, stream=False, tools=False, messages=None):
     return http.post("/v1/chat/completions", json=body)
 
 
-def assert_limited(answer, recovery_ms: int | None) -> dict:
+def assert_limited(answer, recovery_ms: int | None, *, asked: float | None = None) -> dict:
+    """``asked``: the time before the request, needed for a reset that comes before the next probe."""
     assert answer.status_code == 429, answer.text
     assert "{time}" not in answer.text
     error = answer.json()["error"]
@@ -106,9 +116,10 @@ def assert_limited(answer, recovery_ms: int | None) -> dict:
     else:
         assert error["recovers_at"] == iso_time(recovery_ms / 1000)
         assert when(recovery_ms) in error["message"]
-        # until the reset, but never past the next probe
-        cap = min(recovery_ms / 1000 - time.time(), MODEL_PROBE_SECONDS)
-        assert cap - 100 <= int(answer.headers["Retry-After"]) <= cap + 1
+        # Until the reset, but never past the next probe; the proxy worked it out between ``asked`` and now.
+        most = MODEL_PROBE_SECONDS if asked is None else min(recovery_ms / 1000 - asked, MODEL_PROBE_SECONDS)
+        least = min(recovery_ms / 1000 - time.time(), MODEL_PROBE_SECONDS)
+        assert math.ceil(least) <= int(answer.headers["Retry-After"]) <= math.ceil(most)
     return error
 
 
@@ -473,13 +484,14 @@ def test_a_refused_probe_still_falls_back_to_a_backup(monkeypatch, stream):
 def test_when_every_listed_model_is_limited_the_429_is_the_requested_models(stream):
     mine, backup = soon_ms(600), soon_ms(5400)
     qwen = UsageQwen(captured(mine), member(backup, False, rid="r2").replace("Qwen4-Max", "Qwen3.8-Max"))
+    answers = []
     with serve(Settings(fallback_models="qwen3.8-max"), qwen) as http:
-        first = ask(http, stream=stream)
-        second = ask(http, stream=stream, messages=[{"role": "user", "content": "both known"}])
+        for text in ("hi", "both known"):
+            asked = time.time()
+            answers.append((ask(http, stream=stream, messages=[{"role": "user", "content": text}]), asked))
     assert len(qwen.called("stream")) == 2
-    for answer in (first, second):
-        error = assert_limited(answer, mine)
-        assert 500 <= int(answer.headers["Retry-After"]) <= 600
+    for answer, asked in answers:
+        error = assert_limited(answer, mine, asked=asked)
         assert "the backup model qwen3.8-max is limited too" in error["message"]
         assert "Qwen3.8-Max" not in error["message"].split("; the backup")[0]
 

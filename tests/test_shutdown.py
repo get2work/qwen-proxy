@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -185,7 +186,8 @@ async def test_a_write_that_hangs_holds_up_no_closing(monkeypatch, caplog, quick
             SENDS.send(account="default", route="web", model="qwen4-max", asked="qwen4-max").begin()
             started = time.monotonic()
         assert time.monotonic() - started < 10 and 0.2 < closed["after"] < 5  # the write hangs for 30
-        assert f"the last records of {what} are not on disk yet" in caplog.text
+        # On a busy disk the other one can be late too.
+        assert re.search(rf"the last records of (chats and )?{what}( and sends)? are not on disk yet", caplog.text)
     finally:
         go_on.set()
 

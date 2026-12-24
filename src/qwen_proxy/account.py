@@ -19,11 +19,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
+from .clocks import age_clock
 from .contracts import Transport
 
 __all__ = [
@@ -102,7 +102,7 @@ def is_allowed_tool(key: str, label: str) -> bool:
 class AccountState:
     """The last read of the account; :meth:`check` reads it at most every :data:`CHECK_EVERY` s."""
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, *, clock: Callable[[], float] = age_clock) -> None:
         self._clock = clock
         self.clear()
 

@@ -38,8 +38,10 @@ from urllib.parse import urlsplit
 
 from .captcha import visible_captcha
 from .cdp import CDPPage
+from .clocks import age_clock
 from .contracts import QWEN_BASE_URL
 from .errors import ConnectionLost, TransportError
+from .front_window import FRONT
 from .settings import config_file_path, get_settings
 
 if TYPE_CHECKING:
@@ -174,7 +176,7 @@ class ReloginState:
     qwen-proxy on the same config folder honours them. :meth:`clear` forgets only what is in memory.
     """
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time, *,
+    def __init__(self, clock: Callable[[], float] = age_clock, wall: Callable[[], float] = time.time, *,
                  path: Path | None = None) -> None:
         self._clock = clock
         self._wall = wall
@@ -185,6 +187,7 @@ class ReloginState:
         self._ended: float | None = None
         self._task: asyncio.Future | None = None
         self._refused: set[str] = set()
+        self.waiting: float | None = None  # since when a person is asked to log in
 
     def clear(self) -> None:
         self.__init__(self._clock, self._wall, path=self._path)
@@ -273,7 +276,14 @@ class ReloginState:
         last = self.last
         return {"method": method_of(get_settings()), "attempts": self.attempts,
                 "last": last.result if last else None, "reason": last.reason if last else None,
-                "cooldown": round(self.cooldown(), 1), "running": self.running}
+                "cooldown": round(self.cooldown(), 1), "running": self.running, "waiting": self._wait()}
+
+    def _wait(self) -> dict[str, float] | None:
+        """The wait for the person, as the captcha's snapshot tells it."""
+        if self.waiting is None:
+            return None
+        waited = max(0.0, self._wall() - self.waiting)
+        return {"since": self.waiting, "waited": round(waited, 1), "remaining": round(max(0.0, _HAND_OFF_WAIT - waited), 1)}
 
 
 RELOGIN = ReloginState()
@@ -371,6 +381,7 @@ async def _run(page: CDPPage, method: str, base: str, headless: bool, email: str
         outcome = await _attempt(page, method, base, headless, email, password)
         return outcome
     finally:
+        state.waiting = None
         state.last = outcome or Outcome("failed", method, "cancelled")
         if state.last.result != "already":
             state._ended = state._clock()
@@ -634,8 +645,9 @@ class _Popups:
                 with contextlib.suppress(Exception):
                     await self._page.send("Target.closeTarget", {"targetId": target}, timeout=5)
             self._ids = []
-            with contextlib.suppress(Exception):
-                await self._page.send("Page.bringToFront", timeout=5)
+            if FRONT.free(self._page):
+                with contextlib.suppress(Exception):
+                    await self._page.send("Page.bringToFront", timeout=5)
 
 
 # -- password ------------------------------------------------------------------------------------------
@@ -691,13 +703,16 @@ async def _alert_loop() -> None:
 
 
 async def _hand_off(page: CDPPage, host: str, reason: str, headless: bool) -> dict[str, Any] | None:
-    """As for a captcha: the window to the front, a beep every ``_BEEP_EVERY`` s, and a wait for the login."""
-    from . import notify
+    """As for a captcha: the phone alert, the window to the front, a beep every ``_BEEP_EVERY`` s, and a wait for the login."""
+    from . import notify, phone_alert
 
     if headless:
         log.warning("auto-login: %s; headless Chrome cannot show it to a person", reason)
         return None
     log.warning("auto-login: %s; leaving it to a person", reason)
+    login = _state(page)
+    login.waiting = login._wall()
+    phone_alert.schedule(get_settings(), getattr(page, "account", None), login=True)
     if notify.focus_enabled():
         with contextlib.suppress(Exception):
             await asyncio.wait_for(notify.focus_chrome(page), _FOCUS_TIMEOUT)

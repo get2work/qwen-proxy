@@ -8,6 +8,7 @@ import json
 import logging
 import socket
 import webbrowser
+from types import SimpleNamespace
 
 import pytest
 from aiohttp import web
@@ -139,6 +140,26 @@ async def test_no_browser_at_all_is_none(monkeypatch, result):
     assert await tab.open_in_chrome(URL, port=closed_port()) == "none"
 
 
+@pytest.mark.parametrize(("platform", "port", "several", "opens"), [
+    ("darwin", 0, True, "none"),                # an account that is linked to no browser account
+    ("darwin", None, True, "none"),             # its own Chrome does not run: another account's may
+    ("darwin", None, False, "browser"), ("win32", 0, True, "browser"), ("linux", 0, True, "browser"),
+])
+async def test_a_mac_with_several_accounts_never_hands_the_link_to_just_any_chrome(browser, monkeypatch, caplog, platform,
+                                                                                  port, several, opens):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(tab, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(tab.accounts, "configured", lambda: several)
+    assert await tab.open_in_chrome(URL, port=closed_port() if port is None else port) == opens
+    assert browser == ([URL] if opens == "browser" else []) and "ABCD-1234" not in caplog.text
+
+
+async def test_a_mac_still_opens_the_accounts_own_chrome(chrome, browser, monkeypatch):
+    monkeypatch.setattr(tab, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(tab.accounts, "configured", lambda: True)
+    assert await tab.open_in_chrome(URL, port=chrome.port) == "chrome" and browser == []
+
+
 @pytest.mark.parametrize("url", [
     "https://evil.example/authorize?user_code=ABCD-1234",
     "https://chat.qwen.ai.evil.example/authorize",
@@ -197,6 +218,14 @@ async def test_code_login_says_where_it_opened(fake, auth, monkeypatch, capsys, 
     assert await cli._code_run(argparse.Namespace(action="login", no_browser=False), auth) == 0
     out = capsys.readouterr().out
     assert out.startswith(said) and f"Open {URL}\n" in out and "ABCD-1234" in out
+
+
+async def test_an_accounts_login_on_a_mac_prints_the_link_and_where_to_open_it(fake, auth, browser, monkeypatch, capsys):
+    monkeypatch.setattr(tab, "sys", SimpleNamespace(platform="darwin"))
+    assert await cli._code_run(argparse.Namespace(action="login", no_browser=False), auth, port=0) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Open this link yourself where you are signed in as this account, or in a private window:\n")
+    assert f"Open {URL}\n" in out and browser == []
 
 
 async def test_code_login_no_browser_only_prints(fake, auth, chrome, browser, monkeypatch, capsys):

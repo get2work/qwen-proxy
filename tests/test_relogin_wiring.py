@@ -280,7 +280,7 @@ def test_the_password_and_email_are_masked_in_logs_health_and_the_dashboard(capl
         assert PASSWORD not in text and later not in text and EMAIL not in text, path
     assert texts["/ui/api/logs"].count("[redacted]") >= 3
     assert health["login"] == {"method": "password", "attempts": 0, "last": None, "reason": None, "cooldown": 0.0,
-                               "running": False}
+                               "running": False, "waiting": None}
     login = next(g for g in groups if g["name"] == "Login")["settings"]
     rows = {r["key"]: r for r in login}
     assert list(rows) == ["QWEN_API_KEY", "QWEN_TOKEN", "QWEN_PROXY_AUTO_LOGIN", "QWEN_PROXY_LOGIN_EMAIL",

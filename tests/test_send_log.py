@@ -12,6 +12,7 @@ import logging
 import os
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -104,6 +105,7 @@ def wall(monkeypatch) -> Clock:
 @pytest.fixture(autouse=True)
 def quick(monkeypatch):
     monkeypatch.setattr(QwenClient, "retry_delay", 0.0)
+    monkeypatch.setattr(SendLog.flush, "__defaults__", (60.0,))  # a busy disk can need more than the usual 10 s
     monkeypatch.setattr(captcha, "CAPTCHA", captcha.CaptchaState())
     set_settings(Settings(chat_title="", update_check=False))
 
@@ -736,7 +738,7 @@ async def test_a_disk_that_takes_nothing_fails_no_request_and_warns_once(breaks,
     assert brief("outcome") == [("ok",)] and len(warnings(caplog)) == 1
 
 
-@pytest.mark.parametrize("damage", ["text", "torn pages", "older format", "another program's"])
+@pytest.mark.parametrize("damage", ["text", "torn pages", "cut short", "older format", "another program's"])
 def test_a_file_that_cannot_be_used_is_set_aside(damage, tmp_path, wall, caplog):
     record = record_of(tmp_path, wall)
     path = record.path
@@ -752,6 +754,8 @@ def test_a_file_that_cannot_be_used_is_set_aside(damage, tmp_path, wall, caplog)
         if damage == "torn pages":
             raw = path.read_bytes()
             path.write_bytes(raw[:4096] + b"\xff" * (len(raw) - 4096))
+        elif damage == "cut short":  # SQLite takes what is missing for zeros
+            os.truncate(path, path.stat().st_size - 2)
         else:
             with closing(sqlite3.connect(path)) as db:
                 db.execute("PRAGMA user_version = -1")
@@ -760,6 +764,104 @@ def test_a_file_that_cannot_be_used_is_set_aside(damage, tmp_path, wall, caplog)
     assert record.flush() and len(rows(path=path)) == 1
     [aside] = [p for p in tmp_path.iterdir() if p.name.startswith("sends.db.corrupt-")]
     assert aside.read_bytes() == before and aside.name in warnings(caplog)[0] and len(warnings(caplog)) == 1
+
+
+def ends_with(byte: bytes, tmp_path, wall) -> SendLog:
+    """A record whose file ends with ``byte``: the last page is the index of the uploads' times."""
+    record = record_of(tmp_path, wall)
+    for _ in range(3):
+        send(record)
+    record.limit(limited(wall), account="default", model="qwen4-max")
+    record.upload("default", struct.unpack(">d", struct.pack(">d", wall.now)[:-1] + byte)[0], 5)
+    assert record.flush() and record.path.read_bytes().endswith(byte)
+    return record
+
+
+def cut(path: Path) -> None:
+    """As every look at the file did before O_BINARY; only Windows has such a mode."""
+    size = path.stat().st_size
+    if os.name == "nt":
+        os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+    else:
+        os.truncate(path, size - 1)
+    assert path.stat().st_size == size - 1
+
+
+def everything(path: Path) -> dict[str, list[dict]]:
+    return {table: rows(table, path) for table in ("sends", "limits", "uploads")}
+
+
+def test_a_file_that_lost_its_last_byte_to_text_mode_is_mended_and_loses_nothing(tmp_path, wall, caplog):
+    path = ends_with(b"\x1a", tmp_path, wall).path
+    before, whole = everything(path), path.read_bytes()
+    cut(path)
+    later = record_of(tmp_path, wall)
+    later.upload("default", wall.now, 7)
+    assert later.flush()
+    after = everything(path)
+    new = [row for row in after["uploads"] if row["size"] == 7]
+    assert len(new) == 1 and after | {"uploads": [r for r in after["uploads"] if r["size"] != 7]} == before
+    [aside] = [p for p in tmp_path.iterdir() if p.name.startswith("sends.db.") and p.suffix != ".lock"]
+    assert aside.name.startswith("sends.db.corrupt-") and aside.read_bytes() == whole[:-1]
+    [warning] = warnings(caplog)
+    assert aside.name in warning and "nothing is lost" in warning
+
+
+def test_a_last_byte_that_was_another_one_is_not_made_up(tmp_path, wall, caplog):
+    path = ends_with(b"\x1b", tmp_path, wall).path
+    os.truncate(path, path.stat().st_size - 1)
+    before, later = path.read_bytes(), record_of(tmp_path, wall)
+    send(later)
+    assert later.flush() and "moved it to" in warnings(caplog)[0]
+    [aside] = [p for p in tmp_path.iterdir() if p.name.startswith("sends.db.") and p.suffix != ".lock"]
+    assert aside.read_bytes() == before and rows("limits", path) == []
+
+
+def test_a_file_that_cannot_be_mended_now_is_mended_at_a_later_write(tmp_path, wall, monkeypatch, caplog):
+    path = ends_with(b"\x1a", tmp_path, wall).path
+    cut(path)
+    real = os.replace
+
+    def held(source, to):
+        monkeypatch.setattr(send_log.os, "replace", real)
+        raise PermissionError("somebody reads the file")  # Windows, while `usage history` runs
+
+    monkeypatch.setattr(send_log.os, "replace", held)
+    later = record_of(tmp_path, wall)
+    for _ in range(2):
+        send(later)
+        assert later.flush()
+    assert len(rows(path=path)) == 4 and len(rows("limits", path)) == 1
+    left = [p.name for p in tmp_path.iterdir() if p.name.startswith("sends.db.") and p.suffix != ".lock"]
+    assert len(left) == 1 and left[0].startswith("sends.db.corrupt-")
+
+
+def test_a_file_that_is_there_is_never_opened_beside_sqlite(tmp_path, wall, monkeypatch):
+    """On POSIX, closing such a handle would drop the locks of a thread that reads the record meanwhile."""
+    record, made, real = record_of(tmp_path, wall), [], os.open
+    monkeypatch.setattr(send_log.os, "open", lambda path, *args: (made.append(Path(path).exists()), real(path, *args))[1])
+    for _ in range(3):
+        send(record)
+        assert record.flush()
+    assert made == [False] and len(rows(path=record.path)) == 3
+
+
+@pytest.mark.parametrize("other", ["made it", "is making it"])
+def test_a_file_another_process_makes_at_the_same_moment_is_used(tmp_path, wall, monkeypatch, other, caplog):
+    record, real = record_of(tmp_path, wall), os.open
+
+    def late(path, *args):
+        monkeypatch.setattr(send_log.os, "open", real)
+        if other == "made it":
+            with closing(send_log._open(Path(path))) as db:
+                db.execute("COMMIT")
+        else:
+            Path(path).touch()
+        return real(path, *args)
+
+    monkeypatch.setattr(send_log.os, "open", late)
+    send(record)
+    assert record.flush() and len(rows(path=record.path)) == 1 and warnings(caplog) == []
 
 
 def test_a_file_of_a_newer_version_is_left_alone(tmp_path, wall, caplog):

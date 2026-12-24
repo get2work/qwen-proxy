@@ -245,9 +245,12 @@ export function plural(n, word, many = `${word}s`) {
 
 // ---- polling ----
 
+/** The standalone verification page: "#verify", or "#verify/<account id>" for one added account. */
+export const verifying = () => /^#verify(\/|$)/.test(location.hash);
+
 /** Only the status heartbeat belongs on the standalone verification page. */
 export function dashboardVisible() {
-  return !document.hidden && location.hash !== "#verify";
+  return !document.hidden && !verifying();
 }
 
 const dashboardWatchers = new Set();

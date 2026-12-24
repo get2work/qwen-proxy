@@ -446,7 +446,7 @@ qwen-proxy code status   # logged in or not, the plan, when the access token exp
 qwen-proxy code logout   # revokes the login at auth.qwen.ai and deletes it here
 ```
 
-`code login` opens the link Qwen Code itself opens, `https://chat.qwen.ai/authorize?user_code=<CODE>&client=cli&entry=qwen_code&paywallScene=cli` (not the `/device?user_code=` link auth.qwen.ai returns, which only opens the chat). It opens it in a new window of the proxy's Chrome, over its DevTools port: that Chrome is already signed in to chat.qwen.ai, and the Qwen tab the proxy works in is left as it is. Without that Chrome (not running, headless, or `QWEN_BROWSER=0`) it opens in your default browser, which must be signed in to chat.qwen.ai with the Plus or Pro account. It says which it did, and always prints the link and the code too. Only `https://chat.qwen.ai` pages are ever opened.
+`code login` opens the link Qwen Code itself opens, `https://chat.qwen.ai/authorize?user_code=<CODE>&client=cli&entry=qwen_code&paywallScene=cli` (not the `/device?user_code=` link auth.qwen.ai returns, which only opens the chat). It opens it in a new window of the proxy's Chrome, over its DevTools port: that Chrome is already signed in to chat.qwen.ai, and the Qwen tab the proxy works in is left as it is. Without that Chrome (not running, headless, or `QWEN_BROWSER=0`) it opens in your default browser, which must be signed in to chat.qwen.ai with the Plus or Pro account. On a Mac with [several accounts](docs/ACCOUNTS.md#on-a-mac) it opens nothing then, and you open the printed link yourself. It says which it did, and always prints the link and the code too. Only `https://chat.qwen.ai` pages are ever opened.
 
 **Login at start.** When `QWEN_CODE_MODE` is not `off` and there is no Qwen Code login in `code_credentials.json` (none yet, or deleted after Qwen refused the refresh token), the server starts one login in the background as it starts, once the browser is up. The approval page opens as above, and the terminal shows the code and how long it is valid (and the link, when no browser could be opened). The server answers at once and does not wait for it. One line is logged when it ends (logged in with plan X; or expired or failed, with `qwen-proxy code login` to try again); it is never retried on its own. The dashboard's **Log in to Qwen Code** button (`POST /ui/api/code/login`) starts the same login. A login made while the server runs, from the CLI or the dashboard, is used from the next turn on, without a restart. The code appears only in the terminal and the dashboard, never in the log.
 
@@ -502,7 +502,7 @@ Qwen has no usage meter for ordinary chat, so qwen-proxy keeps its own record in
 - **Uploads**: the size of each file Qwen was asked to take, and whether it took it.
 - **Never**: message text, chat titles, file names, URLs, emails, tokens, API keys or a hash of one, and error messages. A model name that does not look like one is recorded as `(other)`. Requests with an API key of the caller's own are kept together under `api-key`, apart from your accounts, and without their limits: the record does not know which of these logins met one.
 
-Rows are kept for 180 days, and the oldest quarter is dropped sooner when the file is over 100 MB (a limit that still holds stays). A file that is damaged or in an older format is renamed to `sends.db.corrupt-<time>` and a new one is started. If the file cannot be written, requests go on, one warning is logged, and what is sent meanwhile is missing from the record.
+Rows are kept for 180 days, and the oldest quarter is dropped sooner when the file is over 100 MB (a limit that still holds stays). A file that is damaged or in an older format is renamed to `sends.db.corrupt-<time>` and a new one is started. If it only lacks its last byte, which an earlier version could cut off on Windows, the byte is put back and nothing is lost; the file as it was stays under that name. If the file cannot be written, requests go on, one warning is logged, and what is sent meanwhile is missing from the record.
 
 `qwen-proxy config set QWEN_PROXY_SEND_LOG 0` turns it off; then nothing is written. Delete `sends.db` to drop what is there.
 
@@ -549,10 +549,12 @@ qwen-proxy config set QWEN_PROXY_BROWSER_PATH "C:\Program Files\BraveSoftware\Br
 
 By default qwen-proxy leaves every captcha to you. When Qwen shows one in the tab, qwen-proxy brings the browser window to the front, beeps every 30 s, and waits up to 3 minutes for you to solve it. Then it continues the request.
 
+With [several accounts](docs/ACCOUNTS.md) it raises the Chrome of the account that needs you. When two need you at once, the first stays in front, and the next follows when that one is solved or its time is over. A hard block, which nobody can solve right away, gives way to a captcha and never covers one by itself. **Show the browser** on the dashboard brings its account's Chrome forward at once, whatever is in front.
+
 | Setting | Default | What it does |
 |---|---|---|
 | `QWEN_PROXY_CAPTCHA_FOCUS` | `1` | Bring the browser window to the front (`--no-captcha-focus` turns it off for one run) |
-| `QWEN_PROXY_CAPTCHA_SOUND` | `1` | Beep, and repeat the beep every 30 s (`--no-captcha-sound` turns it off for one run) |
+| `QWEN_PROXY_CAPTCHA_SOUND` | `1` | Beep, and repeat the beep every 30 s (`--no-captcha-sound` turns it off for one run). On a Mac without a terminal, as in the menu bar app, it is the system sound *Glass* |
 | `QWEN_PROXY_NTFY_URL` | empty (off) | Send a [mobile alert with ntfy](#mobile-alerts-with-ntfy) when web verification needs you |
 | `QWEN_PROXY_NTFY_TARGET` | `verify` | Where a tap takes you: verification page (`verify`), Jump Desktop web (`jump`) or no link (`none`) |
 | `QWEN_PROXY_CAPTCHA_SOLVE` | `0` | `1`: drag Qwen's slider captcha once by itself before calling you |
@@ -574,9 +576,11 @@ Open `/ui#verify` on your Mac's proxy address over a **trusted VPN only** (for e
 
 Status refreshes automatically. Only during a local cooldown can you tap **Recheck proxy tab**. Neither action retries a failed request.
 
+With several accounts the page names the account it is about and lists the others that wait for you: tap one to change to it. `/ui#verify/<account id>` is the page of one added account.
+
 #### Mobile alerts with ntfy
 
-Get a **CAPTCHA needed** alert when the web route is waiting for manual verification. Alerts are off by default. The ntfy provider receives the alert and its metadata, including the private destination URL if present, but no login credentials, session data or screenshots.
+Get a **CAPTCHA needed** alert when the web route is waiting for manual verification, and a **Login needed** alert when [automatic login](#logging-back-in) leaves a login to you. Alerts are off by default. The ntfy provider receives the alert and its metadata, including the private destination URL if present, but no login credentials, session data or screenshots.
 
 1. Generate an unguessable topic name locally: `python -c "import secrets; print(secrets.token_hex(24))"`. **Keep it secret.** Public ntfy topics have no access control: anyone who knows the name can read or publish alerts.
 2. Subscribe to that same topic on your phone using `ntfy.sh` or your own HTTPS ntfy server:
@@ -585,7 +589,7 @@ Get a **CAPTCHA needed** alert when the web route is waiting for manual verifica
 3. Save the full HTTPS topic URL with the CLI, replacing `<server>` and `<topic>`: `qwen-proxy config set QWEN_PROXY_NTFY_URL "https://<server>/<topic>"`.
 4. Choose what a tap opens (`QWEN_PROXY_NTFY_TARGET`), then restart qwen-proxy. Run `qwen-proxy notify-test` to send one test alert.
 
-- **`verify` (default):** Opens [the verification page](#verification-from-a-phone) at `http://<WG_IP>:<port>/ui#verify` over your VPN only when `QWEN_PROXY_WIREGUARD` is configured, the dashboard is enabled and the port is known. Otherwise the alert is text-only. If a cross-site link is blocked, open the address directly or use a bookmark. Keep the dashboard's origin checks enabled.
+- **`verify` (default):** Opens [the verification page](#verification-from-a-phone) at `http://<WG_IP>:<port>/ui#verify` over your VPN only when `QWEN_PROXY_WIREGUARD` is configured, the dashboard is enabled and the port is known. Otherwise the alert is text-only. The alert of an added account opens that account's page (`/ui#verify/<account id>`); its id is all the alert says about it. If a cross-site link is blocked, open the address directly or use a bookmark. Keep the dashboard's origin checks enabled.
 - **`jump` (no WireGuard on the phone):** Run `qwen-proxy config set QWEN_PROXY_NTFY_TARGET jump` to link directly to [Jump Desktop web](https://app.jumpdesktop.com/) without sharing a private address. Sign in and select your Mac running Jump Desktop Connect 7 or later. No mobile app is needed.
 - **`none`:** Text only, no link.
 
@@ -632,13 +636,13 @@ qwen-proxy config set QWEN_PROXY_AUTO_LOGIN google
 <details>
 <summary><b>Details:</b> what goes to you, the cooldown, and <code>/health</code>'s <code>login</code></summary>
 
-Anything it cannot finish (a Google password, 2FA or consent page, a code step, a captcha, a wrong password, 30 s without a login) goes to you like a captcha: the window to the front, a beep every 30 s, and up to 3 minutes to log in.
+Anything it cannot finish (a Google password, 2FA or consent page, a code step, a captcha, a wrong password, 30 s without a login) goes to you like a captcha: the window to the front, a beep every 30 s, a [mobile alert](#mobile-alerts-with-ntfy) if you use them, and up to 3 minutes to log in.
 
 - One attempt per logout, then none for 10 minutes. A tab that turns out to be logged in already starts no wait.
 - The wait and the refused password are kept in `relogin_state.json` next to the config file (the time of the last attempt and a salted fingerprint, never the email or password), so a restart or a second qwen-proxy keeps to them.
 - `qwen-proxy doctor`, `qwen-proxy usage`, the dashboard and the start only check the login; the first chat request logs back in.
 - The activity tick stays off the tab meanwhile.
-- `/health` shows `login: {method, attempts, last, reason, cooldown, running}` (never the email or password). `last` is `logged_in`, `by_person`, `already`, `failed`, `cooldown`, `no_credentials` or `refused`.
+- `/health` shows `login: {method, attempts, last, reason, cooldown, running, waiting}` (never the email or password). `waiting` is null, or `{since, waited, remaining}` in seconds while it waits for you. `last` is `logged_in`, `by_person`, `already`, `failed`, `cooldown`, `no_credentials` or `refused`.
 
 </details>
 

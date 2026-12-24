@@ -21,6 +21,7 @@ import logging
 import os
 import queue
 import re
+import shutil
 import sqlite3
 import sys
 import threading
@@ -466,8 +467,12 @@ def _connect(path: Path) -> sqlite3.Connection:
 def _open(path: Path) -> sqlite3.Connection:
     """The file with a write transaction begun, made (for its owner only) when it is not there."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # O_BINARY: in text mode Windows cuts a last byte of 0x1A off the file, which damages the database.
-    os.close(os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600))
+    if not path.exists():  # closing any handle on a file drops all of this process's locks on it (POSIX), a reader's too
+        try:
+            # O_BINARY: in text mode Windows cuts a last byte of 0x1A off the file, which damages the database.
+            os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600))
+        except FileExistsError:  # another process made it meanwhile
+            pass
     db = _connect(path)
     try:
         if not path.stat().st_size:
@@ -483,25 +488,62 @@ def _open(path: Path) -> sqlite3.Connection:
             raise RuntimeError(f"a newer qwen-proxy wrote it, format {version}")
         elif version != _VERSION:
             raise _OldFormat(f"format {version}, not {_VERSION}")
+        elif not _whole(db, path):
+            raise _OldFormat("cut short")
     except BaseException:
         db.close()
         raise
     return db
 
 
+def _whole(db: sqlite3.Connection, path: Path) -> bool:
+    """Whether the file ends with a full page, which SQLite does not check. Only after a read inside a transaction: nobody
+    writes to the file then, and what a killed process left is undone."""
+    return path.stat().st_size % db.execute("PRAGMA page_size").fetchone()[0] == 0
+
+
 def _set_aside(path: Path, why: BaseException) -> None:
-    """Move a file that cannot be used out of the way, unless another process has done so meanwhile."""
+    """Move a file that cannot be used out of the way, unless it can be mended or another process has done so meanwhile."""
     from .accounts import _locked
 
     with _locked(path.with_name(path.name + ".lock"), _BUSY_SECONDS, f"{path} is being replaced by another process"):
         if _sound(path):
             return
         aside = path.with_name(f"{path.name}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}")
-        os.replace(path, aside)
         journal = path.with_name(path.name + "-journal")
+        if not journal.exists() and _mended(path, aside):
+            log.warning("%s lacked its last byte, which an earlier version had cut off on Windows; put it back, nothing is lost "
+                        "(the file as it was: %s)", path, aside.name)
+            return
+        os.replace(path, aside)
         if journal.exists():  # it belongs to the old file and would be played back into the new one
             os.replace(journal, aside.with_name(aside.name + "-journal"))
         log.warning("%s is unreadable (%s); moved it to %s and started a new record", path, why, aside.name)
+
+
+def _mended(path: Path, aside: Path) -> bool:
+    """Put back the last byte when that is all the file lacks, and keep the file as it was as ``aside``. The byte is known:
+    opening the file in text mode cut a 0x1A off, and SQLite writes only whole pages. The check compares the indexes, where
+    it mostly is, with their tables."""
+    if (path.stat().st_size + 1) % 512:  # the smallest page there is; _sound knows the file's own
+        return False
+    new = path.with_name(path.name + ".mended")
+    try:
+        shutil.copy(path, aside)
+        shutil.copy(path, new)
+        with open(new, "ab") as file:
+            file.write(b"\x1a")
+            file.flush()
+            os.fsync(file.fileno())
+        if not _sound(new):
+            return False
+        os.replace(new, path)  # never a moment without a file: another process would start a new one
+        return True
+    except (OSError, sqlite3.Error):
+        aside.unlink(missing_ok=True)  # the next write tries again
+        raise
+    finally:
+        new.unlink(missing_ok=True)
 
 
 def _sound(path: Path) -> bool:
@@ -509,8 +551,9 @@ def _sound(path: Path) -> bool:
         return True
     try:
         with closing(_connect(path)) as db:
-            return (db.execute("PRAGMA user_version").fetchone()[0] == _VERSION
-                    and db.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok")
+            db.execute("BEGIN")
+            return (db.execute("PRAGMA user_version").fetchone()[0] == _VERSION and _whole(db, path)
+                    and db.execute("PRAGMA integrity_check(1)").fetchone()[0] == "ok")
     except sqlite3.DatabaseError as exc:
         if not _damaged(exc):
             raise

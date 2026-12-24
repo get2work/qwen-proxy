@@ -144,9 +144,16 @@ Each account has its own Chrome (started at its first request, closed by the pro
 
 `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL`, `QWEN_PROXY_NEWCHAT_JITTER` and `QWEN_PROXY_MAX_PER_MINUTE` count per account. `QWEN_PROXY_ACCOUNT_GAP` (0.5 s) is the least time between web chats of two different accounts.
 
+### On a Mac
+
+- macOS may ask whether qwen-proxy or your terminal may control **System Events**. Allow or refuse it: it is only the second way to bring an account's Chrome to the front, for when macOS ignored the first. You can change it in **System Settings > Privacy & Security > Automation**.
+- **Qwen Code login:** the approval page opens only in the Chrome of the linked browser account, or for the default login in the default one. If that Chrome is not running, or the account has no link, nothing opens: macOS would hand the link to any running Chrome, and the login signed in there would approve it. Open the printed link where you are signed in as that account, or in a private window.
+- macOS can slow down a Chrome whose window is covered (App Nap), and qwen-proxy does not switch that off. If replies stall, keep that window partly visible.
+- Bringing the right Chrome to the front has so far been tested only against stand-ins for macOS.
+
 ## Not per account yet
 
-- The dashboard, `qwen-proxy usage` (except `usage history`, which lists every account), `doctor` and `chats` (with its prune and delete) work on the default account only.
+- The dashboard (except its captcha banner and verification page), `qwen-proxy usage` (except `usage history`, which lists every account), `doctor` and `chats` (with its prune and delete) work on the default account only.
 - `QWEN_PROXY_AUTO_LOGIN=password` is for the default account; `google` works for all.
 - `QWEN_PROJECT_ID` names a project of one login; use project names instead. In a group whose first account is another login it is a 400.
 - `QWEN_CODE_MODE=fallback` looks at the captcha of the browser account linked to the Qwen Code account, not at the group's first browser account.

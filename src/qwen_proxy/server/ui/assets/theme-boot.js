@@ -104,6 +104,9 @@
     else if (media.addListener) media.addListener(follow);
   }
 
+  // For app.css, until app.js has loaded: "#verify", or "#verify/<account id>".
+  if (/^#verify(\/|$)/.test(window.location.hash)) root.setAttribute("data-verify", "");
+
   window.qpTheme = {
     modes: MODES.slice(),
     accents: ACCENTS.slice(),

@@ -19,6 +19,10 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
 - **[Verification from a phone](../README.md#verification-from-a-phone).** The banner's **Verification page** link
   opens `/ui#verify`. This status-only view shares the dashboard's access, status polling and browser controls.
   It shows **Recheck proxy tab** only during a local cooldown. Refreshing status never resends a request.
+  `/ui#verify/<account id>` is the page of one added account. It stays with that account while others get a captcha, says
+  when it is solved, and then offers the next one that waits. `/ui#verify` is the default account's page; while that one
+  needs nothing it shows whichever account does. So it is for an unknown id and for a viewer that is not shown the
+  added accounts.
 - **Per-model limits.** Qwen can stop one model (say Qwen4-Max) while the account's chat limit and the other models
   are fine; the usage object lists those in `models` (see `GET /ui/api/usage`). While one is listed the strip says so in
   the warning colour beside "Chat available" ("Qwen4-Max limit reached · back in 11h 10m", "reset time unknown", or
@@ -263,6 +267,9 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   Only the proxy's web sends are paused locally. Qwen Code has a separate quota.
   Choose **Show the browser**, complete any verification in the attached Qwen tab, refresh that tab, then choose
   **Recheck proxy tab**. Your regular Chrome window may use a different profile.
+  With several accounts the banner names the account (*Account work: ...*) and lists the others that wait for you; click one
+  to change to it. The one that has waited longest comes first, and the one shown stays until it is over. Its buttons and its link act on the named account. A login that is left to you
+  (`health.login.waiting`, or the account's) shows there too.
 - `GET /ui/api/projects` →
   `{"default", "allowed", "map", "from_prompt", "header", "known", "last", "warning", "models": [str], "restart": bool, "entries": [...], "note": str|null}`.
   `entries` cover every configured name (allowed, mapped, default), each
@@ -356,8 +363,11 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
 - `POST /ui/api/chats/forget` `{"ids"}` → `{"forgotten"}`.
 - `POST /ui/api/mcp/{name}` `{"disabled"?, "auto_approve"?: {tool: bool}, "allowed"?: {tool: bool}}` → the server object.
   Blocking a tool of a server with no `allowedTools` lists its tools once (starts it).
-- `POST /ui/api/captcha/focus` → `{"ok"}`; false when no browser tab is open (it never launches one).
-- `POST /ui/api/captcha/recheck` → `{"state": "clear"}` or state `cooldown`, `verification` or `unavailable`.
+- `POST /ui/api/captcha/focus` `{"account"?: id}` → `{"ok"}`; false when no browser tab is open (it never launches one).
+  `account` is an added account; without it, or with `default`, it is the default one. Also false for an unknown or removed id, and for
+  any added account when the caller is not shown them (`health.accounts`).
+- `POST /ui/api/captcha/recheck` `{"account"?: id}` → `{"state": "clear"}` or state `cooldown`, `verification` or
+  `unavailable`. `account` as above; where `focus` answers false for it, this answers `unavailable`.
   Only *Recheck proxy tab* sends this request ([token and same-origin checks](#tokens-and-origins)),
   not the status poll. It inspects the attached tab without launching or refreshing it or sending a chat.
   The recheck can end a cooldown only if the same tab loaded a new Qwen page after the block and no verification

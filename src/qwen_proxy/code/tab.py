@@ -13,11 +13,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import webbrowser
 from urllib.parse import urlsplit
 
 import aiohttp
 
+from .. import accounts
 from .auth import WEB_ORIGIN
 
 __all__ = ["open_in_chrome", "devtools_port"]
@@ -46,7 +48,8 @@ def _check(url: str) -> None:
 async def open_in_chrome(url: str, *, port: int | None = None) -> str:
     """Open ``url`` (a page on https://chat.qwen.ai, else ValueError): ``"chrome"`` (a new window of the proxy's
     Chrome), ``"browser"`` (the default browser) or ``"none"``. ``port`` defaults to :func:`devtools_port`;
-    0: no Chrome of the proxy, only the default browser."""
+    0: no Chrome of the proxy, only the default browser. On a Mac with several accounts never the default browser: the
+    person opens the link where the right login is."""
     _check(url)
     port = devtools_port() if port is None else port
     if port:
@@ -56,6 +59,10 @@ async def open_in_chrome(url: str, *, port: int | None = None) -> str:
                 return "chrome"
         except Exception as exc:  # the default browser is the way out of any failure here
             log.debug("could not open a window over DevTools on port %s (%s)", port, type(exc).__name__)
+    if sys.platform == "darwin" and (port == 0 or accounts.configured()):
+        # macOS hands a link to any running Chrome: one of the proxy's, where another account would approve the code.
+        log.info("did not open the Qwen Code approval page: macOS could open it in another account's Chrome")
+        return "none"
     try:
         opened = await asyncio.to_thread(webbrowser.open, url, 2)
     except Exception as exc:

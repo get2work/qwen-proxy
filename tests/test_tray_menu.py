@@ -743,7 +743,7 @@ def test_updates_while_stopped(monkeypatch, desktop, app, enabled, behind, expec
 
     commit = "a" * 40 if behind is not None else None
     state = updates.UpdateState(fetch=fetch, find=lambda: updates.Installed("1", commit, "test"))
-    state.checked_mono = time.monotonic()  # fresh enough that a non-forced check would do nothing
+    state.checked_mono = state._clock()  # fresh enough that a non-forced check would do nothing
     monkeypatch.setattr(updates, "UPDATES", state)
     settle(app)
     app.icon.click("Stop")

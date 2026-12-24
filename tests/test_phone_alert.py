@@ -135,6 +135,20 @@ async def test_explicit_test_and_click_allowlist(settings, publisher, target, tu
     assert ("Click" in request["headers"]) == bool(expected)
 
 
+@pytest.mark.parametrize("target, click", [("verify", "http://10.77.0.5:8090/ui#verify/browser-0123456789ab"),
+                                           ("jump", "https://app.jumpdesktop.com/"), ("none", None)])
+@pytest.mark.parametrize("login", [False, True])
+async def test_an_alert_for_an_added_account_names_it_by_its_id_only(settings, publisher, target, click, login):
+    settings.ntfy_target, settings.wireguard = target, "10.77.0.5/24"
+    account = SimpleNamespace(id="browser-0123456789ab", label="SECRETlabel")
+    phone_alert.schedule(settings, account, login=login)
+    await asyncio.sleep(0)
+    [(url, request)] = publisher.posts
+    assert url == TOPIC and request["headers"].get("Click") == click and "SECRET" not in str(request)
+    assert request["headers"]["Title"] == ("Login needed" if login else "CAPTCHA needed")
+    assert request["data"] == ("Please log in to Qwen in Chrome." if login else "Please complete verification in Chrome.")
+
+
 @pytest.mark.parametrize("result", [302, 429, 503, OSError(TOPIC), asyncio.TimeoutError(TOPIC)])
 async def test_failure_is_private_and_never_retried(settings, publisher, result, caplog, capsys):
     caplog.set_level(logging.DEBUG)

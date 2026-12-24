@@ -610,7 +610,7 @@ input.switch:focus-visible { outline: 2px solid var(--focus); outline-offset: 2p
 /* ---- standalone verification ---- */
 
 /* Hide the shell even before the entry module has finished loading on a slow connection. */
-body:not([data-tab]) #verify:target + .app { display: none; }
+[data-verify] body:not([data-tab]) .app { display: none; }
 .verify-link, .verify-foot a { display: inline-flex; align-items: center; gap: var(--s-2); min-height: 44px; }
 #verify {
   display: grid;
@@ -647,7 +647,7 @@ body:not([data-tab]) #verify:target + .app { display: none; }
   color: var(--text-muted);
   transform: translateY(-0.12em);
 }
-#verify[data-state="idle"] h1::before { color: var(--ok); }
+#verify:is([data-state="idle"], [data-state="solved"]) h1::before { color: var(--ok); }
 #verify[data-state="offline"] h1::before { color: var(--bad); }
 #verify:is([data-state="waiting"], [data-state="cooldown"]) h1::before { color: var(--warn); }
 .verify-card p { margin: 0; }
@@ -662,7 +662,8 @@ body:not([data-tab]) #verify:target + .app { display: none; }
 .verify-card > .btn, .verify-start { margin-top: var(--s-5); }
 .verify-start { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-2); }
 .verify-start p, .verify-feedback { font-size: var(--text-md); }
-.verify-feedback:has(.banner-note:not(:empty)) { margin-top: var(--s-3); }
+.verify-feedback:has(.banner-note:not(:empty), .banner-sub:not(:empty)) { margin-top: var(--s-3); }
+.verify-feedback .btn-link { min-height: 44px; padding-inline: var(--s-2); }
 .verify-feedback .banner-note { color: var(--text); }
 .verify-steps {
   margin: var(--s-4) 0;

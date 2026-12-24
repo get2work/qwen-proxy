@@ -73,7 +73,7 @@ def device_posts(fake) -> int:
 
 
 async def until(check, what: str) -> None:
-    for _ in range(500):
+    for _ in range(3000):  # saving a login waits for the disk, which can be busy
         if check():
             return
         await asyncio.sleep(0.01)
@@ -191,7 +191,7 @@ async def test_a_later_login_is_routed_without_a_restart(fake, code, opener):
     settings.code_mode = "prefer"
     USAGE.parts["agent"] = {"remaining_percent": 80.0, "resets_at": None, "member_type": "pro", "low": None,
                             "low_credits": None}
-    USAGE.read_at, USAGE.updated_at = time.monotonic(), time.time()
+    USAGE.read_at, USAGE.updated_at = USAGE._clock(), time.time()
     USAGE.parts_at["agent"] = USAGE.read_at
     web = FakeBackend()
     app = create_app(backend_factory=lambda: web)

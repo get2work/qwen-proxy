@@ -278,6 +278,45 @@ async def test_failed_launch_terminates_the_process(monkeypatch, tmp_path):
     assert "--headless=new" not in FakeProc.last.args
 
 
+class Stubborn:
+    """A browser that takes ``needs`` seconds to save its profile and close."""
+
+    def __init__(self, needs: float) -> None:
+        self.needs, self.asked = needs, []
+
+    def terminate(self):
+        self.asked.append("terminate")
+
+    def kill(self):
+        self.asked.append("kill")
+        self.needs = 0.0
+
+    def wait(self, timeout):
+        self.asked.append(timeout)
+        if self.needs > timeout:
+            raise subprocess.TimeoutExpired("chrome", timeout)
+
+
+def test_a_browser_is_asked_first_and_ended_for_good_when_it_stays(caplog):
+    quick, stuck = Stubborn(4.9), Stubborn(60)
+    cdp._terminate(quick)
+    assert quick.asked == ["terminate", cdp._SAVE_WAIT] and not caplog.records
+    cdp._terminate(stuck)
+    assert stuck.asked == ["terminate", cdp._SAVE_WAIT, "kill", cdp._KILL_WAIT] and "ending it" in caplog.text
+
+
+async def test_closing_ends_the_browser_it_started_within_the_shutdown():
+    from qwen_proxy.server.app import SHUTDOWN_SECONDS
+
+    assert cdp._SAVE_WAIT + cdp._KILL_WAIT <= SHUTDOWN_SECONDS - 1         # closing the page comes before it
+    transport, mine = BrowserTransport(Settings(), port=9333), Stubborn(60)
+    transport._proc = mine
+    await transport.close()
+    assert "kill" in mine.asked and transport._proc is None
+    await transport.close()
+    assert mine.asked.count("terminate") == 1
+
+
 @pytest.mark.parametrize("where", ["probe", "pause"])
 async def test_a_cancelled_launch_ends_the_browser_nobody_knows_of(monkeypatch, tmp_path, where):
     """Through BrowserTransport.start, as a request whose client leaves."""

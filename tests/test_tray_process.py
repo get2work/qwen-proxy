@@ -24,7 +24,6 @@ def local(monkeypatch):
     monkeypatch.setenv("QWEN_PORT", "0")
     monkeypatch.setenv("QWEN_PROXY_UI", "1")
     monkeypatch.delenv("MODE", raising=False)
-    monkeypatch.setattr(tray, "_STOP_TIMEOUT", 2.0)
     monkeypatch.setattr(tray, "_CHECK_INTERVAL", 0.1)
 
 
@@ -103,7 +102,8 @@ if mode == "hang":
 if mode == "eof":
     os._exit(1)
 if mode in ("reply", "linger"):
-    print(os.environ["REPLY"])
+    # One write: print() makes two, and a reader that leaves after 1025 bytes would break the second.
+    sys.stdout.write(os.environ["REPLY"] + "\n")
 else:
     sock = socket.socket()
     sock.bind(("127.0.0.1", int(os.environ["QWEN_PORT"])))

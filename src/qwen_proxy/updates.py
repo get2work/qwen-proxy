@@ -26,6 +26,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from . import __version__
+from .clocks import age_clock
 
 __all__ = ["CHECK_EVERY", "TIMEOUT", "Installed", "installed", "parse_repo", "update_command", "UpdateState",
            "UPDATES"]
@@ -203,7 +204,7 @@ class _Quiet(Exception):
 class UpdateState:
     """The last check, in memory. ``fetch(url) -> (status, json)`` is replaced in tests."""
 
-    def __init__(self, *, fetch: Fetch | None = None, clock: Callable[[], float] = time.monotonic,
+    def __init__(self, *, fetch: Fetch | None = None, clock: Callable[[], float] = age_clock,
                  wall: Callable[[], float] = time.time, find: Callable[[], Installed] = installed) -> None:
         self._fetch = fetch or _github_get
         self._clock = clock
