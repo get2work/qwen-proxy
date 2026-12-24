@@ -1,6 +1,6 @@
 """Turns that go to the next account of their group at a limit (QWEN_PROXY_ROTATE, server/moving.py): create_app over the
 real client, chat cache, project registry and send log, with one fake Qwen per account. Not here: a real Chrome
-(``Qwen.up`` stands for BrowserTransport.running, which test_a_chrome_that_does_not_run_is_not_started runs for real over
+(``Qwen.up`` stands for BrowserTransport.running, which test_a_chrome_that_does_not_run_is_said_so runs for real over
 fake Chromes) and a live Qwen."""
 
 from __future__ import annotations
@@ -65,10 +65,23 @@ class Qwen(FakeQwen):
         self._chat_ids = (f"{name}-chat-{n}" for n in range(1, 99))
         self.projects: dict[str, dict] = {}
         self.up = True
+        self.starts = 0
+        self.start_gate: asyncio.Event | None = None
+        self.start_error: Exception | None = None
         self.refuses_put = self.loses_put = False
 
     async def running(self) -> bool:
         return self.up
+
+    async def start(self) -> None:
+        if self.up:
+            return
+        self.starts += 1
+        if self.start_gate is not None:
+            await self.start_gate.wait()
+        if self.start_error is not None:
+            raise self.start_error
+        self.up = True
 
     def project(self, name: str, *, instruction: str = "", files: int | list | None = 0) -> None:
         """``files``: how many (0.txt with 100 characters, ...), or their names and sizes; None: Qwen does not list them."""
@@ -323,7 +336,7 @@ async def test_an_account_that_cannot_be_used_is_passed_over_and_the_limit_is_to
     if why == "signed out":
         world.b._logged_in = False
     elif why == "no chrome":
-        world.b.up = False
+        world.b.up, world.b.start_error = False, TransportError("no browser found")
     elif why == "401":
         world.b.replies = [AuthError("expired", status=401)]
     else:
@@ -1059,7 +1072,7 @@ async def test_a_rolled_over_conversation_does_not_send_its_summary_question_els
     assert said(reply) == "b" and world.a.models[:3] == ["qwen4-max", "qwen4-max", "qwen3.8-max"]
 
 
-async def test_a_chrome_that_does_not_run_is_not_started(monkeypatch):
+async def test_a_chrome_that_does_not_run_is_said_so(monkeypatch):
     """The real BrowserTransport.running over fake Chromes."""
     from qwen_proxy import cdp
     from qwen_proxy.browser import BrowserTransport

@@ -39,7 +39,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import UploadFile
 
-from .. import accounts, ending, phone_alert
+from .. import accounts, ending, phone_alert, waits
 from ..account_runtime import DEFAULT_WEB, RUNTIMES, Chosen, CodeRuntime, WebAccount, not_for_this_caller, web_of
 from ..attachments import check_messages
 from ..contracts import (
@@ -81,11 +81,12 @@ from ..errors import (
 )
 from ..mcp.http import McpEndpoint, endpoint_url
 from ..mlx_support import MLX, MLX_HEADER
+from ..model_info import prompt_chars
 from ..models import DEFAULT_MODEL, FALLBACK_MODELS, ModelRef, expand_variants, parse_model_id, project_variants
 from ..projects import ProjectDetails, ProjectRef
 from ..rotation import Ask, Member
 from ..settings import check_settings, display_url, get_settings
-from . import code_moving, eventlog, moving
+from . import code_moving, eventlog, moving, shared
 from .dashboard import install_dashboard
 from .errors import install_handlers, sse_error_frame
 from .eventlog import note
@@ -246,20 +247,8 @@ def _trusted_caller(request: Request, *, reads: bool = False) -> bool:
     return _local_request(request.scope, settings.port, typed=reads) or trusted(request.scope, settings)
 
 
-async def _once_readable(call: Callable[[], T]) -> T:
-    """``call``, again while accounts.json is just being replaced (``accounts.load``)."""
-    for pause in accounts.BUSY_WAITS:
-        try:
-            return call()
-        except AccountsUnreadable as exc:
-            if not exc.busy:
-                raise
-        await asyncio.sleep(pause)
-    return call()
-
-
 async def _chosen(*args: Any, **kwargs: Any) -> Chosen:
-    return await _once_readable(lambda: _choose(*args, **kwargs))
+    return await shared.once_readable(lambda: _choose(*args, **kwargs))
 
 
 def _choose(request: Request, body_token: Any = None, conversation_id: str | None = None, *,
@@ -457,7 +446,7 @@ async def _look_up_project(
     # ensure() itself falls back to the default project when a prompt-derived name is unusable: not on an account outside
     # that project's group.
     wanted = project
-    if project.source == "prompt" and login.key is None and await _once_readable(
+    if project.source == "prompt" and login.key is None and await shared.once_readable(
             lambda: _elsewhere(settings.project, backend)):
         wanted = replace(project, source="suffix")
     try:
@@ -487,18 +476,13 @@ async def _resolve_project(
     return project_id
 
 
-async def _moved_project(
-    request: Request, ref: ModelRef, messages: list[Message], carried: moving.Carried | None,
-    home: tuple[ChatBackend, _Login], target: tuple[ChatBackend, _Login],
-) -> moving.Placed:
-    """:func:`_resolve_project` on an account the turn moves to: the project it has on its own (``moving.held``), there."""
-    (backend, login), (there, mine) = target, home
-    _, (project, details) = await _look_up_project(
-        request, ref, messages, mine, there, lambda wanted, token: moving.held(wanted, there, token, mine.account),
-        (None, None))
-    if project is None or details is None:
-        return moving.Placed()
-    return await _with_refresh(login, backend, lambda token: moving.place(project, details, carried, backend, token, login.account))
+async def _held_project(
+    request: Request, ref: ModelRef, messages: list[Message], backend: ChatBackend, login: _Login, *, asked: bool = True,
+) -> tuple[ProjectRef | None, ProjectDetails | None]:
+    """:func:`_resolve_project` before the turn moves: the project it has on its own account ``backend``."""
+    return (await _look_up_project(
+        request, ref, messages, login, backend,
+        lambda wanted, token: moving.held(wanted, backend, token, login.account, asked=asked), (None, None)))[1]
 
 
 def _elsewhere(project: str | None, backend: ChatBackend) -> bool:
@@ -1328,7 +1312,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             await asyncio.gather(*(t for t in running if t is not None), return_exceptions=True)
 
         async def added_accounts() -> None:
-            await ended(*first_uses)
+            await ended(*first_uses, *shared.STARTS.tasks())
             await RUNTIMES.close()
 
         async def web() -> None:
@@ -1384,14 +1368,24 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         return backend_in_use(account)
 
     def backend_in_use(account: WebAccount) -> ChatBackend:
-        first = not account.started
-        backend = account.client()
+        first = not account.started or account.unread
+        backend, account.unread = account.client(), False
         if first:
             # An empty context: these reads are not the request's.
             reading = contextvars.Context().run(asyncio.ensure_future, _first_use(backend))
             first_uses.add(reading)
             reading.add_done_callback(first_uses.discard)
         return backend
+
+    async def opened(member: Member) -> None:
+        """``moving.usable``: the Chrome of an account to move to is started for whoever needs it."""
+        account = member.runtime
+        if account is DEFAULT_WEB:
+            await moving.open_account(member, await get_backend())
+            return
+        account.unread = account.unread or not account.started  # read once it runs, not by a second start
+        await moving.open_account(member, account.client())
+        backend_in_use(account)
 
     async def web_backend(request: Request, body_token: Any = None, ref: ModelRef | None = None,
                           messages: list[Message] | None = None) -> ChatBackend:
@@ -1497,6 +1491,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         messages = _messages(body)
         check_messages(messages)  # both routes: a bad file is a 400 before Qwen Code or the web login is asked
         stream = _flag(body, "stream")
+        waits.begin(stream, running=False)
         note(model=model, stream=stream)
         files = _files(body)
         tools = body.get("tools") or None
@@ -1525,19 +1520,21 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         async def prepared(backend: ChatBackend, answering: _Answering | None = None, member: Member | None = None,
                            home: Member | None = None, carried: moving.Carried | None = None) -> moving.Prepared:
             """The turn for one account: its login and its project. ``home``: the account it moves to ``member`` from."""
-            login, left = await _login(request, body.get("token"), backend), None
+            login = await _login(request, body.get("token"), backend)
             if member is None or home is None:
                 project_id = await _resolve_project(request, ref, messages, login, backend)
                 project = moving.Placed(project_id, None if member is None else web_of(backend).projects.name_of(project_id))
             else:
-                await moving.signed_in(member, backend, login)
-                there = await backend_on(home)
-                left = there, await _login(request, body.get("token"), there)
-                project = await _moved_project(request, ref, messages, carried, left, (backend, login))
+                await moving.signed_in(member, backend, login, opener)
+                assert chosen.group is not None
+                await moving.in_group(chosen.group.name, home, member)  # before its project gets anything
+                held, details = own_project
+                project = moving.Placed() if held is None or details is None else await _with_refresh(
+                    login, backend, lambda token: moving.place(held, details, carried, backend, token, login.account))
             answering = answering or _Answering(ref.base)
             chat = asked_turn(token=login.token, account=login.account, project_id=project.id, on_model=answering)
             use_cache = chat.chat_type in _REUSABLE_CHAT_TYPES and not chat.files and not chat.conversation_id
-            return moving.Prepared(backend, login, chat, use_cache, answering, project, left)
+            return moving.Prepared(backend, login, chat, use_cache, answering, project, None if home is None else own_side)
 
         def run(ready: moving.Prepared) -> AsyncIterator[StreamEvent]:
             return _turn_events(ready.backend, ready.login, ready.chat, use_cache=ready.use_cache)
@@ -1547,13 +1544,29 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
         async def prepared_on(member: Member, answering: _Answering | None, home: Member | None,
                               carried: moving.Carried | None) -> moving.Prepared:
-            if home is not None:
-                await moving.usable(member, get_backend)
             return await prepared(await backend_on(member), answering, member, home, carried)
+
+        own_project: tuple[ProjectRef | None, ProjectDetails | None] = (None, None)
+        own_side: tuple[ChatBackend, _Login] | None = None
+        opener: Callable[[Member], Awaitable[None]] | None = opened
+
+        async def reach(member: Member, home: Member, fits: Callable[[int], None], start: bool = True) -> None:
+            nonlocal own_project, own_side, opener
+            opener = opened if start else None
+            assert chosen.group is not None
+            asked = await moving.still_on(chosen.group.name, home)  # else only what is known of it counts
+            there = await backend_on(home) if asked else home.runtime.client()  # first: a turn that must stay opens no Chrome
+            login = await _login(request, body.get("token"), there)
+            own_side = (there, login) if asked else None
+            own_project = await _held_project(request, ref, messages, there, login, asked=asked)
+            fits(prompt_chars(own_project[1].instruction) if own_project[1] is not None else 0)
+            await moving.in_group(chosen.group.name, home, member)
+            await moving.usable(member, get_backend, opener)
 
         async def web_turn(role_sent: bool = False) -> tuple[AsyncIterator[StreamEvent], _Answering]:
             if backend is None:
                 raise chosen.no_web()
+            waits.go_on()
             rules = moving.web_rules(chosen)
             if (rules is None or chat_type not in _REUSABLE_CHAT_TYPES or files or body.get("conversation_id")
                     or body.get("parent_id")):  # ids of one login
@@ -1563,7 +1576,8 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             if role_sent:
                 rules = replace(rules, on=False)  # part of the reply is out: only where the conversation is
             turn = moving.Moving(chosen, rules, Ask(ref.base, backup=_has_backup(ref.base, chat_type)), messages,
-                                 request=asked_turn, prepare=prepared_on, run=run, enter=lambda member: _note_account(member.runtime))
+                                 request=asked_turn, prepare=prepared_on, run=run, enter=lambda member: _note_account(member.runtime),
+                                 reach=reach, answering=_Answering(ref.base))
             if of_group is not None:
                 of_group.web, turn.from_code = turn, bool(of_group.troubles)
             await turn.begin()

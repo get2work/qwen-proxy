@@ -466,6 +466,8 @@ def verdict(group: str, troubles: Mapping[Member, Trouble], own: Member | None =
 
 
 def _says(trouble: Trouble, now: float) -> str:
+    if trouble.event == "failed" and trouble.error.said:
+        return trouble.error.said
     if trouble.back_at is not None:
         when = time.localtime(trouble.back_at)
         return "until " + time.strftime("%H:%M" if when[:3] == time.localtime(now)[:3] else "%Y-%m-%d %H:%M", when)

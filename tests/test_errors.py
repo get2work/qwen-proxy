@@ -41,6 +41,13 @@ def test_body_shape_and_message():
     assert info.body() == {"error": {"message": "slow down", "type": "rate_limit_error", "code": "rate_limit_exceeded"}}
 
 
+@pytest.mark.parametrize(("at", "said"), [(1_800_000_000.0, e.iso_time(1_800_000_000.0)), (None, None)])
+def test_a_limit_says_when_it_is_over_or_null(at, said):
+    for exc in (e.QuotaExhausted("x", recovers_at=at), e.UploadQuotaExhausted("x", recovers_at=at),
+                e.ModelQuotaExhausted("x", model="m", recovers_at=at)):
+        assert e.classify(exc).body()["error"]["recovers_at"] == said
+
+
 def test_empty_message_falls_back_to_class_name():
     assert e.classify(e.CaptchaRequired()).message == "CaptchaRequired"
 

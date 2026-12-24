@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +15,7 @@ from qwen_proxy import accounts, cdp, cli
 from qwen_proxy.account_runtime import RUNTIMES
 from qwen_proxy.accounts import DEFAULT, Group
 from qwen_proxy.server import eventlog, moving
+from qwen_proxy.server.app import create_app
 from qwen_proxy.settings import Settings, set_settings
 from qwen_proxy.usage import USAGE
 from test_accounts import refuse_opening
@@ -104,7 +106,7 @@ async def test_a_limit_of_the_first_account_moves_nothing_unless_rotation_is_on(
 
 
 @BOTH
-async def test_a_move_over_the_real_transport_goes_to_a_running_chrome_the_proxy_never_used(world, monkeypatch, stream):  # noqa: F811
+async def test_a_move_over_the_real_transport_starts_a_chrome_the_proxy_never_used_once(world, monkeypatch, stream):  # noqa: F811
     use(rotate=True)
     group(world, Group("office", (ID_A, ID_B), projects=("work",)))
     for chrome in (world.a, world.b):
@@ -112,26 +114,70 @@ async def test_a_move_over_the_real_transport_goes_to_a_running_chrome_the_proxy
             {"success": True, "data": {"id": f"project-{chrome.name}", "name": "work", "custom_instruction": ""}}))
     world.a.routes["/api/v2/chats/new"] = Resp(status=429, text=json.dumps(
         {"success": False, "data": {"code": "quota_exhausted", "details": "You have reached the limit."}}))
-    real, up = cdp.probe, False
+    real, up, launched = cdp.probe, False, []
 
     async def probe(port, *args):
         return await real(port, *args) if up or port != world.b.port else None
 
+    async def launch(*, port, **kwargs):
+        nonlocal up
+        launched.append(port)
+        up = True
+        return "process"
+
     monkeypatch.setattr(cdp, "probe", probe)
-    refused(await ask(world.http, headers=WORK), 429, "quota_exhausted")     # the fixture fails on any launch
-    assert world.b.requests("/api/") == [] and not RUNTIMES.web(world.configs[1]).started
-    up = True
-    refused(await ask(world.http, headers=WORK), 429, "quota_exhausted")     # not looked for again for a minute
-    moving._away.clear()
+    monkeypatch.setattr(cdp, "launch_chrome", launch)
+    monkeypatch.setattr(cdp, "_terminate", lambda proc: None)
     reply = await ask(world.http, headers=WORK, stream=stream)
     assert reply.status_code == 200 and "same answer" in reply.text, reply.text
-    assert sent(world) == (0, 0, 1) and [c["project_id"] for c in world.b.created] == ["project-b"]
+    assert launched == [world.b.port] and sent(world) == (0, 0, 1) and [c["project_id"] for c in world.b.created] == ["project-b"]
     assert eventlog.REQUESTS.recent()[0].as_dict()["account"] == ID_B
     for _ in range(200):
         if world.b.requests("/api/v2/models/"):
             break
         await asyncio.sleep(0.01)
     assert world.b.requests("/api/v2/models/")                               # its model list is read, as at any first use
+
+
+@BOTH
+async def test_after_a_restart_a_move_starts_the_second_accounts_chrome_again(world, monkeypatch, stream):  # noqa: F811
+    """The first proxy's end closed the Chrome it had started, and the new one knows neither limits nor homes."""
+    use(rotate=True)
+    group(world, Group("office", (ID_A, ID_B), other_projects=True))
+    world.a.routes["/api/v2/chats/new"] = Resp(status=429, text=json.dumps(
+        {"success": False, "data": {"code": "quota_exhausted", "details": "You have reached the limit."}}))
+    real, up, launched = cdp.probe, False, []
+
+    async def probe(port, *args):
+        return await real(port, *args) if up or port != world.b.port else None
+
+    async def launch(*, port, **kwargs):
+        nonlocal up
+        launched.append(port)
+        up = True
+        return "process"
+
+    def terminate(proc):
+        nonlocal up
+        up = False
+
+    monkeypatch.setattr(cdp, "probe", probe)
+    monkeypatch.setattr(cdp, "launch_chrome", launch)
+    monkeypatch.setattr(cdp, "_terminate", terminate)
+    said = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "same answer"},
+            {"role": "user", "content": "second"}]
+    backend = SimpleNamespace(transport=world.default, close=lambda: asyncio.sleep(0))
+    for turn, messages in enumerate((said[:1], said), 1):
+        moving.clear()
+        app = create_app(backend_factory=lambda: backend)
+        async with app.router.lifespan_context(app), local(app) as http:
+            assert not RUNTIMES._web and not up
+            reply = await ask(http, messages=messages, stream=stream)
+            assert reply.status_code == 200 and "same answer" in reply.text, reply.text
+            assert launched == [world.b.port] * turn and sent(world) == (0, 0, turn)
+        assert not up                                                         # the proxy's own Chrome ends with it
+    prompt = json.dumps(world.b.sent[1])
+    assert "first" in prompt and "second" in prompt                           # a new chat with the whole history
 
 
 # -- a first account that cannot be used ---------------------------------------------------------------

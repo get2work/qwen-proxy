@@ -166,6 +166,7 @@ class WebAccount(_Own):
         self.profile = config.path
         self.relogin = ReloginState(path=accounts.account_dir(config.id) / "relogin_state.json")
         self._client: QwenClient | None = None
+        self.unread = False  # started for a turn that moves: what a first use reads is still to come
 
     @property
     def label(self) -> str:

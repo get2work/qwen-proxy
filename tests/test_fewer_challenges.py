@@ -401,7 +401,7 @@ async def test_a_movement_stops_when_the_auto_solver_starts(chrome):
 async def test_human_marks_a_captcha_wait(chrome, transport, monkeypatch):
     seen = []
 
-    async def wait(page, *, appear_timeout):
+    async def wait(page, *, appear_timeout, **more):
         seen.append(transport._humans)
 
     monkeypatch.setattr(browser_mod, "wait_for_human", wait)

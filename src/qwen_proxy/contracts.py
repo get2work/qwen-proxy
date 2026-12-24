@@ -497,7 +497,7 @@ class ChatRequest:
     under the same parent). ``history`` is the whole conversation of a follow-up, so the
     backend can move it to a new chat. ``fallback=False`` sends the turn to ``model`` only (no
     backup models, no refusal retries: TTS). ``on_model`` is called with the model of each
-    attempt as it is sent, and ``on_leave`` with the id of a chat the backend leaves and why: ``rejected``
+    attempt as it is sent, ``may_send`` awaited before that (it raises when the turn may not go out any more), and ``on_leave`` with the id of a chat the backend leaves and why: ``rejected``
     (Qwen rejected the turn in it) or ``stalled`` (the reply stalled in it). ``sends`` is the request's ``fallback.SendBudget``, shared by its
     re-runs (the backend makes one when it is None). ``prompt_style`` is ``labeled`` or ``user``
     (``payload.prompt_style``; None = QWEN_PROXY_PROMPT_STYLE when the prompt is built).
@@ -532,6 +532,7 @@ class ChatRequest:
     fallback: bool = True
     prompt_style: str | None = None
     on_model: Callable[[str], None] | None = field(default=None, compare=False, repr=False)
+    may_send: Callable[[], Awaitable[None]] | None = field(default=None, compare=False, repr=False)
     on_leave: Callable[[str, str], None] | None = field(default=None, compare=False, repr=False)
     sends: Any = field(default=None, compare=False, repr=False)
     hold: Callable[[QwenError], bool] | None = field(default=None, compare=False, repr=False)

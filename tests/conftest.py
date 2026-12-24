@@ -56,6 +56,7 @@ def _reset_process_state() -> None:
     if isinstance(captcha.CAPTCHA, captcha.CaptchaState):
         captcha.CAPTCHA.unblock()
         captcha.CAPTCHA.count = 0
+        captcha.CAPTCHA.forget()
     usage.USAGE.clear()
     updates.UPDATES.clear()
     account.ACCOUNT.clear()

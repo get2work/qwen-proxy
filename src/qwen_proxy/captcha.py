@@ -1,7 +1,7 @@
 """Captcha detection, the slider auto-solver, and waiting for a human (spec §2.8).
 
 Public API: CAPTCHA, CaptchaState, CHALLENGE_MARKERS, is_challenge, visible_captcha, wait_for_human, solve_attempts,
-block_seconds, block_error, clear_block.
+block_seconds, block_error, clear_block, LEAVES, AGAIN.
 
 With ``QWEN_PROXY_CAPTCHA_SOLVE`` on, the baxia punish slider (Aliyun NoCaptcha, ``nc_<i>_n1z`` in the
 ``#baxia-dialog-content`` iframe) is dragged once with CDP mouse events, then left alone: on a pass the
@@ -10,23 +10,29 @@ to the person as before. Only the slider handle is ever pressed; nothing is type
 
 A hard block (nc.js verdict 300/69634, or the WAF block page) cannot be solved: every waiter, and every request
 for ``QWEN_PROXY_BLOCK_BACKOFF`` seconds, fails at once with :class:`QwenBlocked` (503 + Retry-After).
+
+With ``QWEN_PROXY_ROTATE_CAPTCHA`` on, a captcha that a turn of a group met outlives the requests that wait for it: one task
+per account keeps it pending until it is solved (:meth:`CaptchaState.keep`), and a turn that another account can take
+(:data:`LEAVES`) leaves it at once, or when the captcha is 3 minutes old.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import math
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Literal
 
-from . import tab_state
+from . import tab_state, waits
+from .breaker import BREAKER
 from .contracts import CaptchaSnapshot
-from .errors import CaptchaRequired, QwenBlocked
+from .errors import CaptchaRequired, QwenBlocked, QwenError
 from .front_window import FRONT
 from .settings import get_settings
 
@@ -35,7 +41,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CHALLENGE_MARKERS", "is_challenge", "CaptchaState", "CAPTCHA", "visible_captcha", "wait_for_human",
-    "solve_attempts", "block_seconds", "block_error", "clear_block",
+    "solve_attempts", "block_seconds", "block_error", "clear_block", "LEAVES", "AGAIN",
 ]
 
 log = logging.getLogger(__name__)
@@ -46,6 +52,7 @@ CHALLENGE_MARKERS: tuple[str, ...] = ("FAIL_SYS_USER_VALIDATE", "RGV587", "rgv58
 _HEAD = 800
 
 _POLL = 0.25
+_KEEP_POLL = 2.0         # once nobody waits for the captcha any more
 _BEEP_EVERY = 30.0
 _FOCUS_TIMEOUT = 5.0
 _BLOCK_CHECK = 2.0       # during the wait for a person, how often the slider is checked for a hard block
@@ -139,6 +146,13 @@ _NC_JS = r"""((A) => {
 })(/*nc*/__ARGS__)"""
 
 
+# Set by a turn that may go to another account (``server.moving``): asked with whether this request posted the turn, it
+# says how the turn leaves a captcha: ``now``, ``wait``, or None when it stays. Not set: the request cannot move at all.
+LEAVES: contextvars.ContextVar[Callable[[bool], str | None] | None] = contextvars.ContextVar("captcha_leaves", default=None)
+# Awaited when the captcha is gone and the request goes out again: raises when the account may not have it any more.
+AGAIN: contextvars.ContextVar[Callable[[], Awaitable[None]] | None] = contextvars.ContextVar("captcha_again", default=None)
+
+
 class _NoCaptchaAppeared(CaptchaRequired):
     """No captcha became visible within ``appear_timeout``."""
 
@@ -200,6 +214,10 @@ class CaptchaState:
         self._block: dict[str, Any] | None = None
         self._block_page: CDPPage | None = None
         self._alert: asyncio.Future | None = None
+        self._keeper: asyncio.Future[str] | None = None
+        self._kept_on: CDPPage | None = None
+        self._calls: asyncio.Event | None = None  # the keeper is to lead the person there
+        self._attending = 0          # requests that wait for the person, as long as each of them may
 
     def begin(self, timeout: float = 180) -> None:
         if self._waiters == 0:
@@ -226,6 +244,70 @@ class CaptchaState:
         self._handed = True
         self.handed_to_human += 1
         return True
+
+    @property
+    def since(self) -> float | None:
+        return self._since
+
+    def remaining(self) -> float:
+        """Seconds until the pending captcha has waited for a person as long as any request does."""
+        return self._timeout - (self._clock() - self._since) if self._since is not None else 0.0
+
+    def keep(self, page: CDPPage, kind: CaptchaKind, on_block: Callable[[], None] | None = None) -> None:
+        """Keep the captcha pending until it is gone, whatever becomes of the requests."""
+        if self.kept:
+            return
+        self.forget()  # its tab is gone, and it would end soon
+        self.begin(self._timeout)
+        self._kept_on, self._calls = page, asyncio.Event()
+        self._calls.set()
+        keeper = self._keeper = contextvars.Context().run(asyncio.ensure_future, _keep(page, kind, self, on_block))
+
+        def over(task: asyncio.Future[str]) -> None:
+            if self._keeper is keeper:
+                self._keeper = None
+                self.end("cancelled" if task.cancelled() else "error" if task.exception() else task.result())
+
+        keeper.add_done_callback(over)
+
+    def forget(self) -> None:
+        """The browser is closed: nobody can solve the captcha any more."""
+        keeper, self._keeper = self._keeper, None
+        if keeper is not None:
+            self.end("cancelled")
+            with contextlib.suppress(RuntimeError):  # its loop is closed (tests)
+                keeper.cancel()
+
+    @property
+    def kept(self) -> bool:
+        """A keeper leads the person there: it raises the window and sounds, for everybody who waits."""
+        return self._keeper is not None and not getattr(self._kept_on, "closed", False)
+
+    @property
+    def left_over(self) -> bool:
+        """The captcha is only kept (:meth:`keep`): its time is over and nobody waits for it."""
+        return self.kept and not self._attending and self.remaining() <= 0
+
+    def attend(self) -> bool:
+        """A request waits for the person from now on, until :meth:`leave`. True when the captcha was :attr:`left_over`: whoever
+        was led to it has given it up by now, so the keeper leads them there again, once for all that wait together."""
+        again = self.left_over
+        self._attending += 1
+        if again and self._calls is not None:
+            self._calls.set()
+        return again
+
+    def leave(self) -> None:
+        self._attending -= 1
+
+    async def until_solved(self, until: float) -> bool:
+        """Wait for the person with everybody else: whether the pending captcha went before ``until`` (monotonic) and
+        before :meth:`remaining` was over."""
+        while self.pending and not self.blocked:
+            if self.remaining() <= 0 or time.monotonic() >= until:
+                return False
+            await asyncio.sleep(_POLL)
+        return not self.blocked
 
     def note_tab(self, tab: dict[str, Any] | None) -> None:
         hidden = tab_state.is_hidden(tab)
@@ -303,6 +385,11 @@ class CaptchaState:
 
 
 CAPTCHA = CaptchaState()
+
+
+def _account(page: CDPPage) -> str:
+    account = getattr(page, "account", None)
+    return "default" if account is None else account.id
 
 
 def _state(page: CDPPage) -> CaptchaState:
@@ -392,6 +479,7 @@ async def _hard_block(page: CDPPage, kind: CaptchaKind) -> bool:
                     "Qwen tab is reloaded", "its block page" if code == "waf_nc_block" else "verdict 300/69634",
                     f", error:{detail}" if detail else "", seconds)
         captcha._alert = asyncio.ensure_future(_block_alert(page))
+        BREAKER.note(_account(page))
     return True
 
 
@@ -401,10 +489,69 @@ async def _note_tab(page: CDPPage, kind: CaptchaKind) -> None:
     log.info("captcha (%s) appeared: %s", kind, tab_state.describe(tab))
 
 
-async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: float = 180) -> None:
+def _kept() -> bool:
+    settings = get_settings()
+    return bool(getattr(settings, "rotate", False)) and str(getattr(settings, "rotate_captcha", "never")).lower() != "never"
+
+
+async def _keep(page: CDPPage, kind: CaptchaKind, captcha: CaptchaState, on_block: Callable[[], None] | None) -> str:
+    """How the captcha ended. The window comes to the front when the captcha is met and again for a wait that begins after its
+    time (:meth:`CaptchaState.attend`); the sound goes on until that time is over and nobody waits any more."""
+    from . import notify
+
+    calls, late = captcha._calls, False
+    assert calls is not None
+    alerts: asyncio.Task | None = None
+    checked = time.monotonic()
+    try:
+        while True:
+            try:
+                if await visible_captcha(page) is None:
+                    BREAKER.solved(_account(page))
+                    return "solved"
+                blocked = captcha.blocked
+                if not blocked and time.monotonic() - checked >= _BLOCK_CHECK:
+                    checked = time.monotonic()
+                    blocked = await _hard_block(page, kind)
+                if blocked:
+                    if on_block is not None:
+                        on_block()
+                    return "blocked"
+            except QwenError:
+                if page.closed:
+                    return "error"
+            if calls.is_set():
+                calls.clear()
+                if not captcha.left_over and notify.focus_enabled():
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(notify.focus_chrome(page), _FOCUS_TIMEOUT)
+            if captcha.left_over:
+                if alerts is not None:
+                    alerts.cancel()
+                    alerts = None
+            elif alerts is None:
+                alerts = asyncio.ensure_future(_alert_loop())
+            if not late and captcha.remaining() <= 0:
+                late = True
+                log.warning("the captcha in the Chrome of account %s was not solved in time%s", _account(page), "" if BREAKER.open
+                            else ": until it is, turns that another account can take go there at once")
+            if alerts is not None:
+                await asyncio.sleep(_POLL)
+            else:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(calls.wait(), _KEEP_POLL)
+    finally:
+        if alerts is not None:
+            alerts.cancel()
+
+
+async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: float = 180, taken: bool | None = None,
+                         on_block: Callable[[], None] | None = None) -> None:
     """Wait for the captcha to go: auto-solved when that is on and it is the slider, else by a person in Chrome.
 
-    Raises CaptchaRequired when none appears or time runs out, QwenBlocked at once during a hard block.
+    Raises CaptchaRequired when none appears or time runs out, QwenBlocked at once during a hard block, and CaptchaRequired
+    when the turn leaves it to another account (:data:`LEAVES`). ``taken``: this request posted the turn, and whether Qwen
+    may have it (None: it did not post it). Such a turn stays. ``on_block``: for a block that comes later.
     """
     from . import notify, phone_alert, timing
 
@@ -425,6 +572,7 @@ async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: f
     first = not captcha.pending
     captcha.begin(timeout)
     outcome = "error"
+    attends = False
     alerts: asyncio.Task | None = None
     try:
         if first:  # read before anything here brings the window forward
@@ -439,12 +587,27 @@ async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: f
                 return
             if await _hard_block(page, kind):
                 raise _blocked(captcha)
-        if captcha.hand_to_human() and kind != "block" and not captcha.blocked:
-            phone_alert.schedule(get_settings(), getattr(page, "account", None))
-        if notify.focus_enabled():
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(notify.focus_chrome(page), _FOCUS_TIMEOUT)
-        alerts = asyncio.ensure_future(_alert_loop())
+        if captcha.hand_to_human():
+            BREAKER.note(_account(page), "captcha")
+            if kind != "block" and not captcha.blocked:
+                phone_alert.schedule(get_settings(), getattr(page, "account", None))
+        leaves = LEAVES.get() if _kept() else None
+        how = leaves(taken is not None) if leaves is not None and not taken else None
+        if leaves is not None:
+            captcha.keep(page, kind, on_block)
+            deadline = min(deadline, loop.time() + waits.person_left(moves=how is not None))
+            if how == "now":
+                outcome = "left"
+                raise CaptchaRequired(f"a {kind} captcha waits for you in {_chrome(page)}")
+        if how is None:  # the person is all it has
+            again, attends = captcha.attend(), True
+            if again and kind != "block" and not captcha.blocked:
+                phone_alert.schedule(get_settings(), getattr(page, "account", None))
+        if not captcha.kept:
+            if notify.focus_enabled():
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(notify.focus_chrome(page), _FOCUS_TIMEOUT)
+            alerts = asyncio.ensure_future(_alert_loop())
         checked = loop.time()
         while await visible_captcha(page) is not None:
             if captcha.blocked:  # another waiter saw it
@@ -453,11 +616,12 @@ async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: f
                 checked = loop.time()
                 if await _hard_block(page, kind):
                     raise _blocked(captcha)
-            if loop.time() >= deadline:
+            if loop.time() >= deadline or (how == "wait" and captcha.remaining() <= 0):
                 outcome = "timeout"
                 raise CaptchaRequired(f"a {kind} captcha is waiting in {_chrome(page)} and was not solved within {timeout:g} s")
             await asyncio.sleep(_POLL)
         outcome = "solved"
+        BREAKER.solved(_account(page))
     except QwenBlocked:
         outcome = "blocked"
         raise
@@ -467,6 +631,8 @@ async def wait_for_human(page: CDPPage, *, appear_timeout: float = 5, timeout: f
     finally:
         if alerts is not None:
             alerts.cancel()
+        if attends:
+            captcha.leave()
         captcha.end(outcome)
         timing.note_captcha(started)  # from the challenge on; a challenge that never showed a captcha is not counted
 

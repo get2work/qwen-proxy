@@ -16,7 +16,7 @@ from aiohttp import web as aioweb
 
 from account_fakes import CODE_A, CODE_B, ID_A, ID_B, browser_account, code_account, configure
 from code_fakes import FakeQwenCode, answer_events, json_of, sse_bytes, stream_of
-from qwen_proxy import accounts, send_log
+from qwen_proxy import accounts, send_log, waits
 from qwen_proxy.account_runtime import RUNTIMES
 from qwen_proxy.accounts import DEFAULT, Group
 from qwen_proxy.captcha import block_error
@@ -363,9 +363,7 @@ async def test_a_failure_that_is_no_limit_does_not_move(world, codes, model, str
 
 @pytest.fixture
 def blocks_move(monkeypatch):
-    """The web route moves at a block (server/moving.py's part)."""
     use(code_mode="fallback", rotate_on="chat_limit,block,code_quota")
-    monkeypatch.setattr(moving, "WEB_EVENTS", moving.WEB_EVENTS | {"block"})
 
 
 @BOTH
@@ -525,7 +523,7 @@ async def test_the_first_account_switched_off_while_its_login_is_checked_gets_no
 @BOTH
 @MODES
 async def test_after_the_deadline_no_other_account_is_asked(world, codes, model, stream, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(code_moving, "STREAM_MOVE_SECONDS" if stream else "MOVE_SECONDS", 0.0)
+    monkeypatch.setattr(waits, "STREAM" if stream else "WHOLE", 0.0)
     codes.one.chat, world.a.replies = [out(400), out(400)], [qwen_sse("web")]
     reply = await ask(world, stream=stream, model=model)
     assert asked(codes) == (1, 0, 0)
@@ -533,7 +531,7 @@ async def test_after_the_deadline_no_other_account_is_asked(world, codes, model,
 
 
 async def test_the_time_qwen_code_takes_to_answer_is_no_wait(world, codes, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(code_moving, "MOVE_SECONDS", 1.0)
+    monkeypatch.setattr(waits, "WHOLE", 1.0)
     monkeypatch.setattr(code_moving, "LEAST_SECONDS", 60.0)                          # the login check of "code two", on a busy PC
 
     async def late(request, body):
@@ -546,7 +544,7 @@ async def test_the_time_qwen_code_takes_to_answer_is_no_wait(world, codes, monke
 
 async def test_a_login_check_that_hangs_does_not_hold_the_turn(world, codes, monkeypatch):  # noqa: F811
     monkeypatch.setattr(code_moving, "LEAST_SECONDS", 0.05)
-    monkeypatch.setattr(code_moving, "MOVE_SECONDS", 0.0)
+    monkeypatch.setattr(waits, "WHOLE", 0.0)
     monkeypatch.setattr(runtime("one"), "confirm", lambda: asyncio.sleep(30))
     by_code(await asyncio.wait_for(ask(world, model="code/qwen4-max"), 10), CODE_B)
     assert row()["moves"][0]["event"] == "unverified"

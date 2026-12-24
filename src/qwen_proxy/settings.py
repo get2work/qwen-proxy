@@ -440,15 +440,15 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 "has its own pacing, as above (0 = off).", off=0.5, soft=True, minimum=0, maximum=60, step=0.1,
                 unit="s"),
     SettingSpec("QWEN_PROXY_ROTATE", "bool", "rotate", False,
-                "Let a web chat turn that meets a limit go to the next account of its group whose Chrome runs and is signed "
-                "in, and a Qwen Code turn to the group's next Qwen Code account.", soft=True),
+                "Let a turn that meets a limit go to the next account of its group. A web chat turn's Chrome is started when it "
+                "does not run; a Qwen Code turn goes to the next Qwen Code account.", soft=True),
     SettingSpec("QWEN_PROXY_ROTATE_ON", "str", "rotate_on", "chat_limit,model_limit,upload_limit,code_quota",
                 "Which limits move a turn: chat_limit, model_limit, upload_limit, block, code_quota, code_rate "
-                "(comma-separated), or off. block does nothing yet, and can cost the next account a block too.", check=_check_rotate_on, off="off", soft=True,
+                "(comma-separated), or off. block can cost the next account a block too.", check=_check_rotate_on, off="off", soft=True,
                 placeholder="chat_limit,model_limit", input="list"),
     SettingSpec("QWEN_PROXY_ROTATE_CAPTCHA", "str", "rotate_captcha", "never",
-                "Whether a turn moves when Qwen shows a captcha that needs you. Not active yet: whatever is set, it waits for "
-                "you.", off="never", soft=True, choices=(
+                "Whether a turn moves when Qwen shows a captcha that needs you. The captcha stays open and the alert goes out "
+                "either way.", off="never", soft=True, choices=(
                     Choice("never", "Never move", "As today: you get the alert, and the turn waits for you."),
                     Choice("wait", "Wait, then move", "It waits for you up to 3 minutes per request, then moves. The one to "
                                                       "pick when you turn this on."),

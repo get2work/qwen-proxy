@@ -17,7 +17,7 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 | KeyRevoked            | 401  | authentication_error  | key_revoked              |
 | ModelUnavailable      | 404  | invalid_request_error | model_not_found          |
 | RateLimited           | 429  | rate_limit_error      | rate_limit_exceeded      |
-| QuotaExhausted        | 429  | rate_limit_error      | quota_exhausted          |
+| QuotaExhausted        | 429  | rate_limit_error      | quota_exhausted (+ recovers_at) |
 | ModelQuotaExhausted   | 429  | rate_limit_error      | model_quota_exhausted (+ model, recovers_at) |
 | UploadQuotaExhausted  | 429  | rate_limit_error      | upload_quota_exhausted (+ recovers_at) |
 | CaptchaRequired       | 503  | server_error          | captcha_required         |
@@ -85,7 +85,8 @@ class QwenError(Exception):
     ``status`` is the upstream HTTP status when there was one; ``details`` is
     free-form context for logs (never sent to clients). ``usable_at`` (epoch s) is when an
     account of a group is back, set when all of them are limited (``rotation``). ``posted`` False: a turn failed
-    before anything of it was posted.
+    before anything of it was posted. ``taken`` False: a captcha or a block stopped the post, and Qwen does not have the turn.
+    ``said``: what a verdict over several accounts says after this account's name, when it is no limit.
     """
 
     http_status: int = 502
@@ -93,6 +94,8 @@ class QwenError(Exception):
     code: str = "upstream_error"
     usable_at: float | None = None
     posted = True
+    taken = True
+    said: str | None = None
 
     def __init__(self, message: str = "", *, status: int | None = None, details: Any = None):
         super().__init__(message)
@@ -409,7 +412,7 @@ def classify(exc: BaseException) -> ErrorInfo:
                      "retry_at": datetime.fromtimestamp(until, timezone.utc).astimezone().isoformat()}
         elif isinstance(exc, ModelQuotaExhausted):
             extra = {"model": exc.model, "recovers_at": iso_time(exc.recovers_at)}
-        elif isinstance(exc, UploadQuotaExhausted):
+        elif isinstance(exc, (QuotaExhausted, UploadQuotaExhausted)):
             extra = {"recovers_at": iso_time(exc.recovers_at)}
         return ErrorInfo(exc.http_status, exc.error_type, exc.code, message, extra)
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):

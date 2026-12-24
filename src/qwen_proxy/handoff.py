@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, replace
@@ -29,7 +30,7 @@ from functools import partial
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
-from . import fallback, rollover, timing as timings
+from . import fallback, rollover, timing as timings, waits
 from .contracts import ContentEvent, ErrorEvent, ToolCallsEvent
 from .errors import (
     AuthError, CaptchaRequired, ConversationTooLong, ModelQuotaExhausted, QuotaExhausted, RateLimited, WafBlocked,
@@ -199,6 +200,13 @@ async def hand_off(leaving: Leaving, target: Target) -> Handoff:
     a summary; :meth:`Leaving.planned` says without a send whether it can work. Raises ConversationTooLong when there is
     no usable summary: the caller goes on as without this module. A limit, a captcha, a block or a refused login of the
     target itself is raised as it is. Never cut here: messages, tools and instruction are what the caller measures in ``target.size``."""
+    with waits.waiting():  # the turn is out, and still this is no answer of Qwen's
+        if (left := waits.left()) < math.inf:
+            leaving.until = min(time.monotonic() + left, leaving.budget.until or math.inf)
+        return await _hand_off(leaving, target)
+
+
+async def _hand_off(leaving: Leaving, target: Target) -> Handoff:
     started = time.monotonic()
     made = leaving.ready(target)
     if made is not None:
@@ -406,9 +414,16 @@ async def _in_the_old_chat(web: Any, old: _Record, request: ChatRequest, backend
     if _kept_from(web, model):
         raise SummaryFailed("it is limited by now")
     prompt = rollover.summary_prompt(rollover.summary_limit(limit))
-    cache: ChatCache = web.cache
-    text = await _watched(web, cache.ask(old, _own_turn(request, model=model), backend, prompt, leaving.share, mine=mine),
-                          leaving.budget, leave=elsewhere)
+
+    async def asked() -> str:  # in a task of its own
+        from .captcha import AGAIN
+
+        if request.may_send is not None:
+            AGAIN.set(request.may_send)  # about this account, not the one the turn goes to
+        cache: ChatCache = web.cache
+        return await cache.ask(old, _own_turn(request, model=model), backend, prompt, leaving.share, mine=mine)
+
+    text = await _watched(web, asked(), leaving.budget, leave=elsewhere)
     if rollover.summary_problem(text, leaving.tools, limit=limit) is not None:
         old.asked = None  # or the next model would seem to give the same reply
     return text

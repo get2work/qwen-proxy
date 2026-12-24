@@ -44,10 +44,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-from . import accounts, captcha, cdp, tab_state, timing as timings
+from . import accounts, captcha, cdp, tab_state, timing as timings, waits
 from .account_runtime import DEFAULT_WEB, DefaultWeb, WebAccount
 from .apikey import REFRESH_MARGIN, jwt_expiry, refusal_details, refusal_text
-from .captcha import _NoCaptchaAppeared, block_error, clear_block, is_challenge, visible_captcha, wait_for_human
+from .breaker import BREAKER
+from .captcha import AGAIN, _NoCaptchaAppeared, block_error, clear_block, is_challenge, visible_captcha, wait_for_human
 from .cdp import DEFAULT_PORT, CDPPage
 from .contracts import (
     MEMBER_HOST,
@@ -221,6 +222,14 @@ class _PageLost(ConnectionLost):
         self.answered = answered
 
 
+def _met(exc: QwenError, taken: bool | None) -> QwenError:
+    """``exc`` of the request that posts a turn, with whether Qwen may have the turn: a challenge instead of an answer means
+    that it does not, unless an earlier post was lost."""
+    if taken is False and isinstance(exc, (CaptchaRequired, WafBlocked)):
+        exc.taken = False
+    return exc
+
+
 def _navigated(exc: TransportError) -> bool:
     return not isinstance(exc, ConnectionLost) and any(m in exc.message for m in _NAVIGATION_ERRORS)
 
@@ -391,6 +400,8 @@ class BrowserTransport:
             cfg = self._cfg()
             info = await cdp.probe(self.port)
             launched = info is None
+            if launched and self._closed:  # by the shutdown: nobody would end this Chrome
+                raise TransportError("the proxy's browser connection is closed")
             if launched:
                 log.info("no browser on DevTools port %s; launching one", self.port)
                 self._stop_process()
@@ -656,6 +667,7 @@ class BrowserTransport:
             cdp._terminate(proc)
 
     async def close(self) -> None:
+        self.account.captcha.forget()
         # Under the lock, so an attach still running cannot start a tick after this.
         async with self._lock:
             self._closed = True
@@ -695,23 +707,34 @@ class BrowserTransport:
     def _url(path: str) -> str:
         return path if path.startswith(("https://", "http://")) else QWEN_BASE_URL + path
 
-    async def _human(self, page: CDPPage, *, seen: bool = False) -> None:
-        """Wait for a person; ``seen`` = we already saw the captcha, so if it is gone now it was solved."""
+    async def _human(self, page: CDPPage, *, seen: bool = False, taken: bool | None = None) -> None:
+        """Wait for a person; ``seen`` = we already saw the captcha, so if it is gone now it was solved. ``taken``: for the
+        request that posts a turn, whether Qwen may have it."""
         self._note_trouble("captcha")
         if self._cfg().browser_headless:
-            raise CaptchaRequired("the WAF wants a captcha, which headless Chrome cannot show; run once without headless and solve it")
+            BREAKER.note(self.account.id or accounts.DEFAULT, "captcha")
+            raise _met(CaptchaRequired("the WAF wants a captcha, which headless Chrome cannot show; run once without headless and solve it"), taken)
         self._humans += 1
         try:
-            await wait_for_human(page, appear_timeout=0.5 if seen else 5)
-        except QwenBlocked:
-            self._block_load = self._load
-            self._block_generation = self.account.captcha.blocks
-            raise
-        except _NoCaptchaAppeared:
+            with waits.person():
+                await wait_for_human(page, appear_timeout=0.5 if seen else 5, taken=taken, on_block=self._note_block)
+        except QwenBlocked as exc:
+            self._note_block()
+            raise _met(exc, taken)
+        except _NoCaptchaAppeared as exc:
             if not seen:
-                raise
+                raise _met(exc, taken)
+        except CaptchaRequired as exc:
+            raise _met(exc, taken)
         finally:
             self._humans -= 1
+        check = AGAIN.get()
+        if check is not None and not taken:
+            await check()
+
+    def _note_block(self) -> None:
+        self._block_load = self._load
+        self._block_generation = self.account.captcha.blocks
 
     async def _run_request(
         self, page: CDPPage, args: dict[str, Any], *, timeout: float, captcha: bool = True, rid: str | None = None,
@@ -828,7 +851,7 @@ class BrowserTransport:
 
     async def _recover(
         self, page: CDPPage, lost: _PageLost, what: str, *, refuse: str | None,
-        error: type[TransportError] = TransportError,
+        error: type[TransportError] = TransportError, taken: bool | None = None,
     ) -> None:
         """After the tab reloaded under a request: wait for it (and a person, for a captcha).
 
@@ -837,7 +860,7 @@ class BrowserTransport:
         self._note_trouble("lost")
         await self._wait_ready(page)
         if await visible_captcha(page):
-            await self._human(page, seen=True)
+            await self._human(page, seen=True, taken=taken)
         if lost.answered:
             refuse = "Qwen had already started answering"
         if refuse:
@@ -1096,13 +1119,13 @@ class BrowserTransport:
                         if decided:
                             if is_challenge(held):
                                 if resent:
-                                    raise WafBlocked(f"{path}: the WAF challenged again after the captcha", status=status)
+                                    raise _met(WafBlocked(f"{path}: the WAF challenged again after the captcha", status=status), reloaded)
                                 resend = True
                                 break
                             if status >= 400:
-                                raise _status_error(status, st.get("ct") or "", held)
+                                raise _met(_status_error(status, st.get("ct") or "", held), reloaded)
                             if "text/html" in (st.get("ct") or ""):
-                                raise WafBlocked(f"{path}: WAF answered with HTML", status=status, details=held[:300])
+                                raise _met(WafBlocked(f"{path}: WAF answered with HTML", status=status, details=held[:300]), reloaded)
                             checked = True
                             chunk, held = held, ""
                         else:
@@ -1124,7 +1147,7 @@ class BrowserTransport:
                         if solves > self._MAX_SOLVES:
                             raise WafBlocked("the WAF keeps re-challenging after captcha solves")
                         # Parked behind the captcha: Qwen may already hold the message, so never re-send.
-                        await self._human(page, seen=True)
+                        await self._human(page, seen=True, taken=True)
                         limit = self._IDLE_AFTER_SOLVE
                         idle = 0
                         quiet = timings.clock()
@@ -1144,13 +1167,13 @@ class BrowserTransport:
             if lost is not None:
                 refuse = ("it was already sent twice" if reloaded
                           else "a video request may already be paid for" if video else None)
-                await self._recover(page, lost, path.split("?", 1)[0], refuse=refuse)
+                await self._recover(page, lost, path.split("?", 1)[0], refuse=refuse, taken=True)
                 reloaded = True
                 _posting_again(lost)
                 continue
             if resend:
                 # Challenged before Qwen accepted it: solve, then send exactly once more.
-                await self._human(page)
+                await self._human(page, taken=reloaded)
                 resent = True
                 _posting_again(CaptchaRequired("challenged before Qwen took it"))
 

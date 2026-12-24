@@ -18,7 +18,7 @@ from qwen_proxy.account_runtime import RUNTIMES
 from qwen_proxy.accounts import DEFAULT, Group
 from qwen_proxy.chat_log import CHATS, ChatRecord
 from qwen_proxy.client import QwenClient
-from qwen_proxy.errors import ModelQuotaExhausted, QuotaExhausted, UploadQuotaExhausted
+from qwen_proxy.errors import ModelQuotaExhausted, QuotaExhausted, TransportError, UploadQuotaExhausted
 from qwen_proxy.send_log import SENDS
 from qwen_proxy.server import eventlog
 from qwen_proxy.server.app import create_app
@@ -161,7 +161,7 @@ async def test_a_move_is_listed_with_its_reason(world):  # noqa: F811
 
 
 async def test_a_chrome_a_turn_did_not_find_is_not_running(world):  # noqa: F811
-    world.a.replies, world.b.up = [captured(soon_ms())], False
+    world.a.replies, world.b.up, world.b.start_error = [captured(soon_ms())], False, TransportError("no browser found")
     assert (await ask(world)).status_code == 429
     assert [row["running"] for row in (await shown(world.http))["browser"]] == [None, None, False, None]
 

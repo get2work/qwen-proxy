@@ -37,10 +37,10 @@ def _need(page: CDPPage) -> int:
     if getattr(page, "closed", False):
         return 0
     state = captcha._state(page)
-    # Pending is enough: every request that waits has its own time, and the last one ends it.
-    if relogin._state(page).waiting is not None or (state.pending and not state.blocked):
+    # Pending is enough: every request that waits has its own time, and the last one ends it. A kept captcha has none.
+    if relogin._state(page).waiting is not None or (state.pending and not state.blocked and not state.left_over):
         return 2
-    return 1 if state.blocked else 0
+    return 1 if state.blocked or state.pending else 0
 
 
 class Front:

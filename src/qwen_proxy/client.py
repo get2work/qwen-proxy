@@ -362,6 +362,8 @@ class QwenClient:
                 undo: str | None = None
                 error: QwenError | None = None
                 limits = usage.chat_limited, usage.model_limits.get(_model_key(model))  # as this send begins
+                if request.may_send is not None:
+                    await request.may_send()
                 if request.on_model is not None:
                     request.on_model(model)
                 try:

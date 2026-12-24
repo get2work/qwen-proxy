@@ -1,6 +1,6 @@
 """A Qwen Code turn over the Qwen Code accounts of its group (``QWEN_PROXY_ROTATE``): the counterpart of ``moving``.
 
-Public API: CODE_EVENTS, MOVE_SECONDS, STREAM_MOVE_SECONDS, code_rules, CodeMoving, OneCode.
+Public API: CODE_EVENTS, code_rules, CodeMoving, OneCode.
 
 :meth:`CodeMoving.take` gives the turn to one account after the other until one serves it. The weekly limit, a rate limit and
 the reserve move it, as the rules say; an account that is not signed in, not verified or signed in as someone else is passed
@@ -27,7 +27,7 @@ from datetime import datetime
 from functools import partial
 from typing import Any
 
-from .. import accounts, rotation, send_log
+from .. import accounts, rotation, send_log, waits
 from ..account_runtime import DEFAULT_CODE, DEFAULT_WEB, RUNTIMES, Chosen, CodeRuntime, WebAccount
 from ..accounts import BROWSER, CODE
 from ..code import router
@@ -43,13 +43,11 @@ from ..rotation import CAPTCHA, RESERVE, Ask, Member, Rules, Trouble, Turn
 from . import moving
 from .eventlog import current, note
 
-__all__ = ["CODE_EVENTS", "MOVE_SECONDS", "STREAM_MOVE_SECONDS", "code_rules", "CodeMoving", "OneCode"]
+__all__ = ["CODE_EVENTS", "code_rules", "CodeMoving", "OneCode"]
 
 log = logging.getLogger("qwen_proxy.server")
 
 CODE_EVENTS = frozenset({"code_quota", "code_rate"})
-# How long one client request may wait before no other account is asked.
-MOVE_SECONDS, STREAM_MOVE_SECONDS = 240.0, 420.0
 LEAST_SECONDS = 5.0  # what a wait gets when the deadline is over: the turn is not to end for that alone
 _UNUSABLE = {"signed_out": "is not logged in to Qwen Code", "wrong_login": "has another Qwen login than its own",
              "unverified": "is not verified: Qwen did not say whose login it is"}
@@ -169,13 +167,13 @@ class _NextToWeb:
 
 class CodeMoving(_NextToWeb):
     """The Qwen Code side of one client request. ``asked`` names the turn's project, ``read`` reads it through the group's
-    web account (``backend``); ``default`` gives the default account's backend when it is in use. ``until`` (monotonic): no
-    other account is asked after that; Qwen's own time does not count."""
+    web account (``backend``); ``default`` gives the default account's backend when it is in use. No other account
+    is asked once the request's time (``waits``) is over; Qwen's own does not count."""
 
     def __init__(self, chosen: Chosen, rules: Rules, request: Any, body: Mapping[str, Any],
                  messages: Sequence[Mapping[str, Any]], backend: ChatBackend | None, *,
                  asked: Callable[[], ProjectRef | None], read: Callable[[], Awaitable[ProjectDetails | None]],
-                 default: Callable[[], ChatBackend | None], enter: Callable[[Any], None], until: float | None = None) -> None:
+                 default: Callable[[], ChatBackend | None], enter: Callable[[Any], None]) -> None:
         super().__init__(chosen, body, messages)
         self._rules = rules
         self._request = request
@@ -190,8 +188,6 @@ class CodeMoving(_NextToWeb):
         self._on: Member | None = None
         self._failed: Any = None        # the route of the last account that failed before output
         self._started = time.monotonic()
-        seconds = STREAM_MOVE_SECONDS if body.get("stream") is True else MOVE_SECONDS
-        self._until = until if until is not None else self._started + seconds
 
     async def take(self, web: WebStream | None = None, *, stalled: bool = False,
                    continues: tuple[dict[str, str], bool] | None = None) -> Any:
@@ -217,28 +213,27 @@ class CodeMoving(_NextToWeb):
             self._enter(turn.own.runtime)
         while True:
             try:
-                if len(self._tried) > before and time.monotonic() >= self._until:
+                if len(self._tried) > before and waits.left() <= 0:
                     raise rotation.verdict(self.group, turn.troubles, turn.own)
                 member = turn.next()
             except QwenError as exc:
                 self._tell(turn)
                 return self._out(turn, exc, explicit=route.explicit, stalled=stalled)
-            trouble = await self._trouble(member, turn.ask)
+            with waits.waiting():  # until the web turn begins only this counts
+                trouble = await self._trouble(member, turn.ask)
             if trouble is not None and turn.passes(trouble):
                 continue
             self._tell(turn)
             self._tried.add(member.id)
-            asked = time.monotonic()
             try:
-                found = await member.runtime.route.attempt(
-                    self._body, transport=self._transport(member), instruction=self._read_once, request=self._request,
-                    web=web, stalled=stalled, web_down=True, continues=continues, posting=partial(self._moved, turn, member))
+                with waits.answering():  # the web turn ran before this one when it stalled
+                    found = await member.runtime.route.attempt(
+                        self._body, transport=self._transport(member), instruction=self._read_once, request=self._request,
+                        web=web, stalled=stalled, web_down=True, continues=continues, posting=partial(self._moved, turn, member))
             except QwenError as exc:  # a code/ id's, or what came after the first event of a reply that is not streamed
                 if self._goes_on(turn, exc):
                     continue
                 raise turn.final(exc)
-            finally:
-                self._until += time.monotonic() - asked  # an answer is no wait
             if not isinstance(found, Unserved):
                 return self._served(turn, member, found)
             if isinstance(found.error, QwenError):
@@ -288,7 +283,7 @@ class CodeMoving(_NextToWeb):
         return Trouble("disabled", AccountDisabled(f"account {member.label} is disabled or no longer in group {self.group}"))
 
     def _left(self) -> float:
-        return max(LEAST_SECONDS, self._until - time.monotonic())
+        return max(LEAST_SECONDS, waits.left())
 
     def _look(self, member: Member, ask: Ask) -> Trouble | None:
         """``rotation.why_not``, with the reserve as the weekly limit it is a part of. An account whose login was not looked
@@ -384,8 +379,11 @@ class CodeMoving(_NextToWeb):
             details, why = None, "the group has no web account to read it from"
         elif _shut(web.captcha) is not None:
             details, why = None, "the web route has a captcha or a block"
+        elif not await moving.still_on(self.group, Member(web.id or accounts.DEFAULT, web.label)):
+            details, why = None, "the group's web account was switched off"
         else:
-            details, why = await in_time(self._read(), min(router.PROJECT_SECONDS, self._left()))
+            with waits.waiting():
+                details, why = await in_time(self._read(), min(router.PROJECT_SECONDS, self._left()))
             if why is None:
                 return Instruction() if details is None else _said(project, details)
         details = web.projects.last_details(project.name) if web is not None and project.name else None
