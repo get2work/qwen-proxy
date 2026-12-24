@@ -373,6 +373,7 @@ def _check_groups(accounts: Accounts) -> None:
 
 _cache: tuple[tuple[str, int, int], Accounts] | None = None
 _had_groups: str | None = None  # the path of the file as this process last read it, when it had groups
+_was_there: str | None = None  # the path of a file that this process has seen
 _warned: str | None = None
 
 
@@ -417,10 +418,11 @@ def unreadable(what: str, exc: ConfigError) -> AccountsUnreadable:
 
 
 def _load() -> Accounts:
-    global _cache, _had_groups
+    global _cache, _had_groups, _was_there
     path = accounts_path()
     try:
         stat = path.stat()
+        _was_there = str(path)
         key = (str(path), stat.st_mtime_ns, stat.st_size)
         cached = _cache  # check_login runs in threads
         if cached is not None and cached[0] == key:
@@ -578,6 +580,12 @@ def changing() -> Iterator[None]:
                  f"another `qwen-proxy accounts` command is changing {path}; nothing was changed, try again"):
         _cache = None
         yield
+
+
+def ever() -> bool:
+    """Whether there is an accounts.json or was one while this process runs: what it logged may name an account."""
+    path = accounts_path()
+    return _was_there == str(path) or path.exists()
 
 
 def configured() -> bool:

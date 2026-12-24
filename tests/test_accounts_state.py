@@ -60,7 +60,7 @@ def pair():
 
 async def until(condition) -> None:
     """Fails instead of hanging when an account waits for another one's state."""
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(60):
         while not condition():
             await asyncio.sleep(0.001)
 

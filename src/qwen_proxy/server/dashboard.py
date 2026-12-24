@@ -752,8 +752,21 @@ def install_dashboard(
         server["base_url"] = base + "/v1"
         return {"health": health, "doctor": _doctor(settings), "server": server}
 
+    def told_of_accounts(request: Request) -> bool:
+        """Whether the caller may use the added accounts, or there never were any to be told of."""
+        from .. import accounts
+        from .app import _trusted_caller
+
+        return _trusted_caller(request, reads=True) or not accounts.ever()
+
+    def may_read_log(request: Request) -> None:
+        # A line can name an account anywhere in its text, so it is all of them or none.
+        if not told_of_accounts(request):
+            raise Forbidden("the log is only shown to this computer or a trusted WireGuard peer")
+
     @router.get("/ui/api/logs")
     async def logs(request: Request) -> dict[str, Any]:
+        may_read_log(request)
         after = _int_param(request, "after", 0, 0, 2**62)
         limit = _int_param(request, "limit", 200, 1, 500)
         level_name = (request.query_params.get("level") or "DEBUG").upper()
@@ -764,19 +777,16 @@ def install_dashboard(
 
     @router.get("/ui/api/logs/stream")
     async def log_stream(request: Request) -> StreamingResponse:
+        may_read_log(request)
         after = _int_param(request, "after", 0, 0, 2**62)
-        return StreamingResponse(_log_events(after), media_type="text/event-stream",
+        return StreamingResponse(_log_events(after, lambda: told_of_accounts(request)), media_type="text/event-stream",
                                  headers={"X-Accel-Buffering": "no"})
 
     @router.get("/ui/api/requests")
     async def requests(request: Request) -> dict[str, Any]:
         limit = _int_param(request, "limit", eventlog.MAX_REQUESTS, 1, eventlog.MAX_REQUESTS)
-        from .. import accounts
-        from .app import _trusted_caller
-
-        told = _trusted_caller(request, reads=True)
-        never = not accounts.accounts_path().exists()  # nothing to hide
-        return {"requests": [r.as_dict(accounts=told or (never and r.account is None)) for r in eventlog.REQUESTS.recent(limit)]}
+        told = told_of_accounts(request)
+        return {"requests": [r.as_dict(accounts=told) for r in eventlog.REQUESTS.recent(limit)]}
 
     @router.get("/ui/api/projects")
     async def projects() -> dict[str, Any]:
@@ -1335,11 +1345,12 @@ async def _recheck(settings: Settings, get_backend: GetBackend) -> None:
         ACCOUNT.logged_in = None
 
 
-async def _log_events(after: int) -> AsyncIterator[str]:
-    """New log lines as SSE events until the client leaves (the response is cancelled) or the server stops."""
+async def _log_events(after: int, shown: Callable[[], bool] = lambda: True) -> AsyncIterator[str]:
+    """New log lines as SSE events until the client leaves (the response is cancelled), it may not see them any more
+    (``shown``) or the server stops."""
     last = after if after <= eventlog.LOGS.last_seq else 0
     quiet = 0.0
-    while not eventlog.stopping():
+    while not eventlog.stopping() and shown():
         lines, following, _ = eventlog.LOGS.since(last, limit=500)
         last = following
         for line in lines:

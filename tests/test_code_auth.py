@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import gc
 import json
 import logging
 import os
@@ -640,7 +639,9 @@ async def test_whatever_is_cancelled_or_fails_the_file_ends_with_a_pair_the_serv
                 await login.access_token(rejected=used)
 
     waiting = []
-    for _ in range(40):
+    for n in range(1000):
+        if n >= 40 and fake.refreshes > 3:  # on a slow PC more of them are cancelled before they are done
+            break
         waiting.append(asyncio.ensure_future(request(rng.choice([auth, *others]))))
         await asyncio.sleep(rng.random() * 0.02)
         if rng.random() < 0.5:
@@ -756,22 +757,35 @@ async def test_a_login_written_after_a_held_logout_is_not_ignored(fake, auth, mo
 # -- saves and deletes run off the event loop ----------------------------------------------------------------------
 
 
-async def longest_stall(action) -> float:
-    """Run ``action()`` beside a task ticking every 5 ms; the longest gap between ticks, in seconds."""
-    stamps = [time.monotonic()]
+async def loop_goes_on(monkeypatch, action) -> tuple[int, bool]:
+    """Run ``action()``, whose every blocking wait (a busy disk, the pause before the next try) lasts until the event loop did
+    20 more rounds: how many waits there were, and whether one of them stopped the loop. No time is measured, so a busy PC
+    decides nothing: a loop that stands still is given up on after 20 s."""
+    rounds, waits, stuck, sleep = 0, [], [], time.sleep
 
-    async def tick():
+    def wait(_) -> None:
+        waits.append(1)
+        until, over = rounds + 20, time.monotonic() + 20
+        while rounds < until and not stuck:
+            if time.monotonic() > over:
+                stuck.append(1)
+            sleep(0.001)
+
+    async def go_round() -> None:
+        nonlocal rounds
         while True:
-            await asyncio.sleep(0.005)
-            stamps.append(time.monotonic())
+            await asyncio.sleep(0.001)
+            rounds += 1
 
-    ticker = asyncio.create_task(tick())
+    going = asyncio.create_task(go_round())
     try:
-        await action()
+        with monkeypatch.context() as patch:  # not for the fixtures' own clean-up, when no rounds are counted any more
+            patch.setattr(time, "sleep", wait)
+            patch.setattr(os, "fsync", wait)
+            await action()
     finally:
-        ticker.cancel()
-    stamps.append(time.monotonic())
-    return max(b - a for a, b in zip(stamps, stamps[1:]))
+        going.cancel()
+    return len(waits), bool(stuck)
 
 
 @pytest.mark.parametrize("what", ["close", "userinfo", "login", "logout", "refused"])
@@ -798,11 +812,5 @@ async def test_a_held_file_never_blocks_the_loop(fake, auth, monkeypatch, what):
             with pytest.raises(SessionExpired):
                 await auth.access_token()
     hold_file(monkeypatch, auth)
-    monkeypatch.setattr(auth_module, "_REPLACE_WAITS", (0.1, 0.1, 0.1))  # each save or delete retries for 0.3 s
-    monkeypatch.setattr(os, "fsync", lambda fd: time.sleep(0.3))  # a busy disk: 3 s were measured
-    await asyncio.to_thread(int)  # the worker thread's start waits for a free core on a busy machine
-    gc.collect()  # Don't count collecting cycles left by earlier tests as a loop stall.
-    started = time.monotonic()
-    stall = await longest_stall(action)
-    assert time.monotonic() - started >= 0.3  # the retries did run
-    assert stall < 0.15
+    waited, stuck = await loop_goes_on(monkeypatch, action)
+    assert waited >= 3 and not stuck  # the save, or the tries at the held file, did wait

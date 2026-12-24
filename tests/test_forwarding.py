@@ -20,6 +20,7 @@ from qwen_proxy.fallback import MAX_SENDS
 from qwen_proxy.settings import Settings, set_settings
 from test_code_wiring import last_row, post
 from test_dashboard_api import fresh_state, serve  # noqa: F401  (autouse fixture)
+from test_model_limit import a_slow_machine_changes_no_status  # noqa: F401  (autouse fixture)
 from test_integration_chat import LOOKUP, frames, qwen_sse
 from test_model_limit import assert_limited, captured, soon_ms
 from test_rollover_wiring import SUMMARY
