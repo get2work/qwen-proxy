@@ -44,6 +44,22 @@ hash: "span2:06b0a806bd38653f"
 written: "2026-12-23"
 commit: "9b007ca"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/account_runtime.py"
+symbol: "CodeRuntime"
+ordinal: 0
+kind: "how"
+text: "confirm() asks auth.qwen.ai userinfo whose login it is, once per access token (about every 15 min in use), before a turn that CodeRoute.may_take says could go to Qwen Code (app._code_turn). accounts.check_login then runs in a thread through code.auth._in_thread (it can wait 2 s for another process; a cancelled request keeps _confirming until the thread has ended, or a later check could be written first) and its returned version goes into _checked. Passed: route.web becomes the linked browser account. Until then, and for CONFIRM_AGAIN 60 s after a failed question, route.web is the NoWeb object (no weekly %, no projects; its captcha is the linked account's, for QWEN_CODE_MODE=fallback) and app passes transport=None. Both are needed: NoWeb with the linked transport would read the linked account's data. A wrong login is a 409, except that an automatic turn of the linked BROWSER account goes to the web. Health field \"verified\". The route gets account=config.id for send_log. Tests: test_accounts_server.py (fixture code: who, asked, gate)."
+hash: "span2:a3a8ac320d4e5709"
+written: "2026-12-23"
+commit: "c598d28"
+by: "coder"
 ---
 
 ---
@@ -103,6 +119,22 @@ text: "RUNTIMES holds one WebAccount / CodeRuntime per ADDED account, made at fi
 hash: "span2:03fb8e618ba04a8f"
 written: "2026-12-23"
 commit: "c07ca78"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/account_runtime.py"
+symbol: "Runtimes"
+ordinal: 0
+kind: "how"
+text: "RUNTIMES holds one WebAccount / CodeRuntime per ADDED account, made at first use. choose(name, owner=) returns Chosen(web, code): the default pair without a name, else the named account and its linked partner. of_group(known, group, only_default=) returns the first ENABLED account of each list of a group (rotation.first), which can be two logins: ask Chosen.code_sees_web before giving the Code route anything of the web account. web or code is None when there is none; the callers raise no_web()/no_code(), never use the default's; with only_default (an untrusted caller) both are not_for_this_caller(), which names no group. The Code runtime is linked to its own browser account, seen by the route only after CodeRuntime.confirm. DefaultWeb/DefaultCode are properties reading the module singletons (usage.USAGE, captcha.CAPTCHA, router.CODE, ...) at use, so tests that monkeypatch those names still work. app._choose / _grouped add the header, trust, API-key, conversation-owner and project rules. close() closes all at once. A changed port or path in accounts.json is not picked up by a runtime that exists, and a removed or disabled account's Chrome stays open until close() (restart). Tests: test_accounts_state.py, test_accounts_server.py, test_account_groups.py; conftest clears RUNTIMES and replaces account_runtime.new_limiter."
+hash: "span2:95a4aae17fd6c3ac"
+written: "2026-12-23"
+commit: "c598d28"
 by: "coder"
 ---
 
@@ -171,6 +203,20 @@ text: "Which Qwen login an added account is: the first email seen is kept as sha
 hash: "span2:1754f51f766b9c47"
 written: "2026-12-23"
 commit: "b3a529d"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/accounts.py"
+symbol: "load"
+ordinal: 0
+kind: "trap"
+text: "On Windows accounts.json cannot be opened for a moment while a CLI command replaces it (PermissionError, 2 of 44,267 loads). load() tries again for BUSY_WAITS (0.7 s) only where no event loop runs; on the loop it raises _Busy at once. A request must go through app._once_readable / app._chosen, which sleeps on the loop and calls again while AccountsUnreadable.busy: a new caller of load_groups() or RUNTIMES.choose() on the request path needs that too. configured() answers as it did a moment ago. Tests: test_accounts.py refuse_opening, test_account_groups.py -k replaced."
+evidence: "`if _on_a_loop():`"
+hash: "span2:41529d8c57da81ff"
+quote: "quote:3923205af0bec48a"
+written: "2026-12-23"
+commit: "c598d28"
 by: "coder"
 ---
 
@@ -575,6 +621,18 @@ text: "ChatRequest.on_leave(chat_id, why): why is \"rejected\" or \"stalled\" (c
 hash: "span2:3176689fd24b700f"
 written: "2026-12-18"
 commit: "8258931"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/chat_log.py"
+symbol: "flush_apart"
+ordinal: 0
+kind: "how"
+text: "The shutdown's write of chats.json: copies of what changed go to one daemon thread, which reads the file, merges and replaces it (_write_atomic: temp file + os.replace, so never cut in half). One write at a time: a second call waits for the one that hangs, so an older state cannot replace a newer one; changes made meanwhile stay dirty (_written) and are written by the next round. From the first call until flush_here() _changed() writes nothing on the event loop, and _at_exit skips while _writing is set. Everywhere else (serving, the CLI) writes are still synchronous on the caller's thread. Tests: test_shutdown.py, real processes in test_the_process_ends_in_time_whatever_is_stuck."
+hash: "span2:3532c1e1460cc497"
+written: "2026-12-24"
+commit: "c598d28"
 by: "coder"
 ---
 

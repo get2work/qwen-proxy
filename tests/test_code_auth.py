@@ -503,6 +503,60 @@ async def test_shutdown_does_not_wait_for_another_process(fake, auth, monkeypatc
         os.close(held)
 
 
+async def test_shutdown_gives_up_a_refresh_nobody_answers(fake, auth, monkeypatch, caplog):
+    monkeypatch.setattr(auth_module, "_CLOSE_SECONDS", 0.2, raising=False)
+    old = fake.log_in(auth, expires_in=5)
+    fake.refresh_delay = 8
+    waiting = asyncio.ensure_future(auth.access_token())
+    await soon(lambda: token_posts(fake, "refresh_token"))
+    started = time.monotonic()
+    await auth.close()
+    assert time.monotonic() - started < 2
+    with pytest.raises(AuthUnavailable, match="stopping"):
+        await waiting
+    assert saved_refresh(auth) == old.refresh_token and not auth._lock().locked()
+    assert "did not answer a token refresh before the shutdown" in caplog.text and "SECRET" not in caplog.text
+
+
+async def test_shutdown_never_gives_up_a_pair_that_has_arrived(fake, auth, monkeypatch, caplog):
+    monkeypatch.setattr(auth_module, "_CLOSE_SECONDS", 0.1, raising=False)
+    fake.log_in(auth, expires_in=5)
+    there, go_on = hold_fsync(monkeypatch)
+    waiting = asyncio.ensure_future(auth.access_token())
+    assert await asyncio.to_thread(there.wait, 10)
+    closing = asyncio.ensure_future(auth.close())
+    await asyncio.sleep(0.6)
+    assert not closing.done()
+    go_on.set()
+    await asyncio.wait_for(closing, 10)
+    assert await waiting and saved_refresh(auth) in fake.refresh_ok and "did not answer" not in caplog.text
+
+
+@pytest.mark.parametrize("stays", [False, True])
+async def test_a_failure_whose_caller_has_left_is_logged_without_secrets(fake, auth, monkeypatch, caplog, stays):
+    fake.log_in(auth, expires_in=5)
+    there = asyncio.Event()
+
+    async def failing(path, what, **kwargs):
+        there.set()
+        await asyncio.sleep(0.05)
+        raise AuthUnavailable("refresh: the server quoted SECRET-token", status=503, error="server_error")
+
+    monkeypatch.setattr(auth, "_call", failing)
+    waiting = asyncio.ensure_future(auth.access_token())
+    await there.wait()
+    if stays:
+        with pytest.raises(AuthUnavailable):
+            await waiting
+    else:
+        await leave(waiting)
+        await soon(lambda: not auth._tasks)
+    await asyncio.sleep(0.01)
+    said = [r.message for r in caplog.records if "after its request had left" in r.message]
+    assert len(said) == (0 if stays else 1) and "SECRET" not in caplog.text
+    assert stays or "AuthUnavailable (server_error)" in said[0]
+
+
 async def test_a_loop_that_ends_during_a_save_leaves_it_whole(fake, auth, monkeypatch):
     """asyncio.run cancels every task that is left, twice here: the lock is still not given away before the thread ends."""
     fake.log_in(auth, expires_in=5)

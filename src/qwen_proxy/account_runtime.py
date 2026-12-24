@@ -25,7 +25,6 @@ from .errors import (
     AccountDisabled,
     AccountError,
     AccountForbidden,
-    AccountsUnreadable,
     ConfigError,
     InvalidRequest,
     QwenError,
@@ -115,7 +114,9 @@ class DefaultWeb:
         return accounts.configured()
 
     async def check_login(self, email: str) -> int:
-        return await asyncio.to_thread(accounts.note_default_login, email)
+        from .code.auth import _in_thread
+
+        return await _in_thread(accounts.note_default_login, email)  # to its end: a later login must be noted later
 
     async def login_token(self, transport: Transport) -> str | None:
         from .usage import login_token
@@ -189,10 +190,11 @@ class WebAccount(_Own):
         return True
 
     async def check_login(self, email: str) -> int:
+        from .code.auth import _in_thread
         from .server.eventlog import set_account_secrets
 
         set_account_secrets(self.id, [email])
-        version = await asyncio.to_thread(accounts.check_login, self.config, email)  # it can wait for another process
+        version = await _in_thread(accounts.check_login, self.config, email)  # it can wait for another process
         self.relogin.email = email.strip().lower()
         self.switches.logged_in = True
         return version
@@ -281,6 +283,7 @@ class CodeRuntime:
     async def confirm(self) -> None:
         """Whose login this is, asked from Qwen once per access token, before a turn that may go to Qwen Code: an
         AccountError when it is not this account's. When Qwen does not say, the account goes on as unverified."""
+        from .code.auth import _in_thread
         from .server.eventlog import set_account_secrets
 
         auth = self.route.auth
@@ -309,7 +312,7 @@ class CodeRuntime:
                 return
             set_account_secrets(self.id, [self._who[1]])
             try:
-                version = await asyncio.to_thread(accounts.check_login, self.config, self._who[1])
+                version = await _in_thread(accounts.check_login, self.config, self._who[1])
             except AccountError:
                 self._set(False)
                 raise
@@ -423,11 +426,14 @@ class Runtimes:
         """Server shutdown: also ends every Chrome the proxy started, and no other."""
         running: list[WebAccount | CodeRuntime] = [*self._code.values(), *self._web.values()]
         self.clear()
-        for runtime in running:
+
+        async def close(runtime: WebAccount | CodeRuntime) -> None:
             try:
                 await runtime.close()
             except Exception as exc:  # the others must still close
                 log.warning("closing account %s failed: %s", runtime.label, exc)
+
+        await asyncio.gather(*map(close, running))  # together: each can take seconds, and the shutdown is short
 
     def web(self, config: BrowserAccount) -> WebAccount:
         runtime = self._web.get(config.id)
@@ -452,7 +458,7 @@ class Runtimes:
         try:
             known = accounts.load()
         except ConfigError as exc:
-            raise AccountsUnreadable(f"the added accounts cannot be used: {exc}") from None
+            raise accounts.unreadable("the added accounts cannot be used", exc) from None
         config = known.enabled(owner if owner is not None else str(name))
         if isinstance(config, BrowserAccount):
             web = self.web(config)

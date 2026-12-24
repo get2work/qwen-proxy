@@ -39,7 +39,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import UploadFile
 
-from .. import accounts, phone_alert
+from .. import accounts, ending, phone_alert
 from ..account_runtime import DEFAULT_WEB, RUNTIMES, Chosen, CodeRuntime, not_for_this_caller, web_of
 from ..attachments import check_messages
 from ..contracts import (
@@ -97,6 +97,10 @@ log = logging.getLogger("qwen_proxy.server")
 PREFLIGHT_SECONDS = 0.5
 CODE_LOGIN_BROWSER_WAIT = 60.0  # the startup's Qwen Code login waits this long at most for the browser step
 HEARTBEAT_SECONDS = 10.0
+RECORDS_SECONDS = 1.5  # the shutdown writes what was recorded for this long before it closes anything...
+LAST_RECORDS_SECONDS = 1.0  # ...and what closing changed for this long
+END_SECONDS = 1.5  # then the process has this long to end by itself (ending.process_ends)
+SHUTDOWN_SECONDS = 6.5  # the tray ends the process 15 s after it asked for the shutdown (tray_process._STOP_TIMEOUT)
 
 SSE_HEADERS = {"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
 _KEEPALIVE = ": keep-alive\n\n"
@@ -239,6 +243,22 @@ def _trusted_caller(request: Request) -> bool:
     return _local_request(request.scope, settings.port) or trusted(request.scope, settings)
 
 
+async def _once_readable(call: Callable[[], T]) -> T:
+    """``call``, again while accounts.json is just being replaced (``accounts.load``)."""
+    for pause in accounts.BUSY_WAITS:
+        try:
+            return call()
+        except AccountsUnreadable as exc:
+            if not exc.busy:
+                raise
+        await asyncio.sleep(pause)
+    return call()
+
+
+async def _chosen(*args: Any, **kwargs: Any) -> Chosen:
+    return await _once_readable(lambda: _choose(*args, **kwargs))
+
+
 def _choose(request: Request, body_token: Any = None, conversation_id: str | None = None, *,
             ref: ModelRef | None = None, messages: list[Message] | None = None) -> Chosen:
     """The accounts this request runs on: the one ``X-Qwen-Account`` names, else the one its ``conversation_id``
@@ -309,11 +329,13 @@ def _grouped(request: Request, own_key: bool, default_chat: bool, ref: ModelRef 
         return RUNTIMES.choose(None)
     try:
         known = accounts.load_groups()
-    except AccountsUnreadable:
+    except AccountsUnreadable as exc:
         if may_choose:
             raise
         accounts.configured()  # logs the problem, which names the file
-        raise AccountsUnreadable("the accounts of this proxy cannot be used now; its log says why") from None
+        error = AccountsUnreadable("the accounts of this proxy cannot be used now; its log says why")
+        error.busy = exc.busy
+        raise error from None
     if not asked and not known.groups:
         return RUNTIMES.choose(None)
     group = _named_group(request, known) if asked else None
@@ -430,7 +452,8 @@ async def _resolve_project(
     # ensure() itself falls back to the default project when a prompt-derived name is unusable: not on an account outside
     # that project's group.
     wanted = project
-    if project.source == "prompt" and login.key is None and _elsewhere(settings.project, backend):
+    if project.source == "prompt" and login.key is None and await _once_readable(
+            lambda: _elsewhere(settings.project, backend)):
         wanted = replace(project, source="suffix")
     try:
         project_id = await _with_refresh(
@@ -1194,50 +1217,70 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         try:
             async with mcp.run(settings):
                 MLX.start(settings)
-                yield
+                try:
+                    yield
+                finally:
+                    await write_records(RECORDS_SECONDS)  # first: the process may be ended before the rest is done
         finally:
-            await MLX.close()
             if settings.ui:
                 eventlog.uninstall()
-            for task in (checking, code_login):
+            await shutdown(app, starting, checking, code_login)
+
+    async def write_records(seconds: float) -> None:
+        """The records of chats and sends, for ``seconds`` at most: a disk that hangs keeps nothing from being closed."""
+        from ..chat_log import CHATS
+        from ..send_log import SENDS
+
+        written = await asyncio.gather(CHATS.flush_apart(seconds), ending.within(seconds, SENDS.flush, seconds))
+        if not all(written):
+            log.warning("the last records of %s are not on disk yet; the shutdown goes on", " and ".join(
+                what for what, ok in zip(("chats", "sends"), written, strict=True) if not ok))
+
+    async def shutdown(app: FastAPI, *tasks: asyncio.Future[None] | None) -> None:
+        """Close everything at once, in SHUTDOWN_SECONDS at most."""
+        from .. import code
+        from ..chat_log import CHATS
+        from ..code.login_flow import LOGIN
+
+        async def ended(*running: asyncio.Future[Any] | None) -> None:
+            for task in running:
                 if task is not None:
                     task.cancel()
-                    with contextlib.suppress(BaseException):
-                        await task
-            await shutdown(app, starting)
+            await asyncio.gather(*(t for t in running if t is not None), return_exceptions=True)
 
-    async def shutdown(app: FastAPI, starting: asyncio.Future[None] | None) -> None:
-        if starting is not None and not starting.done():
-            starting.cancel()
-            with contextlib.suppress(BaseException):
-                await starting
-        await phone_alert.close()
-        for reading in list(first_uses):
-            reading.cancel()
-        await asyncio.gather(*first_uses, return_exceptions=True)
-        await RUNTIMES.close()
-        try:
+        async def added_accounts() -> None:
+            await ended(*first_uses)
+            await RUNTIMES.close()
+
+        async def web() -> None:
+            await ended(*tasks)  # one of them may be starting the browser, another a login
             if backend_factory is None:
                 from ..client import close_backend
 
                 await close_backend()
             elif app.state.backend is not None:
                 await app.state.backend.close()
-        except Exception as exc:  # shutdown must finish
-            log.warning("closing the Qwen backend failed: %s", exc)
-        try:
-            from .. import code
-            from ..code.login_flow import LOGIN
 
+        async def qwen_code() -> None:
             await LOGIN.close()
             await code.close()
-        except Exception as exc:
-            log.warning("closing the Qwen Code route failed: %s", exc)
-        from ..chat_log import CHATS
-        from ..send_log import SENDS
 
-        CHATS.flush_quietly()
-        await asyncio.to_thread(SENDS.flush, 5.0)
+        closing = {asyncio.ensure_future(work): what for what, work in (
+            ("the local assistant", MLX.close()), ("the phone alerts", phone_alert.close()),
+            ("the added accounts", added_accounts()), ("the Qwen backend", web()), ("the Qwen Code route", qwen_code()))}
+        done, late = await asyncio.wait(closing, timeout=SHUTDOWN_SECONDS)
+        for part in done:
+            if not part.cancelled() and part.exception() is not None:
+                log.warning("closing %s failed: %s", closing[part], part.exception())
+        if late:
+            log.warning("closing %s took more than %g s; it ends with the process",
+                        ", ".join(closing[part] for part in late), SHUTDOWN_SECONDS)
+            for part in late:
+                part.cancel()
+            await asyncio.wait(late, timeout=0.5)
+        await write_records(LAST_RECORDS_SECONDS)  # what closing changed
+        CHATS.flush_here()
+        ending.process_ends(END_SECONDS)
 
     app = FastAPI(title="qwen-proxy", lifespan=lifespan)
     app.state.backend = None
@@ -1271,7 +1314,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
     async def web_backend(request: Request, body_token: Any = None, ref: ModelRef | None = None,
                           messages: list[Message] | None = None) -> ChatBackend:
         """The backend for an endpoint that only the web route has."""
-        chosen = _choose(request, body_token, ref=ref, messages=messages)
+        chosen = await _chosen(request, body_token, ref=ref, messages=messages)
         backend = await backend_of(chosen)
         if backend is None:
             raise chosen.no_web()
@@ -1384,7 +1427,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         chat_type = explicit_type if explicit_type and explicit_type != "t2t" else ref.chat_type or "t2t"
         effort = _opt_str(body, "reasoning_effort") or ref.reasoning_effort or "medium"
 
-        chosen = _choose(request, body.get("token"), _opt_str(body, "conversation_id"), ref=ref, messages=messages)
+        chosen = await _chosen(request, body.get("token"), _opt_str(body, "conversation_id"), ref=ref, messages=messages)
         backend = await backend_of(chosen)
         reasoning = get_settings().reasoning
 

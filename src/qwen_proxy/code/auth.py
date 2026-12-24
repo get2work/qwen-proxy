@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import platform
+import re
 import secrets
 import sys
 import time
@@ -61,7 +62,7 @@ REFRESH_EARLY = 30.0
 PLANS = ("plus", "pro")  # Qwen Code activates the subscription route only for these (case-insensitive)
 _TIMEOUT = 30
 _LOCK_WAIT = 45.0
-_CLOSE_WAIT = 5.0  # shutdown waits this long for another process, to save a pair that is only in memory
+_CLOSE_SECONDS = 4.0  # shutdown waits this long for auth.qwen.ai and other processes; saving what has arrived comes on top
 # Waits between tries of the rename over the credentials (about 2 s): on Windows it fails while another program
 # (`qwen-proxy code status`, an editor, a virus scanner) has the file open.
 _REPLACE_WAITS = (0.05, 0.1, 0.2, 0.4, 0.5, 0.75)
@@ -302,6 +303,7 @@ class CodeAuth:
         self._older: frozenset[str] | None = None  # refresh tokens the file had then (None: it could not be read)
         self._tasks: set[asyncio.Future[Any]] = set()    # what changes the file now, or waits to
         self._waiting: set[asyncio.Future[Any]] = set()  # those of them that wait for a lock
+        self._asking: dict[asyncio.Future[Any], str] = {}  # their requests that are not answered yet, and what for
         self._held_file: tuple[str, int, int] | None = None  # (path, mtime_ns, size) of a file clear() could not delete
         self.refreshes = 0
 
@@ -321,16 +323,25 @@ class CodeAuth:
 
     async def close(self) -> None:
         """Shutdown: what has begun to change the file ends first (a rotation lost here would log out), what still
-        waits for its turn is dropped, and an unsaved pair is tried once more."""
+        waits for its turn is dropped, and an unsaved pair is tried once more. A request auth.qwen.ai has not answered
+        in :data:`_CLOSE_SECONDS` is given up; a pair that has arrived is always saved."""
         loop = asyncio.get_running_loop()
-        mine = {task for task in self._tasks if task.get_loop() is loop}
-        for task in mine & self._waiting:
+        until = time.monotonic() + _CLOSE_SECONDS
+        late = {task for task in self._tasks if task.get_loop() is loop}
+        for task in late & self._waiting:
             task.cancel()
-        if mine:
-            await asyncio.wait(mine)
+        if late:
+            _, late = await asyncio.wait(late, timeout=_CLOSE_SECONDS)
+        if late and "refresh" in self._asking.values():
+            log.warning("auth.qwen.ai did not answer a token refresh before the shutdown; if Qwen Code asks for a login at "
+                        "the next start, %s", self.hint)
+        while late:
+            for asking in list(self._asking):
+                asking.cancel()
+            _, late = await asyncio.wait(late, timeout=0.2)  # what is left writes, or is about to ask
         if self._unsaved is not None:
             with contextlib.suppress(CodeAuthError):  # another process keeps the lock
-                await self._owned(self._save_unsaved(_CLOSE_WAIT, _REPLACE_WAITS))
+                await self._owned(self._save_unsaved(max(0.5, until - time.monotonic()), _REPLACE_WAITS))
             if self._unsaved is not None:
                 log.warning("the Qwen Code login could not be saved to %s and ends with this process; %s", self.path.name,
                             self.hint)
@@ -477,16 +488,29 @@ class CodeAuth:
         """Run ``work`` in a task of its own: when the caller is cancelled, it goes on to its end."""
         task = asyncio.ensure_future(work)
         self._tasks.add(task)
-        task.add_done_callback(self._ended)
-        await asyncio.wait({task})
+        task.add_done_callback(self._tasks.discard)
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            task.add_done_callback(self._unheard)
+            raise
         if task.cancelled():
             raise AuthUnavailable("qwen-proxy is stopping")
         return task.result()
 
-    def _ended(self, task: asyncio.Future[Any]) -> None:
-        self._tasks.discard(task)
-        if not task.cancelled():
-            task.exception()  # retrieved: its caller may be gone
+    def _unheard(self, task: asyncio.Future[Any]) -> None:
+        """Its caller is gone, so the log is where a failure is told. Never its text: that quotes the server."""
+        exc = None if task.cancelled() else task.exception()
+        if exc is not None:
+            log.warning("a change of the Qwen Code login failed after its request had left: %s%s", type(exc).__name__,
+                        f" ({exc.error})" if re.fullmatch("[a-z_]{1,40}", getattr(exc, "error", None) or "") else "")
+
+    async def _ask(self, path: str, what: str, **kwargs: Any) -> dict[str, Any]:
+        """:meth:`_call` as part of an :meth:`_owned` change: :meth:`close` can give it up."""
+        asking = asyncio.ensure_future(self._call(path, what, **kwargs))
+        self._asking[asking] = what
+        asking.add_done_callback(self._asking.pop)
+        return await asking
 
     @contextlib.asynccontextmanager
     async def _alone(self, wait: float | None = None, retries: tuple[float, ...] = ()) -> AsyncIterator[None]:
@@ -575,7 +599,7 @@ class CodeAuth:
         """Inside :meth:`_alone`: from the request on, the pair on disk may be dead at the server."""
         form = {"grant_type": "refresh_token", "client_id": self.client_id, "refresh_token": credentials.refresh_token}
         try:
-            data = await self._call("token", "refresh", form=form)
+            data = await self._ask("token", "refresh", form=form)
         except CodeAuthError as exc:
             if exc.error != "invalid_grant":
                 raise
@@ -627,7 +651,7 @@ class CodeAuth:
         if credentials is None:
             return False
         form = {"client_id": self.client_id, "token": credentials.refresh_token, "token_type_hint": "refresh_token"}
-        await self._call("revoke", "logout", form=form, want_json=False)
+        await self._ask("revoke", "logout", form=form, want_json=False)
         log.info("logged out of Qwen Code")
         return True
 

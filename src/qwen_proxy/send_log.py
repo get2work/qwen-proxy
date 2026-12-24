@@ -215,6 +215,7 @@ class SendLog:
         self._waiting: queue.Queue[Any] = queue.Queue(MAX_WAITING)
         self._thread: threading.Thread | None = None
         self._failing = False
+        self._behind = False  # the last flush() was given up
         self._next_prune: dict[Path, float] = {}
 
     @property
@@ -272,7 +273,7 @@ class SendLog:
             if self._thread is None:
                 self._thread = threading.Thread(target=self._write_all, name="send-log", daemon=True)
                 self._thread.start()
-                atexit.register(self.flush, 2.0)
+                atexit.register(self._at_exit)
             self._waiting.put_nowait((self.path, what, args))
         except queue.Full:
             self._failed("the disk is too slow")
@@ -283,12 +284,18 @@ class SendLog:
         """Wait until what was recorded so far is written; False after ``timeout`` seconds. Not on the event loop."""
         if self._thread is None:
             return True
+        until = time.monotonic() + timeout
         done = threading.Event()
         try:
             self._waiting.put(done, timeout=timeout)
+            self._behind = not done.wait(max(0.0, until - time.monotonic()))
         except queue.Full:
-            return False
-        return done.wait(timeout)
+            self._behind = True
+        return not self._behind
+
+    def _at_exit(self) -> None:
+        if not self._behind:  # the shutdown has waited for this disk already
+            self.flush(2.0)
 
     # -- writing (one thread) -------------------------------------------------------------
 

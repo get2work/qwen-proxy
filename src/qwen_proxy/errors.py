@@ -334,11 +334,13 @@ class AccountNotSignedIn(AccountError, AuthError):
 
 
 class AccountsUnreadable(AccountError):
-    """accounts.json cannot be used, so nothing can be said about the account a request names."""
+    """accounts.json cannot be used, so nothing can be said about the account a request names. ``busy``: another program
+    has it open right now, so asking again soon can work."""
 
     http_status = 503
     error_type = "server_error"
     code = "accounts_unreadable"
+    busy = False
 
 
 class ConfigError(Exception):

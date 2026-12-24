@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from types import SimpleNamespace
 
@@ -473,6 +474,43 @@ async def test_the_default_accounts_request_goes_on_while_its_login_cannot_be_no
     async with logins_lock_held():
         worst, answer = await longest_stall(browsers.default.fetch_json("/api/v2/x"))
     assert answer == {"ok": 1} and worst < 0.5, f"the event loop stood still for {worst:.2f} s"
+
+
+@pytest.mark.parametrize("who", ["default", "ta"])
+async def test_a_cancelled_requests_login_check_ends_before_the_next_one_begins(browsers, monkeypatch, who):
+    """Its thread goes on: writing after the next request's, it would record the login the tab had before."""
+    s, transport = browsers, getattr(browsers, who)
+    chrome = s.main if who == "default" else s.chrome_a
+    name = "note_default_login" if who == "default" else "check_login"
+    real, there, go_on, order = getattr(accounts, name), threading.Event(), threading.Event(), []
+
+    def held(*args):
+        order.append(args[-1])
+        if len(order) == 1:
+            there.set()
+            assert go_on.wait(20)
+        try:
+            return real(*args)
+        finally:
+            order.append("end")
+
+    monkeypatch.setattr(accounts, name, held)
+    first = asyncio.ensure_future(transport.fetch_json("/api/v2/x"))
+    assert await asyncio.to_thread(there.wait, 10)
+    old = chrome.tab().email
+    first.cancel()
+    if who == "default":
+        chrome.tab().email, chrome.tab().token = "newer@example.com", "renewed"
+    second = asyncio.ensure_future(transport.fetch_json("/api/v2/x"))
+    await asyncio.sleep(0.2)
+    assert order == [old] and not second.done()
+    go_on.set()
+    assert await asyncio.wait_for(second, 10) == {"ok": 1}
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert order[1] == "end"
+    account = accounts.DEFAULT if who == "default" else ID_A
+    assert accounts.known_login(account) == accounts._fingerprint(account, chrome.tab().email)
 
 
 async def test_a_login_learnt_while_another_is_checked_is_still_compared_with_it(browsers, monkeypatch):

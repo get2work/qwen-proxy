@@ -8,6 +8,7 @@ import os
 import re
 import stat
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -210,6 +211,44 @@ def test_a_file_that_goes_away_with_its_groups_is_missed_until_a_restart(monkeyp
     assert accounts.load_groups() == Accounts()                           # it had none
     monkeypatch.setattr(accounts, "_had_groups", None)                    # another process, or after a restart
     assert accounts.load_groups() == Accounts()
+
+
+def refuse_opening(monkeypatch, times: int) -> list[float]:
+    """accounts.json cannot be opened that many times, as on Windows while it is replaced. Gives the pauses made for it."""
+    real, left, slept = Path.read_text, [times], []
+
+    def read_text(self, *args, **kwargs):
+        if self == accounts.accounts_path() and left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "Access is denied")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(accounts.time, "sleep", slept.append)
+    return slept
+
+
+def test_a_file_that_is_just_being_replaced_is_tried_again(monkeypatch):
+    configure(browser_account(ID_A, "work", 9223))
+    slept = refuse_opening(monkeypatch, 3)
+    assert accounts.load().find("work") and slept == list(accounts.BUSY_WAITS[:3])
+    accounts._cache = None
+    slept = refuse_opening(monkeypatch, 99)
+    with pytest.raises(AccountsUnreadable, match="PermissionError") as caught:
+        accounts.load_groups()
+    assert caught.value.busy and sum(slept) < 1
+
+
+async def test_the_event_loop_never_sleeps_for_a_file_that_is_being_replaced(monkeypatch, caplog):
+    configure(browser_account(ID_A, "work", 9223))
+    assert accounts.configured() is True
+    os.utime(accounts.accounts_path(), (1, 1))                            # changed, so it is read again
+    slept = refuse_opening(monkeypatch, 2)
+    assert accounts.configured() is True and caplog.text == ""            # as it was a moment ago
+    with pytest.raises(AccountsUnreadable) as caught:
+        accounts.load_groups()
+    assert caught.value.busy and slept == []
+    assert accounts.load_groups().find("work")
 
 
 def test_fields_of_a_newer_version_are_kept_and_never_shown():

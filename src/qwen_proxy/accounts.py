@@ -1,7 +1,7 @@
 """The added Qwen accounts: ``~/.qwen-proxy/accounts.json`` and which Qwen login each one is.
 
 Public API: DEFAULT, BROWSER, CODE, BrowserAccount, CodeAccount, Group, Accounts, accounts_path, account_dir, made_for,
-is_account_id, new_id, load, load_groups, save, changing, configured, known_login, verified, mark_unverified, check_login,
+is_account_id, new_id, load, load_groups, unreadable, BUSY_WAITS, save, changing, configured, known_login, verified, mark_unverified, check_login,
 note_default_login, logins_version.
 
 The file has two lists, ``browser`` and ``code``, and never a token, password or email. Today's login is the
@@ -18,6 +18,7 @@ reach another account's files, and only :func:`made_for` says what may be delete
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -37,7 +38,7 @@ from .settings import config_dir, get_settings
 
 __all__ = [
     "DEFAULT", "BROWSER", "CODE", "BrowserAccount", "CodeAccount", "Group", "Accounts", "accounts_path", "account_dir",
-    "made_for", "is_account_id", "new_id", "load", "load_groups", "save", "changing", "configured", "known_login", "verified",
+    "made_for", "is_account_id", "new_id", "load", "load_groups", "unreadable", "BUSY_WAITS", "save", "changing", "configured", "known_login", "verified",
     "mark_unverified", "check_login", "note_default_login", "logins_version",
 ]
 
@@ -375,14 +376,47 @@ _had_groups: str | None = None  # the path of the file as this process last read
 _warned: str | None = None
 
 
+BUSY_WAITS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.3)
+
+
 class _GroupsUnknown(ConfigError):
     """The file cannot be used, and nobody can say that it has no groups: no request may be sent to the default account
     because of that. Everything is this unless :func:`_parse` found an orderly file without groups."""
 
 
+class _Busy(_GroupsUnknown):
+    """The file could not be opened: on Windows that lasts a moment while another process replaces it."""
+
+
 def load() -> Accounts:
     """The accounts, read again whenever the file changed (no file = none). ConfigError on a file that cannot be
-    used as a whole: a part of it could send a request to the wrong account."""
+    used as a whole: a part of it could send a request to the wrong account. A file that is just being replaced is tried
+    again for :data:`BUSY_WAITS`, but not on the event loop: a request does that itself (``AccountsUnreadable.busy``)."""
+    for pause in BUSY_WAITS:
+        try:
+            return _load()
+        except _Busy:
+            if _on_a_loop():
+                raise
+        time.sleep(pause)
+    return _load()
+
+
+def _on_a_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def unreadable(what: str, exc: ConfigError) -> AccountsUnreadable:
+    error = AccountsUnreadable(f"{what}: {exc}")
+    error.busy = isinstance(exc, _Busy)
+    return error
+
+
+def _load() -> Accounts:
     global _cache, _had_groups
     path = accounts_path()
     try:
@@ -398,7 +432,8 @@ def load() -> Accounts:
                                  "without groups") from None
         return Accounts()
     except (OSError, UnicodeDecodeError) as exc:
-        raise _GroupsUnknown(f"{path}: cannot be read ({type(exc).__name__})") from None
+        kind = _Busy if isinstance(exc, PermissionError) else _GroupsUnknown
+        raise kind(f"{path}: cannot be read ({type(exc).__name__})") from None
     if not text.strip():
         raise _GroupsUnknown(f"{path}: is empty; delete it to go on without added accounts")
     try:
@@ -428,7 +463,7 @@ def load_groups() -> Accounts:
     try:
         return load()
     except _GroupsUnknown as exc:
-        raise AccountsUnreadable(f"the account groups cannot be used: {exc}") from None
+        raise unreadable("the account groups cannot be used", exc) from None
     except ConfigError:
         return Accounts()
 
@@ -552,6 +587,8 @@ def configured() -> bool:
     try:
         found = bool(load())
     except ConfigError as exc:
+        if isinstance(exc, _Busy) and _cache is not None:
+            return bool(_cache[1])  # as it was a moment ago
         if str(exc) != _warned:
             _warned = str(exc)
             log.error("the added accounts are off: %s", exc)

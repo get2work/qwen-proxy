@@ -15,6 +15,7 @@ from qwen_proxy.accounts import DEFAULT, Group
 from qwen_proxy.server import eventlog
 from qwen_proxy.settings import Settings, set_settings
 from qwen_proxy.usage import USAGE
+from test_accounts import refuse_opening
 from test_accounts_server import CHAT, HI, Resp, ask, code, on, refused, sent, used, weekly, world  # noqa: F401 (fixtures)
 from test_b_browser import quiet_captcha  # noqa: F401 (autouse fixture)
 from test_integration_chat import fresh_state, jwt  # noqa: F401 (autouse fixture)
@@ -150,6 +151,24 @@ async def test_a_hand_edit_that_breaks_the_groups_stops_requests_and_never_means
     assert world.default.calls == [] and sent(world) == (0, 1, 0)
     assert (await world.http.get("/v1/models")).status_code == 200
     assert (await ask(world.http, headers={"Authorization": f"Bearer {jwt()}"})).status_code == 200  # in no group
+
+
+@BOTH
+@pytest.mark.parametrize(("times", "status"), [(3, 200), (99, 503)])
+@pytest.mark.parametrize("account", [None, "work"])
+async def test_a_request_while_the_file_is_replaced_waits_a_moment(world, monkeypatch, times, status, account, stream):  # noqa: F811
+    group(world, Group("office", (ID_A,), projects=("work",)))
+    slept = refuse_opening(monkeypatch, times)
+    reply = await ask(world.http, account, headers=WORK, stream=stream)
+    assert reply.status_code == status, reply.text
+    assert sent(world) == (0, int(status == 200), 0) and world.default.calls == [] and slept == []
+
+
+async def test_the_wait_for_the_file_tells_a_caller_from_elsewhere_nothing(world, monkeypatch):  # noqa: F811
+    group(world, Group("office", (ID_A,), projects=("work",)))
+    refuse_opening(monkeypatch, 99)
+    async with local(world.app, client=("192.168.1.3", 5)) as http:
+        assert "accounts.json" not in refused(await ask(http, headers=WORK), 503, "accounts_unreadable")
 
 
 # -- what is pinned ------------------------------------------------------------------------------------

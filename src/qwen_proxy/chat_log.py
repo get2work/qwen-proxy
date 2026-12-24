@@ -12,6 +12,7 @@ Writes are debounced (at most one every ``flush_every`` s, plus one at shutdown)
 and merge with what is on disk, so a ``chats prune`` run next to a running
 server is not undone by the server's next write: the server re-adds only the
 chats it created itself, and a touch of a chat no longer on disk is dropped.
+The file is replaced whole, so a write that is cut off leaves the old one.
 """
 
 from __future__ import annotations
@@ -23,9 +24,10 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +100,18 @@ class ChatRecord:
         return record
 
 
+@dataclass
+class _Changes:
+    """What a write adds to the file, apart from the live state, for a thread to write (:meth:`ChatLog.flush_apart`)."""
+
+    target: Path
+    mine: dict[str, ChatRecord]
+    new: set[str]
+    removed: set[str]
+    done: threading.Event = field(default_factory=threading.Event)
+    error: Exception | None = None
+
+
 class ChatLog:
     """The chats.json store. ``path=None`` follows :func:`chats_path` (so tests that move HOME see the move)."""
 
@@ -117,6 +131,8 @@ class ChatLog:
         self._warned: set[str] = set()
         self._last_write = 0.0
         self._timer: asyncio.TimerHandle | None = None
+        self._apart = False  # the server is stopping: nothing is written on its event loop any more
+        self._writing: _Changes | None = None  # what a thread writes for flush_apart()
         self._atexit = False
         self._under_test = "pytest" in sys.modules
 
@@ -237,7 +253,9 @@ class ChatLog:
         if not self._atexit:
             self._atexit = True
             atexit.register(self._at_exit)
-        wait = self._last_write + self.flush_every - time.monotonic()
+        if self._apart:
+            return
+        wait =  self._last_write + self.flush_every - time.monotonic()
         if wait <= 0:
             self.flush_quietly()
             return
@@ -256,13 +274,14 @@ class ChatLog:
     def _merge_disk(self, path: Path | None = None) -> dict[str, ChatRecord]:
         """Disk state with this process's changes applied; becomes the in-memory state."""
         mine = self._ensure()
-        merged = self._read(path or self.path)
-        for chat_id in self._dirty:
-            record = mine.get(chat_id)
-            if record is None:
-                continue
+        self._records = self._merged(path or self.path, {i: mine[i] for i in self._dirty if i in mine}, self._new, self._removed)
+        return self._records
+
+    def _merged(self, path: Path, mine: dict[str, ChatRecord], new: set[str], removed: set[str]) -> dict[str, ChatRecord]:
+        merged = self._read(path)
+        for chat_id, record in mine.items():
             on_disk = merged.get(chat_id)
-            if on_disk is None and chat_id not in self._new:
+            if on_disk is None and chat_id not in new:
                 continue  # deleted by `chats prune`/`forget` meanwhile
             if on_disk is not None:
                 record.last_used = max(record.last_used, on_disk.last_used)
@@ -270,12 +289,11 @@ class ChatLog:
                 if record.title_source is None:
                     record.title_source = on_disk.title_source
             merged[chat_id] = record
-        for chat_id in self._removed:
+        for chat_id in removed:
             merged.pop(chat_id, None)
         if len(merged) > self.max_records:
             for record in sorted(merged.values(), key=lambda r: r.last_used)[: len(merged) - self.max_records]:
                 del merged[record.id]
-        self._records = merged
         return merged
 
     def flush(self) -> None:
@@ -283,26 +301,89 @@ class ChatLog:
 
         Under pytest a write into the user's real ``~/.qwen-proxy`` raises RuntimeError instead.
         """
+        target = self._to_write()
+        if target is None:
+            return
+        self._write(target, self._merge_disk(target))
+        self._new.clear()
+        self._dirty.clear()
+        self._removed.clear()
+        self._last_write = time.monotonic()
+
+    def _to_write(self) -> Path | None:
+        """The file that has changes waiting for it."""
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
         target = self._loaded_from
         if target is None or not (self._dirty or self._removed):
-            return
+            return None
         if target != self.path:
             self._ensure()  # the file moved under us: the old changes belong to the old file
-            return
+            return None
         if self._under_test and _is_real(target):
             raise RuntimeError(f"refusing to write {target} under pytest: a test leaked the real home")
+        return target
+
+    @staticmethod
+    def _write(target: Path, records: dict[str, ChatRecord]) -> None:
         from .settings_store import _write_atomic
 
-        merged = self._merge_disk(target)
-        items = [asdict(r) for r in sorted(merged.values(), key=lambda r: r.created)]
+        items = [asdict(r) for r in sorted(records.values(), key=lambda r: r.created)]
         _write_atomic(target, json.dumps({"version": _FORMAT, "chats": items}, ensure_ascii=False, indent=1) + "\n")
-        self._new.clear()
-        self._dirty.clear()
-        self._removed.clear()
+
+    async def flush_apart(self, seconds: float) -> bool:
+        """:meth:`flush` for the server's shutdown: on a daemon thread, so a disk that hangs stops neither the event loop
+        nor the end of the process. Whether everything was written in ``seconds``; a write that takes longer goes on, and
+        the next call waits for that one rather than start another, so an older state never replaces a newer one. Until
+        :meth:`flush_here` no change is written on the event loop."""
+        from .ending import ended
+
+        until = time.monotonic() + seconds
+        self._apart = True
+        try:
+            while True:
+                if self._writing is None:
+                    target = self._to_write()
+                    if target is None:
+                        return True
+                    self._writing = changes = _Changes(
+                        target, {i: replace(self._records[i]) for i in self._dirty if i in self._records}, set(self._new),
+                        set(self._removed))
+                    threading.Thread(target=self._write_apart, args=(changes,), name="chats", daemon=True).start()
+                changes = self._writing
+                if not await ended(changes.done, until - time.monotonic()):
+                    return False
+                self._writing = None
+                if changes.error is not None:
+                    raise changes.error
+                self._written(changes)
+        except (OSError, RuntimeError) as exc:
+            log.warning("could not write %s: %s", self.path, exc)
+            return False
+
+    def _write_apart(self, changes: _Changes) -> None:
+        try:
+            self._write(changes.target, self._merged(changes.target, changes.mine, changes.new, changes.removed))
+        except Exception as exc:
+            changes.error = exc if isinstance(exc, OSError) else RuntimeError(f"{type(exc).__name__}: {exc}")
+        finally:
+            changes.done.set()
+
+    def _written(self, changes: _Changes) -> None:
+        """Forget what is on disk now. The thread worked on copies (and may have completed them from the disk)."""
+        for chat_id in list(self._dirty):
+            record, copy = self._records.get(chat_id), changes.mine.get(chat_id)
+            if record is None or (copy is not None and record.last_used <= copy.last_used
+                                  and record.title in (copy.title, None)):
+                self._dirty.discard(chat_id)
+        self._new -= changes.mine.keys()
+        self._removed -= changes.removed
         self._last_write = time.monotonic()
+
+    def flush_here(self) -> None:
+        """The shutdown is over: changes are written as they always are (a program that goes on after the server)."""
+        self._apart = False
 
     def flush_quietly(self) -> None:
         """:meth:`flush`, logging instead of raising: recording chats must never break serving."""
@@ -314,8 +395,8 @@ class ChatLog:
     def _at_exit(self) -> None:
         # At exit a test's HOME is restored and its temp folder may be gone: write nothing then.
         target = self._loaded_from
-        if self._under_test or target is None or not target.parent.is_dir():
-            return
+        if self._writing is not None or self._under_test or target is None or not target.parent.is_dir():
+            return  # _writing: the disk hangs, and would hold up the exit
         self.flush_quietly()
 
     def close(self) -> None:
@@ -329,7 +410,8 @@ class ChatLog:
             if self._atexit:
                 atexit.unregister(self._at_exit)
                 self._atexit = False
-            self._loaded_from = None
+            self._loaded_from = self._writing = None
+            self._apart = False
             self._records = {}
             for state in (self._new, self._dirty, self._removed, self._warned):
                 state.clear()

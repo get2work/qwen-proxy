@@ -27,7 +27,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import __version__
+from . import __version__, ending
 from .errors import BindError, ConfigError
 from .settings import (
     SPECS_BY_KEY,
@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from .accounts import Account, Accounts, BrowserAccount, CodeAccount, Group
 
 SERVER_APP = "qwen_proxy.server.app:app"
+STOP_REPLIES_SECONDS = 2  # under the tray: replies still running at a stop get this long (tray_process._STOP_TIMEOUT)
 PORT_SEARCH = 100
 FIRST_ACCOUNT_PORT = 9223  # 9222 is the default account's Chrome
 _COMMANDS = ("serve", "config", "mcp", "warmup", "accounts", "chats", "doctor", "usage", "update", "code", "tray", "notify-test")
@@ -487,6 +488,8 @@ def _serve(args: argparse.Namespace, *, server_type: type[uvicorn.Server] | None
             sockets = _reserve_sockets(stack, settings, tunnel)
             set_settings(settings)
             stack.enter_context(_serve_logging(level))
+            ending.arm(True)
+            stack.callback(ending.arm, False)
             if server_type is None:
                 print(_banner(settings), flush=True)
             options = dict(host=settings.host, port=settings.port, log_config=None, access_log=bool(level),
@@ -494,6 +497,8 @@ def _serve(args: argparse.Namespace, *, server_type: type[uvicorn.Server] | None
             if not sockets and server_type is None:
                 uvicorn.run(SERVER_APP, **options)
             else:
+                if server_type is not None:  # the tray ends the process soon after it asked: replies still running go first
+                    options["timeout_graceful_shutdown"] = STOP_REPLIES_SECONDS
                 config = uvicorn.Config(SERVER_APP, workers=1, proxy_headers=tunnel is None, **options)
                 server = (server_type or uvicorn.Server)(config)
                 server.run(sockets=sockets or None)

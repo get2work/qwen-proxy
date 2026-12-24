@@ -112,6 +112,7 @@ Each path must be the account's own: one that is, holds or lies in another accou
 The added accounts are refused with the reason. The default account goes on only when the file surely has no [groups](#groups), for example when just one account in it is wrong. Otherwise requests that name no account get a 503 (`accounts_unreadable`) that names the file and the problem, **also when you never made a group**: the file does not parse or is empty, is not an object with `"version": 1`, has a field twice, has a field that looks like a misspelt one (`Groups`, `group`), or has groups with a mistake in them.
 
 - Fix the file, or delete it to go on without added accounts. No file means no accounts.
+- While a command is just replacing the file, Windows can refuse to open it for a moment: a request then waits up to 0.7 s before it gets the 503.
 - While the server runs it remembers that the file had groups: if it disappears, requests get the 503 until it is back or you restart. After a restart a missing file counts as no accounts.
 - Other fields qwen-proxy does not know are kept as they are.
 

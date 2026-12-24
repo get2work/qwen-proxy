@@ -14,6 +14,24 @@ quote: "quote:c1164110fdd1dab5"
 written: "2026-12-23"
 commit: "c07ca78"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-23"
+retired_by: "coder"
+retired_at: "2026-12-23"
+---
+
+---
+file: "src/qwen_proxy/code/auth.py"
+symbol: "_alone"
+ordinal: 0
+kind: "trap"
+text: "Never write or delete the credentials file with asyncio.to_thread inside `async with lock` in the caller's own task: a cancelled to_thread returns at once, the lock is free while the thread still writes, and an older pair then replaces a newer one (proven 2026-12-23, logged out at the next refresh). Every change goes _owned(coroutine) -> _alone() (asyncio lock, then the OS lock file) -> _in_thread(work). _owned runs it in a task of its own, so a cancelled request only stops waiting and the rotated pair is still saved; a failure nobody waits for any more is logged by _unheard (type and OAuth code only). _in_thread waits for its thread even when the loop is torn down; account_runtime's login checks use it too. HTTP inside such a task goes through _ask, which close() can give up: close() cancels tasks that still wait for a lock (AuthUnavailable \"stopping\"), waits _CLOSE_SECONDS (4 s) for the others, cancels their unanswered requests, never a write, and tries an unsaved pair once more. Tests: test_code_auth.py from \"a request that is cancelled\" on."
+evidence: "`assert task in self._tasks`"
+hash: "span2:8020ee6732182a62"
+quote: "quote:c1164110fdd1dab5"
+written: "2026-12-23"
+commit: "c598d28"
+by: "coder"
 ---
 
 ---

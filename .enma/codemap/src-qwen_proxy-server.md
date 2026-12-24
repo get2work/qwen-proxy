@@ -123,6 +123,34 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/server/app.py"
+symbol: "shutdown"
+ordinal: 0
+kind: "how"
+text: "Order at a stop: uvicorn waits for open replies (under the tray cli.STOP_REPLIES_SECONDS, else without end), lifespan writes chats.json and sends.db (write_records) BEFORE mcp.run and everything else ends, then shutdown() closes all parts at the same time for SHUTDOWN_SECONDS and writes the records again. The sum must stay well under tray_process._STOP_TIMEOUT (15 s) and CodeAuth.close under SHUTDOWN_SECONDS: test_shutdown.py test_the_whole_shutdown_fits_in_the_trays_patience. A new part to close goes into the `closing` table, not before it."
+hash: "span2:da9e618ff8a1a5cd"
+written: "2026-12-23"
+commit: "c598d28"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/server/app.py"
+symbol: "shutdown"
+ordinal: 0
+kind: "how"
+text: "Order at a stop: uvicorn waits for open replies (under the tray cli.STOP_REPLIES_SECONDS, else without end); lifespan writes chats.json and sends.db (write_records, RECORDS_SECONDS at most, whatever the disk does) before mcp.run and everything else ends; shutdown() closes all parts at the same time for SHUTDOWN_SECONDS, writes the records again (LAST_RECORDS_SECONDS), and ending.process_ends(END_SECONDS) ends a process that cli._serve armed and that still waits for a thread. The sum must stay under tray_process._STOP_TIMEOUT (15 s) and CodeAuth.close under SHUTDOWN_SECONDS: test_shutdown.py test_the_whole_shutdown_fits_in_the_trays_patience. A new part to close goes into the `closing` table, not before it. Never write to the disk on the event loop here, nor with asyncio.to_thread: the interpreter waits for those threads (up to 300 s), so use ending.within or ChatLog.flush_apart."
+hash: "span2:fa8f2ba3c7b05ee9"
+written: "2026-12-24"
+commit: "c598d28"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/server/dashboard.py"
 symbol: "_pending"
 ordinal: 0
