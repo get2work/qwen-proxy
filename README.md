@@ -340,6 +340,7 @@ A rail on the left groups the tabs:
 | **Chat** | A chat with the proxy's own models, with file and image attachments ([below](#the-chat-tab)) |
 | **Requests** | The last 200 requests: model, project, chat, route, status and a timing bar split into its phases; filters for errors, running, web chat and Qwen Code; click a row for the details |
 | **Logs** | The last 2000 log lines, live, with keys and tokens masked |
+| **Accounts** | Your [Qwen accounts](docs/ACCOUNTS.md), their limits, and the groups in which they stand in for each other |
 | **Projects** | The [Qwen Projects](#qwen-projects) qwen-proxy may use, their folders and the default |
 | **Qwen chats** | The chats qwen-proxy created, to prune or forget |
 | **MCP** | Your [MCP servers](#let-qwen-use-tools) and their tools |
@@ -494,6 +495,16 @@ Every use is logged at WARNING.
 ### What qwen-proxy sent
 
 Qwen has no usage meter for ordinary chat, so qwen-proxy keeps its own record in `~/.qwen-proxy/sends.db` (next to `config.env`). `qwen-proxy usage history` prints it per account and model: how much was sent, and how much went out between one limit and the next. It asks Qwen nothing, and it knows only what went through this proxy: chats in Qwen's own page or app count toward the same limits and are not in it. It says `not enough data yet` where a percentage of the chat limit would be, because Qwen does not publish that limit.
+
+For each web chat model it also estimates how much of the limit is used: `about 41-73 % (low confidence)`. Qwen has no meter for this, so it is learned from your own limits: what was sent between the end of one and the start of the next. It stays "not enough data yet" until three such periods are recorded that are within a factor of two of each other. The confidence is never above low.
+
+- It is a range on purpose. Nobody knows how long Qwen counts, or whether it counts turns or tokens.
+- Left out: a limit met more than an hour after the last send or after fewer than 10 sends (something other than qwen-proxy reached it), a period with a chat limit of the whole account inside, and one so long that the count may have started again unseen.
+- It counts only what went through qwen-proxy. Use of the same login on Qwen's website is not included. If that changes a lot, the amounts differ and no share is shown; if it is always about the same, the limit shown is what is left for qwen-proxy, not Qwen's own.
+- It assumes that Qwen has not changed the limit, and that nobody who took a part of it stopped. Neither can be known before it shows: while less is sent than the old limit, a doubled limit makes the share twice too high. Once more was sent than the old limit allowed, no share is shown until the limit was reached a few more times.
+- If Qwen counts by fixed hours of the clock, or frees the limit bit by bit, the share can be wrong.
+- `at least 36 %`: nothing at all was recorded for an hour or more in this period (a break, qwen-proxy did not run), or `QWEN_PROXY_SEND_LOG=0` is set, so more can have been used. This is only shown while no new period can have begun since the last limit ended, which is as long as the longest wait Qwen has announced so far.
+- No share is shown after that, so not after a night: a message on Qwen's website in the pause would have begun a period that nobody sees. It comes back, as a range, once the pause is longer ago than that wait. There is none either when the chat limit of the whole account was reached in between, or the computer's clock was set back. What was sent and where the limit was before are still shown. A pause under an hour is not noticed.
 
 <details>
 <summary><b>Details:</b> what is recorded, what never is, and how long it is kept</summary>
@@ -1386,15 +1397,15 @@ Grouped as on the dashboard's Settings tab. Click a group to open it.
 <details>
 <summary><b>Accounts</b>: moving between the accounts of a group</summary>
 
-These settings are for [groups of accounts](docs/ACCOUNTS.md#groups). Read the [warning](docs/ACCOUNTS.md) first. Moving has only been tested against simulated accounts ([how it works](docs/ACCOUNTS.md#moving-at-a-limit)). What is marked *later* changes nothing yet.
+These settings are for [groups of accounts](docs/ACCOUNTS.md#groups). Read the [warning](docs/ACCOUNTS.md) first. Moving has only been tested against simulated accounts ([how it works](docs/ACCOUNTS.md#moving-at-a-limit)).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `QWEN_PROXY_ROTATE` | `0` | Let a turn that meets a limit go to the next account of its group: a web chat turn to the next browser account whose Chrome runs and is signed in, a Qwen Code turn to the next Qwen Code account |
-| `QWEN_PROXY_ROTATE_ON` | `chat_limit,model_limit,upload_limit,code_quota` | Which limits move a turn; also possible: `code_rate`, and `block`, which can cost the next account a block too. `off` = none. *Later:* `block` |
-| `QWEN_PROXY_ROTATE_CAPTCHA` | `never` | *Later.* At a captcha that needs you: `never` = the request behaves as it does today, with the alert and the wait for you. `wait` = it waits for you up to 3 minutes per request, then moves; pick this one when you turn it on. `now` = the next account takes the turn at once |
-| `QWEN_PROXY_ROTATE_ORDER` | `list` | *Later:* `least_used`. `list` = the order of the group, `least_used` = the account with the fewest sends of the model in 24 hours |
-| `QWEN_PROXY_ROTATE_RETURN` | `0` | Bring a conversation that moved back to the group's first account once its limit is over, with your next message; its whole history is then sent again. Only with `QWEN_PROXY_ROTATE_ORDER=list`. *Later:* web chats; so far only Qwen Code turns go back |
+| `QWEN_PROXY_ROTATE` | `0` | Let a turn that meets a limit go to the next account of its group: a web chat turn to the next browser account, whose Chrome is started when it does not run, a Qwen Code turn to the next Qwen Code account |
+| `QWEN_PROXY_ROTATE_ON` | `chat_limit,model_limit,upload_limit,code_quota` | Which limits move a turn; also possible: `code_rate`, and `block`, which can cost the next account a block too. `off` = none |
+| `QWEN_PROXY_ROTATE_CAPTCHA` | `never` | At a captcha that needs you: `never` = the request waits for you, as without a group. `wait` = it waits up to 3 minutes, then moves; pick this one when you turn it on. `now` = the next account takes the turn at once. The captcha stays open and the alert goes out either way ([more](docs/ACCOUNTS.md#captchas-and-blocks)) |
+| `QWEN_PROXY_ROTATE_ORDER` | `list` | `list` = the order of the group. `least_used` = a new conversation starts on the account that took the fewest sends of the model in the last 24 hours (Qwen Code: of any model in the last 7 days, as its limit is weekly and the account's), or since its last limit when that is over. Without the record of sends (`QWEN_PROXY_SEND_LOG=0`, a file that cannot be read, a disk that takes over 1 s) the group's order is used |
+| `QWEN_PROXY_ROTATE_RETURN` | `0` | Bring a conversation that moved back to the group's first account once no limit of that account is known any more, with your next message (never between a tool call and its result); its whole history is then sent again. Only with `QWEN_PROXY_ROTATE_ORDER=list` |
 | `QWEN_PROXY_ROTATE_RESERVE` | `1` | `QWEN_CODE_RESERVE` counts as a limit, so the next account is used before anyone's reserve |
 | `QWEN_PROXY_HANDOFF` | `auto` | A conversation too long for the account that a limit sends it to, or for a smaller [backup model](#backup-models-and-refusals), goes on there with a summary of its earlier part. `auto` = `summarize` while `QWEN_PROXY_ROTATE` is on, else `off`. `summarize` also works with rotation off, for a smaller backup model. `off` = it stays and gets the limit error, or goes to the backup model as it is. Needs `QWEN_REUSE_CHATS` |
 
@@ -1664,7 +1675,7 @@ Errors use the OpenAI shape:
 | 409 | `reset_conflict` | Qwen answered the reset with 409 (as chat.qwen.ai does, its message is passed on) |
 | 415 | `unsupported_media_type` | The body is not declared `application/json` |
 | 429 | `rate_limit_exceeded` | Qwen's rate limit, after up to 3 attempts 2 s apart |
-| 429 | `quota_exhausted` | The account's chat limit is reached; `Retry-After` and the message say when it is back. Not retried, no backup model; another account may [take the turn](docs/ACCOUNTS.md#moving-at-a-limit) |
+| 429 | `quota_exhausted` | The account's chat limit is reached; `Retry-After` and the message say when it is back. Not retried, no backup model; another account may [take the turn](docs/ACCOUNTS.md#moving-at-a-limit). The error has `recovers_at`: when the limit is over (ISO time), null when Qwen did not say. In a stream that has begun, which has no `Retry-After`, too |
 | 429 | `model_quota_exhausted` | One model's limit is reached; the body adds `model` and `recovers_at`, with `Retry-After` (at most 900). That model is not sent turns until then, but for one every 15 minutes. For automatic switching set `QWEN_PROXY_FALLBACK_MODELS` (e.g. `qwen3.8-max`): a backup model then takes the turn and you get its answer; this 429 comes only when no backup answered ([Model limits](#usage-and-limits)). Mid-stream it is the stream's error frame |
 | 429 | `upload_quota_exhausted` | Qwen's daily file-upload limit is reached and the newest message holds a file that cannot go as text; the body adds `recovers_at` (approximate), with `Retry-After`. Not retried, no backup model ([Upload limit](#usage-and-limits)). Once a stream has begun it is the stream's error frame |
 | 500 | `internal_error` | A bug in qwen-proxy; the server log has one line about it, with the traceback at debug level |

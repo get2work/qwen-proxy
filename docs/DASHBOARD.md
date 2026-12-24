@@ -12,7 +12,7 @@ heartbeat, banners, shortcuts) and one module per tab. Every value from the serv
 page as text (`textContent` or text nodes); nothing sets `innerHTML`.
 
 - **Navigation.** A rail on the left groups the tabs: *Monitor* (Overview, Chat, Requests, Logs) and *Configure*
-  (Projects, Qwen chats, MCP, Models, Settings). The open tab is in the URL hash (`/ui#requests`), so a reload or a
+  (Accounts, Projects, Qwen chats, MCP, Models, Settings). The open tab is in the URL hash (`/ui#requests`), so a reload or a
   bookmark comes back to it. Below 900 px the rail becomes a bar across the top whose tabs scroll sideways (below 820 px
   only the open tab keeps its name beside its icon). The top bar shows the usage strip (Agent limit, chat limit, reset cards) and the
   update notice on every tab; the captcha and "not responding" banners sit under it.
@@ -23,6 +23,17 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   when it is solved, and then offers the next one that waits. `/ui#verify` is the default account's page; while that one
   needs nothing it shows whichever account does. So it is for an unknown id and for a viewer that is not shown the
   added accounts.
+- **Accounts.** The browser and [Qwen Code accounts](ACCOUNTS.md) with their state, group and current limits; the groups with their
+  accounts in order of use and their projects; and the latest moves. *New group*, *Edit* and *Delete* change the groups, the
+  arrow buttons the order, *Rename* and the switch an added account. Adding, signing in and removing open a Chrome or a login,
+  so they stay in the terminal: the page gives the exact command with a copy button. It reads `GET /ui/api/accounts` every 15 s
+  while it is open. A save first reads the group again and is refused when it was changed somewhere else, because it replaces the
+  whole group. The default accounts have no switch. With a damaged `accounts.json` the page shows what is wrong and changes nothing.
+- **Estimated chat usage.** The Usage dialog has a block *Chat usage, estimated*: for each model the messages and tokens
+  qwen-proxy sent since the last limit and, once enough full periods are recorded, how much of the limit that is. This is
+  always a range ("Estimate: 41% to 73% of the limit used"), drawn solid up to its lower end and hatched up to its upper one, with
+  its confidence and what it rests on; or "at least 36%", with the server's reason, when only the lower end is known. Before that it says
+  what is missing. The percentage of the *Agent limit* above it is Qwen's own.
 - **With several accounts** the usage strip, the Overview's *Weekly Agent limit* and the Usage dialog say that they are about the default account.
 - **Settings.** The limits that move a turn (`QWEN_PROXY_ROTATE_ON`) also have a checkbox each; they write the list into the text field, and *Save* stores it.
 - **Per-model limits.** Qwen can stop one model (say Qwen4-Max) while the account's chat limit and the other models
@@ -331,17 +342,39 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   refuses now, `[{"model", "exhausted", "recovers_at" (ISO or null), "seen_at", "message"}]`; empty, or absent on an
   older server, when none is (the page treats both the same). `uploads`: the daily file-upload limit,
   `{"exhausted", "recovers_at" (ISO, approximate, or null), "seen_at", "message"}`; the Usage dialog shows it.
+- `GET /ui/api/accounts` **(addition)** → `{"configured", "error", "rotation": {"on","captcha","order","return","events"}, "browser": [...],
+  "code": [...], "groups": [{"name","browser","code","projects","other_projects"}], "moves": [...]}`, times ISO in UTC, unknown values null.
+  A browser row: `{"id","label","default","enabled","running","signed_in","group","limits": [{"kind","model","since","until"}]}`; a Qwen Code
+  row has `logged_in`, `verified`, `linked_browser` and `weekly_left_pct` in place of `running` and `signed_in`. Limit kinds: chat, model, upload,
+  captcha, block, code_quota, code_rate, reserve. It starts no Chrome and asks Qwen nothing: `running` is true while a tab is attached, false for a
+  minute after a Chrome could not be started, else null; `signed_in` is what the last check said; `weekly_left_pct` is null when older than 30
+  minutes. After a restart `limits` is empty until a turn meets one again. `moves`: `{"time","request_id","route","model","from","to","reason","note"}`,
+  the newest 20 of the kept requests that are over. No email, path or token is in it.
+- `GET /ui/api/usage/estimate` **(addition)** → `{"recording","since","rows": [{"account","route","model","period_start","sends","prompt_tokens","tokens_complete",
+  "periods","limit","used_pct","at_least","confidence","reason"}]}`, web chat models only. `limit` is `{"sends": [low, high]|null, "prompt_tokens": ...}`; it and
+  `used_pct` are null, and `confidence` is "none", until the limit was reached often enough to learn it, and again when more was sent than it allowed. `limit` can be there with
+  `used_pct` null: while the limit holds, and when something since the last limit is not known. `confidence`: none or low, never more. `used_pct` is a range, never one number; with
+  `at_least` true only its low end says something (the high one is 100). `reason` is one or more whole sentences for the person, with times of the computer qwen-proxy runs on. `period_start` is since when `sends` counts: the end of the last limit, or 24 hours ago when that is later; null while the limit holds.
+- Callers that `/health` does not tell of the accounts get the default account only from these routes and from `usage/history`, and a fixed sentence in
+  `error`. `GET /ui/api/logs` and `/ui/api/logs/stream` are a 403 for them once there is an `accounts.json`, or was one since the server started; a stream that
+  is open then ends.
 - `GET /ui/api/usage/history?days=30` (1-180) → what `qwen-proxy usage history --json` prints **(addition)**, read from
   `sends.db`; no page shows it yet. `{"since","days","path","recording","accounts": [{"account","label","models","limits",
   "uploads"}]}`. A model has `route`, `model`, `sends`, `refused`, `unsure`, the token sums (null when Qwen reported none),
   `tokens_unknown`, `tokens_complete`, `chars`, `first` and `last`; a limit has `route`, `kind`, `model`, `times`,
-  `last_met`, `recovers_at` and `ended`, and for the chat, model and weekly limits `periods` and `since_then`.
+  `last_met`, `recovers_at` and `ended`, and for the chat, model and weekly limits `periods` and `since_then`. A web model also has `estimate`, the fields of a row of
+  `/ui/api/usage/estimate` without account, route and model.
 - `GET /ui/api/update` → `{"enabled","repo","installed": {"version","commit","short","kind","where"},"latest": {"sha","short","date","message"}|null,"behind","ahead","checked_at","error","command"}`
   from the last check **(addition)**; nothing is sent to GitHub.
 - `GET /ui/api/models` → as in the contract, each model with `"project": name|null` **(addition)**;
   `model@project` ids are listed while `QWEN_PROJECT_HEADER=1` and `QWEN_PROXY_LIST_PROJECT_MODELS=1`.
 
 ## Routes that start something, and write routes
+
+- `PUT /ui/api/accounts/groups/{name}` `{"browser": [ids], "code": [ids], "projects": [names], "other_projects": bool}` (all four), `DELETE` of the same path, and
+  `PATCH /ui/api/accounts/{id}` `{"label"?, "enabled"?}` **(addition)** → the new `GET /ui/api/accounts` object, with `"notice"`: a sentence about chats that stay
+  behind or a Chrome that stays open. 400: the body or a rule; 409: the account or group is gone, another command holds the file for 10 s, or accounts.json cannot be
+  used; 403 `account_forbidden` for callers that may not use the accounts.
 
 - `POST /ui/api/mcp/{name}/tools` (body `{}` or none) → `{"ok","tools": [{"name","description","allowed","auto"}],"error"}`.
   Starts the server, up to 20 s **(deviation: a GET in the first contract)**.
