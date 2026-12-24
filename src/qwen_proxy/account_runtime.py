@@ -495,7 +495,7 @@ class Runtimes:
         try:
             known = accounts.load()
         except ConfigError as exc:
-            return {"error": str(exc), BROWSER: [], CODE: []}
+            return {"error": str(exc).replace(str(accounts.accounts_path()), "accounts.json"), BROWSER: [], CODE: []}
         if not known:
             return None
         rows: dict[str, Any] = {BROWSER: [], CODE: []}

@@ -415,6 +415,8 @@ async function beat() {
   if (current === "verify") return;
   try {
     status.update(data);
+    const others = data.health?.accounts;
+    usage.setSeveral(Boolean(others?.browser?.length || others?.code?.length));
     tabs.mcp.updateEndpoint(data.health?.mcp_url);
     const version = data.server?.version ?? getVersion();
     if (version) setText(versionNode, `v${version}`);

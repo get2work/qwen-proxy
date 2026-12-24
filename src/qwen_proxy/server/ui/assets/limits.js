@@ -157,18 +157,34 @@ export function watchWebCooldown(remaining, render) {
 
 // Countdown spans on the page; one that has left the page is dropped at the next tick.
 const live = new Set();
+const paused = new Set(); // tabs that were left: their spans stay but need no timer
 let stopLive = null;
 
 function tickLive() {
   const now = Date.now();
+  let shown = 0;
   for (const item of live) {
-    if (item.node.isConnected) setText(item.node, item.text(now));
-    else live.delete(item);
+    if (!item.node.isConnected) live.delete(item);
+    else if (![...paused].some((tab) => tab.contains(item.node))) {
+      setText(item.node, item.text(now));
+      shown++;
+    }
   }
-  if (!live.size && stopLive) {
+  if (!shown && stopLive) {
     stopLive();
     stopLive = null;
   }
+}
+
+export function pauseLive(tab) {
+  paused.add(tab);
+  tickLive();
+}
+
+export function resumeLive(tab) {
+  if (!paused.delete(tab) || !live.size) return;
+  stopLive ??= everySecond(tickLive);
+  tickLive();
 }
 
 /** A span whose text is text(now), redrawn every second while it is on the page (the text only, no motion). */

@@ -60,3 +60,17 @@ export function ring({ size = 112, stroke = 10, label = "" } = {}) {
     },
   };
 }
+
+let hatchSeq = 0;
+
+/** A bar from 0 to 100 for a value known only as a range: solid up to `low`, hatched from there to `high`. */
+export function rangeBar(low, high, label) {
+  const [from, to] = [low, high].map((n) => Math.max(0, Math.min(100, Number(n) || 0)));
+  const svg = node("svg", { class: "range-bar", width: "100%", height: 12, role: "img", "aria-label": label });
+  const hatch = node("pattern", { id: `range-hatch-${++hatchSeq}`, width: 6, height: 6, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)" });
+  hatch.append(node("rect", { class: "range-soft", width: 6, height: 6 }), node("rect", { class: "range-stripe", width: 2, height: 6 }));
+  svg.append(hatch, node("rect", { class: "range-track", width: "100%", height: 12 }),
+    node("rect", { class: "range-low", width: `${from}%`, height: 12 }),
+    node("rect", { x: `${from}%`, width: `${to - from}%`, height: 12, fill: `url(#${hatch.getAttribute("id")})` }));
+  return svg;
+}

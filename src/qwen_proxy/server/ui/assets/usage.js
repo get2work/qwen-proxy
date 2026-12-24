@@ -6,6 +6,7 @@ import { el, fill, setText, setTitle, badge, none, fmtInt, fmtFull, plural, copy
 import { openDialog } from "./dialog.js";
 import { ring } from "./charts.js";
 import { icon } from "./icons.js";
+import { createEstimate } from "./estimate.js";
 import { modelLimits, limitName, limitSummary, backText, anyDue, everySecond, liveText } from "./limits.js";
 
 const POLL_MS = 60000;
@@ -88,6 +89,10 @@ export function createUsage(slot) {
   const bar = meter(0, "Weekly Agent limit left");
   const pct = el("span", { class: "usage-pct num" });
   const resets = el("span", { class: "usage-resets num" });
+  const leftWord = el("span", { class: "usage-left", text: "left", hidden: true });
+  // Everything here is about the default account: said once there are others.
+  let several = false;
+  const accountNode = el("span", { class: "usage-label usage-account", text: "default", hidden: true });
   const planNode = el("span", { class: "usage-plan" });
   const creditsNode = el("span", { class: "usage-credits num" });
   const cardsBadge = el("span", { class: "badge badge-outline usage-cards usage-wide", hidden: true });
@@ -101,8 +106,9 @@ export function createUsage(slot) {
   const modelPill = el("span", { class: "usage-model", hidden: true },
     el("span", { class: "usage-dot", "aria-hidden": "true" }), modelWhat, modelWhen);
   const strip = el("button", { class: "usage-strip", type: "button", "aria-haspopup": "dialog", onclick: openPanel },
+    accountNode,
     el("span", { class: "usage-agent-block" },
-      el("span", { class: "usage-label", text: "Agent limit" }), el("span", { class: "usage-agent-line" }, pct, bar), resets),
+      el("span", { class: "usage-label", text: "Agent limit" }), el("span", { class: "usage-agent-line" }, pct, leftWord, bar), resets),
     el("span", { class: "usage-sep", "aria-hidden": "true" }),
     chatPill,
     modelSep, modelPill,
@@ -125,6 +131,9 @@ export function createUsage(slot) {
     const left = percent(agent);
     bar.value = left ?? 0;
     setText(pct, left === null ? (data ? "n/a" : "...") : `${left}%`);
+    accountNode.hidden = !several;
+    leftWord.hidden = !several || left === null;
+    strip.classList.toggle("says-left", !leftWord.hidden);
     const until = fmtUntil(agent?.resets_at);
     setText(resets, until ? `resets in ${until}` : "");
     const credits = data?.credits;
@@ -157,8 +166,8 @@ export function createUsage(slot) {
     }
     if (limits.length) parts.push("other models still work");
     if (failure) parts.push(`not updated: ${failure}`);
-    setTitle(strip, `${parts.join("; ")}. Open the usage details.`);
-    strip.setAttribute("aria-label", `Usage: ${parts.join("; ")}`);
+    setTitle(strip, `${several ? "Default account: " : ""}${parts.join("; ")}. Open the usage details.`);
+    strip.setAttribute("aria-label", `Usage${several ? " of the default account" : ""}: ${parts.join("; ")}`);
   }
 
   // ---- details: the dialog and the Status tab show the same ----
@@ -190,6 +199,7 @@ export function createUsage(slot) {
       const uploads = data.uploads ?? {};
       const left = percent(agent);
       fill(kv,
+        several ? [el("dt", { text: "Account" }), el("dd", {}, "default", el("span", { class: "muted", text: "; nothing here is about the others" }))] : null,
         el("dt", { text: "Plan" }), el("dd", {}, plan ? [TIERS[plan.tier] ?? plan.tier, plan.expires ? el("span", { class: "muted", text: `, renews or ends ${fmtFull(plan.expires)}` }) : null] : none("unknown")),
         el("dt", { text: "Agent limit" }), el("dd", { class: "usage-agent" }, agent
           ? [meter(left, "Weekly Agent limit left"), ` ${left === null ? "unknown" : `${left}% left`}`,
@@ -305,12 +315,15 @@ export function createUsage(slot) {
   function openPanel() {
     openDialog("Usage and limits", (dlg) => {
       const view = details();
+      const estimate = createEstimate();
+      view.node.insertBefore(estimate.node, view.node.querySelector(".usage-columns"));
+      estimate.load();
       const note = el("span", { class: "inline-note", "aria-live": "polite" });
       const refresh = el("button", { class: "btn", type: "button", text: "Read again" });
       refresh.addEventListener("click", async () => {
         refresh.disabled = true;
         setText(note, "Reading");
-        await load({ force: true });
+        await Promise.all([load({ force: true }), estimate.load()]);
         setText(note, failure ? `Not updated: ${failure}` : "");
         refresh.disabled = false;
       });
@@ -409,11 +422,12 @@ export function createUsage(slot) {
       el("h3", { id: "hero-models-title", class: "hero-models-title", text: "Model limits" }),
       el("span", { class: "hero-models-note", text: "Qwen refuses these models until their reset; the others and the chat limit still work." })),
     heroModelList);
+  const heroTitle = el("h2", { id: "hero-title", class: "hero-title" });
   const hero = el("section", { class: "hero card", "aria-labelledby": "hero-title" },
     el("div", { class: "hero-gauge" }, gauge.node,
       el("div", { class: "hero-gauge-text" }, heroPct, heroUnit)),
     el("div", { class: "hero-main" },
-      el("div", { class: "hero-head" }, el("h2", { id: "hero-title", class: "hero-title", text: "Weekly Agent limit" }), heroLow),
+      el("div", { class: "hero-head" }, heroTitle, heroLow),
       heroResets,
       el("p", { class: "hero-note", text: "Shared by Qwen Code, Agent, Coder and Deep Research. Ordinary chat has its own limit." }),
       el("div", { class: "hero-actions" }, heroRefresh,
@@ -425,6 +439,7 @@ export function createUsage(slot) {
   function renderHero() {
     const agent = data?.agent;
     const left = percent(agent);
+    setText(heroTitle, several ? "Weekly Agent limit, default account" : "Weekly Agent limit");
     gauge.update(left ?? NaN, tone(agent, left));
     gauge.node.parentElement.className = `hero-gauge${tone(agent, left) ? ` is-${tone(agent, left)}` : ""}`;
     setText(heroPct, left === null ? (data ? "n/a" : "...") : `${left}%`);
@@ -464,6 +479,12 @@ export function createUsage(slot) {
     section, hero, open: openPanel, reload: () => load({ force: true }), refresh: () => load(),
     /** The models Qwen refuses now (limits.js modelLimits). */
     limits: () => limits,
+    /** Whether there are accounts besides the default one, which everything here is about. */
+    setSeveral(value) {
+      if (several === value) return;
+      several = value;
+      changed();
+    },
     /** listener() after every read; returns a function that stops it. */
     onChange(listener) {
       listeners.add(listener);

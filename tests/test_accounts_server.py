@@ -128,7 +128,8 @@ async def test_a_broken_file_stops_the_added_accounts_and_the_default_only_if_it
     assert said in refused(await ask(world.http, "work"), 503, "accounts_unreadable")
     assert (await ask(world.http)).status_code == default
     assert sent(world) == (int(default == 200), 0, 0)
-    assert said in (await world.http.get("/health")).json()["accounts"]["error"]
+    told = (await world.http.get("/health")).json()["accounts"]["error"]
+    assert said in told and "accounts.json" in told and str(accounts.accounts_path().parent) not in told
 
 
 async def test_the_header_may_be_sent_once(world):

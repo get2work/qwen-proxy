@@ -333,7 +333,7 @@ def _setting_row(spec: SettingSpec, settings: Settings, stored: dict[str, str]) 
         default_value = spec.default_value()
         default = format_value(spec, default_value) if default_value is not None else None
     return {
-        "key": spec.key, "label": _label(spec.key), "help": spec.help,
+        "key": spec.key, "label": spec.label or _label(spec.key), "help": spec.help,
         "kind": "str" if spec.kind in ("path", "float") else spec.kind, "value": shown, "source": source,
         "default": default, "restart": spec.key in _RESTART, "overridden": source in ("flag", "env", ".env"),
         "locked": spec.key in LOCKED, "input": spec.input_type,

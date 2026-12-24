@@ -3,6 +3,7 @@
 
 import { get, post } from "./api.js";
 import { ASSISTANCE, lockedSetup } from "./assistance.js";
+import { ROTATE_ON, eventChoices } from "./rotation.js";
 import { el, setText, setBadge, stateBox, fmtTime, fill, copyText } from "./dom.js";
 
 // Sources that win over the config file the dashboard writes: [badge, note].
@@ -162,6 +163,7 @@ export function createSettings(panel, { code = null } = {}) {
       if (event.key === "Escape" && isDirty(row)) {
         event.preventDefault();
         row.field.value = row.input === "secret" ? "" : row.original;
+        row.choices?.sync();
         showHint(row);
         markDirty(row);
       }
@@ -173,7 +175,10 @@ export function createSettings(panel, { code = null } = {}) {
       return el("div", { class: "setting-row" }, row.field, row.save, row.clear);
     }
     const unit = row.input === "number" && s.unit ? el("span", { class: "setting-unit", text: s.unit }) : null;
-    return el("div", { class: "setting-row" }, row.field, unit, row.save);
+    const line = el("div", { class: "setting-row" }, row.field, unit, row.save);
+    if (s.key !== ROTATE_ON) return line;
+    row.choices = eventChoices(row.field, s.label || s.key, () => markDirty(row));
+    return [row.choices.node, line];
   }
 
   function lockedControl(row) {
@@ -322,6 +327,7 @@ export function createSettings(panel, { code = null } = {}) {
     row.original = value;
     if (!wasDirty) row.field.value = value;
     if (row.input !== "select") row.field.placeholder = s.placeholder ?? "";
+    row.choices?.sync();
     showHint(row);
     syncSave(row);
   }
@@ -387,6 +393,7 @@ export function createSettings(panel, { code = null } = {}) {
       if (row.clear) row.clear.disabled = false;
       if (row.input === "toggle") setText(row.state, row.field.checked ? "On" : "Off");
       else syncSave(row);
+      row.choices?.sync();
       if (row.message.className === "setting-msg inline-error" && row.input !== "toggle") row.field.focus();
     }
   }
@@ -478,14 +485,14 @@ export function createSettings(panel, { code = null } = {}) {
   }
 
   function goToGroup(name) {
-    const group = [...groupsNode.children].find((node) => node.dataset.name === name);
+    const group = [...groupsNode.children].find((node) => node.dataset.name === name) ?? rows.get(name)?.node.closest(".group");
     if (!group) return;
     if (group.hidden || (name === ASSISTANCE && (search.value || changedOnly.checked))) clearFilter();
     group.scrollIntoView({ block: "start" });
     group.querySelector(".group-title").focus({ preventScroll: true });
   }
 
-  /** Shows the group named `name`: switches to the Settings tab (its show() loads the page), then scrolls to it. */
+  /** Shows the group named `name`, or the one with the setting of that key: switches to the Settings tab (its show() loads the page), then scrolls to it. */
   function reveal(name) {
     wanted = name;
     if (location.hash === "#settings") load(true);

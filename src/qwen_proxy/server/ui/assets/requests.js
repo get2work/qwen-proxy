@@ -5,6 +5,7 @@ import { el, setText, setTitle, setBadge, stateBox, trunc, none, poller, fmtTime
 import { icon } from "./icons.js";
 import { sparkline } from "./charts.js";
 import { rowLimit, limitName } from "./limits.js";
+import { movesOf, movesDetail, learnFor, nameOf, requestAccount } from "./rotation.js";
 
 // [label, class, sort key]: a sort key makes the header a button that sorts by it.
 const COLUMNS = [
@@ -347,6 +348,8 @@ export function createRequests(panel) {
       const route = ROUTE[req.backend]?.[1] ?? req.backend;
       items.push(["Route", req.backend_reason ? `${route}: ${req.backend_reason}` : route]);
     }
+    const account = requestAccount(req);
+    if (account) items.push(["Account", account]);
     if (req.tab) items.push(["Qwen tab at send", tabText(req.tab)]);
     const t = req.timing;
     if (t) {
@@ -378,6 +381,8 @@ export function createRequests(panel) {
         ": Qwen refuses this model until its reset; the other models and the chat limit are not affected"]]);
     }
     if (req.upload_limit) items.push(["Upload limit", uploadLimitDetail(req.upload_limit)]);
+    const moves = movesOf(req);
+    if (moves.length) items.push(["Moved", movesDetail(moves)]);
     if (req.error) items.push(["Error", el("div", { class: "err-text", text: req.error })]);
     return el("dl", { class: "details" }, items.map(([label, value]) => [el("dt", { text: label }), el("dd", {}, value)]));
   }
@@ -444,7 +449,7 @@ export function createRequests(panel) {
     const text = search.value.trim().toLowerCase();
     if (!text) return true;
     return [req.endpoint, req.model, req.model_used, req.project, req.error, req.chat, req.backend, String(req.status),
-      stallsOf(req.timing) ? "stalled" : null, rowLimit(req) ? "model limit" : null]
+      stallsOf(req.timing) ? "stalled" : null, rowLimit(req) ? "model limit" : null, movesOf(req).length ? "moved" : null]
       .some((value) => value && String(value).toLowerCase().includes(text));
   }
 
@@ -562,7 +567,8 @@ export function createRequests(panel) {
         row = makeRow(req);
         rows.set(id, row);
       }
-      const json = JSON.stringify(req);
+      // With the names in it: a renamed or removed account changes details that are open.
+      const json = JSON.stringify([req, requestAccount(req), movesOf(req).map((move) => [nameOf(move.from), nameOf(move.to)])]);
       if (json !== row.json) {
         row.data = req;
         row.json = json;
@@ -585,10 +591,13 @@ export function createRequests(panel) {
     applyFilter();
   }
 
+  let latest = []; // what the last read brought
+
   async function load() {
     try {
       const data = await get("/requests?limit=200");
       const list = Array.isArray(data.requests) ? data.requests : [];
+      latest = list;
       hasData = true;
       if (!list.length) {
         render([]);
@@ -601,6 +610,8 @@ export function createRequests(panel) {
         wrap.hidden = false;
         foot.hidden = false;
         render(list);
+        learnFor(list.flatMap((req) => [req?.account, ...movesOf(req).flatMap((move) => [move.from, move.to])]).filter(Boolean))
+          .then((learned) => learned && render(latest));
       }
       setText(updated, `Updated ${fmtTime(new Date())}`);
     } catch (error) {

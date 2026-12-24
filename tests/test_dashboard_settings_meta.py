@@ -77,6 +77,13 @@ def test_every_setting_has_an_input_and_the_metadata_of_its_kind():
     assert {key for key in ON_OFF if rows[key]["input"] != "toggle"} == set()
 
 
+def test_a_setting_shows_its_label_and_without_one_a_name_made_from_its_key():
+    with serve() as http:
+        rows = rows_of(http.get("/ui/api/settings").json())
+    assert (rows["QWEN_PROXY_ROTATE"]["label"], rows["QWEN_PROXY_ROTATE_ON"]["label"]) == ("Move at a limit", "Which limits")
+    assert SPECS_BY_KEY["QWEN_REUSE_CHATS"].label is None and rows["QWEN_REUSE_CHATS"]["label"] == "Reuse chats"
+
+
 @pytest.mark.parametrize("spec", SELECTS, ids=lambda s: s.key)
 def test_a_select_offers_labelled_choices_with_hints_and_its_default(spec):
     with serve() as http:

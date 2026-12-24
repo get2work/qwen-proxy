@@ -133,6 +133,11 @@ class SettingSpec:
         return self.default_factory() if self.default_factory else self.default
 
     @property
+    def label(self) -> str | None:
+        """The setting's name on a settings page; None: one made from its key."""
+        return _LABELS.get(self.key)
+
+    @property
     def is_secret(self) -> bool:
         return self.kind == "secret"
 
@@ -265,6 +270,17 @@ def _check_project_names(value: str | tuple[str, ...] | Mapping[str, str] | None
         if name:
             check_project_name(name)
 
+
+# Names for settings whose key says too little (SettingSpec.label).
+_LABELS = {
+    "QWEN_PROXY_ROTATE": "Move at a limit",
+    "QWEN_PROXY_ROTATE_ON": "Which limits",
+    "QWEN_PROXY_ROTATE_CAPTCHA": "At a captcha",
+    "QWEN_PROXY_ROTATE_ORDER": "Order of the accounts",
+    "QWEN_PROXY_ROTATE_RETURN": "Go back to the first account",
+    "QWEN_PROXY_ROTATE_RESERVE": "Count Qwen Code's reserve as a limit",
+    "QWEN_PROXY_HANDOFF": "Conversations too long to move",
+}
 
 SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("QWEN_API_KEY", "secret", "api_key",
