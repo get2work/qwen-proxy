@@ -68,7 +68,9 @@ def settings():
     return settings
 
 
-async def test_only_first_handoff_per_episode(settings, publisher):
+async def test_only_first_handoff_per_episode(settings, publisher, monkeypatch):
+    monkeypatch.setattr(FakePage, "target_id", "tab", raising=False)      # the same one for every page object
+
     async def waiter():
         await captcha.wait_for_human(FakePage(["puzzle", "puzzle", None]))
 

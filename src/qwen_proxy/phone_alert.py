@@ -62,19 +62,21 @@ async def send(settings: Settings, account: WebAccount | None = None, *, test: b
         return False
 
 
-def schedule(settings: Settings, account: WebAccount | None = None, *, login: bool = False) -> None:
-    """Detach from the waiter and its request context, including on cancellation."""
+def schedule(settings: Settings, account: WebAccount | None = None, *, login: bool = False) -> asyncio.Task[bool] | None:
+    """Detach from the waiter and its request context, including on cancellation. The task is True once the alert was taken;
+    None: there is none to send."""
     if not getattr(settings, "ntfy_url", ""):
-        return
+        return None
     work = send(settings, account, login=login)
     try:
         task = contextvars.Context().run(asyncio.create_task, work)
     except Exception:
         work.close()
         log.warning("Could not schedule phone notification")
-        return
+        return None
     _tasks.add(task)
     task.add_done_callback(_tasks.discard, context=contextvars.Context())
+    return task
 
 
 async def close() -> None:

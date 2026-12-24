@@ -373,8 +373,9 @@ async def test_a_login_for_the_person_counts_like_a_captcha(windows):
 async def test_one_account_is_as_before(windows):
     w = windows
     waits = [w.default.wait(), w.default.wait()]
-    await until(lambda: w.raised == ["default", "default"])               # each request raises it, at once
-    assert FRONT._task is None and w.default.sent.count("Page.bringToFront") == 2
+    await until(lambda: w.raised == ["default"])                          # once for both, at once
+    await settle()
+    assert w.raised == ["default"] and FRONT._task is None and w.default.sent.count("Page.bringToFront") == 1
     w.default.kind = None
     await asyncio.gather(*waits)
 

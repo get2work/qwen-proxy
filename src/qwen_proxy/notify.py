@@ -94,13 +94,13 @@ async def focus_chrome(page: CDPPage, *, asked: bool = False) -> None:
         await bring_forward(page, asked=asked)
 
 
-async def bring_forward(page: CDPPage, *, asked: bool = False) -> bool:
-    """Restore a minimised Chrome window, bring the tab forward, then ask the OS to focus it. Unless ``asked``, it stops when
-    another window took the front meanwhile. False when the OS is known not to have done it."""
+async def bring_forward(page: CDPPage, *, asked: bool = False) -> bool | None:
+    """Restore a minimised Chrome window, bring the tab forward, then ask the OS to focus it. False when the OS is known not to
+    have done it. Unless ``asked``, it stops when another window took the front meanwhile: None."""
     try:
         info = await page.send("Browser.getWindowForTarget", timeout=5)
         if not (asked or FRONT.holds(page)):
-            return True
+            return None
         window_id = info.get("windowId")
         if window_id is not None and (info.get("bounds") or {}).get("windowState") == "minimized":
             await page.send("Browser.setWindowBounds", {"windowId": window_id, "bounds": {"windowState": "normal"}}, timeout=5)
@@ -112,17 +112,20 @@ async def bring_forward(page: CDPPage, *, asked: bool = False) -> bool:
     with contextlib.suppress(Exception):
         title = str(await page.evaluate("document.title", await_promise=False, timeout=5) or "")
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_focus_in_order, title, page, asked), _FOCUS_OS_TIMEOUT) is not False
+        raised = await asyncio.wait_for(asyncio.to_thread(_focus_in_order, title, page, asked), _FOCUS_OS_TIMEOUT)
     except Exception:
         log.debug("OS focus failed", exc_info=True)
         return False
+    if raised:
+        FRONT.came(page)
+    return raised
 
 
-def _focus_in_order(title: str, page: CDPPage, asked: bool) -> bool:
+def _focus_in_order(title: str, page: CDPPage, asked: bool) -> bool | None:
     """One window after the other: the one somebody clicked for must end up on top of one that was just being raised."""
     mine = _raising.acquire(timeout=_FOCUS_OS_TIMEOUT)
     try:
-        return _focus_os_window(title, page) if asked or FRONT.holds(page) else True
+        return _focus_os_window(title, page) is not False if asked or FRONT.holds(page) else None
     finally:
         if mine:
             _raising.release()

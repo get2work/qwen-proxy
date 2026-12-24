@@ -48,7 +48,7 @@ from . import accounts, captcha, cdp, tab_state, timing as timings, waits
 from .account_runtime import DEFAULT_WEB, DefaultWeb, WebAccount
 from .apikey import REFRESH_MARGIN, jwt_expiry, refusal_details, refusal_text
 from .breaker import BREAKER
-from .captcha import AGAIN, _NoCaptchaAppeared, block_error, clear_block, is_challenge, visible_captcha, wait_for_human
+from .captcha import AGAIN, _NoCaptchaAppeared, block_error, clear_block, is_challenge, look_again, visible_captcha, wait_for_human
 from .cdp import DEFAULT_PORT, CDPPage
 from .contracts import (
     MEMBER_HOST,
@@ -783,6 +783,7 @@ class BrowserTransport:
             await self._await_baxia(page)
             self._note_tab(url)
             await self._pace()
+            await look_again(page)
         await self._call(page, "start", args)
 
     async def _check_block(self, page: CDPPage) -> None:

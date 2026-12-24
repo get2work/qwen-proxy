@@ -51,6 +51,7 @@ class Front:
         """Forget everything (tests)."""
         self._waiting: dict[Any, CDPPage] = {}  # account -> its page, first come first; the one in front too
         self._front: Any = _NOBODY
+        self._last: Any = _NOBODY  # whose window came forward last, needed or not
         self._task: asyncio.Future[None] | None = None
 
     def claim(self, page: CDPPage, *, asked: bool = False) -> bool:
@@ -75,6 +76,17 @@ class Front:
     def holds(self, page: CDPPage) -> bool:
         """Whether no other window took the front since ``page`` claimed it. Any thread may ask."""
         return self._front is _NOBODY or self._front is _account(page)
+
+    def came(self, page: CDPPage) -> None:
+        """The window of ``page`` came forward, in its turn or for a click: the person has been led there."""
+        from . import captcha
+
+        self._last, state = _account(page), captcha._state(page)
+        state._window.at, state._window.reached = state._clock(), True
+
+    def covered(self, page: CDPPage) -> bool:
+        """Whether another account's window came forward since the one of ``page`` did."""
+        return self._last is not _NOBODY and self._last is not _account(page)
 
     def _turn(self) -> Any:
         """Whose window should be in front: the one that is there, unless it is over or another one can be solved and it
@@ -102,15 +114,18 @@ class Front:
                 continue
             self._front = turn
             for _ in range(2):  # once more when it fails; oftener would keep taking the focus from the person
-                if self._turn() is not turn or not notify.focus_enabled() or await self._raised(turn):
+                if self._turn() is not turn or not notify.focus_enabled() or await self._raised(turn) is not False:
                     break
                 await asyncio.sleep(_POLL)
 
-    async def _raised(self, account: Any) -> bool:
-        from . import notify
+    async def _raised(self, account: Any) -> bool | None:
+        from . import captcha, notify
 
+        page = self._waiting[account]
+        state, task = captcha._state(page), asyncio.ensure_future(notify.bring_forward(page))
+        state._window.start(task, state._clock())  # a request that comes meanwhile starts no second one
         with contextlib.suppress(Exception):
-            return await asyncio.wait_for(notify.bring_forward(self._waiting[account]), _FOCUS_TIMEOUT)
+            return await asyncio.wait_for(task, _FOCUS_TIMEOUT)
         return False
 
 

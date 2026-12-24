@@ -16,6 +16,7 @@ from qwen_proxy.account_runtime import RUNTIMES
 from qwen_proxy.accounts import DEFAULT, Group
 from qwen_proxy.breaker import BREAKER
 from qwen_proxy.errors import CaptchaRequired, ModelQuotaExhausted, QuotaExhausted
+from qwen_proxy.front_window import FRONT
 from test_accounts_server import ask, refused
 from test_b_browser import CHALLENGE, Resp, quiet_captcha  # noqa: F401  (autouse fixture)
 from test_b_captcha import FakePage
@@ -155,7 +156,7 @@ async def test_after_the_wait_the_captcha_is_only_kept_again_and_gives_the_windo
     nobody_else(left, "stopped")
     minutes(monkeypatch, 1.5 if ends == "time over" else 60.0)
     turns = [turn(left, "one"), turn(left, "two")]
-    await until(lambda: left.state._attending == 2 and len(left.posts) == 2)
+    await until(lambda: left.state._attending == 2 and led(left) == TWICE)
     if ends == "time over":
         for reply in [await t for t in turns]:
             assert "in the Chrome of account work" in refused(reply, 503, "captcha_required")
@@ -177,6 +178,12 @@ async def test_after_the_wait_the_captcha_is_only_kept_again_and_gives_the_windo
         return
     assert left.state.left_over and left.state._keeper is not None and (await waiting(left))[1] == [ID_A]
     minutes(monkeypatch, 60.0)
+    back = turn(left, "back")                                                         # so soon it only sounds
+    await sounding(left)
+    assert led(left) == TWICE
+    back.cancel()
+    await asyncio.gather(back, return_exceptions=True)
+    monkeypatch.setattr(left.state, "_clock", lambda: time.time() + captcha._TELL_EVERY)
     stays(left.b)                                                                     # another captcha gets the front at once
     other = turn(left, "for home", {"X-Qwen-Account": "home"})
     await until(lambda: left.raised[-1] == "b")
@@ -216,6 +223,7 @@ def told(monkeypatch):
 
     async def focus(page, **how) -> None:
         raised.append(page)
+        FRONT.came(page)
 
     notify.set_focus(True)
     monkeypatch.setattr(notify, "focus_chrome", focus)
@@ -256,5 +264,6 @@ async def test_a_captcha_whose_tab_went_is_kept_in_the_new_one(told, monkeypatch
     second = asyncio.create_task(wait(pages[1], 0.6))
     await until(lambda: pages[1] in raised)
     assert state._kept_on is pages[1] and state.pending
+    await wait(pages[1], 0.3)                                                         # one more there
     await second
-    assert raised == pages and state.pending and state._waiters == 1
+    assert told == (pages, [1, 1]) and state.pending and state._waiters == 1

@@ -561,6 +561,8 @@ qwen-proxy config set QWEN_PROXY_BROWSER_PATH "C:\Program Files\BraveSoftware\Br
 
 By default qwen-proxy leaves every captcha to you. When Qwen shows one in the tab, qwen-proxy brings the browser window to the front, beeps every 30 s, and waits up to 3 minutes for you to solve it. Then it continues the request.
 
+A client that gives up and asks again meets the same captcha. The beep then goes on, but the window comes forward and your phone is alerted only once in 3 minutes. What did not get through is tried again when a client comes back, and every 15 s while one waits. A new captcha, or one on another account, does both at once.
+
 With [several accounts](docs/ACCOUNTS.md) it raises the Chrome of the account that needs you. When two need you at once, the first stays in front, and the next follows when that one is solved or its time is over. A hard block, which nobody can solve right away, gives way to a captcha and never covers one by itself. **Show the browser** on the dashboard brings its account's Chrome forward at once, whatever is in front.
 
 | Setting | Default | What it does |
@@ -592,7 +594,7 @@ With several accounts the page names the account it is about and lists the other
 
 #### Mobile alerts with ntfy
 
-Get a **CAPTCHA needed** alert when the web route is waiting for manual verification, and a **Login needed** alert when [automatic login](#logging-back-in) leaves a login to you. Alerts are off by default. The ntfy provider receives the alert and its metadata, including the private destination URL if present, but no login credentials, session data or screenshots.
+Get a **CAPTCHA needed** alert when the web route is waiting for manual verification, and a **Login needed** alert when [automatic login](#logging-back-in) leaves a login to you. Alerts are off by default. The ntfy provider receives the alert and its metadata, including the private destination URL if present, but no login credentials, session data or screenshots. The same captcha sends one alert in 3 minutes, however often clients ask again. An alert that the service did not take is sent again.
 
 1. Generate an unguessable topic name locally: `python -c "import secrets; print(secrets.token_hex(24))"`. **Keep it secret.** Public ntfy topics have no access control: anyone who knows the name can read or publish alerts.
 2. Subscribe to that same topic on your phone using `ntfy.sh` or your own HTTPS ntfy server:
@@ -611,7 +613,7 @@ Get a **CAPTCHA needed** alert when the web route is waiting for manual verifica
 When Qwen shows a captcha in the tab, qwen-proxy:
 
 - with `QWEN_PROXY_CAPTCHA_SOLVE=1` only, and only for the slider captcha, first drags the slider itself, once (`QWEN_PROXY_CAPTCHA_SOLVE_ATTEMPTS=2` allows a second drag after the slider snapped back or said it failed). It presses nothing but the slider handle and never types. When the slider passes, the page sends the waiting request again by itself. When it does not, or the captcha is another kind, qwen-proxy goes on as below, as if the solver were off (a hard block is different, see below),
-- brings the browser window to the front (`QWEN_PROXY_CAPTCHA_FOCUS`, or `--no-captcha-focus` to turn it off),
+- brings the browser window to the front (`QWEN_PROXY_CAPTCHA_FOCUS`, or `--no-captcha-focus` to turn it off). For the same captcha it does so again after 3 minutes, or when a client comes back and the window of another account came forward since,
 - beeps, and repeats the beep every 30 s (`QWEN_PROXY_CAPTCHA_SOUND`, or `--no-captcha-sound`),
 - waits up to 3 minutes for you to solve it, then continues the request.
 
