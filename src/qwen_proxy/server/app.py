@@ -40,7 +40,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import UploadFile
 
 from .. import accounts, ending, phone_alert
-from ..account_runtime import DEFAULT_WEB, RUNTIMES, Chosen, CodeRuntime, not_for_this_caller, web_of
+from ..account_runtime import DEFAULT_WEB, RUNTIMES, Chosen, CodeRuntime, WebAccount, not_for_this_caller, web_of
 from ..attachments import check_messages
 from ..contracts import (
     ASPECT_RATIOS,
@@ -82,8 +82,10 @@ from ..errors import (
 from ..mcp.http import McpEndpoint, endpoint_url
 from ..mlx_support import MLX, MLX_HEADER
 from ..models import DEFAULT_MODEL, FALLBACK_MODELS, ModelRef, expand_variants, parse_model_id, project_variants
+from ..projects import ProjectRef
+from ..rotation import Ask, Member
 from ..settings import check_settings, display_url, get_settings
-from . import eventlog
+from . import eventlog, moving
 from .dashboard import install_dashboard
 from .errors import install_handlers, sse_error_frame
 from .eventlog import note
@@ -235,12 +237,13 @@ def _image_source(value: str) -> UploadSource:
 # Account, login, refresh and projects
 
 
-def _trusted_caller(request: Request) -> bool:
+def _trusted_caller(request: Request, *, reads: bool = False) -> bool:
+    """``reads``: nothing is changed, so an address typed into a local browser counts too."""
     from ..mcp.http import _local_request
     from ..wireguard import trusted
 
     settings = get_settings()
-    return _local_request(request.scope, settings.port) or trusted(request.scope, settings)
+    return _local_request(request.scope, settings.port, typed=reads) or trusted(request.scope, settings)
 
 
 async def _once_readable(call: Callable[[], T]) -> T:
@@ -315,8 +318,6 @@ def _grouped(request: Request, own_key: bool, default_chat: bool, ref: ModelRef 
     """The accounts of a request that names none: its group's (``X-Qwen-Group``, else the one its project is in, else the
     one for other projects), or the default account's without a group. ``own_key``: a login of the caller's own is in no
     group. ``default_chat``: it goes on in a chat of the default account, which only that login has."""
-    from ..projects import project_from_request
-
     asked = bool(request.headers.getlist("x-qwen-group"))
     may_choose = _trusted_caller(request)
     if asked and not may_choose:  # before anything is looked up: the answer is the same whether the group exists
@@ -343,8 +344,7 @@ def _grouped(request: Request, own_key: bool, default_chat: bool, ref: ModelRef 
         if group is not None and accounts.DEFAULT not in group.browser:
             raise AccountConflict(f"the chat belongs to the default account, which is not in group {group.name}")
         return RUNTIMES.choose(None)
-    project = None if ref is None else project_from_request(
-        header=request.headers.get("x-qwen-project"), suffix=ref.project, messages=messages, settings=get_settings())
+    project = None if ref is None else _asked_project(request, ref, messages)
     mine = known.group_of(project.name) if project is not None else None
     if group is not None and mine is not None and mine is not group:
         raise AccountConflict(f"project {project.name} is in group {mine.name}, not {group.name}")  # type: ignore[union-attr]
@@ -434,21 +434,26 @@ async def _with_refresh(login: _Login, backend: ChatBackend, call: Callable[[str
     return await call(login.token)
 
 
-async def _resolve_project(
-    request: Request, ref: ModelRef, messages: list[Message], login: _Login, backend: ChatBackend,
-) -> str | None:
-    """Project id for this request, or None (spec §6). Errors here are 400s before any output."""
+def _asked_project(request: Request, ref: ModelRef, messages: list[Message]) -> ProjectRef | None:
     from ..projects import project_from_request
 
+    return project_from_request(
+        header=request.headers.get("x-qwen-project"), suffix=ref.project, messages=messages, settings=get_settings(),
+    )
+
+
+async def _look_up_project(
+    request: Request, ref: ModelRef, messages: list[Message], login: _Login, backend: ChatBackend,
+    look: Callable[[ProjectRef, str | None], Awaitable[T]], without: T,
+) -> tuple[ProjectRef | None, T]:
+    """The project the request asks for, and what ``look`` finds for it on the account of ``backend``; ``without`` when the
+    turn goes without a project there."""
     if ref.project is not None and not ref.project:
         raise ProjectError("the model id ends with '@' but names no project")
-    projects = web_of(backend).projects
     settings = get_settings()
-    project = project_from_request(
-        header=request.headers.get("x-qwen-project"), suffix=ref.project, messages=messages, settings=settings,
-    )
+    project = _asked_project(request, ref, messages)
     if project is None:
-        return None
+        return None, without
     # ensure() itself falls back to the default project when a prompt-derived name is unusable: not on an account outside
     # that project's group.
     wanted = project
@@ -456,22 +461,44 @@ async def _resolve_project(
             lambda: _elsewhere(settings.project, backend)):
         wanted = replace(project, source="suffix")
     try:
-        project_id = await _with_refresh(
-            login, backend, lambda token: projects.ensure(wanted, backend.transport, token=token, account=login.account),
-        )
+        return project, await _with_refresh(login, backend, lambda token: look(wanted, token))
     except ProjectError as exc:
         if wanted is project:
             raise
         log.info("project %r from the system prompt: %s; the turn goes without a project, as %s is in another account group",
                  project.name, exc.message, settings.project)
-        return None
-    if project_id is not None:
+        return project, without
+
+
+async def _resolve_project(
+    request: Request, ref: ModelRef, messages: list[Message], login: _Login, backend: ChatBackend,
+) -> str | None:
+    """Project id for this request, or None (spec §6). Errors here are 400s before any output."""
+    projects = web_of(backend).projects
+    project, project_id = await _look_up_project(
+        request, ref, messages, login, backend,
+        lambda wanted, token: projects.ensure(wanted, backend.transport, token=token, account=login.account), None)
+    if project is not None and project_id is not None:
         try:
             name = projects.name_of(project_id)
         except Exception:  # the dashboard's summary is bookkeeping; it never fails a request
             name = None
         note(project=name or project.name or project_id, project_source=project.source)
     return project_id
+
+
+async def _moved_project(
+    request: Request, ref: ModelRef, messages: list[Message], carried: moving.Carried | None,
+    home: tuple[ChatBackend, _Login], target: tuple[ChatBackend, _Login],
+) -> moving.Placed:
+    """:func:`_resolve_project` on an account the turn moves to: the project it has on its own (``moving.held``), there."""
+    (backend, login), (there, mine) = target, home
+    _, (project, details) = await _look_up_project(
+        request, ref, messages, mine, there, lambda wanted, token: moving.held(wanted, there, token, mine.account),
+        (None, None))
+    if project is None or details is None:
+        return moving.Placed()
+    return await _with_refresh(login, backend, lambda token: moving.place(project, details, carried, backend, token, login.account))
 
 
 def _elsewhere(project: str | None, backend: ChatBackend) -> bool:
@@ -491,7 +518,6 @@ async def _code_turn(
     again after the web route stalled twice (None: the stall stands), ``continues`` in the web route's stream.
     ``backend`` None: a Qwen Code account without a browser account was chosen."""
     from ..code.router import PREFIX
-    from ..projects import project_from_request
 
     model = _opt_str(body, "model") or DEFAULT_MODEL
     explicit = model.lower().startswith(PREFIX)
@@ -514,8 +540,7 @@ async def _code_turn(
     sees_web = backend is not None and chosen.code_sees_web
 
     async def project() -> tuple[str | None, str | None] | None:
-        if project_from_request(header=request.headers.get("x-qwen-project"), suffix=ref.project,
-                                messages=messages, settings=get_settings()) is None:
+        if _asked_project(request, ref, messages) is None:
             return None  # no project: nothing is asked of the web route
         if not sees_web:
             raise QwenError("no linked browser account that is known to have the same Qwen login")
@@ -569,6 +594,12 @@ async def _turn_events(
             request = replace(request, token=login.token)
         finally:
             await _aclose(events)
+
+
+def _has_backup(model: str, chat_type: str) -> bool:
+    from ..fallback import plan
+
+    return plan(model, settings=get_settings(), chat_type=chat_type).has_next("rate_limit")
 
 
 def _incomplete() -> QwenError:
@@ -692,6 +723,7 @@ class _Answering:
 
     def __init__(self, model: str) -> None:
         self.model = model
+        self.account: str | None = None  # only for a turn that may go to another account of its group
         note(model_used=model)
 
     def __call__(self, model: str) -> None:
@@ -699,7 +731,11 @@ class _Answering:
         note(model_used=model)
 
     def header(self, done: DoneEvent | None = None) -> dict[str, str]:
-        return {"X-Qwen-Model": (done.model if done is not None and done.model else None) or self.model}
+        names = {"X-Qwen-Model": (done.model if done is not None and done.model else None) or self.model}
+        return names if self.account is None else {**names, "X-Qwen-Account": self.account}
+
+    def fields(self) -> dict[str, str]:
+        return {} if self.account is None else {"qwen_account": self.account}
 
 
 def _frame(payload: dict[str, Any]) -> str:
@@ -715,6 +751,7 @@ class _ChatChunks:
         self.tool_calls = 0
         self.reasoning = reasoning  # QWEN_PROXY_REASONING
         self.reasoned = False  # a reasoning chunk went out
+        self.answering: _Answering | None = None
 
     def _chunk(self, delta: dict[str, Any], finish: str | None = None, **extra: Any) -> str:
         return _frame({**self.base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **extra})
@@ -742,7 +779,8 @@ class _ChatChunks:
             return frames, False
         if isinstance(event, DoneEvent):
             finish = "tool_calls" if self.tool_calls else "stop"
-            return [self._chunk({}, finish, **_done_fields(event))], True
+            more = self.answering.fields() if self.answering is not None else {}
+            return [self._chunk({}, finish, **_done_fields(event), **more)], True
         return [], False  # MediaDoneEvent says nothing new
 
 
@@ -808,10 +846,16 @@ def _reasons(value: Any) -> bool:
 
 
 async def _sse_body(pump: _EventPump, first: Any, renderer: _ChatChunks | _TextChunks, *,
-                    start: bool = True, rescue: Rescue | None = None) -> AsyncIterator[Any]:
+                    start: bool = True, rescue: Rescue | None = None, late: bool = False) -> AsyncIterator[Any]:
+    """``late``: the role goes out with the first event, not before. Until then the turn can go to another account, and
+    the client has got nothing of a reply: only the headers and keep-alive comments."""
+    waits = start and late and first is _WAITING
     try:
-        for frame in renderer.start() if start else ():
-            yield frame
+        if waits:
+            yield _KEEPALIVE
+        else:
+            for frame in renderer.start() if start else ():
+                yield frame
         item = first
         while True:
             while item is _WAITING:
@@ -827,7 +871,7 @@ async def _sse_body(pump: _EventPump, first: Any, renderer: _ChatChunks | _TextC
                     # Nothing of the answer went out: Qwen Code may take the turn on in this stream.
                     head = {key: renderer.base[key] for key in ("id", "model")}
                     reasoned = bool(getattr(renderer, "reasoned", False))
-                    async with contextlib.aclosing(rescue(error, head, start, reasoned)) as frames:
+                    async with contextlib.aclosing(rescue(error, head, start and not waits, reasoned)) as frames:
                         async for frame in frames:
                             yield frame
                     return
@@ -835,6 +879,8 @@ async def _sse_body(pump: _EventPump, first: Any, renderer: _ChatChunks | _TextC
                 yield _DONE
                 return
             frames, finished = renderer.render(item)
+            if waits:
+                waits, frames = False, [*renderer.start(), *frames]
             for frame in frames:
                 yield frame
             if finished:
@@ -863,7 +909,8 @@ async def _sse(
         await pump.close()
         raise
     headers = {**SSE_HEADERS, **(answering.header() if answering is not None else {})}
-    return StreamingResponse(_sse_body(pump, first, renderer, rescue=rescue), media_type="text/event-stream",
+    late = answering is not None and answering.account is not None
+    return StreamingResponse(_sse_body(pump, first, renderer, rescue=rescue, late=late), media_type="text/event-stream",
                              headers=headers)
 
 
@@ -990,8 +1037,9 @@ def _model_cards(ids: list[str], backend: ChatBackend | None, *, with_projects: 
     return [model_card(model_id, live.entry(model_id), overrides=overrides, created=created) for model_id in listed]
 
 
-def health_body() -> dict[str, Any]:
-    """What ``/health`` returns (the dashboard's status shows the same object)."""
+def health_body(trusted: bool = True) -> dict[str, Any]:
+    """What ``/health`` returns (the dashboard's status shows the same object). Which accounts there are, and what moves
+    between them, only for a ``trusted`` caller."""
     settings = get_settings()
     return {
         "status": "ok",
@@ -1046,7 +1094,8 @@ def health_body() -> dict[str, Any]:
             "requests": 0, "total": None, "first_byte": None, "waiting": None, "thinking": None, "answer": None,
             "wait": None, "setup": None, "upload": None,
         }),
-        **_health_part("accounts", _accounts_health, {}),  # only once accounts were added
+        **(_health_part("accounts", _accounts_health, {}) if trusted else {}),  # only once accounts were added
+        **({"rotation": moving.MOVES.health()} if trusted and settings.rotate else {}),
     }
 
 
@@ -1302,6 +1351,9 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             return None
         if account is DEFAULT_WEB:
             return await get_backend()
+        return backend_in_use(account)
+
+    def backend_in_use(account: WebAccount) -> ChatBackend:
         first = not account.started
         backend = account.client()
         if first:
@@ -1332,8 +1384,8 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
     install_dashboard(app, get_backend, current_backend)  # after the guard: cover its refusals too
 
     @app.api_route("/health", methods=["GET", "HEAD"])
-    async def health() -> dict[str, Any]:
-        return health_body()
+    async def health(request: Request) -> dict[str, Any]:
+        return health_body(_trusted_caller(request, reads=True))
 
     async def model_ids(request: Request) -> tuple[list[str], ChatBackend | None]:
         """Live base model ids, or the built-in list when they cannot be read, and the backend they came from."""
@@ -1431,22 +1483,58 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         backend = await backend_of(chosen)
         reasoning = get_settings().reasoning
 
-        async def web_turn() -> tuple[AsyncIterator[StreamEvent], _Answering]:
+        def asked_turn(**of_the_account: Any) -> ChatRequest:
+            return ChatRequest(
+                model=ref.base, messages=messages, chat_type=chat_type, reasoning_effort=effort,
+                thinking_mode=_opt_str(body, "thinking_mode"), tools=tools, conversation_id=_opt_str(body, "conversation_id"),
+                parent_id=_opt_str(body, "parent_id"), files=files, aspect_ratio=_opt_str(body, "aspect_ratio"),
+                **of_the_account,
+            )
+
+        async def prepared(backend: ChatBackend, answering: _Answering | None = None, member: Member | None = None,
+                           home: Member | None = None, carried: moving.Carried | None = None) -> moving.Prepared:
+            """The turn for one account: its login and its project. ``home``: the account it moves to ``member`` from."""
+            login = await _login(request, body.get("token"), backend)
+            if member is None or home is None:
+                project_id = await _resolve_project(request, ref, messages, login, backend)
+                project = moving.Placed(project_id, None if member is None else web_of(backend).projects.name_of(project_id))
+            else:
+                await moving.signed_in(member, backend, login)
+                there = await backend_on(home)
+                project = await _moved_project(request, ref, messages, carried, (
+                    there, await _login(request, body.get("token"), there)), (backend, login))
+            answering = answering or _Answering(ref.base)
+            chat = asked_turn(token=login.token, account=login.account, project_id=project.id, on_model=answering)
+            use_cache = chat.chat_type in _REUSABLE_CHAT_TYPES and not chat.files and not chat.conversation_id
+            return moving.Prepared(backend, login, chat, use_cache, answering, project)
+
+        def run(ready: moving.Prepared) -> AsyncIterator[StreamEvent]:
+            return _turn_events(ready.backend, ready.login, ready.chat, use_cache=ready.use_cache)
+
+        async def backend_on(member: Member) -> ChatBackend:
+            return await get_backend() if member.id == accounts.DEFAULT else backend_in_use(member.runtime)
+
+        async def prepared_on(member: Member, answering: _Answering | None, home: Member | None,
+                              carried: moving.Carried | None) -> moving.Prepared:
+            if home is not None:
+                await moving.usable(member, get_backend)
+            return await prepared(await backend_on(member), answering, member, home, carried)
+
+        async def web_turn(role_sent: bool = False) -> tuple[AsyncIterator[StreamEvent], _Answering]:
             if backend is None:
                 raise chosen.no_web()
-            _note_account(chosen.web)
-            login = await _login(request, body.get("token"), backend)
-            project_id = await _resolve_project(request, ref, messages, login, backend)
-            answering = _Answering(ref.base)
-            chat = ChatRequest(
-                model=ref.base, messages=messages, chat_type=chat_type, reasoning_effort=effort,
-                thinking_mode=_opt_str(body, "thinking_mode"), tools=tools, token=login.token, account=login.account,
-                project_id=project_id, conversation_id=_opt_str(body, "conversation_id"),
-                parent_id=_opt_str(body, "parent_id"), files=files, aspect_ratio=_opt_str(body, "aspect_ratio"),
-                on_model=answering,
-            )
-            use_cache = chat.chat_type in _REUSABLE_CHAT_TYPES and not chat.files and not chat.conversation_id
-            return _turn_events(backend, login, chat, use_cache=use_cache), answering
+            rules = moving.web_rules(chosen)
+            if (rules is None or chat_type not in _REUSABLE_CHAT_TYPES or files or body.get("conversation_id")
+                    or body.get("parent_id")):  # ids of one login
+                _note_account(chosen.web)
+                ready = await prepared(backend)
+                return run(ready), ready.answering
+            if role_sent:
+                rules = replace(rules, on=False)  # part of the reply is out: only where the conversation is
+            turn = moving.Moving(chosen, rules, Ask(ref.base, backup=_has_backup(ref.base, chat_type)), messages,
+                                 request=asked_turn, prepare=prepared_on, run=run, enter=lambda member: _note_account(member.runtime))
+            await turn.begin()
+            return turn.events(), turn.answering
 
         async def web_frames(head: dict[str, str] | None, started: bool) -> AsyncIterator[str]:
             """The web route's turn after Qwen Code's empty replies, in the stream they began: its id and model,
@@ -1455,18 +1543,20 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
             renderer = _ChatChunks(model, reasoning=reasoning)
             renderer.base.update(head or {})
-            turn = asyncio.ensure_future(web_turn())
+            turn = asyncio.ensure_future(web_turn(started))
             try:
                 async for beat in _beats(turn):  # the login and the project lookup can wait on the tab
                     yield beat
-                events, _ = turn.result()
+                events, renderer.answering = turn.result()
             except Exception as exc:
                 yield sse_error_frame(exc)
                 yield _DONE
                 return
             finally:
                 turn.cancel()  # the client left while it waited
-            async with contextlib.aclosing(_sse_body(_EventPump(events), _WAITING, renderer, start=not started)) as frames:
+            late = renderer.answering.account is not None
+            async with contextlib.aclosing(_sse_body(
+                    _EventPump(events), _WAITING, renderer, start=not started, late=late)) as frames:
                 async for frame in frames:
                     yield frame
 
@@ -1516,8 +1606,10 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             return served
         events, answering = await web_turn()
         if stream:
+            renderer = _ChatChunks(model, reasoning=reasoning)
+            renderer.answering = answering
             try:
-                return await _sse(events, _ChatChunks(model, reasoning=reasoning), answering, code_frames)
+                return await _sse(events, renderer, answering, code_frames)
             except UpstreamStalled as exc:
                 return await after_stall(exc)
         try:
@@ -1534,6 +1626,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             "id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion", "created": int(time.time()), "model": model,
             "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if reply.calls else "stop"}],
             "usage": _usage(reply.usage), "qwen_model": answering.model, **_done_fields(reply.done),
+            **answering.fields(),
         }, headers=answering.header(reply.done))
 
     @app.post("/v1/completions")

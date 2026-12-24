@@ -227,15 +227,15 @@ class SendLog:
     def send(self, *, account: str, route: str, model: str | None, asked: str | None, kind: str = "turn",
              after: Send | None = None, chat_type: str | None = None, new_chat: bool | None = None,
              chars: int | None = None) -> Send:
-        """A send about to go out. ``after``: the one this request made before, which makes a ``turn`` a ``retry`` or,
-        on another model or route, a ``backup``."""
+        """A send about to go out. ``after``: the one this request made before, which makes a ``turn`` a ``retry``, on
+        another account a ``move`` or, on another model or route, a ``backup``."""
         from .server.eventlog import current
 
         fields = {"account": account, "route": route, "model": _model(model), "asked": _model(asked), "kind": kind,
                   "chat_type": chat_type, "new_chat": new_chat, "chars": chars}
         if kind == "turn" and after is not None:
             same = all(after.fields[name] == fields[name] for name in ("route", "model"))
-            fields["kind"] = "retry" if same else "backup"
+            fields["kind"] = "backup" if not same else "retry" if after.fields["account"] == account else "move"
         request = current()
         fields |= {"project": request.project if request else None, "request": request.id if request else None}
         return Send(self, fields)

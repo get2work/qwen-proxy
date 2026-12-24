@@ -108,6 +108,22 @@ hash: "span2:29866c1aede8db10"
 written: "2026-12-23"
 commit: "c07ca78"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/server/app.py"
+symbol: "_grouped"
+ordinal: 0
+kind: "how"
+text: "The account of a request that names none, called by _choose after X-Qwen-Account and an added account's conversation_id. In order: an untrusted caller with X-Qwen-Group -> 403, before anything is looked up; the caller's own API key -> default account, in no group; a recorded chat of the default login -> default; X-Qwen-Group; the group listing the request's project (projects.project_from_request, no network; compared by NAME, any case); accounts.rest; else default. An endpoint without a project (ref None: models, usage, voices) never reads the groups unless the header is sent. accounts.load_groups raises 503 for a broken file that may have groups; request code awaits app._chosen, which tries again while the file is only busy. An untrusted caller gets only the default account, if the group has it; every refusal about groups it can get is account_runtime.not_for_this_caller(), one text (Chosen.only_default for the Code route), and a broken file is told without its path. Moves start from here: Chosen.group/known set and not only_default (server/moving.py). A new endpoint with a project must pass ref and messages to web_backend, else it runs on the default account whatever the group. Tests: test_account_groups.py."
+hash: "span2:6f40a9ac8ec1aa48"
+written: "2026-12-24"
+commit: "c598d28"
+by: "coder"
 ---
 
 ---
@@ -119,6 +135,20 @@ text: "Started from create_app's lifespan as a task (never awaited there), with 
 hash: "span2:b14dffa91a4babd5"
 written: "2026-12-17"
 commit: "d970c62"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/app.py"
+symbol: "_sse_body"
+ordinal: 0
+kind: "trap"
+text: "Normally the role chunk goes out right after the 0.5 s preflight, before any event. For a turn that may move to another account (late=True, set when _Answering.account is set) it must not: the role counts as part of the reply, so only \": keep-alive\" goes out until the first event. Code that asks \"did a role go out\" must use `start and not waits`, not `start` (the rescue to Qwen Code does)."
+evidence: "`waits = start and late and first is _WAITING`"
+hash: "span2:51d09c3ee36b7d2d"
+quote: "quote:7d395323ae8e72cd"
+written: "2026-12-24"
+commit: "c598d28"
 by: "coder"
 ---
 
@@ -222,5 +252,45 @@ text: "With settings.wireguard set, _tunnel_request reserves non-loopback socket
 hash: "span2:1ab98ba5d723facb"
 written: "2026-12-19"
 commit: "afe2c42"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/moving.py"
+symbol: "Moving"
+ordinal: 0
+kind: "how"
+text: "One web turn over the accounts of its group (rotation step 4; QWEN_PROXY_ROTATE off by default). app.web_turn makes one only when web_rules(chosen) is not None (rotation on, group with 2+ enabled accounts, trusted caller) and the request is t2t/search without files, conversation_id or parent_id; else HEAD's path. begin() prepares the first account before the stream starts (so a refused project is a 400); events() passes _turn_events on; the FIRST event means landed: home kept in HOMES, no move after it. An ErrorEvent as first event still moves. Each account gets a request of its own from app.prepared (login, project, ChatRequest), sharing one SendBudget, with hold (client.create_chat asks it before a backup model takes over) and all_files on an account moved to. rotation.Turn decides everything; _look adds too_long and not_running to why_not; what can only be asked (Chrome runs: usable, signed in, project: carry_project) is checked in prepared, and a failure there before a send passes the account over. Final error: limits give Turn.final's verdict, any other failure is told as it is. Tests: test_moving.py, and one move over the real BrowserTransport in test_account_groups.py."
+hash: "span2:3d7b9761b6805d3c"
+written: "2026-12-24"
+commit: "c598d28"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/server/moving.py"
+symbol: "Moving"
+ordinal: 0
+kind: "how"
+text: "One web turn over the accounts of its group (rotation step 4; QWEN_PROXY_ROTATE off by default). app.web_turn makes one only when web_rules(chosen) is not None (rotation on, group with 2+ enabled accounts, trusted caller) and the request is t2t/search without files, conversation_id or parent_id; else HEAD's path. begin() prepares the first account before the stream starts (so a refused project is a 400); events() passes _turn_events on; the FIRST event means landed: home and what the conversation carries kept in HOMES, no move after it. An ErrorEvent as first event still moves. Each account gets a request of its own from app.prepared (login, project, ChatRequest); _address adds one shared SendBudget, hold (client.create_chat asks it before a backup model takes over), all_files and preface. An account counts as asked only when SendBudget.posted rose (chats/new, a tab that cannot be attached or a block noticed before the post do not count): else it is passed over. Size: _look measures the request without a project early, _address again with preface and the target project's instruction, client.create_chat once more on the prepared turn (files written into the prompt), all against model_info.prompt_cap. Final error: Turn.final. Tests: test_moving.py, and one move over the real BrowserTransport in test_account_groups.py."
+hash: "span2:9d597deee50a2651"
+written: "2026-12-24"
+commit: "c598d28"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/moving.py"
+symbol: "place"
+ordinal: 0
+kind: "how"
+text: "The turn's project on the account it moves to; held() is the same question on its own account, and both go through app._look_up_project, which has the fallbacks of _resolve_project. Files of the own account must all be there (Counter of (name, size); unknown counts as missing). Instruction: created with the first project's; empty there = filled in by projects.set_instruction (PUT, never tried live; after a failure the project is read again, as it may have been set); different there = left alone, and Carried goes with the conversation: HOMES keeps it, _address puts it into every NEW chat as ChatRequest.preface (payload.build_prompt; never in a follow-up, never in request.messages, by which chat reuse and HOMES know the conversation). A later move compares with the FIRST project's text, not that of the account in between. Not covered: somebody edits the target project by hand to the same text while the conversation runs; its next new chat has it twice."
+hash: "span2:3e644830aa43247b"
+written: "2026-12-24"
+commit: "c598d28"
 by: "coder"
 ---

@@ -45,7 +45,9 @@ from .contracts import (
     completion_path,
 )
 from .errors import (
+    AccountError,
     AuthError,
+    ConversationTooLong,
     EmptyReply,
     InvalidRequest,
     ModelQuotaExhausted,
@@ -316,6 +318,8 @@ class QwenClient:
         detect, patterns = _detection(settings)
         budget = request.sends if request.sends is not None else fallback.SendBudget()
         target = _Target(await self._prepare(request), request.conversation_id, request.parent_id)
+        if request.all_files and (over := self._over(self._fitted(target.request))) > 0:
+            raise ConversationTooLong(f"the conversation is {over} characters too long for {request.model} on this account")
         # Moving to a new chat needs the whole history: a new-chat request has it, a cached follow-up carries it.
         can_leave = plan.text and (request.history is not None if request.followup else not request.conversation_id)
         whole = None if request.followup else target.request
@@ -371,6 +375,7 @@ class QwenClient:
                     # The last send allowed returns even a refusal: there is nothing to send it to.
                     info.may_retry = detect != "off" and undo is not None and plan.has_next("refusal") and budget.left > 0
                     streamed, info.new_chat = True, target.created
+                    budget.posted += 1
                     # After _turn parses tools and decides retries, before chat reuse keys the visible reply.
                     keep = KeepFilter() if _visible_text(attempt) else None
                     turn = self._recorded(info, self._turn(attempt, chat_id=target.chat_id, prompt=build_prompt(attempt),
@@ -417,6 +422,8 @@ class QwenClient:
                         REFUSALS.branch_accepted()  # Qwen answered the branch, if only with another refusal
                 except QwenError as exc:
                     error = budget.last_error = exc
+                    if streamed and not (exc.posted and getattr(exc, "sent", True)):
+                        budget.posted -= 1
                     if not streamed and known is None:
                         SENDS.limit(exc, account=self._owner(request.token), model=model)  # met by the chat's creation
                     rejected = streamed and fallback.is_rejection(exc)
@@ -480,6 +487,8 @@ class QwenClient:
                         whole = whole or await self._whole(request)
                         target = _Target(whole, None, None)
                         continue
+                    if request.hold is not None and not shown and model == plan.requested and request.hold(exc):
+                        raise
                     reason = fallback.reason_for(exc, output_started=info.output)
                     if not reason:
                         undo = None
@@ -978,6 +987,8 @@ class QwenClient:
         taken_images = sum(1 for f in own if f.get("file_class") == "vision")
         inline, left = fit([a.kind for a in found], documents=MAX_DOCUMENTS - (len(own) - taken_images),
                            images=MAX_IMAGES - taken_images)
+        if left and request.all_files:
+            raise AccountError(f"the conversation has more files than Qwen takes in one message ({len(left)} too many)")
         messages = [dict(m) if isinstance(m, dict) else m for m in request.messages]
 
         def write(attachment: _Attachment, part: JsonDict) -> None:
@@ -1023,7 +1034,7 @@ class QwenClient:
                 if attachment.kind == "text":
                     write(attachment, _FileText(attachment.name, attachment.item.text(), newest))
                     inlined += 1
-                elif newest or not isinstance(limit, UploadQuotaExhausted):
+                elif newest or request.all_files or not isinstance(limit, UploadQuotaExhausted):
                     raise limit
                 else:
                     write(attachment, {"type": "text", "text": missing(attachment.name, attachment.kind)})
@@ -1059,13 +1070,10 @@ class QwenClient:
         raise RateLimited(f"{limit.message}. {why}", status=limit.status)
 
     def _prompt_cap(self, model: str) -> int:
-        """The most of ``model_info.prompt_chars`` sent to ``model`` in one chat when text had to replace uploads: the
-        size at which a chat is left (``model_info.reuse_limit``), not QWEN_REUSE_MAX_CHARS, which is only a preference.
-        It comes from the context window: nothing shows that Qwen takes ONE prompt that long (1.57 million characters
-        for qwen4-max), it was never tried. One that Qwen refuses is a 502 ``upstream_error`` with its words."""
-        from .model_info import overrides_from, reuse_limit
+        """The most sent to ``model`` in one chat when text had to replace uploads."""
+        from .model_info import prompt_cap
 
-        return reuse_limit(model, self.account.live.entry(model), overrides=overrides_from(self.settings))
+        return prompt_cap(model, self.account.live, self.settings)
 
     def _over(self, request: ChatRequest) -> int:
         """By how much the prompt, with what a reused chat holds already, is over the model's size."""
@@ -1128,11 +1136,7 @@ class QwenClient:
                 messages.append(message)
                 whole += 1
                 continue
-            preview = content[:LARGE_RESULT_PREVIEW]
-            messages.append({
-                **message,
-                "content": f"{preview}\n…[{len(content)} chars; the full result is in the attached file {name}]",
-            })
+            messages.append(_previewed(message, name))
         return dataclasses.replace(request, messages=messages, files=files), limit, whole
 
     # -- other endpoints ---------------------------------------------------
@@ -1325,6 +1329,24 @@ def _image_name(url: str, n: int) -> str | None:
     mime = url[5:].partition(",")[0].split(";", 1)[0].strip().lower()
     extension = next((e for e, t in IMAGE_TYPES.items() if t == mime), None) or mimetypes.guess_extension(mime) or ""
     return f"image-{n}{extension}"
+
+
+def _previewed(message: Message, name: str) -> Message:
+    """A large tool result once it is uploaded as ``name``."""
+    content: str = message["content"]
+    return {
+        **message,
+        "content": f"{content[:LARGE_RESULT_PREVIEW]}\n…[{len(content)} chars; the full result is in the attached file {name}]",
+    }
+
+
+def new_chat_chars(request: ChatRequest) -> int:
+    """``model_info.prompt_chars`` of the whole prompt ``request`` makes in a new chat (system text, tool definitions and
+    ``preface`` included) once its files are uploaded: about what :meth:`QwenClient._over` measures of the prepared turn."""
+    from .model_info import prompt_chars
+
+    messages = [_previewed(m, "tool-result.txt") if _is_large_result(m) else m for m in request.messages]
+    return prompt_chars(build_prompt(dataclasses.replace(request, messages=messages, followup=False, history=None)))
 
 
 def _is_large_result(message: Message) -> bool:

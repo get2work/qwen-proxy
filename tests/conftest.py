@@ -48,7 +48,7 @@ def _reset_process_state() -> None:
     from qwen_proxy import account, account_runtime, captcha, client, concurrency, fallback, model_info, relogin, updates, usage
     from qwen_proxy.code import router as code_router
     from qwen_proxy.code.login_flow import LOGIN as code_login
-    from qwen_proxy.server import app, eventlog
+    from qwen_proxy.server import app, eventlog, moving
 
     # A hard block would answer every later test's requests with 503. A test's fake state (test_f_server's
     # FakeCaptcha) is still patched in at this teardown and has no block.
@@ -66,6 +66,7 @@ def _reset_process_state() -> None:
     account_runtime.RUNTIMES.clear()  # the default account's state is the singletons here
     eventlog._account_secrets.clear()
     app._left_noted.clear()
+    moving.clear()
     relogin.RELOGIN.clear()
     code_router.CODE.clear()
     code_login.clear()

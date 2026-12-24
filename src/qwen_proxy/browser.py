@@ -375,6 +375,11 @@ class BrowserTransport:
     async def start(self) -> None:
         await self._ensure()
 
+    async def running(self) -> bool:
+        """Whether the account's Chrome runs: a request would not start one."""
+        page = self._page
+        return (page is not None and not page.closed) or await cdp.probe(self.port) is not None
+
     async def _ensure(self) -> CDPPage:
         page = self._page
         if page is not None and not page.closed:
@@ -1048,7 +1053,11 @@ class BrowserTransport:
         raise _rejection(data, "create chat")
 
     async def stream(self, path: str, payload: JsonDict, *, token: str | None = None) -> AsyncIterator[str]:
-        page = await self._ensure()
+        try:
+            page = await self._ensure()
+        except QwenError as exc:
+            exc.posted = False
+            raise
         args: dict[str, Any] = {
             "url": self._url(path), "method": "POST", "mode": "stream",
             "local_token": token is None, "body": json.dumps(payload, ensure_ascii=False),

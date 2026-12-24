@@ -1377,18 +1377,18 @@ Grouped as on the dashboard's Settings tab. Click a group to open it.
 </details>
 
 <details>
-<summary><b>Accounts</b>: moving between the accounts of a group (not active yet)</summary>
+<summary><b>Accounts</b>: moving between the accounts of a group</summary>
 
-These settings are for [groups of accounts](docs/ACCOUNTS.md#groups). **Automatic moves are not active yet:** a request stays on its group's first account, whatever is set here.
+These settings are for [groups of accounts](docs/ACCOUNTS.md#groups). So far only web chats move, at the chat, model and upload limits ([how](docs/ACCOUNTS.md#moving-at-a-limit)); the settings marked *later* change nothing yet.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `QWEN_PROXY_ROTATE` | `0` | Let a turn that meets a limit go to the next account of its group |
-| `QWEN_PROXY_ROTATE_ON` | `chat_limit,model_limit,upload_limit,block,code_quota` | Which limits move a turn; also possible: `code_rate`. `off` = none |
-| `QWEN_PROXY_ROTATE_CAPTCHA` | `now` | At a captcha that needs you: `now` = the next account takes the turn at once, `wait` = only after nobody solved it in time, `never` = the turn waits for you |
-| `QWEN_PROXY_ROTATE_ORDER` | `list` | `list` = the order of the group, `least_used` = the account with the fewest sends of the model in 24 hours |
-| `QWEN_PROXY_ROTATE_RETURN` | `0` | Bring a conversation that moved back to the first account once that works again; its whole history is then sent again |
-| `QWEN_PROXY_ROTATE_RESERVE` | `1` | `QWEN_CODE_RESERVE` counts as a limit, so the next account is used before anyone's reserve |
+| `QWEN_PROXY_ROTATE` | `0` | Let a web chat turn that meets a limit go to the next account of its group whose Chrome runs |
+| `QWEN_PROXY_ROTATE_ON` | `chat_limit,model_limit,upload_limit,code_quota` | Which limits move a turn; also possible: `code_rate`, and `block`, which can cost the next account a block too. `off` = none. *Later:* `block`, `code_quota`, `code_rate` |
+| `QWEN_PROXY_ROTATE_CAPTCHA` | `never` | *Later.* At a captcha that needs you: `never` = the request behaves as it does today, with the alert and the wait for you. `wait` = it waits for you up to 3 minutes per request, then moves; pick this one when you turn it on. `now` = the next account takes the turn at once |
+| `QWEN_PROXY_ROTATE_ORDER` | `list` | *Later:* `least_used`. `list` = the order of the group, `least_used` = the account with the fewest sends of the model in 24 hours |
+| `QWEN_PROXY_ROTATE_RETURN` | `0` | *Later.* Bring a conversation that moved back to the first account once that works again; its whole history is then sent again |
+| `QWEN_PROXY_ROTATE_RESERVE` | `1` | *Later.* `QWEN_CODE_RESERVE` counts as a limit, so the next account is used before anyone's reserve |
 
 </details>
 
@@ -1588,7 +1588,7 @@ qwen-proxy --version
 | `GET /v1/audio/voices` | Qwen's speech configuration and speakers |
 | `GET /v1/usage` | Qwen's [usage and limits](#usage-and-limits), cached 3 minutes; `?refresh=1` reads now |
 | `POST /v1/usage/reset` | Use a reset card: `{"grant_id", "confirm": true}`. 403 `reset_disabled` unless `QWEN_PROXY_ALLOW_API_RESET=1` |
-| `GET /health` | `status`, `service`, `mcp_url` ([local MCP URL](#use-qwen-from-other-agents) when available), and the `mlx` ([local assistance](#local-assistance)), `captcha`, `login` ([Logging back in](#logging-back-in)), `chat_reuse`, `project`, `refusals`, `fallback`, `models` (`largest: {id, context}`), `concurrency`, `account` (`{memory, custom_instruction, tools_on}`, see [Recommended Qwen account settings](#recommended-qwen-account-settings)), `usage` ([Usage and limits](#usage-and-limits), without the credit history), `update` ([Updates](#updates)), `code` ([Qwen Code route](#qwen-code-route)) and `timing` (medians in ms of the latest 50 chat requests: `total`, `wait`, `upload`, `setup`, `first_byte`, `waiting`, `thinking`, `answer`; see [docs/DASHBOARD.md](docs/DASHBOARD.md)) objects |
+| `GET /health` | `status`, `service`, `mcp_url` ([local MCP URL](#use-qwen-from-other-agents) when available), and the `mlx` ([local assistance](#local-assistance)), `captcha`, `login` ([Logging back in](#logging-back-in)), `chat_reuse`, `project`, `refusals`, `fallback`, `models` (`largest: {id, context}`), `concurrency`, `account` (`{memory, custom_instruction, tools_on}`, see [Recommended Qwen account settings](#recommended-qwen-account-settings)), `usage` ([Usage and limits](#usage-and-limits), without the credit history), `update` ([Updates](#updates)), `code` ([Qwen Code route](#qwen-code-route)) and `timing` (medians in ms of the latest 50 chat requests: `total`, `wait`, `upload`, `setup`, `first_byte`, `waiting`, `thinking`, `answer`; see [docs/DASHBOARD.md](docs/DASHBOARD.md)) objects. With [several accounts](docs/ACCOUNTS.md) also `accounts` and, when turns may move, `rotation`: only for callers on this computer and trusted WireGuard peers |
 
 Streaming responses start with a role chunk. If Qwen fails within the first half second, you get a plain HTTP error. After that the response is a `200` event stream: a later failure arrives as `data: {"error": {...}}` followed by `data: [DONE]`, and while Qwen is silent the server sends `: keep-alive` every 10 s.
 

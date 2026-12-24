@@ -73,7 +73,8 @@ def endpoint_url(settings: Settings) -> str | None:
     return f"http://{host}:{settings.port}/mcp"
 
 
-def _local_request(scope: Scope, port: int) -> bool:
+def _local_request(scope: Scope, port: int, *, typed: bool = False) -> bool:
+    """Whether a program or page of this computer asks. ``typed``: so may an address the person typed into a browser."""
     from starlette.datastructures import Headers
 
     client, server = scope.get("client"), scope.get("server")
@@ -92,7 +93,7 @@ def _local_request(scope: Scope, port: int) -> bool:
     if (name == host and port != 80) or not _local_host(name):
         return False
     return (headers.getlist("origin") in ([], [f"http://{host}"])
-            and headers.getlist("sec-fetch-site") in ([], ["same-origin"]))
+            and headers.getlist("sec-fetch-site") in ([], ["same-origin"], *([["none"]] if typed else [])))
 
 
 class McpEndpoint:

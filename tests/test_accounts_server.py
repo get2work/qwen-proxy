@@ -30,6 +30,7 @@ from account_fakes import (
 from code_fakes import FakeQwenCode, json_of
 from qwen_proxy import accounts, cdp
 from qwen_proxy.account_runtime import DEFAULT_WEB, RUNTIMES
+from qwen_proxy.accounts import Group
 from qwen_proxy.client import QwenClient
 from qwen_proxy.code import auth as code_auth
 from qwen_proxy.code import router
@@ -248,6 +249,32 @@ async def test_health_the_request_log_and_the_timing_line_name_the_account_and_n
     assert "@" not in json.dumps(body.json()["accounts"])
     assert tab.email not in body.text and tab.token not in body.text
     assert tab.email not in eventlog.mask(f"signed in as {tab.email}")
+
+
+@pytest.mark.parametrize("path", ["/health", "/ui/api/status"])
+async def test_who_the_accounts_are_is_only_for_callers_who_may_choose_one(world, path):
+    configure(*world.configs, groups=(Group("office", (ID_A, ID_B), other_projects=True),))
+    set_settings(Settings(chat_title="", update_check=False, rotate=True))
+    assert (await ask(world.http)).status_code == 200                     # on an account of the group
+
+    async def seen(client=("127.0.0.1", 5), **headers) -> dict:
+        async with local(world.app, client=client) as http:
+            reply = await http.get(path, headers=headers)
+        assert reply.status_code == 200
+        body = reply.json() if path == "/health" else reply.json()["health"]
+        told = {name for name in ("accounts", "rotation") if name in body}
+        for secret in ("office", ID_A, ID_B, '"work"', '"home"') if not told else ():
+            assert secret not in reply.text
+        assert (body["status"], body["service"]) == ("ok", "qwen-proxy") and body["captcha"]["pending"] is False
+        return body
+
+    here = await seen()
+    assert {"accounts", "rotation"} <= here.keys()
+    assert {"accounts", "rotation"} <= (await seen(**{"sec-fetch-site": "none"})).keys()  # an address typed into a browser
+    for there in (await seen(("192.168.1.9", 5)), await seen(**{"x-forwarded-for": "192.168.1.9"})):
+        assert here.keys() - there.keys() == {"accounts", "rotation"}     # everything else a monitor reads stays
+    typed = {"sec-fetch-site": "none"}                                     # it may read, not choose an account
+    refused(await ask(world.http, "work", headers=typed), 403, "account_forbidden")
 
 
 async def test_a_refused_login_reaches_the_client_without_naming_it(world):

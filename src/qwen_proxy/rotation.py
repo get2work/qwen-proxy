@@ -1,5 +1,5 @@
 """Which account of a group takes a turn, and which one takes it over when a limit stops the first: pure logic, no FastAPI,
-no network, nothing sent. The server uses only :func:`first` so far: no request moves between accounts yet.
+no network, nothing sent. ``server.moving`` drives a :class:`Turn` for the web chat; Qwen Code does not move yet.
 
 Public API: EVENTS, CAPTCHA, RESERVE, ORDERS, CAPTCHA_MODES, UNKNOWN_SECONDS, parse_events, Rules, current_rules, event_of,
 Member, members, first, Ask, Trouble, why_not, ordered, routes, Turn, verdict, Homes.
@@ -26,6 +26,7 @@ from .errors import (
     AccountNotSignedIn,
     AuthError,
     CaptchaRequired,
+    ConversationTooLong,
     ModelQuotaExhausted,
     ModelUnavailable,
     ProjectError,
@@ -33,9 +34,7 @@ from .errors import (
     QwenBlocked,
     QwenError,
     RateLimited,
-    TransportError,
     UploadQuotaExhausted,
-    UpstreamTimeout,
     WafBlocked,
 )
 
@@ -47,11 +46,11 @@ __all__ = [
 
 # What can move a turn, by QWEN_PROXY_ROTATE_ON. A captcha and Qwen Code's reserve have settings of their own.
 EVENTS = ("chat_limit", "model_limit", "upload_limit", "block", "code_quota", "code_rate")
-DEFAULT_EVENTS = "chat_limit,model_limit,upload_limit,block,code_quota"
+DEFAULT_EVENTS = "chat_limit,model_limit,upload_limit,code_quota"  # not block: it is a risk for the next account too
 CAPTCHA, RESERVE = "captcha", "code_reserve"
 _OF_THE_MODEL = ("model_limit", "no_model")  # the account can still answer with another model
 ORDERS = ("list", "least_used")
-CAPTCHA_MODES = ("now", "wait", "never")
+CAPTCHA_MODES = ("never", "wait", "now")
 UNKNOWN_SECONDS = 900.0  # a limit without a reset time is asked again after this (usage.MODEL_PROBE_SECONDS)
 _OFF = ("", "off", "none", "0", "false", "no")
 
@@ -74,15 +73,15 @@ def parse_events(text: str | None) -> frozenset[str]:
 
 @dataclass(frozen=True)
 class Rules:
-    """The QWEN_PROXY_ROTATE settings. ``captcha``: ``now`` leaves a captcha that waits for a person to that person and
-    moves, ``wait`` moves only after nobody solved it in time, ``never`` stays."""
+    """The QWEN_PROXY_ROTATE settings. ``captcha``: ``never`` stays, with the wait for the person as without a group,
+    ``wait`` moves after nobody solved it in time, ``now`` leaves it to that person and moves at once."""
 
     on: bool = False
     events: frozenset[str] = parse_events(DEFAULT_EVENTS)
     order: str = "list"
     go_back: bool = False  # a conversation returns to the group's first account once that works again
     reserve: bool = True
-    captcha: str = "now"
+    captcha: str = "never"
 
     def leaves(self, event: str | None) -> bool:
         """Whether a turn that ``event`` stopped may go to another account."""
@@ -167,7 +166,8 @@ class Ask:
 
 @dataclass(frozen=True)
 class Trouble:
-    """Why a member cannot take the turn: an event, or ``disabled``, ``signed_out``, ``no_model`` or ``failed``.
+    """Why a member cannot take the turn: an event, or ``disabled``, ``signed_out``, ``no_model``, ``not_running``,
+    ``too_long`` (the conversation, for its model) or ``failed``.
     ``back_at``: when it should be over (epoch s), None when nobody can say."""
 
     event: str
@@ -317,6 +317,11 @@ class Turn:
         self._notes[member, _key(model) if trouble.event in _OF_THE_MODEL else None] = trouble
 
     @property
+    def own(self) -> Member | None:
+        """The account the conversation is on, else the first of the group."""
+        return self._own
+
+    @property
     def troubles(self) -> dict[Member, Trouble]:
         """Per account, what keeps it from answering with any model that was tried there, and until when."""
         return {m: self._trouble(m) for m in dict.fromkeys([*(m for m, _ in self._notes), *self._failed])}
@@ -341,12 +346,12 @@ class Turn:
 
     def may_leave(self, exc: QwenError, *, sent: bool = True) -> bool:
         """Whether the turn may go on elsewhere after ``exc``; noted for the verdict either way. A limit may as the rules
-        say. An account it moved *to* is also left when it cannot be used (signed out, no such project or model, not
-        reachable before anything was ``sent``), so that the first one's limit is what the client hears of."""
+        say. An account it moved *to* is also left when it cannot be used (signed out, no such project or model, or
+        anything else before the turn was ``sent`` there), so that the first one's limit is what the client hears of."""
         assert self.current is not None
         event = event_of(exc, self.current.kind)
         if event is None:
-            self._failed[self.current] = Trouble("failed", exc)
+            self._failed[self.current] = Trouble("too_long" if isinstance(exc, ConversationTooLong) else "failed", exc)
         else:
             model = exc.model if self.backup and isinstance(exc, ModelQuotaExhausted) else None
             self._note(self.current, Trouble(event, exc, _back_at(exc, self._clock())), model or self.ask.model)
@@ -354,16 +359,20 @@ class Turn:
         return self._may_go
 
     def _leaves(self, exc: QwenError, event: str | None, sent: bool) -> bool:
-        if event is not None or not self.rules.on:
-            return self.rules.leaves(event)
-        return self.current is not self._own and (
-            isinstance(exc, (AuthError, AccountError, ProjectError, ModelUnavailable))
-            or (not sent and isinstance(exc, (TransportError, UpstreamTimeout))))
+        if self.rules.on and self.current is not self._own and (
+                not sent or isinstance(exc, (AuthError, AccountError, ProjectError, ModelUnavailable))):
+            return True
+        return self.rules.leaves(event)
 
     def final(self, exc: QwenError) -> QwenError:
-        """What the client gets when the turn ends with ``exc`` on the current account: once it has moved, the verdict."""
+        """What the client gets when the turn ends with ``exc`` on the current account: a limit after others is the
+        verdict. Any other failure is told as it is: it is what happened to the turn, and asking again can work. Not so
+        when the turn may go on (:meth:`may_leave`) and only its sends are used up: that account was never asked."""
         troubles = self.troubles
-        return exc if self.began or len(troubles) < 2 else verdict(self.group, troubles, self._own, self._clock)
+        told = self.current is None or (event_of(exc, self.current.kind) is None and not self._may_go)
+        if self.began or len(troubles) < 2 or told:
+            return exc
+        return verdict(self.group, troubles, self._own, self._clock)
 
     def holds(self, exc: QwenError) -> bool:
         """Whether ``exc``, a model the current account cannot use now, ends the attempt there (``create_chat`` raises it)
@@ -413,6 +422,7 @@ def _says(trouble: Trouble, now: float) -> str:
         when = time.localtime(trouble.back_at)
         return "until " + time.strftime("%H:%M" if when[:3] == time.localtime(now)[:3] else "%Y-%m-%d %H:%M", when)
     return {"disabled": "is disabled", "signed_out": "is not logged in", "no_model": "lacks the model",
+            "not_running": "has no running Chrome", "too_long": "cannot take a conversation this long",
             CAPTCHA: "waits for a captcha", RESERVE: "is at its reserve"}.get(trouble.event, "failed")
 
 
@@ -428,14 +438,14 @@ def _copy(exc: QwenError) -> QwenError:
 
 
 class Homes:
-    """Which account each conversation is on, by group and list: in memory, the last ``size`` for ``idle`` seconds. The key
-    holds the group, so a home never leads out of it."""
+    """Which account each conversation is on, by group and list, and what it ``carried`` there: in memory, the last
+    ``size`` for ``idle`` seconds. The key holds the group, so a home never leads out of it."""
 
     def __init__(self, size: int = 4096, idle: float = 7200.0, *, clock: Callable[[], float] = time.monotonic) -> None:
         self.size = size
         self.idle = idle
         self._clock = clock
-        self._homes: OrderedDict[tuple[str, str, str], tuple[str, float]] = OrderedDict()
+        self._homes: OrderedDict[tuple[str, str, str], tuple[str, float, Any]] = OrderedDict()
 
     def __len__(self) -> int:
         return len(self._homes)
@@ -443,27 +453,31 @@ class Homes:
     def clear(self) -> None:
         self._homes.clear()
 
-    def put(self, group: str, kind: str, messages: Sequence[Mapping[str, Any]], account: str) -> None:
+    def put(self, group: str, kind: str, messages: Sequence[Mapping[str, Any]], account: str, carried: Any = None) -> None:
         """``account`` answers the request with ``messages``: the next turn repeats them, then that reply."""
         chain = _chains(messages)
         if not chain:
             return
         key = (group, kind, chain[-1][1])
         self._homes.pop(key, None)
-        self._homes[key] = account, self._clock()
+        self._homes[key] = account, self._clock(), carried
         while len(self._homes) > self.size:
             self._homes.popitem(last=False)
 
     def get(self, group: str, kind: str, messages: Sequence[Mapping[str, Any]]) -> str | None:
         """The account that gave the latest reply in ``messages`` that one of this group gave."""
+        return self.find(group, kind, messages)[0]
+
+    def find(self, group: str, kind: str, messages: Sequence[Mapping[str, Any]]) -> tuple[str | None, Any]:
+        """:meth:`get`, and what the conversation carried there."""
         chain = _chains(messages)
         for (_, before), (role, _) in reversed(list(zip(chain, chain[1:]))):
             found = self._homes.get((group, kind, before)) if role == "assistant" else None
             if found is not None and self._clock() - found[1] < self.idle:
-                self._homes[group, kind, before] = found[0], self._clock()
+                self._homes[group, kind, before] = found[0], self._clock(), found[2]
                 self._homes.move_to_end((group, kind, before))
-                return found[0]
-        return None
+                return found[0], found[2]
+        return None, None
 
 
 def _chains(messages: Sequence[Mapping[str, Any]]) -> list[tuple[str, str]]:

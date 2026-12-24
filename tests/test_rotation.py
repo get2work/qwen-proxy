@@ -1,5 +1,4 @@
-"""rotation.py: which account of a group takes a turn. Pure logic: no request is sent, and the server uses only `first` so
-far. The accounts' state is the real one (account_runtime) where `why_not` reads it, a table where only the order matters."""
+"""rotation.py: which account of a group takes a turn. Pure logic: no request is sent (test_moving.py has those). The accounts' state is the real one (account_runtime) where `why_not` reads it, a table where only the order matters."""
 
 from __future__ import annotations
 
@@ -17,6 +16,7 @@ from qwen_proxy.errors import (
     AccountDisabled,
     AccountNotSignedIn,
     CaptchaRequired,
+    ConversationTooLong,
     ModelQuotaExhausted,
     ModelUnavailable,
     ProjectError,
@@ -35,6 +35,7 @@ from qwen_proxy.settings import Settings, load_settings
 from qwen_proxy.usage import MODEL_PROBE_SECONDS
 
 ON = Rules(on=True)
+ALL = Rules(on=True, events=frozenset(rotation.EVENTS), captcha="now")
 ASK = Ask("qwen4-max")
 A, B, C = (Member(f"browser-{x * 12}", x) for x in "abc")
 
@@ -57,7 +58,10 @@ def turn(*queue: Member, known: dict[Member, Trouble] | None = None, rules: Rule
 
 def test_the_settings_are_the_rules():
     assert rotation.current_rules(Settings()) == Rules()
-    assert Rules().on is False and Rules().captcha == "now" and Rules().reserve is True
+    assert Rules().on is False and Rules().captcha == "never" and Rules().reserve is True
+    assert Rules().events == {"chat_limit", "model_limit", "upload_limit", "code_quota"}  # a block is a risk for the next one
+    assert rotation.parse_events("chat_limit,block") == {"chat_limit", "block"} and rotation.CAPTCHA_MODES == ("never", "wait", "now")
+    assert not ON.leaves("captcha") and not ON.leaves("block")
     settings = load_settings(environ={"QWEN_PROXY_ROTATE": "1", "QWEN_PROXY_ROTATE_ON": "chat_limit, code_rate",
                                       "QWEN_PROXY_ROTATE_CAPTCHA": "Wait", "QWEN_PROXY_ROTATE_ORDER": "least_used",
                                       "QWEN_PROXY_ROTATE_RETURN": "1", "QWEN_PROXY_ROTATE_RESERVE": "0"})
@@ -229,7 +233,22 @@ def test_an_account_moved_to_that_cannot_be_used_is_passed_over_and_the_first_li
     sent = turn(A, B)
     sent.next(), sent.may_leave(quota(time.time() + 600)), sent.next()
     lost = TransportError("x")
-    assert not sent.may_leave(lost) and isinstance(sent.final(lost), QuotaExhausted)  # Qwen may have taken it: no third
+    assert not sent.may_leave(lost) and sent.final(lost) is lost          # Qwen may have taken it: no third account
+
+
+def test_an_account_that_was_never_asked_is_not_what_the_client_hears_of_when_the_sends_are_used_up():
+    one = turn(A, B)
+    one.next(), one.may_leave(quota(time.time() + 600)), one.next()
+    lost = TransportError("x")
+    assert one.may_leave(lost, sent=False) and isinstance(one.final(lost), QuotaExhausted)
+
+
+def test_a_conversation_that_is_too_long_there_says_so():
+    one = turn(A, B)
+    one.next(), one.may_leave(quota(time.time() + 600)), one.next()
+    assert one.may_leave(ConversationTooLong("x"), sent=False)
+    with pytest.raises(QuotaExhausted, match="b cannot take a conversation this long"):
+        one.next()
 
 
 def test_one_account_alone_ends_as_without_a_group():
@@ -275,7 +294,7 @@ def test_the_backup_model_answers_where_the_conversation_is_and_right_there_when
         back.next()                                                       # that was the attempt
     for trouble in (Trouble("chat_limit", quota(9.0), 9.0), Trouble("captcha", CaptchaRequired("x"))):
         with pytest.raises(QwenError):                                    # A can answer with no model at all
-            turn(A, B, known={A: trouble, B: known[A]}, ask=ask).next()
+            turn(A, B, known={A: trouble, B: known[A]}, ask=ask, rules=ALL).next()
 
 
 def test_a_failed_backup_model_leaves_what_is_known_of_the_model_asked_for():
@@ -283,10 +302,11 @@ def test_a_failed_backup_model_leaves_what_is_known_of_the_model_asked_for():
     one = turn(A, B, known=known, ask=Ask("qwen4-max", backup=True))
     assert one.next() is A and one.backup
     rejected = UpstreamRejected("no")
-    assert not one.may_leave(rejected) and one.final(rejected).usable_at == 600.0
+    assert not one.may_leave(rejected) and one.final(rejected) is rejected  # it happened to the turn itself
+    assert one.final(model_limit(600.0)).usable_at == 600.0
     limited = turn(A, B, known=known, ask=Ask("qwen4-max", backup=True))
     limited.next(), limited.may_leave(quota(9000.0))                      # the whole account now
-    assert limited.troubles[A].back_at == 9000.0 and limited.final(rejected).usable_at == 7200.0
+    assert limited.troubles[A].back_at == 9000.0 and limited.final(quota(9000.0)).usable_at == 7200.0
 
 
 def test_the_verdict_takes_the_troubles_of_both_lists_of_a_group():
@@ -298,7 +318,7 @@ def test_the_verdict_takes_the_troubles_of_both_lists_of_a_group():
 
 def test_the_verdict_is_the_error_of_the_account_that_is_back_first():
     now = time.time()
-    one = turn(A, B, C, known={B: Trouble("model_limit", model_limit(now + 300), now + 300)})
+    one = turn(A, B, C, known={B: Trouble("model_limit", model_limit(now + 300), now + 300)}, rules=ALL)
     one.next(), one.may_leave(quota(now + 7200)), one.next()
     assert one.may_leave(QwenBlocked("blocked", retry_after=900, retry_at=now + 900))
     with pytest.raises(ModelQuotaExhausted) as caught:
@@ -311,7 +331,7 @@ def test_the_verdict_is_the_error_of_the_account_that_is_back_first():
 
 def test_an_unknown_time_counts_as_a_quarter_of_an_hour_and_a_captcha_comes_last():
     now = time.time()
-    one = turn(A, B)
+    one = turn(A, B, rules=ALL)
     one.next(), one.may_leave(CaptchaRequired("x")), one.next(), one.may_leave(quota())
     with pytest.raises(QuotaExhausted, match="a waits for a captcha") as caught:
         one.next()
@@ -470,6 +490,9 @@ def test_whatever_happens_the_rules_hold():
         seen["again"] += len({m for m, _ in used}) < len(used)
         seen["moved"] += len({m for m, _ in used}) > 1
         if error is None:
+            continue
+        if where == "stayed" and event_of(exc) is None:
+            assert error is exc, seed                                     # no limit: told as it is
             continue
         looked = set(group) if where == "verdict" else set(one.troubles)
         times = [at for m in looked if (at := books.back(m)) is not None]

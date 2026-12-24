@@ -424,29 +424,33 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 "has its own pacing, as above (0 = off).", off=0.5, soft=True, minimum=0, maximum=60, step=0.1,
                 unit="s"),
     SettingSpec("QWEN_PROXY_ROTATE", "bool", "rotate", False,
-                "Let a turn that meets a limit go to the next account of its group. Not active yet: a request stays on the "
-                "group's first account.", soft=True),
-    SettingSpec("QWEN_PROXY_ROTATE_ON", "str", "rotate_on", "chat_limit,model_limit,upload_limit,block,code_quota",
+                "Let a web chat turn that meets a limit go to the next account of its group whose Chrome runs and is signed "
+                "in. Qwen Code turns stay on the group's first account.", soft=True),
+    SettingSpec("QWEN_PROXY_ROTATE_ON", "str", "rotate_on", "chat_limit,model_limit,upload_limit,code_quota",
                 "Which limits move a turn: chat_limit, model_limit, upload_limit, block, code_quota, code_rate "
-                "(comma-separated), or off.", check=_check_rotate_on, off="off", soft=True,
+                "(comma-separated), or off. The last three do nothing yet. block can cost the next account a block too.", check=_check_rotate_on, off="off", soft=True,
                 placeholder="chat_limit,model_limit", input="list"),
-    SettingSpec("QWEN_PROXY_ROTATE_CAPTCHA", "str", "rotate_captcha", "now",
-                "What a turn does when Qwen shows a captcha that needs you.", off="never", soft=True, choices=(
+    SettingSpec("QWEN_PROXY_ROTATE_CAPTCHA", "str", "rotate_captcha", "never",
+                "Whether a turn moves when Qwen shows a captcha that needs you. Not active yet: whatever is set, it waits for "
+                "you.", off="never", soft=True, choices=(
+                    Choice("never", "Never move", "As today: you get the alert, and the turn waits for you."),
+                    Choice("wait", "Wait, then move", "It waits for you up to 3 minutes per request, then moves. The one to "
+                                                      "pick when you turn this on."),
                     Choice("now", "Move at once", "The next account takes the turn; the captcha stays open for you."),
-                    Choice("wait", "Wait, then move", "The turn moves when nobody solved the captcha in time."),
-                    Choice("never", "Never move", "The turn waits for you and fails if nobody comes."),
                 )),
     SettingSpec("QWEN_PROXY_ROTATE_ORDER", "str", "rotate_order", "list",
-                "Which account of a group a new conversation starts on, and which one comes next.", off="list", soft=True,
+                "Which account of a group a new conversation starts on, and which one comes next. Only your order is "
+                "active yet.", off="list", soft=True,
                 choices=(
                     Choice("list", "Your order", "The first account of the group that works."),
                     Choice("least_used", "Least used", "The one with the fewest sends of the model in the last 24 hours."),
                 )),
     SettingSpec("QWEN_PROXY_ROTATE_RETURN", "bool", "rotate_return", False,
                 "Bring a conversation that moved back to the group's first account once that works again; its whole history "
-                "is then sent again.", soft=True),
+                "is then sent again. Not active yet.", soft=True),
     SettingSpec("QWEN_PROXY_ROTATE_RESERVE", "bool", "rotate_reserve", True,
-                "Count Qwen Code's reserve as a limit, so the next account's allowance is used before anyone's reserve.",
+                "Count Qwen Code's reserve as a limit, so the next account's allowance is used before anyone's reserve. "
+                "Not active yet.",
                 soft=True),
     SettingSpec("QWEN_PROXY_ALLOW_API_RESET", "bool", "allow_api_reset", False,
                 "Let POST /v1/usage/reset spend a reset card (it restores the weekly Agent limit only)."),
@@ -636,8 +640,8 @@ class Settings:
     max_per_minute: int = 0
     account_gap: float = 0.5
     rotate: bool = False
-    rotate_on: str = "chat_limit,model_limit,upload_limit,block,code_quota"
-    rotate_captcha: str = "now"
+    rotate_on: str = "chat_limit,model_limit,upload_limit,code_quota"
+    rotate_captcha: str = "never"
     rotate_order: str = "list"
     rotate_return: bool = False
     rotate_reserve: bool = True

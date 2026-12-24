@@ -4,7 +4,7 @@ qwen-proxy always has one login per route: the Chrome of [`warmup`](../README.md
 
 > **Using several accounts may be against Qwen's terms, and Qwen could restrict or close any of them, the default one included.** qwen-proxy cannot tell you whether it is allowed for you. Nothing here hides that the accounts are used from the same computer.
 
-A request runs on the account it names, else on the first account of its project's [group](#groups), else on the default one. **Requests do not move between accounts by themselves yet:** when that account is at a limit, the request fails as it does with one account. Without added accounts nothing changes.
+A request runs on the account it names, else on the first account of its project's [group](#groups), else on the default one. When that account is at a limit, the request fails as it does with one account, unless you turn on [moving at a limit](#moving-at-a-limit). Without added accounts nothing changes.
 
 ## Adding an account
 
@@ -88,9 +88,31 @@ An account and a project are in one group at most, and a browser account and its
 
 An older qwen-proxy refuses an `accounts.json` with groups and turns the added accounts off.
 
-**For later.** The `QWEN_PROXY_ROTATE` settings say how a turn will go to the next account of the group at a limit: which limits count, what happens at a captcha that needs you (move at once, wait first, or never), and in which order. Each account is asked once for the model; when all are out of it, a [backup model](../README.md#backup-models-and-refusals) may answer on the conversation's own account. They can be set, but **automatic moves are not active yet and they change nothing.**
+### Moving at a limit
 
-`/health` lists the accounts under `accounts`, and the dashboard's request log and the timing line show which one a request used, by id and label. Emails and tokens are never shown.
+**Off by default.** With `QWEN_PROXY_ROTATE=1` a web chat turn that meets a limit goes to the next account of its group, with the same model and the whole history the client sent.
+
+| Limit | What happens |
+|---|---|
+| Chat limit | The turn moves |
+| One model's limit | The turn moves. When every account is out of the model, a [backup model](../README.md#backup-models-and-refusals) answers once, in the conversation's old chat |
+| Upload limit | The turn moves only when it would fail: a new PDF, Office file or image. Text goes into the prompt, as without a group |
+
+- **Only to an account whose Chrome already runs and is signed in.** None is started or signed in for it; one that is not running is looked for again after a minute.
+- **Only before anything of the reply went out**, reasoning and tool calls included. A stream that so far sent nothing but `: keep-alive` can still move, so such a stream gets its first chunk (the role) only together with the reply. A limit in the middle of a reply is an error as before, and the next turn moves.
+- **The conversation stays on its new account** while the proxy runs and for 2 hours without a turn; then it starts at the group's first account again. After a restart a moved conversation also starts on the first account, in a new chat with its whole history, so nothing is lost. Its old chat is kept in the old account.
+- **Files the client sent are uploaded again.** If one cannot be, or everything that would be sent (system prompt, tools, history and the project's instruction) is too long for the other account's model, the turn does not go there.
+- **Projects** are found by name on the other account, or created there with the same instruction. If the one there has no instruction, it gets the first one's. If it has another, that one stays as you set it up, and the conversation brings its first project's instruction along as system text, once per chat; Qwen then sees both. `moves` says what was done.
+- **Project files** are not copied. Every file must be in the other account's project too, with the same name and size, or the turn does not go there and the log says so once: Qwen would answer without them. The same goes when the files cannot be read. `QWEN_PROJECT_ID` belongs to one login, so with it nothing moves.
+- **These never move:** requests that name an account, a `conversation_id` or a `parent_id`, that bring their own API key or Qwen `files`, that are in no group, or come from a client that may not choose an account; images, video, speech, `/v1/completions`, and chat types other than `t2t` and `search`.
+- **An account that fails before the message is sent** (a new chat cannot be made, say) is passed over, and the next one, the backup model or the limit error follows.
+- **At most 8 messages are sent to Qwen per request**, over all accounts. When all are at a limit, the answer is one 429 with the time the first of them is back in `Retry-After`. When the other account got the message and fails with something that is no limit, you get that error: asking again can work.
+
+What you see: `X-Qwen-Account` and `qwen_account` in the reply name the account by id (in a stream the header is the account at its start, the last chunk the one that answered), the dashboard's request row has `moves`, the log one line per move, `/health` has `rotation`, and `usage history` records the send as `move`.
+
+**Not yet:** moves at a captcha (off by default even then: `QWEN_PROXY_ROTATE_CAPTCHA=never`) or a block, starting a Chrome, Qwen Code turns, conversations that only fit as a summary, and the settings `QWEN_PROXY_ROTATE_CAPTCHA`, `_ORDER`, `_RETURN` and `_RESERVE`. When many turns meet a limit at once, each tries the next account by itself.
+
+`/health` lists the accounts under `accounts` (this and `rotation` only for callers on this computer and trusted WireGuard peers), and the dashboard's request log and the timing line show which one a request used, by id and label. Emails and tokens are never shown.
 
 ## Where things are
 

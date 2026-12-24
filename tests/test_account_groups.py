@@ -1,18 +1,19 @@
 """Groups of accounts through the server: the first account of a project's group answers, on every endpoint, and never one
-outside it. No request moves between accounts yet. The world is test_accounts_server's: create_app over the real client,
+outside it. test_moving.py has the moves. The world is test_accounts_server's: create_app over the real client,
 transport and Qwen Code route, fake Chromes and code_fakes' gateway."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
 
 from account_fakes import CODE_A, CODE_B, ID_A, ID_B, browser_account, configure, local
-from qwen_proxy import accounts, cli
+from qwen_proxy import accounts, cdp, cli
 from qwen_proxy.account_runtime import RUNTIMES
 from qwen_proxy.accounts import DEFAULT, Group
-from qwen_proxy.server import eventlog
+from qwen_proxy.server import eventlog, moving
 from qwen_proxy.settings import Settings, set_settings
 from qwen_proxy.usage import USAGE
 from test_accounts import refuse_opening
@@ -93,14 +94,44 @@ async def test_every_endpoint_with_a_project_keeps_to_the_group(world):  # noqa:
     assert world.default.calls != []
 
 
-async def test_a_limit_of_the_first_account_moves_nothing_yet(world):  # noqa: F811
-    use(rotate=True)
+async def test_a_limit_of_the_first_account_moves_nothing_unless_rotation_is_on(world):  # noqa: F811
     group(world, Group("office", (ID_A, ID_B), projects=("work",)))
     world.a.routes["/api/v2/chats/new"] = Resp(status=429, text=json.dumps(
         {"success": False, "data": {"code": "quota_exhausted", "details": "You have reached the limit."}}))
     for _ in range(2):
         refused(await ask(world.http, headers=WORK), 429, "quota_exhausted")
     assert sent(world) == (0, 0, 0) and world.b.created == [] and world.default.calls == []
+
+
+@BOTH
+async def test_a_move_over_the_real_transport_goes_to_a_running_chrome_the_proxy_never_used(world, monkeypatch, stream):  # noqa: F811
+    use(rotate=True)
+    group(world, Group("office", (ID_A, ID_B), projects=("work",)))
+    for chrome in (world.a, world.b):
+        chrome.routes[f"/api/v2/projects/project-{chrome.name}"] = Resp(text=json.dumps(
+            {"success": True, "data": {"id": f"project-{chrome.name}", "name": "work", "custom_instruction": ""}}))
+    world.a.routes["/api/v2/chats/new"] = Resp(status=429, text=json.dumps(
+        {"success": False, "data": {"code": "quota_exhausted", "details": "You have reached the limit."}}))
+    real, up = cdp.probe, False
+
+    async def probe(port, *args):
+        return await real(port, *args) if up or port != world.b.port else None
+
+    monkeypatch.setattr(cdp, "probe", probe)
+    refused(await ask(world.http, headers=WORK), 429, "quota_exhausted")     # the fixture fails on any launch
+    assert world.b.requests("/api/") == [] and not RUNTIMES.web(world.configs[1]).started
+    up = True
+    refused(await ask(world.http, headers=WORK), 429, "quota_exhausted")     # not looked for again for a minute
+    moving._away.clear()
+    reply = await ask(world.http, headers=WORK, stream=stream)
+    assert reply.status_code == 200 and "same answer" in reply.text, reply.text
+    assert sent(world) == (0, 0, 1) and [c["project_id"] for c in world.b.created] == ["project-b"]
+    assert eventlog.REQUESTS.recent()[0].as_dict()["account"] == ID_B
+    for _ in range(200):
+        if world.b.requests("/api/v2/models/"):
+            break
+        await asyncio.sleep(0.01)
+    assert world.b.requests("/api/v2/models/")                               # its model list is read, as at any first use
 
 
 # -- a first account that cannot be used ---------------------------------------------------------------

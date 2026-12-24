@@ -114,8 +114,8 @@ _GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("Pacing", "How many requests go to Qwen at once and how quickly, to stay clear of its limits.",
      ("QWEN_PROXY_MAX_CONCURRENT", "QWEN_PROXY_MIN_INTERVAL", "QWEN_PROXY_NEWCHAT_JITTER",
       "QWEN_PROXY_MAX_PER_MINUTE", "QWEN_PROXY_ACCOUNT_GAP")),
-    ("Accounts", "How the accounts of a group (docs/ACCOUNTS.md) stand in for each other at a limit. Moving between accounts "
-                 "is not active yet, so these settings change nothing so far.",
+    ("Accounts", "How the accounts of a group (docs/ACCOUNTS.md) stand in for each other at a limit. So far only "
+                 "web chats move, at the chat, model and upload limits.",
      ("QWEN_PROXY_ROTATE", "QWEN_PROXY_ROTATE_ON", "QWEN_PROXY_ROTATE_CAPTCHA", "QWEN_PROXY_ROTATE_ORDER",
       "QWEN_PROXY_ROTATE_RETURN", "QWEN_PROXY_ROTATE_RESERVE")),
     ("Chats", "How conversations map to Qwen chats: reuse, titles and how the history is written.",
@@ -735,10 +735,10 @@ def install_dashboard(
 
     @router.get("/ui/api/status")
     async def status(request: Request) -> dict[str, Any]:
-        from .app import health_body
+        from .app import _trusted_caller, health_body
 
         settings = get_settings()
-        health = health_body()
+        health = health_body(_trusted_caller(request, reads=True))
         server = {
             "version": __version__, "started_at": _iso(state.started),
             "uptime_s": int(time.monotonic() - state.started_mono),

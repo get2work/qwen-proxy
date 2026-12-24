@@ -136,6 +136,22 @@ hash: "span2:95a4aae17fd6c3ac"
 written: "2026-12-23"
 commit: "c598d28"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/account_runtime.py"
+symbol: "Runtimes"
+ordinal: 0
+kind: "how"
+text: "RUNTIMES holds one WebAccount / CodeRuntime per ADDED account, made at first use. choose(name, owner=) returns Chosen(web, code): the default pair without a name, else the named account and its linked partner. of_group(known, group, only_default=) returns the first ENABLED account of each list of a group (rotation.first) and the file they are from (Chosen.known, which server/moving.py takes the other members from); the two can be two logins: ask Chosen.code_sees_web before giving the Code route anything of the web account. web or code is None when there is none; the callers raise no_web()/no_code(), never use the default's; with only_default (an untrusted caller) both are not_for_this_caller(), which names no group. The Code runtime is linked to its own browser account, seen by the route only after CodeRuntime.confirm. DefaultWeb/DefaultCode are properties reading the module singletons (usage.USAGE, captcha.CAPTCHA, router.CODE, ...) at use, so tests that monkeypatch those names still work. app._choose / _grouped add the header, trust, API-key, conversation-owner and project rules. close() closes all at once. A changed port or path in accounts.json is not picked up by a runtime that exists, and a removed or disabled account's Chrome stays open until close() (restart). Tests: test_accounts_state.py, test_accounts_server.py, test_account_groups.py; conftest clears RUNTIMES and replaces account_runtime.new_limiter."
+hash: "span2:c49b93c888bc05ff"
+written: "2026-12-24"
+commit: "c598d28"
+by: "coder"
 ---
 
 ---
@@ -229,6 +245,22 @@ text: "Which accounts.json problems stop requests that name no account (503 acco
 hash: "span2:7537dfc060155166"
 written: "2026-12-23"
 commit: "c07ca78"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/accounts.py"
+symbol: "load_groups"
+ordinal: 0
+kind: "how"
+text: "Which accounts.json problems stop requests that name no account (503 accounts_unreadable) and which let the default account go on. load() raises _GroupsUnknown, a ConfigError, for everything but an orderly file without groups: unreadable, empty, bad JSON, wrong top level or version, a field twice at any level (_once), an unknown top-level field that looks like a known one (_meant: name close to one, or a value that holds \"projects\"), any mistake while \"groups\" is there and not [], and a file that went away after this process read groups from it (_had_groups; memory only, so a restart forgets it). A file another program is just replacing gives AccountsUnreadable.busy = True: see the trap on load. A plain ConfigError (a bad account, no groups) counts as no accounts. A new check in load() must decide which of the two it raises. Unknown fields that look like nothing known load, are kept in Accounts.extra and written back by save(). Tests: test_accounts.py -k \"groups or newer or goes_away\", test_account_groups.py -k hand_edit."
+hash: "span2:957a45c0782e362c"
+written: "2026-12-24"
+commit: "c598d28"
 by: "coder"
 ---
 
@@ -583,6 +615,25 @@ quote: "quote:4981fb0b31f90a3b"
 written: "2026-12-23"
 commit: "c4b5c00"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/chat_cache.py"
+symbol: "_roll_over"
+ordinal: 0
+kind: "how"
+text: "Entered from chat()'s new-chat path when _plan saw \"too large\". Mode = QWEN_PROXY_ROLLOVER (unknown -> full). The request's fallback.SendBudget (request.sends, or a new one) is shared: ask() runs the summary turn in the OLD chat (tools=None, fallback=True, history=None, hold=None so that any model may summarize also while the turn itself may move to another account, sends=_Share(budget) = half of budget.left rounded down, drawn from the same budget), so summary + turn + their backups never exceed MAX_SENDS (8) per client request; the turn gets the rest. A RateLimited (not QuotaExhausted) raised once the share is used up becomes SummaryFailed -> full history, not a 429. Own timing.Timing (only captcha time added to the turn); old.busy while it runs; reply cached in old.asked keyed by old.parent_id (a re-run never asks twice). rollover.decide re-raises AuthError/CaptchaRequired/RateLimited; start(): summary -> reduced messages + _title_text; the old record is deleted at the new chat's reusable DoneEvent, before the yield. The size limit uses the cache's own model list (self._live)."
+evidence: "`share = _Share(budget)`"
+see_also: "tests/test_forwarding.py test_a_rollover_request_sends_at_most_the_budget..., test_a_summary_turn_out_of_its_share...; tests/test_rollover_wiring.py; tests/test_moving.py -k rolled_over"
+hash: "span2:5d4dbc83adfc4c49"
+quote: "quote:4981fb0b31f90a3b"
+written: "2026-12-24"
+commit: "c598d28"
+by: "coder"
 ---
 
 ---
@@ -592,10 +643,10 @@ ordinal: 0
 kind: "trap"
 text: "Whether the outgrown chat's record is dropped depends on the SETTING (QWEN_PROXY_ROLLOVER), not decision.mode: summary drops it on a reusable done even if the summary failed and the turn fell back to full; full keeps it. turn_plan resets summarized if a summary was asked, else carries old.summarized."
 evidence: "`if (mode == \"summary\" and isinstance(event, DoneEvent) and event.reusable`"
-hash: "span2:1c170c32b0ff23ff"
+hash: "span2:5d4dbc83adfc4c49"
 quote: "quote:e904d43394d4b893"
-written: "2026-12-23"
-commit: "c4b5c00"
+written: "2026-12-24"
+commit: "c598d28"
 by: "coder"
 ---
 
@@ -660,6 +711,22 @@ hash: "span2:4f403fa46a3b03d9"
 written: "2026-12-20"
 commit: "29392b1"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/cli.py"
+symbol: "_serve"
+ordinal: 0
+kind: "how"
+text: "Port 0 or WireGuard pre-binds with _reserve_sockets in ExitStack; set_settings gets the actual port before MCP/guards. One uvicorn.Server for both sockets, proxy_headers=False with a tunnel. Plain CLI nonzero single-host uses uvicorn.run. Passing server_type (tray_worker) replaces the banner and uses a single Server instance even on that path, sockets=None for uvicorn to bind; only then timeout_graceful_shutdown is STOP_REPLIES_SECONDS, as the tray ends the process 15 s after a stop. Tests: test_wireguard_serve (mock sockets), test_quiet_serve and test_tray_worker (real loopback), test_shutdown."
+hash: "span2:bdb3da9f928acc67"
+written: "2026-12-24"
+commit: "c598d28"
+by: "coder"
 ---
 
 ---
@@ -703,6 +770,24 @@ hash: "span2:8a726274557ef4b2"
 quote: "quote:1840e2108ac474a2"
 written: "2026-12-23"
 commit: "b3a529d"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "_attach_parts"
+ordinal: 0
+kind: "how"
+text: "The upload pass of a turn (_prepare calls it, before create_chat's attempt loop, so what it raises gets no resend and no backup model). 1) Scans request.messages for image_url and file parts, deduped, checking every part before any upload. 2) _offload_large_results: every tool result > LARGE_RESULT_CHARS uploaded first, preview inline; not in attachments.fit. 3) attachments.fit with room minus the request's OWN files: text gives way first (inline_text), then oldest PDFs/Office and images -> left_out. 4) The first RateLimited from an upload stops asking: later large results stay whole, text files become _FileText parts (which _fitted/_shorten recognise), a binary of _newest_user raises, an older one becomes attachments.missing (daily limit only; a short RateLimited raises) with one WARNING. With request.all_files (a turn that came from another account, whose old chat has every file) nothing is left out or only named: both cases raise. _checked raises only for a newest text file that does not fit. With uploads allowed the completion payload equals HEAD b3a529d's (_scratch/upload_limit/compare.py). Tests: test_file_parts.py, test_upload_limit.py, test_moving.py."
+evidence: "`own = request.files`"
+hash: "span2:33ccb17e2ba0c03a"
+quote: "quote:1840e2108ac474a2"
+written: "2026-12-24"
+commit: "c598d28"
 by: "coder"
 ---
 
@@ -893,6 +978,24 @@ hash: "span2:356c72fd1eea291c"
 quote: "quote:401dfe37ade3de1c"
 written: "2026-12-23"
 commit: "c07ca78"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "create_chat"
+ordinal: 0
+kind: "trap"
+text: "A remembered model limit (known = usage.model_limit(model) of the client's account, raised without a send) must NOT go through _undo: _undo would make the backup an edit-style branch of a message never sent (reused chat) or return None (client-chosen chat with QWEN_PROXY_REFUSAL_UNDO=0), i.e. no forward and a 429. It uses undo \"again\" (same target). A stall uses \"new_chat\" (Qwen may still write in the stalled chat) or nothing. `limits` is what the account's chat and model limit were as THIS send begins; only that object is ended by its DoneEvent, so take it per attempt, not per request. request.hold (server/moving.py) is asked right before reason_for, after the limit is noted, and only for the requested model with nothing shown: True raises, so another account takes the same model before a backup does. A caller's own API key (own False) neither reads nor writes the account's limits. For an added account request.account is overwritten with its id first, so no caller can record its chat as the default login's. Uploads happen in _prepare, before the loop and before model_limit is looked at, so a turn that ends as the model's 429 has spent its uploads. In the record of sends a limit met by chats/new is written here (not streamed, not known); a remembered one is not written again. Tests: test_forwarding.py, test_limits_read.py, test_accounts_state.py, test_send_log.py, test_moving.py."
+evidence: "`undo = \"again\"  # nothing was sent: the next model goes where this one would have`"
+hash: "span2:f58a6ace5ebbf7ac"
+quote: "quote:401dfe37ade3de1c"
+written: "2026-12-24"
+commit: "c598d28"
 by: "coder"
 ---
 
@@ -1104,6 +1207,23 @@ hash: "span2:6e3721eec465d5de"
 written: "2026-12-18"
 commit: "8258931"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/projects.py"
+symbol: "_lookup"
+ordinal: 0
+kind: "how"
+text: "Only a lookup with no cached id is synchronous (under the per-loop lock). A cached id past `recheck` (60 s) is returned at once and _recheck_later starts ONE background task per key (self._rechecks, ignored if from another loop) running _still_exists; Not_Found deletes the entry so the NEXT request resolves again (this one goes to the deleted project's id, which Qwen accepts); errors are logged and keep the id without updating `checked`. `instruction` only counts when the project is created here (a turn that comes from another account: moving.carry_project). ProjectRegistry.close() cancels them; QwenClient.close() calls PROJECTS.close() and apikey KEYS.close() before closing the transport."
+see_also: "tests/test_background_checks.py; tests/test_e_projects.py"
+hash: "span2:86a8ae1a686f92f3"
+written: "2026-12-24"
+commit: "c598d28"
+by: "coder"
 ---
 
 ---
@@ -1294,6 +1414,38 @@ text: "Not called by the server yet (only first/members are, from Runtimes.of_gr
 hash: "span2:7b51cd3106ac1326"
 written: "2026-12-23"
 commit: "c07ca78"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/rotation.py"
+symbol: "Turn"
+ordinal: 0
+kind: "how"
+text: "Driven by server/moving.Moving for the web chat; Qwen Code does not use it yet. A caller: Turn(..., home=) with the same home as ordered(); next() gives an account; on an error before output ask may_leave(exc, sent=), True -> next(), False -> raise final(exc); landed() at the first event. next() raises RuntimeError unless may_leave let the last account go, and the verdict() when nobody is left. An account moved to is left for any failure before a send, and after one when it cannot be used; final() gives the verdict only for a limit, any other failure is told as it is. The turn's own account (Turn.own: home, else the first enabled) is also given out when it is in trouble the rules do not move for, so it ends there as without a group. No account twice for the same model. Backup model: once per turn, only on the own account and only when nothing but the asked model is the matter there: next() gives it again with backup=True, or holds() (ChatRequest.hold) answers False there, which counts as that attempt; holds() is True on every other account. Notes are per (account, model or None for the whole account). verdict() is a function so that the Code step can pass it the troubles of both lists. Tests: test_rotation.py (20,000 seeds with books of its own), test_moving.py; mutants: _scratch/rotation_build/mutants.py, 2, 3."
+hash: "span2:9fa47ae3a47c2f0a"
+written: "2026-12-24"
+commit: "c598d28"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/rotation.py"
+symbol: "Turn"
+ordinal: 0
+kind: "how"
+text: "Driven by server/moving.Moving for the web chat; Qwen Code does not use it yet. A caller: Turn(..., home=) with the same home as ordered(); next() gives an account; on an error before output ask may_leave(exc, sent=), True -> next(), False -> raise final(exc); landed() at the first event. next() raises RuntimeError unless may_leave let the last account go, and the verdict() when nobody is left. An account moved to is left for any failure before a send, and after one when it cannot be used. final() gives the verdict for a limit, and for a failure the turn may still leave when only its sends are used up; else the failure is told as it is. The turn's own account (Turn.own: home, else the first enabled) is also given out when it is in trouble the rules do not move for, so it ends there as without a group. No account twice for the same model. Backup model: once per turn, only on the own account and only when nothing but the asked model is the matter there: next() gives it again with backup=True, or holds() (ChatRequest.hold) answers False there, which counts as that attempt; holds() is True on every other account. verdict() is a function so that the Code step can pass it the troubles of both lists. By default captchas and blocks move nothing (Rules). Tests: test_rotation.py, test_moving.py; mutants: _scratch/rotation_build/mutants.py, 2, 3."
+hash: "span2:689c36b1feadba26"
+written: "2026-12-24"
+commit: "c598d28"
 by: "coder"
 ---
 

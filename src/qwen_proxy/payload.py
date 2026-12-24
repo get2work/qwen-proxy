@@ -94,6 +94,8 @@ def build_prompt(request: ChatRequest) -> str:
         [only] = messages
         if isinstance(only, dict) and only.get("role") == "user":
             return tool_text.content_text(only.get("content"))
+    if request.preface and not request.followup:
+        messages.insert(0, {"role": "system", "content": request.preface})
     if prompt_style(request) == "user":
         from .context_blocks import skip_patterns
         from .settings import get_settings

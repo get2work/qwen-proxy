@@ -368,13 +368,14 @@ def not_for_this_caller() -> AccountForbidden:
 class Chosen:
     """The accounts of one request. ``web`` None: a Qwen Code account without a (usable) browser account was named.
     ``code`` None: the browser account has no Qwen Code account. ``group``: the group they were picked from.
-    ``only_default``: the caller may use no other account of the group, nor know of it."""
+    ``only_default``: the caller may use no other account of the group, nor know of it. ``known``: the file it is from."""
 
     web: DefaultWeb | WebAccount | None
     code: DefaultCode | CodeRuntime | None
     label: str = accounts.DEFAULT
     group: Group | None = None
     only_default: bool = False
+    known: Accounts | None = None
 
     @property
     def is_default(self) -> bool:
@@ -482,7 +483,7 @@ class Runtimes:
             return default if found.id == accounts.DEFAULT else runtime(known.find(found.id))
 
         return Chosen(of(BROWSER, DEFAULT_WEB, self.web), of(CODE, DEFAULT_CODE, lambda c: self._code_of(c, known)),
-                      group.name, group, only_default)
+                      group.name, group, only_default, known)
 
     def health(self) -> dict[str, Any] | None:
         """``/health.accounts``: None without added accounts. Nothing is started or asked for it."""

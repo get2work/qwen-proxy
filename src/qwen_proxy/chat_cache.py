@@ -513,7 +513,7 @@ class ChatCache:
                 # Backups on: the requested model's remembered limit must not fail the turn here (any model can
                 # summarize); history=None keeps every resend in this chat.
                 conversation_id=old.chat_id, parent_id=old.parent_id, history=None, title_text=None, fallback=True,
-                on_model=None, on_leave=None, sends=share,
+                on_model=None, on_leave=None, sends=share, hold=None,
             )
             outer, own = timings.current(), timings.Timing()
             token = timings.CURRENT.set(own)  # its attempts and stamps are not the turn's

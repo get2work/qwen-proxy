@@ -20,7 +20,7 @@ import re
 import time
 import weakref
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from .errors import (
@@ -238,12 +238,22 @@ def _project_list(answer: dict[str, Any]) -> list[dict[str, Any]]:
     return [p for p in data if isinstance(p, dict)] if isinstance(data, list) else []
 
 
+def _listing(files: Any) -> tuple[tuple[str, int], ...] | None:
+    if not isinstance(files, list):
+        return None
+    found = [(f.get("name"), f.get("size")) if isinstance(f, dict) else (None, None) for f in files]
+    known = all(isinstance(name, str) and name and isinstance(size, int) for name, size in found)
+    return tuple(sorted(found)) if known else None
+
+
 @dataclass(frozen=True)
 class ProjectDetails:
-    """What a project adds to its chats: the instruction text and how many files it has."""
+    """What a project adds to its chats: the instruction text and how many files it has. ``listing``: each file's name and
+    size; None when Qwen did not list them, or one without a name or a size."""
 
     instruction: str
     files: int
+    listing: tuple[tuple[str, int], ...] | None = ()
 
 
 @dataclass
@@ -311,29 +321,46 @@ class ProjectRegistry:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def ensure(self, ref: ProjectRef | None, transport: Transport, *, token: str | None, account: str | None) -> str | None:
-        """The project id for ``ref`` (None for no project), creating the project when allowed.
+    async def ensure(self, ref: ProjectRef | None, transport: Transport, *, token: str | None, account: str | None,
+                     instruction: str = "") -> str | None:
+        """The project id for ``ref`` (None for no project), creating the project (with ``instruction``) when allowed.
 
         Raises ProjectError (400) for header/suffix/default refs. A prompt-derived
         ref falls back to the default project on any ProjectError.
         """
+        return (await self.find(ref, transport, token=token, account=account, instruction=instruction, create=True))[1]
+
+    async def find(self, ref: ProjectRef | None, transport: Transport, *, token: str | None, account: str | None,
+                   instruction: str = "", create: bool = False) -> tuple[ProjectRef | None, str | None]:
+        """:meth:`ensure`, with the ref that was used in the end. Without ``create`` a project that would be created
+        has the id None."""
         if ref is None:
-            return None
-        if ref.source != "prompt":
-            return await self._resolve(ref, transport, token, account)
+            return None, None
         try:
-            return await self._resolve(ref, transport, token, account)
+            return ref, await self._found(ref, transport, token, account, instruction, create)
         except ProjectError as exc:
+            if ref.source != "prompt":
+                raise
             level = logging.INFO if isinstance(exc, ProjectNotFound) else logging.WARNING
             log.log(level, "project %r from the system prompt: %s; using the default project", ref.name, exc.message)
             from .settings import get_settings
 
             default = _default_ref(get_settings())
             if default is None:
-                return None
-            return await self._resolve(default, transport, token, account)
+                return None, None
+            return default, await self._found(default, transport, token, account, instruction, create)
 
-    async def _resolve(self, ref: ProjectRef, transport: Transport, token: str | None, account: str | None) -> str | None:
+    async def _found(self, ref: ProjectRef, transport: Transport, token: str | None, account: str | None, instruction: str,
+                     create: bool) -> str | None:
+        if create or not ref.creatable:
+            return await self._resolve(ref, transport, token, account, instruction)
+        try:
+            return await self._resolve(replace(ref, creatable=False), transport, token, account)
+        except ProjectNotFound:
+            return None
+
+    async def _resolve(self, ref: ProjectRef, transport: Transport, token: str | None, account: str | None,
+                       instruction: str = "") -> str | None:
         if ref.id:
             key = (account, "id:" + ref.id)
         elif ref.name:
@@ -341,7 +368,7 @@ class ProjectRegistry:
             key = (account, "name:" + ref.name)
         else:
             return None
-        project_id = await self._lookup(ref, key, transport, token)
+        project_id = await self._lookup(ref, key, transport, token, instruction)
         if ref.name:
             self._names[project_id] = ref.name
         if ref.source == "default":
@@ -362,7 +389,8 @@ class ProjectRegistry:
             raise ProjectNotFound(f"project {ref.name!r} not found and not in QWEN_PROJECTS_ALLOWED")
         del self._missing[key]
 
-    async def _lookup(self, ref: ProjectRef, key: tuple[str | None, str], transport: Transport, token: str | None) -> str:
+    async def _lookup(self, ref: ProjectRef, key: tuple[str | None, str], transport: Transport, token: str | None,
+                      instruction: str) -> str:
         cached = self._ids.get(key)
         if cached is None:
             self._raise_if_missing(ref, key)
@@ -370,7 +398,7 @@ class ProjectRegistry:
                 cached = self._ids.get(key)
                 if cached is None:
                     self._raise_if_missing(ref, key)
-                    project_id = await self._find_or_create(ref, key, transport, token)
+                    project_id = await self._find_or_create(ref, key, transport, token, instruction)
                     self._ids[key] = _Cached(project_id, self._clock())
                     return project_id
         if self._clock() - cached.checked >= self.recheck:
@@ -409,7 +437,8 @@ class ProjectRegistry:
         # Anything but an explicit Not_Found (a blip, an expired login) keeps the id.
         return not (answer.get("success") is False and _code(answer) == "Not_Found")
 
-    async def _find_or_create(self, ref: ProjectRef, key: tuple[str | None, str], transport: Transport, token: str | None) -> str:
+    async def _find_or_create(self, ref: ProjectRef, key: tuple[str | None, str], transport: Transport, token: str | None,
+                              instruction: str) -> str:
         if ref.id:
             answer = await transport.fetch_json(f"/api/v2/projects/{ref.id}", method="GET", token=token)
             if answer.get("success") is False:
@@ -433,7 +462,7 @@ class ProjectRegistry:
             raise ProjectLimitReached(
                 f"cannot create project {ref.name!r}: the account already has {len(projects)} of {limit} projects"
             )
-        return await self._create(ref.name, transport, token)
+        return await self._create(ref.name, transport, token, instruction)
 
     async def _list(self, transport: Transport, token: str | None) -> list[dict[str, Any]]:
         answer = await transport.fetch_json("/api/v2/projects/", method="GET", token=token)
@@ -449,11 +478,11 @@ class ProjectRegistry:
         except (KeyError, TypeError, ValueError):
             return DEFAULT_PROJECT_LIMIT
 
-    async def _create(self, name: str, transport: Transport, token: str | None) -> str:
+    async def _create(self, name: str, transport: Transport, token: str | None, instruction: str) -> str:
         body = {
             "name": name,
             "icon": PROJECT_ICON,
-            "custom_instruction": "",
+            "custom_instruction": instruction,
             "memory_span": "project_only",
             "files": [],
         }
@@ -494,13 +523,14 @@ class ProjectRegistry:
             )
             log.warning(self._warning)
 
-    async def details(self, project_id: str, transport: Transport, *, token: str | None) -> ProjectDetails:
+    async def details(self, project_id: str, transport: Transport, *, token: str | None,
+                      max_age: float = DETAILS_SECONDS) -> ProjectDetails:
         """The project's instruction and file count, for routes that must carry them themselves (Qwen Code).
 
-        Cached :data:`DETAILS_SECONDS`; when a later read fails the last answer is kept.
+        Cached ``max_age`` seconds; when a later read fails the last answer is kept.
         """
         cached = self._details.get(project_id)
-        if cached is not None and self._clock() - cached[1] < DETAILS_SECONDS:
+        if cached is not None and self._clock() - cached[1] < max_age:
             return cached[0]
         try:
             answer = await transport.fetch_json(f"/api/v2/projects/{project_id}", method="GET", token=token)
@@ -515,9 +545,24 @@ class ProjectRegistry:
                 raise
             log.info("could not read Qwen project %s again (%s); using what was read before", project_id, exc.message)
             return cached[0]
-        details = ProjectDetails(str(data.get("custom_instruction") or ""), len(files) if isinstance(files, list) else 0)
+        details = ProjectDetails(str(data.get("custom_instruction") or ""), len(files) if isinstance(files, list) else 0,
+                                 _listing(files))
         self._details[project_id] = (details, self._clock())
         return details
+
+    async def set_instruction(self, project_id: str, instruction: str, transport: Transport, *, token: str | None) -> None:
+        """Give a project its instruction, as the site's own dialog does (FE 0.3.65: ``PUT /projects/{id}``)."""
+        answer = await transport.fetch_json(f"/api/v2/projects/{project_id}", {"custom_instruction": instruction},
+                                            method="PUT", token=token)
+        data = answer.get("data")
+        if answer.get("success") is False or not (isinstance(data, dict) and data.get("status")):
+            raise _failure(answer, "set the instruction of the Qwen project")
+        self._details.pop(project_id, None)
+
+    def last_details(self, name: str) -> ProjectDetails | None:
+        """What was read last of project ``name``, however old; nothing is asked."""
+        cached = self._details.get(self.id_of(name) or "")
+        return cached[0] if cached is not None else None
 
     def forget_default(self) -> None:
         """The default project setting changed: ``/health`` must not show the old default's id."""

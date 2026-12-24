@@ -70,6 +70,7 @@ __all__ = [
     "AccountConflict",
     "WrongLogin",
     "AccountNotSignedIn",
+    "ConversationTooLong",
     "AccountsUnreadable",
     "ConfigError",
     "BindError",
@@ -83,13 +84,15 @@ class QwenError(Exception):
 
     ``status`` is the upstream HTTP status when there was one; ``details`` is
     free-form context for logs (never sent to clients). ``usable_at`` (epoch s) is when an
-    account of a group is back, set when all of them are limited (``rotation``).
+    account of a group is back, set when all of them are limited (``rotation``). ``posted`` False: a turn failed
+    before anything of it was posted.
     """
 
     http_status: int = 502
     error_type: str = "server_error"
     code: str = "upstream_error"
     usable_at: float | None = None
+    posted = True
 
     def __init__(self, message: str = "", *, status: int | None = None, details: Any = None):
         super().__init__(message)
@@ -331,6 +334,10 @@ class AccountNotSignedIn(AccountError, AuthError):
     http_status = 401
     error_type = "authentication_error"
     code = "account_not_signed_in"
+
+
+class ConversationTooLong(AccountError):
+    """The whole conversation is longer than the model of an account it would move to is sent."""
 
 
 class AccountsUnreadable(AccountError):

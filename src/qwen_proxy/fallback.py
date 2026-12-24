@@ -258,11 +258,13 @@ def is_client_rejection(exc: BaseException) -> bool:
 
 
 class SendBudget:
-    """The upstream sends one client request may still make (:data:`MAX_SENDS`); shared by its re-runs."""
+    """The upstream sends one client request may still make (:data:`MAX_SENDS`); shared by its re-runs. ``posted``: how
+    many turns really went out, as a send also counts when its new chat could not be made."""
 
     def __init__(self, limit: int = MAX_SENDS) -> None:
         self.limit = limit
         self.used = 0
+        self.posted = 0
         self.last_error: QwenError | None = None
 
     @property

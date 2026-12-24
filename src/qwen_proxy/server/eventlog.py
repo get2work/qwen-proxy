@@ -303,6 +303,9 @@ class RequestSummary:
     # Only when Qwen refused an upload for a limit: {daily, recovers_at, inlined, shortened, left_out_chars, missing}
     # (client.py)
     upload_limit: dict[str, Any] | None = None
+    # Only when the turn went to another account of its group (server/moving.py): {from, to, event, ms}, and ``backup``
+    # or ``project`` when there is something to say.
+    moves: list[dict[str, Any]] = field(default_factory=list)
     started: float = field(default_factory=time.monotonic, repr=False)
     timing: timings.Timing = field(default_factory=timings.Timing, repr=False)
 
@@ -320,6 +323,8 @@ class RequestSummary:
             del row["upload_limit"]
         else:
             row["upload_limit"]["uploads"] = self.timing.uploads  # here too: a refused request has no timing
+        if not self.moves:
+            del row["moves"]
         row["timing"] = self.chat_timing
         return row
 
@@ -423,6 +428,7 @@ def timing_line(summary: RequestSummary) -> str | None:
     mode = f", mode {times['thinking_mode']}" if times["thinking_mode"] else ""
     mode += f", rollover {summary.rollover}" if summary.rollover else ""
     mode += f", account {summary.account_label} ({summary.account})" if summary.account else ""
+    mode += f", moves {len(summary.moves)}" if summary.moves else ""
     return (f"timing {where}: total {s['total_ms']:.1f}s = wait {s['queued_ms']:.1f}{retry} + first byte "
             f"{s['first_byte_ms']:.1f} + waiting {s['waiting_ms']:.1f} + thinking {s['thinking_ms']:.1f} + answer "
             f"{s['answer_ms']:.1f} + other {other:.1f} (attempts {times['attempts']}{uploads}, captcha "
