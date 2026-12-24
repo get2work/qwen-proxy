@@ -176,6 +176,42 @@ def test_the_order_is_home_then_the_groups_own_or_the_least_used():
     assert ordered((A, B, C), Rules(on=True, go_back=True), C.id) == [A, C, B]
 
 
+def test_the_least_used_account_is_tried_first_and_the_turn_still_belongs_to_the_first():
+    one = turn(A, B, C, rules=Rules(on=True, order="least_used"), known={C: Trouble("not_running", TransportError("x"))})
+    one.by_use({A.id: 5, B.id: 2})                                        # C was never used: it never worked
+    assert one.next() is B and one.own is A and one.home is None
+    unknown = turn(A, B, rules=Rules(on=True, order="least_used"))
+    unknown.by_use(None)
+    assert unknown.next() is A
+    settled = turn(B, A, C, rules=Rules(on=True, order="least_used"), home=B.id)
+    settled.by_use({B.id: 9})
+    assert settled.next() is settled.own is B and settled.home == B.id
+    assert turn(A, home="browser-elsewhere").home is None
+
+
+def test_with_the_rules_off_neither_the_order_nor_the_return_changes_the_account(work):
+    """Part of the reply is out (app.web_turn, role_sent)."""
+    new = [{"role": "user", "content": "hi"}]
+    for rules in (Rules(on=False, go_back=True), Rules(on=False, order="least_used"), Rules(on=False, order="least_used", go_back=True)):
+        assert rotation.returning(rules, (work, B), ASK, new) == Rules(on=False)
+
+
+def test_a_conversation_may_return_only_when_no_limit_is_known_any_more(work):
+    back, new, usage = Rules(on=True, go_back=True), [{"role": "user", "content": "hi"}], work.runtime.usage
+
+    def may(ask: Ask = ASK, messages=new, rules: Rules = back) -> bool:
+        return rotation.returning(rules, (work, B), ask, messages).go_back
+
+    assert may() and not may(rules=ON) and not may(rules=Rules(on=True, go_back=True, order="least_used"))
+    assert not may(messages=[*new, {"role": "tool", "content": "42"}]) and not may(messages=[])
+    usage.note_upload_limit(UploadQuotaExhausted("up", recovers_at=time.time() + 60, said="so"))
+    usage.upload["next_probe"] = 0
+    assert may() and not may(Ask("qwen4-max", new_file=True))
+    usage.note_model_limit(model_limit())
+    usage.model_limits["qwen4-max"]["next_probe"] = 0
+    assert why_not(work, ASK) is None and not may() and may(Ask("qwen3.8-max"))  # another turn may find out, not this one
+
+
 # -- one turn --------------------------------------------------------------------------------------------
 
 

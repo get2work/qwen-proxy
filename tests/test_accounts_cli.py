@@ -85,7 +85,7 @@ def test_add_browser_can_wait_and_take_a_folder_of_ones_own(chrome, tmp_path, ca
 
 
 @pytest.mark.parametrize(("args", "said"), [
-    (("browser", "WORK", "--no-open"), "already has this label"),
+    (("browser", "WORK", "--no-open"), "browser account 'work' already has this label"),
     (("browser", "x", "--port", "9222", "--no-open"), "default account's Chrome"),
     (("browser", "x", "--port", "9223", "--no-open"), "port 9223 is already used by work"),
     (("browser", "me@example.com", "--no-open"), "a label has"),
@@ -300,7 +300,7 @@ def test_a_group_from_the_command_line(used, capsys):
     assert run("group", "use", "Office", "home", "work", "code", "HOME") == 0
     assert "group office: browser home, work; code code; projects none" in capsys.readouterr().out
     assert run("group", "use", "office", "work") == 0                    # sets, does not add
-    assert "note: code, the same Qwen login as work, is not in the group" in capsys.readouterr().out
+    assert "note: the group lacks code, the same Qwen login as work" in capsys.readouterr().out
     assert run("group", "use", "rest", "default") == 0 and run("group", "rest", "rest") == 0
     assert "every project in no group" in capsys.readouterr().out
     office, rest = accounts.load().groups
@@ -323,7 +323,7 @@ def test_giving_a_group_a_project_says_which_chats_stay_behind(used, capsys):
     assert run("group", "add", "office") == 0 and run("group", "projects", "office", "app", "site") == 0
     assert "requests that need the web chat are refused" in capsys.readouterr().out
     assert run("group", "use", "office", "work", "code") == 0
-    assert "note: 2 recorded chat(s) of app are on accounts outside the group and stay there" in capsys.readouterr().out
+    assert "note: 2 recorded chats of app are on accounts outside the group and stay there" in capsys.readouterr().out
     assert accounts.load().groups[0].projects == ("app", "site")
     assert run("group", "projects", "office") == 0 and accounts.load().groups[0].projects == ()
 

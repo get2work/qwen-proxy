@@ -40,7 +40,7 @@ def _report(exc: BaseException) -> ErrorInfo:
         log.error("internal error: %s: %s", type(exc).__name__, exc)
         log.debug("traceback", exc_info=exc)
     else:
-        log.info("request failed: %s %s: %s", info.http_status, info.code, info.message)
+        log.info("request failed: %s %s: %s", info.http_status, info.code, getattr(exc, "logged", info.message))
     return info
 
 

@@ -277,9 +277,9 @@ class UsageState:
         self.read_at: float | None = None      # self._clock() of the last read
         self.updated_at: float | None = None   # wall time of the last read that got any part
         self.available: bool | None = None
-        # The chat limit: recovers_at, until, next_probe (wall times or None), message, details
+        # The chat limit: since, recovers_at, until, next_probe (wall times or None), message, details
         self.chat_limited: dict[str, Any] | None = None
-        # model_key -> recovers_at, seen_at, next_probe (wall times or None), said, message
+        # model_key -> since, recovers_at, seen_at, next_probe (wall times or None), said, message
         self.model_limits: dict[str, dict[str, Any]] = {}
         # The file-upload limit: recovers_at, seen_at, until, next_probe (wall times or None), said, message
         self.upload: dict[str, Any] | None = None
@@ -424,7 +424,8 @@ class UsageState:
         now, old = self._wall(), self.chat_limited
         if old is None or now >= old["until"] or old["recovers_at"] != exc.recovers_at:
             log.warning("%s", exc.message)
-        self.chat_limited = {"recovers_at": exc.recovers_at, "until": exc.recovers_at or now + _NO_RESET_SECONDS,
+        since = old["since"] if old is not None and now < old["until"] else now
+        self.chat_limited = {"since": since, "recovers_at": exc.recovers_at, "until": exc.recovers_at or now + _NO_RESET_SECONDS,
                              "next_probe": now + MODEL_PROBE_SECONDS, "message": exc.message, "details": exc.details}
 
     def note_chat_ok(self, before: dict[str, Any] | None) -> None:
@@ -463,8 +464,9 @@ class UsageState:
             "whether it is back)", key,
             f"it is back at {_iso(exc.recovers_at)}" if exc.recovers_at else "Qwen did not say when it is back",
             MODEL_PROBE_SECONDS)
-        self.model_limits[key] = {"recovers_at": exc.recovers_at, "seen_at": now, "next_probe": now + MODEL_PROBE_SECONDS,
-                                  "said": exc.said, "message": exc.message}
+        same = old is not None and (old["recovers_at"] is None or now < old["recovers_at"])
+        self.model_limits[key] = {"since": old["since"] if same else now, "recovers_at": exc.recovers_at, "seen_at": now,
+                                  "next_probe": now + MODEL_PROBE_SECONDS, "said": exc.said, "message": exc.message}
 
     def note_model_ok(self, model: str | None, before: dict[str, Any] | None) -> None:
         """A turn on ``model`` was answered: its limit is over, unless Qwen refused another one since this one was sent
@@ -557,6 +559,17 @@ class UsageState:
                 "message": entry["said"]}
 
     # -- output ---------------------------------------------------------------------
+
+    def limits(self) -> list[tuple[str, str | None, float | None, float | None]]:
+        """Every limit that holds: chat, model or upload, its model, since when it was met and when Qwen said it ends."""
+        self._expire_models()
+        found = []
+        if self.chat_limited is not None and self.chat()["exhausted"]:
+            found.append(("chat", None, self.chat_limited["since"], self.chat_limited["recovers_at"]))
+        found += [("model", key, entry["since"], entry["recovers_at"]) for key, entry in sorted(self.model_limits.items())]
+        if self.upload is not None and self.uploads()["exhausted"]:
+            found.append(("upload", None, self.upload["seen_at"], self.upload["recovers_at"]))
+        return found
 
     def summary(self, *, history: bool = True) -> dict[str, Any]:
         """``/v1/usage``: plan, agent, credits, reset_cards, chat, models, uploads, updated_at, errors

@@ -460,6 +460,20 @@ def limited(wall, hours: float | None = 5.0) -> ModelQuotaExhausted:
     return ModelQuotaExhausted("x", recovers_at=None if hours is None else wall.now + hours * HOUR)
 
 
+def test_a_file_that_is_just_being_made_holds_nothing_yet(tmp_path, wall):
+    """A reader in another process sees it so for a moment, or for longer on a slow disk."""
+    record = record_of(tmp_path, wall)
+    with closing(sqlite3.connect(record.path, isolation_level=None)) as db:
+        db.execute("PRAGMA auto_vacuum = INCREMENTAL")                                # what _open does first
+    assert record.path.stat().st_size and record.report(1)["accounts"] == [] and record.estimates()["rows"] == []
+    send(record)
+    assert record.flush(60) and [a["account"] for a in record.report(1)["accounts"]] == ["default"]
+    with closing(sqlite3.connect(other := tmp_path / "other.db", isolation_level=None)) as db:
+        db.execute("CREATE TABLE somebody_elses (x)")
+    with pytest.raises(settings_mod.ConfigError, match="another version of qwen-proxy .format 0."):
+        SendLog(other, clock=wall).report(1)
+
+
 def limits(record: SendLog) -> list[tuple]:
     assert record.flush()
     return [(r["t"], r["seen"], r["ended"]) for r in rows("limits", record.path)]

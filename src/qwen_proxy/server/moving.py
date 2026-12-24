@@ -1,6 +1,7 @@
 """A web chat turn that goes to the next account of its group when a limit stops it (``QWEN_PROXY_ROTATE``).
 
-Public API: WEB_EVENTS, HOMES, MOVES, clear, web_rules, Carried, Placed, Prepared, Moving, usable, signed_in, held, place.
+Public API: WEB_EVENTS, HOMES, MOVES, clear, web_rules, Carried, Placed, Prepared, Moving, usable, signed_in, held, place,
+not_running.
 
 :class:`Moving` drives one ``rotation.Turn``: the app prepares the turn for an account (its login, its project, a request of
 its own), its events are passed on, and a limit before the first of them goes to the next account with the whole history the
@@ -31,12 +32,13 @@ from ..fallback import SendBudget
 from ..model_info import prompt_cap, prompt_chars
 from ..projects import ProjectDetails, ProjectRef
 from ..rotation import Ask, Homes, Member, Rules, Trouble, Turn
+from ..send_log import WEB, recent_sends
 from ..settings import get_settings
 from .eventlog import current, note
 
 __all__ = [
     "WEB_EVENTS", "HOMES", "MOVES", "clear", "web_rules", "Carried", "Placed", "Prepared", "Moving", "usable", "signed_in",
-    "held", "place",
+    "held", "place", "not_running",
 ]
 
 log = logging.getLogger("qwen_proxy.server")
@@ -90,7 +92,7 @@ def web_rules(chosen: Chosen) -> Rules | None:
     if not events or sum(m.enabled for m in rotation.members(chosen.known, chosen.group, BROWSER)) < 2:
         return None
     # The parts of the rules that no step serves yet.
-    return Rules(True, events, captcha="never", reserve=False)
+    return Rules(True, events, rules.order, rules.go_back, captcha="never", reserve=False)
 
 
 @dataclass(frozen=True)
@@ -145,8 +147,10 @@ class Moving:
         home, self._carried = HOMES.find(self.group, BROWSER, messages)
         everyone = rotation.members(chosen.known, chosen.group, BROWSER,
                                     lambda config: DEFAULT_WEB if config is None else RUNTIMES.web(config))
-        self.turn = Turn(self.group, rotation.ordered(everyone, rules, home), ask, rules, home=home, look=self._look)
+        self._ids = [m.id for m in everyone]
         self._files = any(map(_binary, _parts(messages)))
+        rules = rotation.returning(rules, everyone, replace(ask, new_file=self._files), messages)
+        self.turn = Turn(self.group, rotation.ordered(everyone, rules, home), ask, rules, home=home, look=self._look)
         self._size: int | None = None
         self._leaving: handoff.Leaving | None = None  # the conversation, when it goes on with a summary
         self._posted = 0  # turns posted before the current account got this one
@@ -165,6 +169,8 @@ class Moving:
         return self._answering
 
     async def begin(self) -> None:
+        if self.turn.rules.order == "least_used":
+            self.turn.by_use(await recent_sends(self._ids, WEB, self.turn.ask.model))
         await self._next()
 
     async def events(self) -> AsyncIterator[StreamEvent]:
@@ -281,8 +287,10 @@ class Moving:
     def _moved(self, member: Member, project_note: str | None) -> None:
         left, self._on = self._on, member
         assert left is not None
-        trouble = self.turn.troubles.get(left)
-        move: dict[str, Any] = {"from": left.id, "to": member.id, "event": trouble.event if trouble else "failed",
+        event = self.turn.why_left(left)
+        if event is None:
+            return
+        move: dict[str, Any] = {"from": left.id, "to": member.id, "event": event,
                                 "ms": int((time.monotonic() - self._started) * 1000)}
         if self.turn.backup:
             move["backup"] = True
@@ -303,7 +311,7 @@ class Moving:
         found = rotation.why_not(member, replace(ask, new_file=self._files))
         if found is not None:
             return found
-        if _away.get(member.id, 0.0) > time.monotonic():
+        if not_running(member.id):
             return Trouble("not_running", _not_running(member.label))
         if self._size is None:
             from ..client import new_chat_chars
@@ -348,6 +356,11 @@ def _binary(part: Any) -> bool:
         return True
     item = file_part(part)
     return item is not None and item.kind != "text"
+
+
+def not_running(account_id: str) -> bool:
+    """Whether a turn found no Chrome there a moment ago (``AWAY_SECONDS``)."""
+    return _away.get(account_id, 0.0) > time.monotonic()
 
 
 def _not_running(label: str) -> AccountError:

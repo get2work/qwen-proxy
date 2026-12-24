@@ -1,0 +1,309 @@
+"""The dashboard's routes about the accounts, their groups and the estimated use of the web chat models.
+
+Public API: add_routes.
+
+Reading starts no Chrome and asks Qwen nothing: what the running accounts know, accounts.json, the login files and sends.db.
+Changes go through ``account_changes``, as the command line's do, in a thread: they wait for a lock. A caller that may not use
+the added accounts (``app._trusted_caller``) sees the default one only and one sentence, the same whether there are others. No
+email, token, title or path is in an answer.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from collections.abc import Callable, Iterable, Mapping
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from fastapi import APIRouter, Request
+
+from .. import account_changes, accounts, rotation
+from ..account_runtime import DEFAULT_CODE, DEFAULT_WEB, RUNTIMES
+from ..accounts import BROWSER, CODE, DEFAULT, Accounts, Group
+from ..contracts import ChatBackend
+from ..errors import AccountConflict, AccountForbidden, ConfigError, InvalidRequest, QwenError
+from . import eventlog
+
+__all__ = ["add_routes"]
+
+log = logging.getLogger("qwen_proxy.server")
+
+MAX_MOVES = 20
+_NOT_SHOWN = "added accounts and groups are only shown to, and changed from, this computer or a trusted WireGuard peer"
+_PATH = re.compile(r"""[A-Za-z]:[\\/]|\\\\|(?:^|[\s'"(])~?/\w""")
+_GROUP_FIELDS = (BROWSER, CODE, "projects", "other_projects")
+
+
+def _utc(epoch: float | None) -> str | None:
+    return None if epoch is None else datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _epoch(iso: Any) -> float | None:
+    """Of a time as the other records keep it: ISO with an offset; Qwen's own words are none."""
+    try:
+        moment = datetime.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return None
+    return moment.timestamp() if moment.tzinfo is not None else None
+
+
+def _plain(exc: ConfigError, asked: Iterable[str] = ()) -> str:
+    """A problem with accounts.json for an answer and the log, without a path or an address the file holds. ``asked``: the
+    request's own words, which may be named to whoever sent them."""
+    text = str(exc).replace(str(accounts.accounts_path()), "accounts.json")
+    rest = text
+    for word in asked:
+        rest = rest.replace(repr(word), "").replace(repr(word[:40]), "")
+    return "accounts.json has a problem; `qwen-proxy accounts list` says which" if "@" in rest or _PATH.search(rest) else text
+
+
+# ---------------------------------------------------------------------------
+# GET /ui/api/accounts
+
+
+def _read() -> tuple[Accounts, str | None, dict[str, tuple[bool, bool]]]:
+    """accounts.json, what is wrong with it, and for each Qwen Code account whether it is logged in and verified."""
+    from ..code.auth import CodeAuth
+
+    try:
+        known = accounts.load()
+    except ConfigError as exc:
+        return Accounts(), _plain(exc), {}
+    return known, None, {c.id: (CodeAuth(path=c.path).load() is not None, accounts.verified(c.id)) for c in known.code}
+
+
+def _row(kind: str, model: str | None = None, since: float | None = None, until: float | None = None) -> dict[str, Any]:
+    return {"kind": kind, "model": model, "since": _utc(since), "until": _utc(until)}
+
+
+def _web_limits(web: Any) -> list[dict[str, Any]]:
+    found = [_row(*limit) for limit in web.usage.limits()]
+    shown = web.captcha.snapshot()
+    if shown["pending"]:
+        found.append(_row("captcha", since=shown["since"]))
+    if shown.get("blocked"):
+        found.append(_row("block", since=shown["blocked"]["since"], until=shown["blocked"]["until"]))
+    return found
+
+
+def _code_limits(route: Any, left: float | None) -> list[dict[str, Any]]:
+    from ..code.router import current_reserve
+
+    found, state = [], route.state
+    if state.exhausted():
+        found.append(_row("code_quota", until=state.exhausted_until))
+    elif left is not None and left <= current_reserve():
+        found.append(_row("reserve", until=_epoch((route.web.usage.parts.get("agent") or {}).get("resets_at"))))
+    if state.cooling():
+        found.append(_row("code_rate", until=state.cooldown_until))
+    return found
+
+
+def _running(web: Any, transport: Any) -> bool | None:
+    """Whether the account's Chrome runs, as far as it is known without asking it."""
+    from .moving import not_running
+
+    page = getattr(transport, "_page", None)
+    if page is not None and not page.closed:
+        return True
+    return False if not_running(web.id or DEFAULT) else None
+
+
+def _browser(web: Any, transport: Any) -> dict[str, Any]:
+    return {"running": _running(web, transport), "signed_in": web.switches.logged_in, "limits": _web_limits(web)}
+
+
+def _code(route: Any) -> dict[str, Any]:
+    from ..code.router import fresh_pct
+
+    left = fresh_pct(route.web.usage)
+    return {"weekly_left_pct": left, "limits": _code_limits(route, left)}
+
+
+def _accounts_body(known: Accounts, error: str | None, logins: Mapping[str, tuple[bool, bool]],
+                   default: ChatBackend | None) -> dict[str, Any]:
+    from ..settings import get_settings
+
+    rules = rotation.current_rules(get_settings())
+    groups = {(kind, i): g.name for g in known.groups for kind in (BROWSER, CODE) for i in getattr(g, kind)}
+
+    def row(kind: str, account: Any, **more: Any) -> dict[str, Any]:
+        whose = {"id": DEFAULT, "label": DEFAULT, "default": True, "enabled": True} if account is None else {
+            "id": account.id, "label": account.label, "default": False, "enabled": account.enabled}
+        return {**whose, "group": groups.get((kind, whose["id"])), **more}
+
+    browser = [row(BROWSER, None, **_browser(DEFAULT_WEB, getattr(default, "transport", None)))]
+    for account in known.browser:
+        web = RUNTIMES._web.get(account.id)  # one that no request used yet is not made for this
+        browser.append(row(BROWSER, account, **({"running": None, "signed_in": None, "limits": []} if web is None else _browser(
+            web, web.client().transport if web.started else None))))
+    code = [row(CODE, None, logged_in=DEFAULT_CODE.route.auth.load() is not None, verified=None, linked_browser=DEFAULT,
+                **_code(DEFAULT_CODE.route))]
+    for account in known.code:
+        runtime, (logged_in, verified) = RUNTIMES._code.get(account.id), logins[account.id]
+        if runtime is not None:
+            logged_in = runtime.route.auth.load() is not None  # it can hold a login the disk did not take
+            verified = verified if runtime._confirmed is None else runtime._confirmed
+        code.append(row(CODE, account, logged_in=logged_in, verified=verified, linked_browser=account.browser,
+                        **({"weekly_left_pct": None, "limits": []} if runtime is None else _code(runtime.route))))
+    return {
+        "configured": error is not None or bool(known) or bool(known.groups), "error": error,
+        "rotation": {"on": rules.on, "captcha": rules.captcha, "order": rules.order, "return": rules.go_back,
+                     "events": [event for event in rotation.EVENTS if event in rules.events]},
+        "browser": browser, "code": code,
+        "groups": [{"name": g.name, "browser": list(g.browser), "code": list(g.code), "projects": list(g.projects),
+                    "other_projects": g.other_projects} for g in known.groups],
+        "moves": _moves(),
+    }
+
+
+def _moves() -> list[dict[str, Any]]:
+    """The latest moves of the requests that are over."""
+    from ..usage import model_key
+
+    found = []
+    for summary in eventlog.REQUESTS.recent():
+        began = _epoch(summary.t)
+        for move in summary.moves:
+            said = [*(["a backup model answers"] if move.get("backup") else []), *filter(None, [move.get("project")])]
+            at = None if began is None else began + timedelta(milliseconds=move.get("ms") or 0).total_seconds()
+            found.append((at or 0.0, {
+                "time": _utc(at), "request_id": summary.id, "model": model_key(summary.model) or None,
+                "route": move.get("route") or "web",
+                "from": move["from"], "to": move["to"], "reason": move["event"], "note": "; ".join(said) or None}))
+    return [move for _, move in sorted(found, key=lambda item: item[0], reverse=True)][:MAX_MOVES]
+
+
+def _estimates() -> dict[str, Any]:
+    from ..send_log import SENDS
+
+    found = SENDS.estimates()
+    try:
+        ids = {DEFAULT, *(account.id for account in accounts.load())}
+    except ConfigError:
+        return found
+    return {**found, "rows": [row for row in found["rows"] if row["account"] in ids]}  # the others were removed
+
+
+# ---------------------------------------------------------------------------
+# What a change asks for
+
+
+def _group_of(name: str, body: Mapping[str, Any]) -> Group:
+    from .dashboard import FieldErrors
+
+    problems = {key: "not a field of a group" for key in body if key not in _GROUP_FIELDS}
+    for field in _GROUP_FIELDS:
+        # All of them: a list left out would empty it.
+        if field not in body:
+            problems[field] = f"{field} is missing"
+        elif field == "other_projects":
+            if not isinstance(body[field], bool):
+                problems[field] = f"{field} must be true or false"
+        elif not isinstance(body[field], list) or not all(isinstance(item, str) for item in body[field]):
+            problems[field] = f"{field} must be a list of text"
+    if problems:
+        raise FieldErrors(problems)
+    lists = {field: tuple(dict.fromkeys(item.strip() for item in body[field])) for field in (BROWSER, CODE, "projects")}
+    return Group(name.strip(), **lists, other_projects=body["other_projects"])
+
+
+def _account_fields(body: Mapping[str, Any]) -> dict[str, Any]:
+    from .dashboard import FieldErrors
+
+    kinds = {"label": (str, "text"), "enabled": (bool, "true or false")}
+    problems = {key: "only label and enabled can be changed here" for key in body if key not in kinds}
+    problems |= {key: f"{key} must be {words}" for key, (kind, words) in kinds.items()
+                 if key in body and not isinstance(body[key], kind)}
+    if problems:
+        raise FieldErrors(problems)
+    if not body:
+        raise InvalidRequest("nothing to change: send label or enabled")
+    return {key: value.strip() if isinstance(value, str) else value for key, value in body.items()}
+
+
+# ---------------------------------------------------------------------------
+# The routes
+
+
+def add_routes(router: APIRouter, writes: list[Any], current_backend: Callable[[], ChatBackend | None]) -> None:
+    def only_trusted(request: Request) -> None:
+        from .app import _trusted_caller
+
+        if not _trusted_caller(request):
+            raise AccountForbidden(_NOT_SHOWN)
+
+    async def body() -> dict[str, Any]:
+        return _accounts_body(*await asyncio.to_thread(_read), current_backend())
+
+    async def changed(edit: Callable[[Accounts], Accounts], what: str, asked: Iterable[str],
+                      more: Callable[[], list[str]] = list) -> dict[str, Any]:
+        try:
+            before, after = await asyncio.to_thread(account_changes.change, edit)
+        except ConfigError as exc:  # not Refused: no such account or group any more, a lock, a file that cannot be used
+            refusal = (InvalidRequest if isinstance(exc, account_changes.Refused) else AccountConflict)(_plain(exc, asked))
+            refusal.logged = _plain(exc)  # whoever typed an address may read it again, the log may not
+            raise refusal from None
+        except OSError as exc:
+            raise QwenError(f"accounts.json cannot be written ({type(exc).__name__}); nothing was changed") from None
+        log.info("dashboard: %s", what)
+        said = account_changes.notes(before, after, [g for g in after.groups if g not in before.groups]) + more()
+        notice = " ".join(f"{text[:1].upper()}{text[1:]}." for text in said)
+        return {**await body(), **({"notice": notice} if notice else {})}
+
+    @router.get("/ui/api/accounts")
+    async def accounts_list(request: Request) -> dict[str, Any]:
+        from .app import _trusted_caller
+
+        if _trusted_caller(request, reads=True):
+            return await body()
+        return {**_accounts_body(Accounts(), None, {}, current_backend()), "error": _NOT_SHOWN, "moves": []}
+
+    @router.put("/ui/api/accounts/groups/{name}", dependencies=writes)
+    async def group_put(name: str, request: Request) -> dict[str, Any]:
+        from .app import _json_body
+
+        only_trusted(request)
+        group = _group_of(name, await _json_body(request))
+        return await changed(lambda known: account_changes.with_group(known, group), f"account group {group.name!r} saved",
+                             (group.name, *group.browser, *group.code, *group.projects))
+
+    @router.delete("/ui/api/accounts/groups/{name}", dependencies=writes)
+    async def group_delete(name: str, request: Request) -> dict[str, Any]:
+        only_trusted(request)
+        return await changed(lambda known: account_changes.without_group(known, name), f"account group {name!r} removed",
+                             (name,))
+
+    @router.patch("/ui/api/accounts/{account_id}", dependencies=writes)
+    async def account_patch(account_id: str, request: Request) -> dict[str, Any]:
+        from .app import _json_body
+
+        only_trusted(request)
+        fields = _account_fields(await _json_body(request))
+        if account_id == DEFAULT:
+            raise InvalidRequest("the default account cannot be renamed or switched off")
+
+        def chrome_stays() -> list[str]:
+            web = RUNTIMES._web.get(account_id)
+            open_ = web is not None and web.started and fields.get("enabled") is False
+            return ["it gets no new requests from now on; its Chrome stays open until qwen-proxy stops"] if open_ else []
+
+        return await changed(lambda known: account_changes.edited(known, account_id, **fields),
+                             f"account {account_id} changed ({', '.join(sorted(fields))})",
+                             (account_id, str(fields.get("label"))), chrome_stays)
+
+    @router.get("/ui/api/usage/estimate")
+    async def usage_estimate(request: Request) -> dict[str, Any]:
+        from .app import _trusted_caller
+
+        try:
+            found = await asyncio.to_thread(_estimates)
+        except ConfigError:
+            raise QwenError("the record of sends cannot be read; `qwen-proxy usage history` says why") from None
+        rows = found["rows"]
+        if not _trusted_caller(request, reads=True):
+            rows = [row for row in rows if row["account"] == DEFAULT]
+        return {**found, "since": _utc(found["since"]),
+                "rows": [{**row, "period_start": _utc(row["period_start"])} for row in rows]}

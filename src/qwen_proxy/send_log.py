@@ -1,10 +1,11 @@
 """The record of what went to Qwen and of every limit it met, per account: ``~/.qwen-proxy/sends.db`` (SQLite).
 
-Public API: CALLER, WEB, CODE, sends_path, Send, SendLog, SENDS.
+Public API: CALLER, WEB, CODE, sends_path, Send, SendLog, SENDS, recent_sends.
 
 One row per send (every request that asks a model for an answer, re-sends included), per limit episode and per file
 upload: ids, model names, counts, sizes and times, never text, titles, file names, URLs, emails, tokens or error bodies.
-Later account rotation and an estimate of the chat limit read it; ``qwen-proxy usage history`` prints it.
+The account order ``least_used`` (:func:`recent_sends`) and the estimate of a chat model's limit (``chat_estimate``) read it;
+``qwen-proxy usage history`` prints it.
 
 Everything is written by one thread behind a queue, so a slow or full disk never delays a request; a row that cannot be
 written is lost, with one WARNING until writing works again. Each write opens the file and puts all that waits into one
@@ -27,12 +28,13 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import chat_estimate, ending
 from .accounts import DEFAULT
 from .errors import (
     AuthError,
@@ -52,7 +54,8 @@ from .errors import (
 )
 from .settings import config_file_path, get_settings
 
-__all__ = ["CALLER", "WEB", "CODE", "KEEP_DAYS", "MAX_BYTES", "sends_path", "Send", "SendLog", "SENDS"]
+__all__ = ["CALLER", "WEB", "CODE", "KEEP_DAYS", "MAX_BYTES", "sends_path", "Send", "SendLog", "SENDS",
+           "recent_sends"]
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +73,9 @@ _CLOCK_BACK = 60.0  # a refusal seen this far ahead of now: the clock was set ba
 _LATE = 3600.0  # a refusal this long after the stated reset is still the same limit: Qwen rounds to whole hours
 _VERSION = 1
 _MODEL = re.compile(r"[a-z0-9][a-z0-9._:/-]{0,79}")
+USE_HOURS = {WEB: 24.0, CODE: 7 * 24.0}  # what the account order ``least_used`` looks at: Qwen Code's limit is weekly
+USE_WAIT = 1.0  # and how long a turn waits for that
+_ESTIMATE_LIMITS = 13  # the latest ones an estimate reads: twice the periods it keeps, as some say nothing
 _ANSWERED = ("ok", "refusal", "empty_reply")  # outcomes of a reply that came to its end
 # The limits whose episodes bound a period, by (route, whether one model's).
 _PERIODS = {(WEB, True): "model", (WEB, False): "chat", (CODE, False): "code_quota"}
@@ -411,6 +417,9 @@ class SendLog:
         try:
             with closing(_connect(path)) as db:
                 version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0 and not db.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]:
+                    yield None  # it is just being made: _open's first PRAGMA writes a page before there is a table
+                    return
                 if version != _VERSION:
                     raise ConfigError(f"{path} was written by another version of qwen-proxy (format {version})")
                 yield db
@@ -435,14 +444,43 @@ class SendLog:
     def report(self, days: float) -> dict[str, Any]:
         """Everything ``qwen-proxy usage history`` and the dashboard show: per account its models and uploads over the last
         ``days``, and its limits with their periods as far back as the record goes."""
-        since = self.clock() - days * _DAY
+        now = self.clock()
+        since = now - days * _DAY
         with self._reading() as db:
             found = [] if db is None else [row[0] for row in db.execute(
                 "SELECT account FROM sends WHERE t >= ? UNION SELECT account FROM uploads WHERE t >= ? "
                 "UNION SELECT account FROM limits", (since, since))]
-            accounts = [_account(db, name, since) for name in sorted(found, key=lambda a: (a != DEFAULT, a == CALLER, a))]
+            holes = [] if db is None else _holes(db, now)
+            accounts = [_account(db, name, since, now, holes) for name in sorted(found, key=lambda a: (a != DEFAULT, a == CALLER, a))]
         return {"since": _iso(since), "days": days, "path": str(self.path), "accounts": accounts,
                 "recording": bool(getattr(get_settings(), "send_log", True))}
+
+    def estimates(self) -> dict[str, Any]:
+        """For every web chat model used in the last 30 days, per account: what was sent in the running period and which part of
+        its limit that may be (``chat_estimate``). Times are epoch s. Callers' own logins are left out: they are many."""
+        now = self.clock()
+        with self._reading() as db:
+            first = None if db is None else db.execute("SELECT MIN(t) FROM sends").fetchone()[0]
+            found = [] if db is None else db.execute(
+                "SELECT DISTINCT account, model FROM sends WHERE route = ? AND t >= ? AND account != ? AND model NOT NULL "
+                "AND model != '(other)' ORDER BY account != ?, account, model", (WEB, now - 30 * _DAY, CALLER, DEFAULT)).fetchall()
+            holes = _holes(db, now) if found else []
+            rows = [{"account": row["account"], "route": WEB, "model": row["model"],
+                     **_estimate(db, row["account"], row["model"], now, holes)} for row in found]
+        return {"recording": bool(getattr(get_settings(), "send_log", True)), "since": first, "rows": rows}
+
+    def recent(self, accounts: Iterable[str], route: str, model: str) -> dict[str, int] | None:
+        """How many sends of ``model`` (Qwen Code: of any, as its limit is the account's) each account took in the last
+        :data:`USE_HOURS`, or since its last limit when that is over: what came before it no longer counts. None when that is
+        not known: nothing is recorded, or it cannot be read."""
+        if not getattr(get_settings(), "send_log", True):
+            return None
+        now, name = self.clock(), None if route == CODE else _model(model)
+        try:
+            with self._reading() as db:
+                return {account: 0 if db is None else _recent(db, account, route, name, now) for account in accounts}
+        except (ConfigError, OSError):
+            return None
 
 
 # ---------------------------------------------------------------------------
@@ -604,8 +642,50 @@ def _periods(db: sqlite3.Connection | None, account: str, route: str, model: str
             for before, limit in zip(rows, rows[1:])]
 
 
-def _account(db: sqlite3.Connection, account: str, since: float) -> dict[str, Any]:
-    models = [{"route": row["route"], "model": row["model"], **_totals(db, account, row["route"], row["model"], since)}
+def _limits(db: sqlite3.Connection, account: str, kind: str, model: str | None) -> list[chat_estimate.Limit]:
+    """The latest limits of a kind on the web, oldest first."""
+    rows = db.execute("SELECT t, seen, recovers_at, ended FROM limits WHERE account = ? AND route = ? AND kind = ? AND model IS ? "
+                      "ORDER BY id DESC LIMIT ?", (account, WEB, kind, model, _ESTIMATE_LIMITS)).fetchall()
+    return [chat_estimate.Limit(*row) for row in reversed(rows)]
+
+
+def _holes(db: sqlite3.Connection, now: float) -> list[chat_estimate.Hole]:
+    """Where the record says nothing sure (``chat_estimate.Hole``). A row of any account shows that it was kept then. Rows are in
+    the order they were written in, so one that began long before an earlier one is from after the clock was set back."""
+    quiet = db.execute("SELECT before, t FROM (SELECT t, LAG(t) OVER (ORDER BY t) AS before FROM sends) WHERE t - before >= ?",
+                       (chat_estimate.QUIET,)).fetchall()
+    back = db.execute("SELECT MIN(t), before FROM (SELECT t, MAX(t) OVER (ORDER BY rowid ROWS BETWEEN UNBOUNDED PRECEDING AND "
+                      "1 PRECEDING) AS before FROM sends) WHERE before - t >= ? GROUP BY before", (_LATE,)).fetchall()
+    holes = [chat_estimate.Hole(*row) for row in quiet] + [chat_estimate.Hole(*row, clock=True) for row in back]
+    last = db.execute("SELECT MAX(t) FROM sends").fetchone()[0]
+    if last is not None and now - last >= chat_estimate.QUIET:
+        holes.append(chat_estimate.Hole(last, now))
+    elif last is not None and last > now + _CLOCK_BACK:
+        holes.append(chat_estimate.Hole(now, last, clock=True))
+    return holes
+
+
+def _estimate(db: sqlite3.Connection, account: str, model: str, now: float, holes: list[chat_estimate.Hole]) -> dict[str, Any]:
+    limits = _limits(db, account, "model", model)
+    since = min([now - chat_estimate.LONGEST * 8, *(limit.seen for limit in limits[:1])])  # a wait of a week fits in
+    sends = db.execute("SELECT t, accepted, prompt, chat_type FROM sends WHERE account = ? AND route = ? AND model = ? AND t >= ?",
+                       (account, WEB, model, since))
+    return chat_estimate.estimate(
+        [chat_estimate.Sent(row["t"], None if row["accepted"] is None else bool(row["accepted"]), row["prompt"], row["chat_type"])
+         for row in sends], limits, now, _limits(db, account, "chat", None), holes, bool(getattr(get_settings(), "send_log", True)))
+
+
+def _recent(db: sqlite3.Connection, account: str, route: str, model: str | None, now: float) -> int:
+    over = db.execute("SELECT MAX(seen) FROM limits WHERE account = ? AND route = ? AND kind IN ('model', 'chat', 'code_quota') "
+                      "AND (model IS NULL OR model = ?) AND (ended NOT NULL OR recovers_at <= ?)",
+                      (account, route, model, now)).fetchone()[0]
+    return _totals(db, account, route, model, max(now - USE_HOURS[route] * 3600, over or 0.0))["sends"]
+
+
+def _account(db: sqlite3.Connection, account: str, since: float, now: float, holes: list[chat_estimate.Hole]) -> dict[str, Any]:
+    models = [{"route": row["route"], "model": row["model"], **_totals(db, account, row["route"], row["model"], since),
+               **({"estimate": _shown(_estimate(db, account, row["model"], now, holes))}
+                  if row["route"] == WEB and account != CALLER else {})}
               for row in db.execute("SELECT DISTINCT route, model FROM sends WHERE account = ? AND t >= ? AND model NOT NULL "
                                     "ORDER BY route DESC, model", (account, since)).fetchall()]
     limits = []
@@ -624,6 +704,10 @@ def _account(db: sqlite3.Connection, account: str, since: float) -> dict[str, An
     return {"account": account, "label": _label(account), "models": models, "limits": limits, "uploads": dict(files)}
 
 
+def _shown(estimate: dict[str, Any]) -> dict[str, Any]:
+    return {**estimate, "period_start": _iso(estimate["period_start"])}
+
+
 def _label(account: str) -> str | None:
     from . import accounts
 
@@ -635,3 +719,14 @@ def _label(account: str) -> str | None:
 
 
 SENDS = SendLog()
+
+
+async def recent_sends(accounts: Iterable[str], route: str, model: str) -> dict[str, int] | None:
+    """:meth:`SendLog.recent` for a turn that waits for it: None too when the disk takes longer than :data:`USE_WAIT`."""
+    ids, found = list(accounts), []
+
+    def read() -> bool:
+        found.append(SENDS.recent(ids, route, model))
+        return True
+
+    return found[0] if await ending.within(USE_WAIT, read) else None

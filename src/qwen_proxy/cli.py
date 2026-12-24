@@ -765,9 +765,19 @@ def _mcp_import(args: argparse.Namespace, path: Path, mcp_config) -> int:
 
 
 def _accounts(args: argparse.Namespace) -> int:
-    from . import accounts
+    from .account_changes import Missing
 
     set_settings(settings_from_args(args))
+    try:
+        return _accounts_action(args)
+    except Missing as exc:
+        _err(str(exc))
+        return 1
+
+
+def _accounts_action(args: argparse.Namespace) -> int:
+    from . import account_changes, accounts
+
     if args.action == "list":
         return _accounts_list(accounts.load())
     if args.action == "add":
@@ -776,44 +786,20 @@ def _accounts(args: argparse.Namespace) -> int:
         return _accounts_remove(args)
     if args.action == "login":
         known = accounts.load()
-        account = _account_named(known, args.account)
-        return 1 if account is None else _accounts_login(args, account, known)
+        return _accounts_login(args, account_changes.account_named(known, args.account), known)
     if args.action == "group":
         return _accounts_group(args)
-    with accounts.changing():
-        known = accounts.load()
-        account = _account_named(known, args.account)
-        if account is None:
-            return 1
-        if args.action == "rename":
-            changed = replace(account, label=args.label)
-            done = f"renamed {account.id}: {account.label} -> {args.label}"
-        else:
-            changed = replace(account, enabled=args.action == "enable")
-            done = f"{args.action}d {account.label} ({account.id})"
-        accounts.save(_with(known, account.id, changed))
-    print(done)
+    fields = {"label": args.label} if args.action == "rename" else {"enabled": args.action == "enable"}
+    before, _ = account_changes.change(
+        lambda known: account_changes.edited(known, account_changes.account_named(known, args.account).id, **fields))
+    account = account_changes.account_named(before, args.account)
+    print(f"renamed {account.id}: {account.label} -> {args.label}" if args.action == "rename"
+          else f"{args.action}d {account.label} ({account.id})")
     return 0
 
 
-def _account_named(known: Accounts, name: str) -> Account | None:
-    account = known.find(name)
-    if account is None:
-        _err(f"no account {name!r} (qwen-proxy accounts list)")
-    return account
-
-
-def _with(known: Accounts, account_id: str, changed: Account | None) -> Accounts:
-    """``known`` with one account replaced, or left out (None), of its group too."""
-    def swap(items: tuple) -> tuple:
-        return tuple(changed if a.id == account_id else a for a in items if changed is not None or a.id != account_id)
-
-    groups = known.groups if changed is not None else tuple(g.without(account_id) for g in known.groups)
-    return replace(known, browser=swap(known.browser), code=swap(known.code), groups=groups)
-
-
 def _accounts_group(args: argparse.Namespace) -> int:
-    from . import accounts
+    from . import account_changes, accounts
 
     if args.group_action == "list":
         known = accounts.load()
@@ -822,63 +808,44 @@ def _accounts_group(args: argparse.Namespace) -> int:
         for group in known.groups:
             print(_group_line(known, group))
         return 0
-    with accounts.changing():
-        known = accounts.load()
-        if args.group_action == "drop":
-            account = None if args.account.strip().casefold() == accounts.DEFAULT else _account_named(known, args.account)
-            if account is None and args.account.strip().casefold() != accounts.DEFAULT:
-                return 1
-            left = tuple(g.without(account.id if account else accounts.DEFAULT) for g in known.groups)
-            if left == known.groups:
-                _err(f"{args.account} is in no group")
-                return 1
-            changed = [new for old, new in zip(known.groups, left) if old != new]
-            known = replace(known, groups=left)
-        elif args.group_action == "add":
-            changed = [accounts.Group(args.name.strip())]
-            known = replace(known, groups=(*known.groups, *changed))
-        else:
-            group = known.group(args.name)
-            if group is None:
-                _err(f"no group {args.name!r} (qwen-proxy accounts group list)")
-                return 1
-            new = _changed_group(args, known, group)
-            if new is group:
-                return 1
-            changed = [] if new is None else [new]
-            known = replace(known, groups=tuple(new if g is group else g for g in known.groups if new or g is not group))
-        accounts.save(known)
-    if not changed:
-        print(f"removed group {group.name}; its projects now use "
-              f"{f'group {known.rest.name}' if known.rest else 'the default account'}")
-        return 0
+    before, after = account_changes.change(lambda known: _with_group_changed(args, known))
+    if args.group_action == "remove":
+        print(f"removed group {account_changes.group_named(before, args.name).name}; its projects now use "
+              f"{f'group {after.rest.name}' if after.rest else 'the default account'}")
+        changed = []
+    elif args.group_action == "drop":
+        changed = [new for old, new in zip(before.groups, after.groups) if old != new]
+    else:
+        changed = [account_changes.group_named(after, args.name)]
     for group in changed:
-        print(_group_line(known, group))
-        _group_notes(known, group)
+        print(_group_line(after, group))
+    for note in account_changes.notes(before, after, changed):
+        print(f"note: {note}")
     return 0
 
 
-def _changed_group(args: argparse.Namespace, known: Accounts, group: Group) -> Group | None:
-    """``group`` as the command leaves it: None when it goes, the same object when an account does not exist."""
-    from . import accounts
+def _with_group_changed(args: argparse.Namespace, known: Accounts) -> Accounts:
+    from . import account_changes, accounts
 
+    if args.group_action == "add":
+        return replace(known, groups=(*known.groups, accounts.Group(args.name.strip())))
     if args.group_action == "remove":
-        return None
+        return account_changes.without_group(known, args.name)
+    if args.group_action == "drop":
+        default = args.account.strip().casefold() == accounts.DEFAULT
+        account_id = accounts.DEFAULT if default else account_changes.account_named(known, args.account).id
+        left = tuple(g.without(account_id) for g in known.groups)
+        if left == known.groups:
+            raise account_changes.Missing(f"{args.account} is in no group")
+        return replace(known, groups=left)
+    group = account_changes.group_named(known, args.name)
     if args.group_action == "rest":
-        return replace(group, other_projects=not args.off)
-    if args.group_action == "projects":
-        return replace(group, projects=tuple(dict.fromkeys(p.strip() for p in args.projects)))
-    lists: dict[str, list[str]] = {accounts.BROWSER: [], accounts.CODE: []}
-    for name in args.accounts:
-        if name.strip().casefold() == accounts.DEFAULT:
-            for ids in lists.values():
-                ids.append(accounts.DEFAULT)
-            continue
-        account = _account_named(known, name)
-        if account is None:
-            return group
-        lists[account.kind].append(account.id)
-    return replace(group, **{kind: tuple(dict.fromkeys(ids)) for kind, ids in lists.items()})
+        group = replace(group, other_projects=not args.off)
+    elif args.group_action == "projects":
+        group = replace(group, projects=tuple(dict.fromkeys(p.strip() for p in args.projects)))
+    else:
+        group = replace(group, **account_changes.lists_of(known, args.accounts))
+    return account_changes.with_group(known, group)
 
 
 def _group_line(known: Accounts, group: Group) -> str:
@@ -891,27 +858,6 @@ def _group_line(known: Accounts, group: Group) -> str:
     projects = [*group.projects, *(["every project in no group"] if group.other_projects else [])]
     return (f"group {group.name}: browser {names(accounts.BROWSER)}; code {names(accounts.CODE)}; "
             f"projects {', '.join(projects) or 'none'}")
-
-
-def _group_notes(known: Accounts, group: Group) -> None:
-    """What a change of the group does that its line does not say."""
-    from . import accounts
-    from .chat_log import CHATS
-    from .settings import get_settings
-
-    for code in known.code:
-        if code.browser is not None and (code.id in group.code) != (code.browser in group.browser):
-            browser = next(b.label for b in known.browser if b.id == code.browser)
-            inside, missing = (code.label, browser) if code.id in group.code else (browser, code.label)
-            print(f"note: {missing}, the same Qwen login as {inside}, is not in the group")
-    if not group.browser and (group.projects or group.other_projects):
-        print("note: the group has no browser account, so requests that need the web chat are refused")
-    key = _login_of(get_settings())[0]
-    for project in group.projects:
-        left = accounts.outside(group, (r.account for r in CHATS.in_project(project)), key)
-        if left:
-            print(f"note: {left} recorded chat(s) of {project} are on accounts outside the group and stay there; its next "
-                  "turns start new chats in the group, with the history the client sends")
 
 
 def _accounts_list(known: Accounts) -> int:
@@ -1091,14 +1037,12 @@ async def _accounts_code_login(args: argparse.Namespace, account: CodeAccount, p
 
 
 def _accounts_remove(args: argparse.Namespace) -> int:
-    from . import accounts
+    from . import account_changes, accounts
     from .chat_log import CHATS
 
     with accounts.changing():
         known = accounts.load()
-        account = _account_named(known, args.account)
-        if account is None:
-            return 1
+        account = account_changes.account_named(known, args.account)
         browser = account.kind == accounts.BROWSER
         if args.delete_credentials if browser else args.delete_profile or args.forget_chats:
             raise UsageError(f"{account.label} is a {account.kind} account: that flag is for the other kind")
@@ -1106,7 +1050,7 @@ def _accounts_remove(args: argparse.Namespace) -> int:
         if problem:
             _err(f"nothing was removed: {problem}")
             return 1
-        left = _with(known, account.id, None)
+        left = account_changes.with_account(known, account.id, None)
         unlinked = [c for c in left.code if c.browser == account.id]
         accounts.save(replace(left, code=tuple(replace(c, browser=None) if c in unlinked else c for c in left.code)))
         for name in ("login.json", "relogin_state.json"):  # only about an account that is gone
@@ -1532,6 +1476,16 @@ def _sent(totals: dict) -> str:
     return text + (f", {totals['refused']} refused" if totals["refused"] else "")
 
 
+def _share(estimate: dict) -> str:
+    """The estimate of ``chat_estimate`` in one line."""
+    used = estimate["used_pct"]
+    if estimate["at_least"]:
+        return f"at least {used[0]} % ({estimate['confidence']} confidence): {estimate['reason']}"
+    if used is not None:
+        return f"about {used[0]}-{used[1]} % ({estimate['confidence']} confidence): {estimate['reason']}"
+    return f"{'not known' if estimate['limit'] else 'not enough data yet'}: {estimate['reason']}"
+
+
 def history_lines(report: dict) -> list[str]:
     """``qwen-proxy usage history``: ``SendLog.report`` for people."""
     lines = [f"What qwen-proxy sent to Qwen in the last {_many(report['days'], 'day')}. Use of Qwen outside it is not counted."]
@@ -1545,8 +1499,8 @@ def history_lines(report: dict) -> list[str]:
         lines += ["", name]
         for row in account["models"]:
             lines.append(f"  {_ROUTES[row['route']]}, {row['model']}: {_sent(row)}; last {_moment(row['last'])}")
-            if row["route"] == "web":
-                lines.append("    share of its limit used: not enough data yet")
+            if "estimate" in row:
+                lines.append(f"    share of its limit used: {_share(row['estimate'])}")
         files = account["uploads"]
         if any(files.values()):
             lines.append(f"  file uploads: {files['accepted']} accepted ({files['bytes'] / 1e6:.1f} MB), {files['refused']} refused"

@@ -204,11 +204,14 @@ class CodeMoving(_NextToWeb):
                 route, backend="web", reason="the web route of the group is up (QWEN_CODE_MODE=fallback)"), stalled=stalled)
             return None
         home, ask = moving.HOMES.get(self.group, CODE, self._messages), Ask(str(route.model), automatic=not route.explicit)
-        rules = rotation.returning(self._rules, self._everyone, ask, self._messages, self._look)
+        rules = self._rules
+        if continues is not None and continues[1]:  # part of the reply is out: no other account for the order or the return
+            rules = replace(rules, order="list", go_back=False)
+        rules = rotation.returning(rules, self._everyone, ask, self._messages, self._look)
         queue = [m for m in rotation.ordered(self._everyone, rules, home) if m.id not in self._tried]
         turn = _CodeTurn(self.group, queue, ask, rules, home=home, look=self._look)
         if rules.order == "least_used":
-            turn.by_use(await _recent_sends([m.id for m in queue], ask.model))
+            turn.by_use(await send_log.recent_sends([m.id for m in queue], CODE, ask.model))
         self._on, before = turn.own, len(self._tried)
         if turn.own is not None:
             self._enter(turn.own.runtime)
@@ -445,12 +448,6 @@ def _at_reserve(member: Member, found: Trouble) -> Trouble:
 
 def _said(project: ProjectRef, details: ProjectDetails) -> Instruction:
     return Instruction(project.name or project.id or "", details.instruction, details.files)
-
-
-async def _recent_sends(ids: list[str], model: str) -> dict[str, int] | None:
-    # Without the count in the record of sends the group's own order is used.
-    read = getattr(send_log, "recent_sends", None)
-    return None if read is None else await read(ids, CODE, model)
 
 
 def _epoch(value: Any) -> float | None:

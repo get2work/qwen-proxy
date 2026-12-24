@@ -298,7 +298,7 @@ def _check(accounts: Accounts) -> None:
                               f"letter or digit, and is not {DEFAULT!r} or shaped like an id")
         if folded in labels:
             raise ConfigError(f"{where}: {labels[folded]} already has this label")
-        labels[folded] = account.id
+        labels[folded] = where
         _check_path(account, where)
         _check_place(account, where)
         path = _same(account.path)

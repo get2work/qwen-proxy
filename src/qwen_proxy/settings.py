@@ -455,8 +455,7 @@ SETTINGS: tuple[SettingSpec, ...] = (
                     Choice("now", "Move at once", "The next account takes the turn; the captcha stays open for you."),
                 )),
     SettingSpec("QWEN_PROXY_ROTATE_ORDER", "str", "rotate_order", "list",
-                "Which account of a group a new conversation starts on, and which one comes next. Only your order is "
-                "active yet.", off="list", soft=True,
+                "Which account of a group a new conversation starts on, and which one comes next.", off="list", soft=True,
                 choices=(
                     Choice("list", "Your order", "The first account of the group that works."),
                     Choice("least_used", "Least used", "The one with the fewest sends of the model in the last 24 hours (Qwen "
@@ -465,8 +464,7 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 )),
     SettingSpec("QWEN_PROXY_ROTATE_RETURN", "bool", "rotate_return", False,
                 "Bring a conversation that moved back to the group's first account once its limit is over, with your next "
-                "message; its whole history is then sent again. Only with your order. So far only Qwen Code turns go "
-                "back.", soft=True),
+                "message; its whole history is then sent again. Only with your order.", soft=True),
     SettingSpec("QWEN_PROXY_ROTATE_RESERVE", "bool", "rotate_reserve", True,
                 "Count Qwen Code's reserve as a limit, so the next account's allowance is used before anyone's reserve.",
                 soft=True),

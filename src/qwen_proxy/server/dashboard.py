@@ -51,6 +51,7 @@ from ..settings import (
 )
 from ..wireguard import trusted
 from . import eventlog
+from .accounts_api import add_routes as add_account_routes
 
 __all__ = ["UI_DIR", "ASSET_TYPES", "CSP", "LOCKED", "install_dashboard", "UiHeaders"]
 
@@ -873,13 +874,18 @@ def install_dashboard(
 
     @router.get("/ui/api/usage/history")
     async def usage_history(request: Request) -> dict[str, Any]:
+        from ..accounts import DEFAULT
         from ..send_log import KEEP_DAYS, SENDS
+        from .app import _trusted_caller
 
         days = _int_param(request, "days", 30, 1, KEEP_DAYS)
         try:
-            return await asyncio.to_thread(SENDS.report, days)
+            report = await asyncio.to_thread(SENDS.report, days)
         except ConfigError as exc:
             raise QwenError(str(exc)) from None
+        if not _trusted_caller(request, reads=True):  # like the other routes: the added accounts are not named
+            report["accounts"] = [account for account in report["accounts"] if account["account"] == DEFAULT]
+        return report
 
     @router.get("/ui/api/update")
     async def update() -> dict[str, Any]:
@@ -1284,6 +1290,8 @@ def install_dashboard(
             PROJECTS.forget_default()
         log.info("dashboard: project %s removed from the settings (nothing deleted at Qwen)", name)
         return _projects_body(state, "; ".join(notes) or None)
+
+    add_account_routes(router, writes, current_backend)
 
     @router.api_route("/ui/{rest:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def nothing_here(rest: str) -> None:
