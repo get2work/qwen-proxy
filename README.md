@@ -532,7 +532,7 @@ On the web route, qwen-proxy needs a chat.qwen.ai login. There are three ways to
 
 The [Qwen Code route](#qwen-code-route) has its own login, `qwen-proxy code login`.
 
-To keep more than one Qwen login and choose one per request or per project, see [Several Qwen accounts](docs/ACCOUNTS.md). Using several accounts may be against Qwen's terms.
+To keep more than one Qwen login and choose one per request or per project, see [Several Qwen accounts](docs/ACCOUNTS.md). Using several accounts may be against Qwen's terms. To try it out safely, follow [Live test with two real accounts](docs/LIVE_TEST.md).
 
 ### Chrome login (default)
 

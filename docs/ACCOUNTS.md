@@ -11,7 +11,7 @@ Without added accounts nothing changes.
 
 > **Using several accounts to get past limits may break Qwen's terms. Qwen could restrict or close any of them, the one you already use included.** qwen-proxy cannot tell you whether it is allowed for you. Nothing here hides that the accounts are used from the same computer. Try it first with an account you can afford to lose.
 
-> **Not tested with real accounts.** Moving between accounts has only been tested against simulated ones. Nobody has checked that two real accounts have separate limits, that a captcha or block on one leaves the other alone, or how Qwen reacts to the moves.
+> **Not tested with real accounts.** Moving between accounts has only been tested against simulated ones. Nobody has checked that two real accounts have separate limits, that a captcha or block on one leaves the other alone, or how Qwen reacts to the moves. [Live test with two real accounts](LIVE_TEST.md) leads you through trying it, step by step.
 
 Words used here: the **default account** is the login qwen-proxy always had: the Chrome of [`warmup`](../README.md#chrome-login-default) (or an API key) and, if you use it, one Qwen Code login. A **browser account** is a chat.qwen.ai login with its own Chrome. A **Qwen Code account** is a Qwen Code login. A **group** is a list of accounts that may stand in for each other.
 
