@@ -1,7 +1,8 @@
 """Which chat turns go to Qwen Code (QWEN_CODE_MODE), and serving them.
 
 Public API: MODES, PREFIX, DEFAULT_MODELS, DEFAULT_RESERVE, USAGE_MAX_AGE, PCT_MAX_AGE, parse_mode, parse_models,
-check_reserve, Route, UseWeb, CodeState, CodeRoute, CODE, should_use_code, inject_instruction.
+check_reserve, wanted, Route, Unserved, Instruction, in_time, note_route, UseWeb, CodeState, CodeRoute, CODE, should_use_code,
+inject_instruction.
 
 Modes: ``off``; ``explicit`` (only ``code/<model>`` ids); ``prefer`` (every plain text turn whose model is in
 QWEN_CODE_MODELS while the weekly Agent limit is above QWEN_CODE_RESERVE %); ``fallback`` (the same, but only
@@ -13,6 +14,7 @@ The weekly % is ``usage.USAGE``'s last read (the dashboard's "Agent limit ... % 
 :data:`USAGE_MAX_AGE` one background read is started, never one per chat. A % last read more than
 :data:`PCT_MAX_AGE` ago is unknown: ``prefer`` then stays on the web route, ``fallback`` (the web route is down
 anyway) goes without the reserve.
+Between the accounts of a group ``server.code_moving`` moves a turn, by what :meth:`CodeRoute.attempt` says.
 """
 
 from __future__ import annotations
@@ -21,12 +23,12 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeVar
 
-from .. import accounts, timing
+from .. import accounts, rotation, timing
 from ..account_runtime import DEFAULT_WEB
 from ..attachments import FILE_PARTS, FilePart, file_part, inline_text_files
 from ..contracts import DEFAULT_MODEL
@@ -40,7 +42,8 @@ from .backend import (CodeAnswer, CodeBackend, CodeQuotaExhausted, CodeRateLimit
 
 __all__ = [
     "MODES", "PREFIX", "DEFAULT_MODELS", "DEFAULT_RESERVE", "USAGE_MAX_AGE", "PCT_MAX_AGE", "parse_mode",
-    "parse_models", "check_reserve", "Route", "UseWeb", "CodeState", "CodeRoute", "CODE", "should_use_code", "inject_instruction",
+    "parse_models", "check_reserve", "wanted", "Route", "Unserved", "Instruction", "in_time", "note_route", "UseWeb",
+    "CodeState", "CodeRoute", "CODE", "should_use_code", "inject_instruction",
 ]
 
 log = logging.getLogger(__name__)
@@ -58,6 +61,7 @@ SSE_HEADERS = {"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel
 _DONE = b"data: [DONE]\n\n"
 _TEXT_PARTS = ("text", "input_text")
 
+T = TypeVar("T")
 # The server's project lookup on the web route: None when the request names no project, else (project id, token).
 ProjectLookup = Callable[[], Awaitable["tuple[str | None, str | None] | None"]]
 # The web route's turn as SSE frames, for a stream that already began: (the stream's id and model, a role was sent).
@@ -161,12 +165,34 @@ def web_down() -> bool:
 
 @dataclass(frozen=True)
 class Route:
-    """Where one chat turn goes. ``model`` is the gateway model id for ``code``."""
+    """Where one chat turn goes. ``model`` is the gateway model id for ``code``. ``event``: the limit of this account that
+    keeps the turn on the web (``rotation``'s names); None when it would stay there with any account."""
 
     backend: str  # "code" | "web"
     reason: str
     model: str | None = None
     explicit: bool = False
+    event: str | None = None
+
+
+@dataclass(frozen=True)
+class Unserved:
+    """Why :meth:`CodeRoute.attempt` did not serve an automatic turn. ``event``: as in :class:`Route`. ``error``: what
+    ended the attempt; None when nothing was sent."""
+
+    reason: str
+    event: str | None = None
+    error: BaseException | None = None
+
+
+@dataclass(frozen=True)
+class Instruction:
+    """What a turn's project says, read once for every account the turn is tried on. ``missing``: why it is not known."""
+
+    project: str = ""
+    text: str = ""
+    files: int = 0
+    missing: str | None = None
 
 
 class UseWeb(QwenError):
@@ -239,6 +265,50 @@ def _unreadable_file(body: Mapping[str, Any]) -> FilePart | None:
     return None
 
 
+def wanted(body: Mapping[str, Any]) -> Route:
+    """What the request and the settings say, whichever account it runs on: ``code`` with the gateway's model, or
+    ``web``. Raises InvalidRequest for a ``code/`` id that cannot go to Qwen Code."""
+    model = body.get("model") if isinstance(body.get("model"), str) and body.get("model") else DEFAULT_MODEL
+    mode = current_mode()
+    if model[: len(PREFIX)].lower() == PREFIX:
+        ref = parse_model_id(model[len(PREFIX):])
+        if mode == "off":
+            raise InvalidRequest(f"{model}: the Qwen Code route is off (QWEN_CODE_MODE=off)")
+        problem = _off_route(body, ref.chat_type, explicit=True)
+        if problem:
+            raise InvalidRequest(f"{model}: {problem} cannot go to Qwen Code")
+        unreadable = _unreadable_file(body)
+        if unreadable is not None:
+            raise InvalidRequest(
+                f"{model}: {unreadable.filename} ({unreadable.type_name}) cannot go to Qwen Code, which reads "
+                f"only text files; the web route takes it: use the model id without {PREFIX}")
+        target = current_models().get(ref.base.casefold(), ref.base)
+        return Route("code", "code/ model", target, explicit=True)
+    if mode in ("off", "explicit"):
+        return Route("web", f"QWEN_CODE_MODE={mode}")
+    ref = parse_model_id(model)
+    problem = _off_route(body, ref.chat_type, explicit=False)
+    if problem:
+        return Route("web", problem)
+    target = current_models().get(ref.base.casefold())
+    if target is None:
+        return Route("web", f"{ref.base} is not in QWEN_CODE_MODELS")
+    return Route("code", f"QWEN_CODE_MODE={mode}", target)
+
+
+def note_route(route: Route, *, stalled: bool = False) -> None:
+    """The decision, for the request's row in the dashboard."""
+    from ..server.eventlog import note
+
+    if not stalled:
+        note(backend=route.backend, backend_reason=route.reason)
+        return
+    note(backend=route.backend,
+         backend_reason=route.reason if route.backend == "code" else f"web route stalled; {route.reason}")
+    log.info("The web route stalled on this turn; %s (%s)", "Qwen Code takes it" if route.backend == "code"
+             else "it cannot go to Qwen Code and ends with the stall", route.reason)
+
+
 class CodeState:
     """Counters and the 402/429 marks, for /health and the routing."""
 
@@ -259,6 +329,7 @@ class CodeState:
         self.exhausted_until: float | None = None
         self.cooldown_until: float | None = None
         self.projects_noted: set[str] = set()
+        self.passed_over: str | None = None  # why turns of its group do not use this account; one WARNING per reason
 
     def exhausted(self) -> bool:
         if self.exhausted_until is not None and self._wall() >= self.exhausted_until:
@@ -302,6 +373,7 @@ class CodeRoute:
 
     def clear(self) -> None:
         self.state.clear()
+        self.backend.markers = True
 
     async def close(self) -> None:
         if self._usage_task is not None and not self._usage_task.done():
@@ -316,65 +388,51 @@ class CodeRoute:
 
     # -- deciding -------------------------------------------------------------------
 
-    def may_take(self, body: Mapping[str, Any], *, stalled: bool = False) -> bool:
+    def may_take(self, body: Mapping[str, Any], *, stalled: bool = False, web_down: bool | None = None) -> bool:
         """False when the mode alone keeps this turn off Qwen Code, so nothing need be asked about its login."""
         mode = current_mode()
         if mode == "off":
             return False
         if str(body.get("model") or "")[: len(PREFIX)].lower() == PREFIX or mode == "prefer":
             return True
-        return mode == "fallback" and (stalled or self._web_down())
+        return mode == "fallback" and (stalled or (self._web_down() if web_down is None else web_down))
 
-    def decide(self, body: Mapping[str, Any], *, transport: Any = None, stalled: bool = False) -> Route:
+    def decide(self, body: Mapping[str, Any], *, transport: Any = None, stalled: bool = False,
+               web_down: bool | None = None) -> Route:
         """Where this ``/v1/chat/completions`` body goes. Raises InvalidRequest only for a ``code/`` id that
         cannot go there. ``transport`` lets a stale weekly % be read again in the background. ``stalled``: the web
-        route stalled on this turn (QWEN_PROXY_STALL_TIMEOUT), which counts as down, like a captcha."""
-        model = body.get("model") if isinstance(body.get("model"), str) and body.get("model") else DEFAULT_MODEL
-        mode = current_mode()
-        if model[: len(PREFIX)].lower() == PREFIX:
-            ref = parse_model_id(model[len(PREFIX):])
-            if mode == "off":
-                raise InvalidRequest(f"{model}: the Qwen Code route is off (QWEN_CODE_MODE=off)")
-            problem = _off_route(body, ref.chat_type, explicit=True)
-            if problem:
-                raise InvalidRequest(f"{model}: {problem} cannot go to Qwen Code")
-            unreadable = _unreadable_file(body)
-            if unreadable is not None:
-                raise InvalidRequest(
-                    f"{model}: {unreadable.filename} ({unreadable.type_name}) cannot go to Qwen Code, which reads "
-                    f"only text files; the web route takes it: use the model id without {PREFIX}")
-            target = current_models().get(ref.base.casefold(), ref.base)
-            return Route("code", "code/ model", target, explicit=True)
-        if mode in ("off", "explicit"):
-            return Route("web", f"QWEN_CODE_MODE={mode}")
+        route stalled on this turn (QWEN_PROXY_STALL_TIMEOUT), which counts as down, like a captcha. ``web_down``: that of
+        a whole group of accounts, instead of this one's."""
+        route, mode = wanted(body), current_mode()
+        if route.explicit or mode in ("off", "explicit"):
+            return route
         if self.auth.load() is None:
             return Route("web", "not logged in to Qwen Code")
-        ref = parse_model_id(model)
-        problem = _off_route(body, ref.chat_type, explicit=False)
-        if problem:
-            return Route("web", problem)
-        target = current_models().get(ref.base.casefold())
-        if target is None:
-            return Route("web", f"{ref.base} is not in QWEN_CODE_MODELS")
+        if route.backend == "web":
+            return route
+        target = route.model
         if self.state.exhausted():
-            return Route("web", f"Qwen Code's weekly limit is used up until {_iso(self.state.exhausted_until)}")
+            return Route("web", f"Qwen Code's weekly limit is used up until {_iso(self.state.exhausted_until)}",
+                         event="code_quota")
         if self.state.cooling():
-            return Route("web", f"Qwen Code is rate-limited until {_iso(self.state.cooldown_until)}")
-        if mode == "fallback" and not (stalled or self._web_down()):
+            return Route("web", f"Qwen Code is rate-limited until {_iso(self.state.cooldown_until)}", event="code_rate")
+        if mode == "fallback" and not (stalled or (self._web_down() if web_down is None else web_down)):
             return Route("web", "the web route is up (QWEN_CODE_MODE=fallback)")
         self._read_usage_if_stale(transport)
         left, reserve = fresh_pct(self.web.usage), current_reserve()
         down = "web route stalled" if stalled else "web route down"
         if left is None:
             if mode == "prefer":
-                return Route("web", f"usage unknown: no weekly Agent limit read in the last {PCT_MAX_AGE / 60:g} min")
+                return Route("web", f"usage unknown: no weekly Agent limit read in the last {PCT_MAX_AGE / 60:g} min",
+                             event=rotation.RESERVE)
             if not self._unknown_warned:
                 self._unknown_warned = True
                 log.warning("Qwen Code used without a fresh weekly %%; the reserve is not enforced")
             return Route("code", f"{down}, weekly Agent limit unknown: the reserve is not enforced", target)
         self._unknown_warned = False
         if left <= reserve:
-            return Route("web", f"weekly Agent limit {left:g}% left, at or below the {reserve}% reserve")
+            return Route("web", f"weekly Agent limit {left:g}% left, at or below the {reserve}% reserve",
+                         event=rotation.RESERVE)
         why = f"{down}, " if mode == "fallback" else ""
         return Route("code", f"{why}weekly Agent limit {left:g}% left > {reserve}% reserve", target)
 
@@ -397,48 +455,59 @@ class CodeRoute:
 
     # -- serving --------------------------------------------------------------------
 
-    async def serve(self, body: Mapping[str, Any], *, project_id: str | None = None, transport: Any = None,
-                    token: str | None = None, project: ProjectLookup | None = None, request: Any = None,
-                    web: WebStream | None = None, stalled: bool = False,
-                    continues: tuple[dict[str, str], bool] | None = None) -> Any:
+    async def serve(self, body: Mapping[str, Any], *, stalled: bool = False, **how: Any) -> Any:
         """The response when Qwen Code serves this turn, else None: the web route goes on (also after an
-        automatic turn failed before any byte). A ``code/`` id's errors are raised.
+        automatic turn failed before any byte). ``how``: :meth:`attempt`'s."""
+        found = await self.attempt(body, stalled=stalled, **how)
+        if not isinstance(found, Unserved):
+            return found
+        if found.error is not None:
+            self.leave_to_web(found, stalled=stalled)
+        return None
 
-        ``project`` (the server's) is called only for a Qwen Code turn, so deciding never waits on the web route.
+    async def attempt(self, body: Mapping[str, Any], *, project_id: str | None = None, transport: Any = None,
+                      token: str | None = None, project: ProjectLookup | None = None,
+                      instruction: Callable[[], Awaitable[Instruction]] | None = None, request: Any = None,
+                      web: WebStream | None = None, stalled: bool = False, web_down: bool | None = None,
+                      continues: tuple[dict[str, str], bool] | None = None, posting: Callable[[], None] | None = None) -> Any:
+        """The response when this account serves the turn, else an :class:`Unserved`. A ``code/`` id's errors are raised.
+
+        ``project`` (the server's) is called only for a Qwen Code turn, so deciding never waits on the web route;
+        ``instruction`` too, which gives the instruction itself, from whichever account it was read. ``web_down``: see
+        :meth:`decide`.
         ``request`` (Starlette's) stops a non-streamed turn when its client disconnects. ``web`` runs a streamed
         turn on the web route inside the response already begun, after empty replies. ``stalled``: the web route
         stalled on this turn twice; None then means the turn fails with that stall. ``continues``: the web
-        route's stream this turn goes on in (its id and model, whether a role went out)."""
-        from ..server.eventlog import note
-
-        route = self.decide(body, transport=transport, stalled=stalled)
-        if stalled:
-            note(backend=route.backend,
-                 backend_reason=route.reason if route.backend == "code" else f"web route stalled; {route.reason}")
-            log.info("The web route stalled on this turn; %s (%s)", "Qwen Code takes it" if route.backend == "code"
-                     else "it cannot go to Qwen Code and ends with the stall", route.reason)
-        else:
-            note(backend=route.backend, backend_reason=route.reason)
+        route's stream this turn goes on in (its id and model, whether a role went out). ``posting`` is called right
+        before the turn goes out to the gateway."""
+        route = self.decide(body, transport=transport, stalled=stalled, web_down=web_down)
+        note_route(route, stalled=stalled)
         if route.backend != "code":
-            return None
+            return Unserved(route.reason, route.event)
         try:
             return await self.run(body, route, project_id=project_id, transport=transport, token=token,
-                                  project=project, request=request, web=web, continues=continues)
+                                  project=project, instruction=instruction, request=request, web=web, continues=continues,
+                                  posting=posting)
         except UseWeb as exc:
-            self.state.fallbacks += 1
-            if stalled:
-                note(backend="web", backend_reason=f"web route stalled; Qwen Code failed before output: {exc.reason}")
-                log.info("Qwen Code failed before any output (%s); the turn ends with the web route's stall",
-                         exc.reason)
-                return None
-            note(backend="web", backend_reason=f"Qwen Code failed before output: {exc.reason}")
-            log.info("Qwen Code failed before any output (%s); the turn goes to the web route", exc.reason)
-            return None
+            return Unserved(exc.reason, rotation.event_of(exc.cause, CODE_ROUTE), exc.cause)
+
+    def leave_to_web(self, failed: Unserved, *, stalled: bool = False) -> None:
+        """Count and say that a turn which failed here goes to the web route, or ends with the stall it came from."""
+        from ..server.eventlog import note
+
+        self.state.fallbacks += 1
+        if stalled:
+            note(backend="web", backend_reason=f"web route stalled; Qwen Code failed before output: {failed.reason}")
+            log.info("Qwen Code failed before any output (%s); the turn ends with the web route's stall", failed.reason)
+            return
+        note(backend="web", backend_reason=f"Qwen Code failed before output: {failed.reason}")
+        log.info("Qwen Code failed before any output (%s); the turn goes to the web route", failed.reason)
 
     async def run(self, body: Mapping[str, Any], route: Route, *, project_id: str | None = None,
                   transport: Any = None, token: str | None = None, project: ProjectLookup | None = None,
-                  request: Any = None, web: WebStream | None = None,
-                  continues: tuple[dict[str, str], bool] | None = None) -> Any:
+                  instruction: Callable[[], Awaitable[Instruction]] | None = None, request: Any = None,
+                  web: WebStream | None = None, continues: tuple[dict[str, str], bool] | None = None,
+                  posting: Callable[[], None] | None = None) -> Any:
         """Serve ``route``; an automatic route raises :class:`UseWeb` for a failure before the gateway's first
         event. After it the turn is metered: its errors reach the client.
 
@@ -458,7 +527,9 @@ class CodeRoute:
         self.state.requests += 1
         note(model_used=str(route.model))
         try:
-            if project is not None:
+            if instruction is not None:
+                messages = self._instructed(messages, await instruction(), route)
+            elif project is not None:
                 messages = await self._carry_project(messages, project, route, transport)
             elif project_id:
                 messages = await self._with_project(messages, project_id, transport, token)
@@ -480,7 +551,8 @@ class CodeRoute:
             watch = _Watch(clock, None, self.state)
             try:
                 # Qwen Code marks the conversation for the cache only on streamed requests: the others are one-offs.
-                relay = await self.backend.stream(payload, observe=watch, strip_reasoning=not reasoning, send=send)
+                relay = await self.backend.stream(payload, observe=watch, strip_reasoning=not reasoning, send=send,
+                                                  posting=posting)
             except QwenError as exc:
                 clock.failed()
                 raise self._failed(exc, route, classify(exc).code) from None
@@ -497,7 +569,7 @@ class CodeRoute:
             answer = CodeAnswer()
             watch = _Watch(clock, answer, self.state)
             try:
-                relay = await self.backend.stream(payload, observe=watch, history=False, send=send)
+                relay = await self.backend.stream(payload, observe=watch, history=False, send=send, posting=posting)
             except QwenError as exc:
                 clock.failed()
                 failed = self._failed(exc, route, classify(exc).code)
@@ -737,31 +809,34 @@ class CodeRoute:
                 return messages
             return await self._with_project(messages, found[0], transport, found[1])
 
-        task = asyncio.ensure_future(lookup())
-        try:
-            return await asyncio.wait_for(asyncio.shield(task), PROJECT_SECONDS)
-        except ProjectError:
-            raise
-        except (QwenError, asyncio.TimeoutError) as exc:
-            if isinstance(exc, asyncio.TimeoutError):
-                why = f"no answer from the web route within {PROJECT_SECONDS:g} s"
-                task.add_done_callback(_consume)  # it goes on, and fills the project caches for later turns
-            else:
-                why = exc.message if isinstance(exc, _WebDown) else f"the web route failed: {classify(exc).message}"
-            log.warning("Qwen Code route: this turn goes without its project's instruction (%s)", why)
-            note(backend_reason=f"{route.reason}; without the project's instruction: {why}")
-            return messages
+        found, why = await in_time(lookup())
+        if why is None:
+            return found or messages
+        log.warning("Qwen Code route: this turn goes without its project's instruction (%s)", why)
+        note(backend_reason=f"{route.reason}; without the project's instruction: {why}")
+        return messages
+
+    def _instructed(self, messages: list[Any], found: Instruction, route: Route) -> list[Any]:
+        from ..server.eventlog import note
+
+        if found.missing is not None:
+            note(backend_reason=f"{route.reason}; without the project's instruction: {found.missing}")
+        elif found.project:
+            self._note_files(found.project, found.project, found.files)
+        return inject_instruction(messages, found.text) if found.text.strip() else messages
 
     async def _with_project(self, messages: list[Any], project_id: str, transport: Any,
                             token: str | None) -> list[Any]:
         projects = self.web.projects
         details = await projects.details(project_id, transport, token=token)
-        if project_id not in self.state.projects_noted:
-            self.state.projects_noted.add(project_id)
-            name = projects.name_of(project_id) or project_id
-            log.info("Qwen Code route: project %s's instruction goes in the system message; its files are not "
-                     "carried (%d)", name, details.files)
+        self._note_files(project_id, projects.name_of(project_id) or project_id, details.files)
         return inject_instruction(messages, details.instruction) if details.instruction.strip() else messages
+
+    def _note_files(self, key: str, name: str, files: int) -> None:
+        if key not in self.state.projects_noted:
+            self.state.projects_noted.add(key)
+            log.info("Qwen Code route: project %s's instruction goes in the system message; its files are not "
+                     "carried (%d)", name, files)
 
     # -- reporting -------------------------------------------------------------------
 
@@ -791,6 +866,22 @@ class CodeRoute:
 
 class _WebDown(QwenError):
     """The web route cannot be asked now (a captcha waits, or a hard block): nothing is sent to it."""
+
+
+async def in_time(lookup: Coroutine[Any, Any, T], seconds: float | None = None) -> tuple[T | None, str | None]:
+    """What ``lookup`` reads through the web route within ``seconds`` (:data:`PROJECT_SECONDS`), else why there is nothing.
+    A refused project (:class:`ProjectError`) is raised."""
+    seconds = PROJECT_SECONDS if seconds is None else seconds
+    task = asyncio.ensure_future(lookup)
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), seconds), None
+    except ProjectError:
+        raise
+    except asyncio.TimeoutError:
+        task.add_done_callback(_consume)  # it goes on, and fills the project caches for later turns
+        return None, f"no answer from the web route within {seconds:.3g} s"
+    except QwenError as exc:
+        return None, exc.message if isinstance(exc, _WebDown) else f"the web route failed: {classify(exc).message}"
 
 
 class _ClientGone(QwenError):

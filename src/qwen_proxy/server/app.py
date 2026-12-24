@@ -82,10 +82,10 @@ from ..errors import (
 from ..mcp.http import McpEndpoint, endpoint_url
 from ..mlx_support import MLX, MLX_HEADER
 from ..models import DEFAULT_MODEL, FALLBACK_MODELS, ModelRef, expand_variants, parse_model_id, project_variants
-from ..projects import ProjectRef
+from ..projects import ProjectDetails, ProjectRef
 from ..rotation import Ask, Member
 from ..settings import check_settings, display_url, get_settings
-from . import eventlog, moving
+from . import code_moving, eventlog, moving
 from .dashboard import install_dashboard
 from .errors import install_handlers, sse_error_frame
 from .eventlog import note
@@ -507,17 +507,43 @@ def _elsewhere(project: str | None, backend: ChatBackend) -> bool:
     return group is not None and (web_of(backend).id or accounts.DEFAULT) not in group.browser
 
 
+def _code_of_group(
+    request: Request, body: dict[str, Any], ref: ModelRef, messages: list[Message], backend: ChatBackend | None,
+    chosen: Chosen, default: Callable[[], ChatBackend | None],
+) -> code_moving.CodeMoving | code_moving.OneCode | None:
+    """What the group of the request means for its Qwen Code turn; None when it runs as without one."""
+    rules = code_moving.code_rules(chosen)
+    if rules is None:
+        return code_moving.OneCode.of(chosen, body, messages)
+
+    async def read() -> ProjectDetails | None:
+        assert backend is not None
+        login = await _login(request, body.get("token"), backend)
+        project_id = await _resolve_project(request, ref, messages, login, backend)
+        if project_id is None:
+            return None
+        return await web_of(backend).projects.details(project_id, backend.transport, token=login.token)
+
+    return code_moving.CodeMoving(chosen, rules, request, body, messages, backend, default=default, enter=_note_account,
+                                  asked=lambda: _asked_project(request, ref, messages), read=read)
+
+
 async def _code_turn(
     request: Request, body: dict[str, Any], ref: ModelRef, messages: list[Message], backend: ChatBackend | None,
-    chosen: Chosen, web: Callable[[dict[str, str] | None, bool], AsyncIterator[str]] | None = None, *,
-    stalled: bool = False, continues: tuple[dict[str, str], bool] | None = None,
+    chosen: Chosen, web: Callable[[dict[str, str] | None, bool], AsyncIterator[str]] | None = None,
+    of_group: code_moving.CodeMoving | code_moving.OneCode | None = None, *, stalled: bool = False,
+    continues: tuple[dict[str, str], bool] | None = None,
 ) -> Response | None:
     """The Qwen Code route (QWEN_CODE_MODE) first, BEFORE the web route's login and project lookup: those wait on
     the Chrome tab (a captcha, a block, a relogin), which is what this route is meant to get around. None: the web
     route goes on. ``web``: the web route's turn inside a Qwen Code stream that already began. ``stalled``: asked
     again after the web route stalled twice (None: the stall stands), ``continues`` in the web route's stream.
-    ``backend`` None: a Qwen Code account without a browser account was chosen."""
+    ``backend`` None: a Qwen Code account without a browser account was chosen. ``of_group``: with ``CodeMoving`` the
+    turn can go to another Qwen Code account of its group."""
     from ..code.router import PREFIX
+
+    if isinstance(of_group, code_moving.CodeMoving):
+        return await of_group.take(web, stalled=stalled, continues=continues)
 
     model = _opt_str(body, "model") or DEFAULT_MODEL
     explicit = model.lower().startswith(PREFIX)
@@ -526,8 +552,9 @@ async def _code_turn(
             raise chosen.no_code(model)
         note(backend="web", backend_reason="the account has no Qwen Code account")
         return None
+    down = of_group.web_down(stalled=stalled) if of_group is not None else None
     if isinstance(chosen.code, CodeRuntime):
-        if chosen.code.route.may_take(body, stalled=stalled):
+        if chosen.code.route.may_take(body, stalled=stalled, web_down=down):
             try:
                 await chosen.code.confirm()
             except AccountError as exc:
@@ -548,9 +575,12 @@ async def _code_turn(
         return await _resolve_project(request, ref, messages, login, backend), login.token
 
     _note_account(chosen.code)
-    return await chosen.code.route.serve(
+    served = await chosen.code.route.serve(
         body, transport=backend.transport if sees_web else None, project=project, request=request, web=web,
-        stalled=stalled, continues=continues)
+        stalled=stalled, web_down=down, continues=continues)
+    if served is None and of_group is not None:
+        of_group.not_served()
+    return served
 
 
 # ---------------------------------------------------------------------------
@@ -1481,6 +1511,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
         chosen = await _chosen(request, body.get("token"), _opt_str(body, "conversation_id"), ref=ref, messages=messages)
         backend = await backend_of(chosen)
+        of_group = _code_of_group(request, body, ref, messages, backend, chosen, current_backend)
         reasoning = get_settings().reasoning
 
         def asked_turn(**of_the_account: Any) -> ChatRequest:
@@ -1533,6 +1564,8 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
                 rules = replace(rules, on=False)  # part of the reply is out: only where the conversation is
             turn = moving.Moving(chosen, rules, Ask(ref.base, backup=_has_backup(ref.base, chat_type)), messages,
                                  request=asked_turn, prepare=prepared_on, run=run, enter=lambda member: _note_account(member.runtime))
+            if of_group is not None:
+                of_group.web = turn
             await turn.begin()
             return turn.events(), turn.answering
 
@@ -1567,7 +1600,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             as the web route marks its own resends); the stall's error frame when Qwen Code does not take it."""
             from ..code.router import _beats
 
-            turn = asyncio.ensure_future(_code_turn(request, body, ref, messages, backend, chosen,
+            turn = asyncio.ensure_future(_code_turn(request, body, ref, messages, backend, chosen, None, of_group,
                                                     stalled=True, continues=(head, role)))
             served = None
             try:
@@ -1596,15 +1629,15 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
         async def after_stall(stall: UpstreamStalled) -> Response:
             """Qwen Code's turn after the web route stalled twice before anything went out; else the stall stands."""
-            served = await _code_turn(request, body, ref, messages, backend, chosen, stalled=True)
+            served = await _code_turn(request, body, ref, messages, backend, chosen, None, of_group, stalled=True)
             if served is None:
                 raise stall
             return served
 
-        served = await _code_turn(request, body, ref, messages, backend, chosen, web_frames if stream else None)
+        served = await _code_turn(request, body, ref, messages, backend, chosen, web_frames if stream else None, of_group)
         if served is not None:
             return served
-        events, answering = await web_turn()
+        events, answering = await (web_turn() if of_group is None else of_group.then(web_turn))
         if stream:
             renderer = _ChatChunks(model, reasoning=reasoning)
             renderer.answering = answering

@@ -8,7 +8,7 @@ client sent. Nothing of one account is carried to another but the text, the clie
 instruction.
 
 Moves now: the chat limit, a model's limit and the upload limit, to accounts whose Chrome runs and is signed in. Starting a
-Chrome, captchas and blocks, a conversation that needs a summary, and Qwen Code come later.
+Chrome, captchas and blocks, and a conversation that needs a summary come later. Qwen Code: ``code_moving``.
 """
 
 from __future__ import annotations

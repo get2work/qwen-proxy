@@ -156,8 +156,7 @@ def test_an_on_off_toggle_stores_1_or_0_and_applies_live(key):
 
 @pytest.mark.parametrize(("raw", "marked"), [("off", False), ("0", False), ("FALSE", False), ("on", True),
                                              ("1", True), ("true", True), (None, True)])
-def test_qwen_code_cache_takes_every_value_caching_reads(raw, marked, monkeypatch):
-    monkeypatch.setattr(backend, "CACHE", True)
+def test_qwen_code_cache_takes_every_value_caching_reads(raw, marked):
     settings = load_settings(environ={} if raw is None else {"QWEN_CODE_CACHE": raw})
     set_settings(settings)
     assert settings.sources["QWEN_CODE_CACHE"] == ("default" if raw is None else "env")

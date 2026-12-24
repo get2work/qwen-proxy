@@ -425,10 +425,10 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 unit="s"),
     SettingSpec("QWEN_PROXY_ROTATE", "bool", "rotate", False,
                 "Let a web chat turn that meets a limit go to the next account of its group whose Chrome runs and is signed "
-                "in. Qwen Code turns stay on the group's first account.", soft=True),
+                "in, and a Qwen Code turn to the group's next Qwen Code account.", soft=True),
     SettingSpec("QWEN_PROXY_ROTATE_ON", "str", "rotate_on", "chat_limit,model_limit,upload_limit,code_quota",
                 "Which limits move a turn: chat_limit, model_limit, upload_limit, block, code_quota, code_rate "
-                "(comma-separated), or off. The last three do nothing yet. block can cost the next account a block too.", check=_check_rotate_on, off="off", soft=True,
+                "(comma-separated), or off. block does nothing yet, and can cost the next account a block too.", check=_check_rotate_on, off="off", soft=True,
                 placeholder="chat_limit,model_limit", input="list"),
     SettingSpec("QWEN_PROXY_ROTATE_CAPTCHA", "str", "rotate_captcha", "never",
                 "Whether a turn moves when Qwen shows a captcha that needs you. Not active yet: whatever is set, it waits for "
@@ -443,14 +443,16 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 "active yet.", off="list", soft=True,
                 choices=(
                     Choice("list", "Your order", "The first account of the group that works."),
-                    Choice("least_used", "Least used", "The one with the fewest sends of the model in the last 24 hours."),
+                    Choice("least_used", "Least used", "The one with the fewest sends of the model in the last 24 hours (Qwen "
+                                                       "Code: of any model in 7 days), or since its last limit. Needs the "
+                                                       "record of sends; your order without it."),
                 )),
     SettingSpec("QWEN_PROXY_ROTATE_RETURN", "bool", "rotate_return", False,
-                "Bring a conversation that moved back to the group's first account once that works again; its whole history "
-                "is then sent again. Not active yet.", soft=True),
+                "Bring a conversation that moved back to the group's first account once its limit is over, with your next "
+                "message; its whole history is then sent again. Only with your order. So far only Qwen Code turns go "
+                "back.", soft=True),
     SettingSpec("QWEN_PROXY_ROTATE_RESERVE", "bool", "rotate_reserve", True,
-                "Count Qwen Code's reserve as a limit, so the next account's allowance is used before anyone's reserve. "
-                "Not active yet.",
+                "Count Qwen Code's reserve as a limit, so the next account's allowance is used before anyone's reserve.",
                 soft=True),
     SettingSpec("QWEN_PROXY_ALLOW_API_RESET", "bool", "allow_api_reset", False,
                 "Let POST /v1/usage/reset spend a reset card (it restores the weekly Agent limit only)."),

@@ -114,8 +114,7 @@ _GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("Pacing", "How many requests go to Qwen at once and how quickly, to stay clear of its limits.",
      ("QWEN_PROXY_MAX_CONCURRENT", "QWEN_PROXY_MIN_INTERVAL", "QWEN_PROXY_NEWCHAT_JITTER",
       "QWEN_PROXY_MAX_PER_MINUTE", "QWEN_PROXY_ACCOUNT_GAP")),
-    ("Accounts", "How the accounts of a group (docs/ACCOUNTS.md) stand in for each other at a limit. So far only "
-                 "web chats move, at the chat, model and upload limits.",
+    ("Accounts", "How the accounts of a group (docs/ACCOUNTS.md) stand in for each other at a limit.",
      ("QWEN_PROXY_ROTATE", "QWEN_PROXY_ROTATE_ON", "QWEN_PROXY_ROTATE_CAPTCHA", "QWEN_PROXY_ROTATE_ORDER",
       "QWEN_PROXY_ROTATE_RETURN", "QWEN_PROXY_ROTATE_RESERVE")),
     ("Chats", "How conversations map to Qwen chats: reuse, titles and how the history is written.",

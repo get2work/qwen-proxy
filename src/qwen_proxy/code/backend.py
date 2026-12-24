@@ -1,6 +1,6 @@
 """The Qwen Code gateway (``https://api.qwen.ai/compatible-mode/v1``): OpenAI chat completions, passed through.
 
-Public API: API_BASE, EFFORTS, CACHE, CodeQuotaExhausted, CodeRateLimited, CodeBadRequest, CodeModelUnknown,
+Public API: API_BASE, EFFORTS, CodeQuotaExhausted, CodeRateLimited, CodeBadRequest, CodeModelUnknown,
 CodeUnavailable, thinking_budget, gateway_body, caching, cache_markers, DEDUPE_MIN, deduping, dedupe_tool_results,
 drop_reasoning, CodeStream, CodeAnswer, CodeBackend.
 
@@ -38,7 +38,7 @@ from ..send_log import Send
 from .auth import LOGIN_HINT, CodeAuth, CodeAuthError, user_agent
 
 __all__ = [
-    "API_BASE", "EFFORTS", "CACHE", "CodeQuotaExhausted", "CodeRateLimited", "CodeBadRequest", "CodeModelUnknown",
+    "API_BASE", "EFFORTS", "CodeQuotaExhausted", "CodeRateLimited", "CodeBadRequest", "CodeModelUnknown",
     "CodeUnavailable", "thinking_budget", "gateway_body", "caching", "cache_markers", "DEDUPE_MIN", "deduping",
     "dedupe_tool_results", "drop_reasoning", "CodeStream", "CodeAnswer", "CodeBackend",
 ]
@@ -57,7 +57,6 @@ _BUDGETS = {"medium": 16384, "high": 32768, "xhigh": 32768, "max": 32768}
 ANSWER_ROOM = 8192  # Qwen Code keeps min(8192, max/2) of max_tokens for the answer
 QWEN4_NO_THINKING_CAP = 131072
 _EVENT_END = re.compile(rb"\r?\n\r?\n")
-CACHE = True  # False for the rest of the process once the gateway refused the markers
 # A 400 that could be about the markers: it names them, or the content's shape (a string became a list of parts).
 # Only a resend without them that succeeds proves it.
 _MARKERS_NAMED = re.compile(r"cache_control|ephemeral", re.IGNORECASE)
@@ -143,10 +142,10 @@ def gateway_body(body: Mapping[str, Any], *, model: str, effort: str | None) -> 
 
 
 def caching() -> bool:
-    """Markers go up: QWEN_CODE_CACHE is not ``off`` and the gateway has not refused them in this process."""
+    """Markers go up: QWEN_CODE_CACHE is not ``off``."""
     from ..settings import get_settings
 
-    return CACHE and str(getattr(get_settings(), "code_cache", "on")).strip().lower() not in ("off", "0", "false")
+    return str(getattr(get_settings(), "code_cache", "on")).strip().lower() not in ("off", "0", "false")
 
 
 def _about_markers(message: str) -> bool:
@@ -689,6 +688,7 @@ class CodeBackend:
         self.auth = auth
         self.base = base.rstrip("/")
         self.idle_timeout = idle_timeout
+        self.markers = True  # False for the rest of the process once the gateway refused them to this account
         self._session_factory = session_factory
         self._session: aiohttp.ClientSession | None = None
         self._session_loop: asyncio.AbstractEventLoop | None = None
@@ -705,17 +705,15 @@ class CodeBackend:
             await self._session.close()
         self._session = None
 
-    async def _send(self, body: dict[str, Any], *, stream: bool, history: bool,
-                    send: Send | None = None) -> aiohttp.ClientResponse:
+    async def _send(self, body: dict[str, Any], *, stream: bool, history: bool, send: Send | None = None,
+                    posting: Callable[[], None] | None = None) -> aiohttp.ClientResponse:
         """POST ``body`` with the cache markers. A 400 that could be about them sends it once more without; only
         when that goes through are the markers turned off. When it fails too, its error is raised."""
-        global CACHE
-
-        marked = cache_markers(body, history=history) if caching() else None
+        marked = cache_markers(body, history=history) if self.markers and caching() else None
         if marked is None:
-            return await self._post(body, stream=stream, send=send)
+            return await self._post(body, stream=stream, send=send, posting=posting)
         try:
-            return await self._post(marked, stream=stream, send=send)
+            return await self._post(marked, stream=stream, send=send, posting=posting)
         except CodeBadRequest as exc:
             if not _about_markers(exc.message):
                 raise
@@ -723,17 +721,20 @@ class CodeBackend:
                 send.end(exc)
             refused = exc.message
         response = await self._post(body, stream=stream, send=send)
-        if CACHE:
-            CACHE = False
+        if self.markers:
+            self.markers = False
             log.warning("Qwen Code refused the prompt-cache markers (%s); sending without them until the "
                         "server restarts", refused)
         return response
 
-    async def _post(self, body: dict[str, Any], *, stream: bool, send: Send | None = None) -> aiohttp.ClientResponse:
+    async def _post(self, body: dict[str, Any], *, stream: bool, send: Send | None = None,
+                    posting: Callable[[], None] | None = None) -> aiohttp.ClientResponse:
         """Every request for an answer goes out here, each one a row of ``send`` (``send_log``)."""
         session = await self._http()
         data = json.dumps({**body, "stream": stream}, ensure_ascii=False).encode()
         token = await self.auth.access_token()
+        if posting is not None:
+            posting()
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=self.idle_timeout)
         for attempt in (1, 2):
             headers = {"Authorization": f"Bearer {token}", "User-Agent": user_agent(),
@@ -766,12 +767,14 @@ class CodeBackend:
         raise AssertionError("unreachable")
 
     async def stream(self, body: dict[str, Any], *, observe: Callable[[dict], None] | None = None,
-                     strip_reasoning: bool = False, history: bool = True, send: Send | None = None) -> CodeStream:
+                     strip_reasoning: bool = False, history: bool = True, send: Send | None = None,
+                     posting: Callable[[], None] | None = None) -> CodeStream:
         """An open stream whose first event is already read: any error raised here reached no client. ``history``:
         mark the conversation for the prompt cache too, not only the system message (a turn whose history comes
-        again). ``send``: its row in the record of sends, which ends with the stream."""
+        again). ``send``: its row in the record of sends, which ends with the stream. ``posting`` is called right before
+        it goes out."""
         try:
-            response = await self._send(body, stream=True, history=history, send=send)
+            response = await self._send(body, stream=True, history=history, send=send, posting=posting)
         except BaseException as exc:
             if send is not None:
                 send.end(exc)

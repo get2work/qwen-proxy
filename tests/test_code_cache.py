@@ -35,8 +35,7 @@ def marked(text: str, **part) -> list[dict]:
 
 
 @pytest.fixture(autouse=True)
-def caching(monkeypatch):
-    monkeypatch.setattr(backend, "CACHE", True, raising=False)
+def caching():
     get_settings().code_mode = "prefer"
 
 
@@ -143,9 +142,9 @@ async def test_qwen_code_cache_off_sends_the_messages_as_they_came(fake, code, m
     assert sent["messages"] == messages and "cache_control" not in json.dumps(sent)
 
 
-async def test_the_module_switch_off_sends_the_messages_as_they_came(fake, code, monkeypatch):
+async def test_an_account_whose_markers_were_refused_sends_the_messages_as_they_came(fake, code):
     assert "cache_control" in json.dumps(await sent_messages(fake, [SYSTEM, *USER]))
-    monkeypatch.setattr(backend, "CACHE", False)
+    code.backend.markers = False
     sent = await sent_messages(fake, [SYSTEM, *USER])
     assert sent["messages"] == [SYSTEM, *USER]
 
@@ -168,7 +167,7 @@ async def test_a_400_about_the_markers_resends_once_without_them_and_stays_off(f
     first, second = fake.chat_bodies
     assert first["messages"][0]["content"] == marked("You are an agent.")
     assert second == {**first, "messages": messages}
-    assert backend.CACHE is False and len(refusal_warnings(caplog)) == 1
+    assert code.backend.markers is False and len(refusal_warnings(caplog)) == 1
 
     await post(web_backend(), {"model": "qwen4-max", "messages": messages, "stream": True})
     assert len(fake.chat_bodies) == 3 and fake.chat_bodies[2]["messages"] == messages
@@ -186,7 +185,7 @@ async def test_another_400_is_not_resent_and_keeps_the_markers(fake, code, messa
     fake.chat = [json_of({"error": {"code": "invalid_parameter", "message": message}}, 400)]
     with pytest.raises(CodeBadRequest):
         await code.backend.stream({"model": "qwen4-max", "messages": [SYSTEM, *USER]})
-    assert len(fake.chat_bodies) == 1 and backend.CACHE is True
+    assert len(fake.chat_bodies) == 1 and code.backend.markers is True
     assert fake.chat_bodies[0]["messages"][0]["content"] == marked("You are an agent.")
 
 
@@ -202,7 +201,7 @@ async def test_a_resend_that_fails_too_keeps_the_markers_and_raises_its_error(fa
     with pytest.raises(CodeBadRequest, match="max_tokens"):
         await code.backend.stream({"model": "qwen4-max", "messages": [SYSTEM, *USER]})
     assert len(fake.chat_bodies) == 2 and fake.chat_bodies[1]["messages"] == [SYSTEM, *USER]
-    assert backend.CACHE is True and refusal_warnings(caplog) == []
+    assert code.backend.markers is True and refusal_warnings(caplog) == []
     assert (await sent_messages(fake, [SYSTEM, *USER]))["messages"][0]["content"] == marked("You are an agent.")
 
 
@@ -210,7 +209,7 @@ async def test_a_resend_that_cannot_reach_the_gateway_keeps_the_markers(fake, co
     fake.chat = [json_of(REFUSED, 400), json_of({"error": {"code": "server_error", "message": "busy"}}, 503)]
     with pytest.raises(backend.CodeUnavailable):
         await code.backend.stream({"model": "qwen4-max", "messages": [SYSTEM, *USER]})
-    assert len(fake.chat_bodies) == 2 and backend.CACHE is True
+    assert len(fake.chat_bodies) == 2 and code.backend.markers is True
 
 
 async def test_a_refused_body_without_our_markers_is_not_resent_and_the_markers_stay_on(fake, code):
@@ -219,7 +218,7 @@ async def test_a_refused_body_without_our_markers_is_not_resent_and_the_markers_
     fake.chat = [json_of(REFUSED, 400)]
     with pytest.raises(CodeBadRequest):
         await code.backend.stream({"model": "qwen4-max", "messages": own})
-    assert len(fake.chat_bodies) == 1 and fake.chat_bodies[0]["messages"] == own and backend.CACHE is True
+    assert len(fake.chat_bodies) == 1 and fake.chat_bodies[0]["messages"] == own and code.backend.markers is True
     assert (await sent_messages(fake, [SYSTEM, *USER]))["messages"][0]["content"] == marked("You are an agent.")
 
 

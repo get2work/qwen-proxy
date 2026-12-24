@@ -280,6 +280,11 @@ class CodeRuntime:
         return bool(self._confirmed and self._linked is not None and self._checked is not None
                     and self._checked[2] == self._linked.id)
 
+    @property
+    def confirmed(self) -> bool:
+        """Whether Qwen said at the last :meth:`confirm` that the login is this account's."""
+        return bool(self._confirmed)
+
     async def confirm(self) -> None:
         """Whose login this is, asked from Qwen once per access token, before a turn that may go to Qwen Code: an
         AccountError when it is not this account's. When Qwen does not say, the account goes on as unverified."""

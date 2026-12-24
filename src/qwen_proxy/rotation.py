@@ -1,8 +1,8 @@
 """Which account of a group takes a turn, and which one takes it over when a limit stops the first: pure logic, no FastAPI,
-no network, nothing sent. ``server.moving`` drives a :class:`Turn` for the web chat; Qwen Code does not move yet.
+no network, nothing sent. ``server.moving`` drives a :class:`Turn` for the web chat, ``server.code_moving`` one for Qwen Code.
 
 Public API: EVENTS, CAPTCHA, RESERVE, ORDERS, CAPTCHA_MODES, UNKNOWN_SECONDS, parse_events, Rules, current_rules, event_of,
-Member, members, first, Ask, Trouble, why_not, ordered, routes, Turn, verdict, Homes.
+Member, members, first, Ask, Trouble, why_not, returning, ordered, routes, Turn, verdict, Homes.
 
 A turn starts at its conversation's *home* (:class:`Homes`), else at the group's first account, and :class:`Turn` hands out
 one account after the other: only members of the group, none twice for the same model, none once output began. When every
@@ -40,7 +40,7 @@ from .errors import (
 
 __all__ = [
     "EVENTS", "CAPTCHA", "RESERVE", "ORDERS", "CAPTCHA_MODES", "UNKNOWN_SECONDS", "parse_events", "Rules", "current_rules",
-    "event_of", "Member", "members", "first", "Ask", "Trouble", "why_not", "ordered", "routes", "Turn", "verdict",
+    "event_of", "Member", "members", "first", "Ask", "Trouble", "why_not", "returning", "ordered", "routes", "Turn", "verdict",
     "Homes",
 ]
 
@@ -245,13 +245,36 @@ def _code_trouble(member: Member, ask: Ask) -> Trouble | None:
     return None
 
 
+def returning(rules: Rules, candidates: Sequence[Member], ask: Ask, messages: Sequence[Mapping[str, Any]],
+              look: Callable[[Member, Ask], Trouble | None] = why_not) -> Rules:
+    """``rules`` for one turn: ``go_back`` stays on only when the conversation may return to the group's first account now. That
+    is when the person says something new, not between a tool call and its result, and when no limit of that account is known
+    any more: :func:`why_not` lets a turn find out whether one is over, and that turn is not to be this one, whose whole
+    history would be sent for it. With ``least_used`` no account is the first one. ``look``: the loop's own :func:`why_not`.
+    With the rules off (part of the reply is out) the turn stays where the conversation is, whatever the order."""
+    if not rules.on:
+        return replace(rules, order="list", go_back=False)
+    if not rules.go_back:
+        return rules
+    back = rules.order == "list" and bool(candidates) and bool(messages) and messages[-1].get("role") == "user"
+    return replace(rules, go_back=back and look(candidates[0], ask) is None and _no_limit(candidates[0], ask))
+
+
+def _no_limit(member: Member, ask: Ask) -> bool:
+    if member.kind == CODE:
+        return True  # its state has no probes, and every turn there brings its whole history anyway
+    return not any(kind == "chat" or (kind == "upload" and ask.new_file) or (kind == "model" and model == _key(ask.model))
+                   for kind, model, _, _ in member.runtime.usage.limits())
+
+
 def ordered(candidates: Sequence[Member], rules: Rules, home: str | None = None,
             sends: Mapping[str, int] | None = None) -> list[Member]:
     """The order to try: the conversation's ``home``, then the group's own order or the least used first (``sends``: by
-    account id; None: not known). With ``go_back`` the group's first account comes before the home."""
+    account id, :func:`send_log.recent_sends`; None: not known, so the group's own). With ``go_back`` the group's first account
+    comes before the home."""
     queue = list(candidates)
     if rules.order == "least_used" and sends is not None:
-        queue.sort(key=lambda m: sends.get(m.id, 0))
+        queue.sort(key=lambda m: sends.get(m.id, 0))  # equal ones stay in the group's order
     at_home = next((m for m in candidates if m.id == home), None)
     if at_home is None:
         return queue
@@ -281,6 +304,7 @@ class Turn:
         self._alone = sum(m.enabled for m in self._queue) < 2
         # Where the turn belongs, and ends as it would without a group.
         self._own = next((m for m in self._queue if m.id == home and m.enabled), None) or first(self._queue)
+        self.home = home if self._own is not None and self._own.id == home else None
         self._may_go = True
         # What is known, by account and model (None: the whole account): a failed backup model says nothing about the
         # model asked for. An error that is no limit is kept apart, as it is not over at any time.
@@ -288,6 +312,18 @@ class Turn:
         self._failed: dict[Member, Trouble] = {}
         self._look = look
         self._clock = clock
+
+    def by_use(self, sends: Mapping[str, int] | None) -> None:
+        """Before the first :meth:`next`: the least used account comes first. It is one the turn goes *to*: the turn's own stays
+        the group's first, whose project the others are compared with. So an account nobody ever signed in to, the least used
+        of all, is passed over like any other that cannot be used."""
+        self._queue = ordered(self._queue, self.rules, self.home, sends)
+
+    def why_left(self, left: Member) -> str | None:
+        """What going on elsewhere than on ``left`` is recorded as: its trouble, or ``return``. None: it is no move, a new
+        conversation starts where the order says."""
+        trouble = self.troubles.get(left)
+        return trouble.event if trouble is not None else None if self.home is None else "return"
 
     def next(self) -> Member:
         """The next account; raises the :func:`verdict` when none is left."""
@@ -422,6 +458,7 @@ def _says(trouble: Trouble, now: float) -> str:
         when = time.localtime(trouble.back_at)
         return "until " + time.strftime("%H:%M" if when[:3] == time.localtime(now)[:3] else "%Y-%m-%d %H:%M", when)
     return {"disabled": "is disabled", "signed_out": "is not logged in", "no_model": "lacks the model",
+            "wrong_login": "has another login", "unverified": "is not verified",
             "not_running": "has no running Chrome", "too_long": "cannot take a conversation this long",
             CAPTCHA: "waits for a captcha", RESERVE: "is at its reserve"}.get(trouble.event, "failed")
 

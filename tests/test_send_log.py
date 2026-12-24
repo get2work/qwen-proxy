@@ -29,7 +29,6 @@ from qwen_proxy import captcha, cli, send_log, settings as settings_mod
 from qwen_proxy.apikey import account_id
 from qwen_proxy.browser import BrowserTransport
 from qwen_proxy.client import QwenClient
-from qwen_proxy.code import backend as code_backend
 from qwen_proxy.contracts import TokenPair
 from qwen_proxy.errors import (
     AuthError,
@@ -354,8 +353,7 @@ async def test_qwen_codes_rate_limit_carries_its_retry_after(fake, code, wall): 
     assert [(r["kind"], r["recovers_at"]) for r in rows("limits")] == [("code_rate", wall.now + 30)]
 
 
-async def test_what_the_gateway_client_posts_again(fake, code, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(code_backend, "CACHE", True)
+async def test_what_the_gateway_client_posts_again(fake, code):  # noqa: F811
     get_settings().code_mode = "explicit"
     fake.access.clear()  # the token is no longer accepted: a 401, a refresh and a second post
     fake.chat = [json_of({"error": {"code": "bad", "message": "cache_control is not allowed"}}, 400),
