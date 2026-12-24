@@ -199,7 +199,7 @@ export function createUsage(slot) {
       const uploads = data.uploads ?? {};
       const left = percent(agent);
       fill(kv,
-        several ? [el("dt", { text: "Account" }), el("dd", {}, "default", el("span", { class: "muted", text: "; nothing here is about the others" }))] : null,
+        several ? [el("dt", { text: "Account" }), el("dd", {}, "default", el("span", { class: "muted", text: "; the limits of the others are on the Accounts page" }))] : null,
         el("dt", { text: "Plan" }), el("dd", {}, plan ? [TIERS[plan.tier] ?? plan.tier, plan.expires ? el("span", { class: "muted", text: `, renews or ends ${fmtFull(plan.expires)}` }) : null] : none("unknown")),
         el("dt", { text: "Agent limit" }), el("dd", { class: "usage-agent" }, agent
           ? [meter(left, "Weekly Agent limit left"), ` ${left === null ? "unknown" : `${left}% left`}`,

@@ -131,6 +131,7 @@ async function write(method, path, body, options) {
 
 export const post = (path, body = {}, options = {}) => write("POST", path, body, options);
 export const put = (path, body = {}, options = {}) => write("PUT", path, body, options);
+export const patch = (path, body = {}, options = {}) => write("PATCH", path, body, options);
 export const del = (path, body = {}, options = {}) => write("DELETE", path, body, options);
 
 export function query(params) {

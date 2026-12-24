@@ -10,6 +10,7 @@ import { createChat } from "./chat.js";
 import { createRequests } from "./requests.js";
 import { learnStatus } from "./rotation.js";
 import { createLogs } from "./logs.js";
+import { createAccounts } from "./accounts.js";
 import { createProjects } from "./projects.js";
 import { createChats } from "./chats.js";
 import { createMcp } from "./mcp.js";
@@ -22,7 +23,7 @@ import { watchWebCooldown, WEB_CHECK, WEB_VERIFY } from "./limits.js";
 import { createUpdate } from "./update.js";
 import { createCode } from "./code.js";
 
-const TABS = ["status", "chat", "requests", "logs", "projects", "chats", "mcp", "models", "settings"];
+const TABS = ["status", "chat", "requests", "logs", "accounts", "projects", "chats", "mcp", "models", "settings"];
 
 const $ = (id) => document.getElementById(id);
 
@@ -270,6 +271,7 @@ const tabs = {
   chat,
   requests: createRequests(panels.requests),
   logs: createLogs(panels.logs),
+  accounts: createAccounts(panels.accounts, { openSettings }),
   projects: createProjects(panels.projects),
   chats: createChats(panels.chats),
   mcp: createMcp(panels.mcp),
@@ -379,7 +381,7 @@ document.addEventListener("keydown", (event) => {
 
 TABS.forEach((id, index) => register({
   id: `go-${id}`, group: "Go to", label: tabButtons[index].dataset.label, iconName: tabButtons[index].dataset.icon,
-  keywords: id === "status" ? "status health checks" : id === "chats" ? "history prune delete" : id,
+  keywords: id === "status" ? "status health checks" : id === "chats" ? "history prune delete" : id === "accounts" ? "accounts groups rotation login" : id,
   run: () => select(id, { focus: true }),
 }));
 register({ id: "mode", group: "Appearance", label: "Switch between light and dark", iconName: "moon", keywords: "theme dark light mode", run: toggleMode });

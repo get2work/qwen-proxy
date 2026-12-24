@@ -32,6 +32,17 @@ export function usedText([low, high]) {
   return high > 100 ? `${low}% to over 100%` : `${low}% to ${high}%`;
 }
 
+/** What a row says of the share used: its words and the ends of its bar; null when it says nothing. With `at_least` only the
+ *  low end is known, and one of 0 is no news. */
+export function shareOf(row) {
+  const range = usedRange(row.used_pct);
+  if (!range) return null;
+  if (row.at_least) return range[0] < 1 ? null : { words: `at least ${range[0]}%`, from: range[0], to: 100 };
+  // One figure is still an estimate: its bar shows some room around it.
+  const [from, to] = range[0] === range[1] ? [range[0] - 5, range[1] + (range[1] ? 5 : 1)] : range;
+  return { words: usedText(range), from, to };
+}
+
 function sent(row) {
   const parts = [`${plural(Number(row.sends) || 0, "message")} sent`];
   if (typeof row.prompt_tokens !== "number") parts.push("tokens not reported");
@@ -48,10 +59,7 @@ function basis(row) {
 }
 
 function item(row, several) {
-  const range = usedRange(row.used_pct);
-  const words = range ? usedText(range) : "";
-  // One figure is still an estimate: its bar shows some room around it.
-  const [from, to] = range && range[0] === range[1] ? [range[0] - 5, range[1] + (range[1] ? 5 : 1)] : range ?? [];
+  const share = shareOf(row);
   const reason = `${String(row.reason || "Not enough is recorded to estimate a limit").replace(/\.$/, "")}.`;
   return el("li", { class: "estimate" },
     el("div", { class: "limit-head" },
@@ -59,9 +67,9 @@ function item(row, several) {
       several ? el("span", { class: "muted", text: `on ${nameOf(row.account)}` }) : null,
       row.period_start ? el("span", { class: "muted small num", title: fmtFull(row.period_start), text: `since ${clockText(row.period_start)}` }) : null),
     row.period_start || row.sends ? el("div", { class: "num", text: sent(row) }) : null,
-    range
-      ? [rangeBar(from, to, `Estimate: ${words} of the chat limit used`),
-        el("div", { class: "estimate-line" }, el("span", { class: "num", text: `Estimate: ${words} of the limit used` }),
+    share
+      ? [rangeBar(share.from, share.to, `Estimate: ${share.words} of the chat limit used`),
+        el("div", { class: "estimate-line" }, el("span", { class: "num", text: `Estimate: ${share.words} of the limit used` }),
           badge(CONFIDENCE[row.confidence] ?? "confidence unknown", "outline")),
         el("div", { class: "inline-note" }, basis(row), " ", reason)]
       // With a limit but no share the reason says why, e.g. that the limit is reached now.

@@ -22,7 +22,7 @@ export async function loadDashboard(t, responses, hash = "#status") {
   });
   const dashboard = el("div", { id: "dashboard" });
   document.body.append(el("main", { id: "verify", hidden: true }), dashboard);
-  const tabs = ["status", "chat", "requests", "logs", "projects", "chats", "mcp", "models", "settings"];
+  const tabs = ["status", "chat", "requests", "logs", "accounts", "projects", "chats", "mcp", "models", "settings"];
   for (const id of tabs) dashboard.append(el("button", { id: `tab-${id}` }, el("span", { class: "tab-text", text: id })), el("section", { id: `panel-${id}` }));
   for (const id of ["nav", "version", "conn", "conn-text", "topbar", "palette-button", "banner-captcha", "banner-offline", "status-count", "status-count-n", "status-count-text"]) {
     dashboard.append(el("div", { id }));

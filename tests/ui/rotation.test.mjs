@@ -7,7 +7,7 @@ import { load } from "./assets.mjs";
 
 const { el } = await load("dom.js");
 const { createUsage } = await load("usage.js");
-const { createEstimate, usedRange, usedText } = await load("estimate.js");
+const { createEstimate, shareOf, usedRange, usedText } = await load("estimate.js");
 const { createRequests } = await load("requests.js");
 const { createSettings } = await load("settings.js");
 const { learn, learnFor, nameOf, noteText, requestAccount } = await load("rotation.js");
@@ -60,6 +60,41 @@ test("a range is drawn and named as a range, with its basis, confidence and reas
   const [, , , low, high] = elements(bar).filter((part) => part.localName === "rect");
   assert.equal(low.getAttribute("width"), "41%");
   assert.deepEqual([high.getAttribute("x"), high.getAttribute("width")], ["41%", "32%"]);
+});
+
+test("when only the least is known it says at least, with the server's reason and an open bar", async (t) => {
+  const node = await estimate(t, { recording: true, rows: [row({ used_pct: [31.6, 100], at_least: true, reason: "nothing was recorded for <2 h>" })] });
+  assert.match(node.textContent, /Estimate: at least 31% of the limit used/);
+  assert.match(node.textContent, /nothing was recorded for <2 h>\./);
+  assert.doesNotMatch(node.textContent, /31% to|100%/);
+  const bar = node.querySelector(".range-bar");
+  assert.equal(bar.getAttribute("aria-label"), "Estimate: at least 31% of the chat limit used");
+  assert.deepEqual(shareOf({ used_pct: [31.6, 100], at_least: true }), { words: "at least 31%", from: 31, to: 100 });
+  assert.equal(shareOf({ used_pct: [0.4, 100], at_least: true }), null, "at least nothing is no news");
+  for (const at_least of [false, undefined]) assert.equal(shareOf({ used_pct: [31.6, 100], at_least }).words, "31% to 100%");
+});
+
+test("each answer the server gives is shown as it says", async (t) => {
+  const limit = { sends: [115, 190], prompt_tokens: null };
+  const counted = "Counted from what went through qwen-proxy since 09:10, compared with 3 earlier times this limit was reached. Use on Qwen's website is not included, and the figure assumes that Qwen has not changed the limit.";
+  const cases = [
+    [{ limit, used_pct: [44, 74], at_least: false, confidence: "low", reason: counted }, "44% to 74%"],
+    [{ limit, used_pct: [0, 74], at_least: false, confidence: "low", reason: `${counted} A new period can have begun since then, so the real share can be lower.` }, "0% to 74%"],
+    [{ limit, used_pct: [32, 100], at_least: true, confidence: "low", reason: `${counted} qwen-proxy recorded nothing from 10:05 to 12:15, so more can be used.` }, "at least 32%"],
+    [{ limit, used_pct: null, at_least: false, confidence: "none", reason: "qwen-proxy recorded nothing from 23 Dec 23:10 to 08:20. A new period can have begun unseen since the last limit, so the share is not known." }, null],
+    [{ limit, used_pct: null, at_least: false, confidence: "low", period_start: null, sends: 0, reason: "The limit is reached now." }, null],
+    [{ limit: null, used_pct: null, at_least: false, confidence: "none", reason: "qwen-proxy learns this limit from how much was sent from one time it was reached to the next. It could count that 2 times so far and needs 3." }, null],
+    [{ limit: null, used_pct: null, at_least: false, confidence: "none", reason: "More went through qwen-proxy since 09:10 than Qwen allowed before, so what it learned about this limit is out of date. It can show a share again after the limit was reached a few more times." }, null],
+  ];
+  for (const [answer, share] of cases) {
+    const node = await estimate(t, { recording: true, rows: [row(answer)] });
+    const text = node.textContent;
+    assert.ok(text.includes(answer.reason), text);
+    assert.equal(/Estimate: (.+?) of the limit used/.exec(text)?.[1] ?? null, share);
+    assert.equal(node.querySelector(".range-bar") !== null, share !== null);
+    assert.equal(text.includes("115 to 190 messages"), answer.limit !== null);
+    document.body.replaceChildren();
+  }
 });
 
 test("without an estimate there is the server's reason and no bar and no percentage", async (t) => {
@@ -135,7 +170,7 @@ test("the strip, the overview and the dialog name the default account once there
   assert.match(strip.getAttribute("aria-label"), /^Usage of the default account: Agent limit 62% left/);
   assert.equal(panel.hero.querySelector("h2").textContent, "Weekly Agent limit, default account");
   panel.open();
-  assert.match(document.body.querySelector("dialog").textContent, /Accountdefault; nothing here is about the others/);
+  assert.match(document.body.querySelector("dialog").textContent, /Accountdefault; the limits of the others are on the Accounts page/);
   panel.setSeveral(false);
   assert.deepEqual(visible(), [false, false]);
 });
@@ -345,10 +380,11 @@ test("no limit ticked is off, and Escape brings the ticks back", async (t) => {
   assert.equal(boxes.chat_limit.checked, true);
 });
 
-test("the rotation settings are found by key, whatever their group is called", async (t) => {
+test("the Accounts tab opens the rotation settings by key, whatever their group is called", async (t) => {
   const { panel, page } = await settings(t);
   globalThis.location.hash = "#settings";
   page.reveal("QWEN_PROXY_ROTATE");
   await settle();
   assert.equal(document.activeElement, panel.querySelector(".group-title"));
+  assert.equal(panel.querySelector(".group-link").getAttribute("href"), "#accounts");
 });

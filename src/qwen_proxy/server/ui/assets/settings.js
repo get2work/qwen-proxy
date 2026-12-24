@@ -3,7 +3,7 @@
 
 import { get, post } from "./api.js";
 import { ASSISTANCE, lockedSetup } from "./assistance.js";
-import { ROTATE_ON, eventChoices } from "./rotation.js";
+import { ROTATE, ROTATE_ON, eventChoices } from "./rotation.js";
 import { el, setText, setBadge, stateBox, fmtTime, fill, copyText } from "./dom.js";
 
 // Sources that win over the config file the dashboard writes: [badge, note].
@@ -449,6 +449,7 @@ export function createSettings(panel, { code = null } = {}) {
           groupLinks.push(link);
           title.append(link);
         }
+        if (group.settings?.some((s) => s.key === ROTATE)) title.append(el("a", { class: "group-link", href: "#accounts", text: "See your accounts and groups" }));
         return el("section", { class: "group", "aria-labelledby": title.id, "data-name": group.name },
           title,
           group.description ? el("p", { class: "group-desc", text: group.description }) : null,
