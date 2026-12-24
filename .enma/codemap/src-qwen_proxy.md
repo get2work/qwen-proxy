@@ -3,6 +3,30 @@
 Written through codemap_write. One entry per --- block; values are JSON. Freshness is computed when read, never stored here.
 
 ---
+file: "src/qwen_proxy/account_changes.py"
+kind: "where"
+text: "Every edit of groups, labels and on/off, for cli._accounts* and server/accounts_api.py: change(edit) loads, edits and saves inside accounts.changing(); notes() says what a change does that its line does not show. The rules themselves stay in accounts._check and _check_groups. Tests: test_accounts_cli.py, test_accounts_api.py."
+hash: "shape2:10b76acfc66154f5"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/account_changes.py"
+symbol: "_left_behind"
+ordinal: 0
+kind: "trap"
+text: "Not CHATS.records(): that reads the file (30 ms with 5000 chats, on the server's loop) and replaces the dict of records, so calling it in a thread can lose a chat that is recorded meanwhile. _ensure() gives what was read last."
+evidence: "`for record in CHATS._ensure().values():  # as last read: records() reads the file, and this runs on the server's loop`"
+hash: "span2:508ea5c981e620f5"
+quote: "quote:dc68e59c1b9243b1"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/account_runtime.py"
 symbol: "CodeRuntime"
 ordinal: 0
@@ -59,6 +83,22 @@ text: "confirm() asks auth.qwen.ai userinfo whose login it is, once per access t
 hash: "span2:a3a8ac320d4e5709"
 written: "2026-12-23"
 commit: "c598d28"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/account_runtime.py"
+symbol: "CodeRuntime"
+ordinal: 0
+kind: "how"
+text: "confirm() asks auth.qwen.ai userinfo whose login it is, once per access token (about every 15 min in use), before a turn that could go to Qwen Code (app._code_turn after CodeRoute.may_take; code_moving._trouble for each account of a group). accounts.check_login then runs in a thread through code.auth._in_thread (it can wait 2 s for another process; a cancelled request keeps _confirming until the thread has ended, or a later check could be written first) and its returned version goes into _checked. `confirmed`: Qwen said so at the last confirm. Passed: route.web becomes the linked browser account. Until then, and for CONFIRM_AGAIN 60 s after a failed question, route.web is the NoWeb object (no weekly %, no projects; its captcha is the linked account's, for QWEN_CODE_MODE=fallback) and app passes transport=None. Both are needed: NoWeb with the linked transport would read the linked account's data. A wrong login is a 409, except that an automatic turn of the linked BROWSER account goes to the web, and a group goes on to its next Code account. Health field \"verified\". The route gets account=config.id for send_log. Tests: test_accounts_server.py (fixture code: who, asked, gate), test_code_moving.py."
+hash: "span2:ee0eaef657fc51c1"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -152,6 +192,22 @@ hash: "span2:c49b93c888bc05ff"
 written: "2026-12-24"
 commit: "c598d28"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/account_runtime.py"
+symbol: "Runtimes"
+ordinal: 0
+kind: "how"
+text: "RUNTIMES holds one WebAccount / CodeRuntime per ADDED account, made at first use. choose(name, owner=) returns Chosen(web, code): the default pair without a name, else the named account and its linked partner. of_group(known, group, only_default=) returns the first ENABLED account of each list of a group (rotation.first) and the file they are from (Chosen.known, which server/moving.py and code_moving.py take the other members from); the two can be two logins: ask Chosen.code_sees_web before giving the Code route anything of the web account. web or code is None when there is none; the callers raise no_web()/no_code(), never use the default's; with only_default (an untrusted caller) both are not_for_this_caller(), which names no group. The Code runtime is linked to its own browser account, seen by the route only after CodeRuntime.confirm. DefaultWeb/DefaultCode are properties reading the module singletons (usage.USAGE, captcha.CAPTCHA, router.CODE, ...) at use, so tests that monkeypatch those names still work. close() closes all at once. A changed port or path in accounts.json is not picked up by a runtime that exists, and a removed or disabled account's Chrome stays open until close() (restart). Tests: test_accounts_state.py, test_accounts_server.py, test_account_groups.py; conftest clears RUNTIMES and replaces account_runtime.new_limiter."
+hash: "span2:d783a585ba3f863b"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -220,6 +276,34 @@ hash: "span2:1754f51f766b9c47"
 written: "2026-12-23"
 commit: "b3a529d"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/accounts.py"
+symbol: "check_login"
+ordinal: 0
+kind: "how"
+text: "Which Qwen login an added account is: the first email seen is kept as sha256(id NUL email) in accounts/<id>/login.json; another one, or one another account of the same kind (or, for browsers, the default) has, raises WrongLogin. A linked Code/browser pair is compared in BOTH directions, so the one seen second is refused. The work is in _check_login, under accounts/logins.lock (_LOGINS_WAIT 2 s, time.sleep), because the server and the CLI both write login.json; the server therefore calls it (and note_default_login) in a thread through code.auth._in_thread, never asyncio.to_thread: a cancelled request must wait for the thread, or an older login is noted after a newer one. It returns the logins_version read INSIDE the lock: callers keep that one, since a version read after the await may count a login this check did not see. login.json's \"unverified\": true (mark_unverified, set by the CLI before a device flow) is cleared only by a passed check; verified() reads it. Callers: WebAccount.check_login (async) from BrowserTransport._compare_login, CodeRuntime.confirm, cli._accounts_code_login (sync). The default account is only noted, never refused; the default Qwen Code login is never compared. Tests: test_accounts.py, test_accounts_server.py, test_accounts_state.py."
+hash: "span2:1754f51f766b9c47"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/accounts.py"
+symbol: "ever"
+ordinal: 0
+kind: "how"
+text: "Whether there is an accounts.json or this process has seen one: what it logged may name an account even after the file is gone. dashboard.told_of_accounts closes the log and strips the request list by it for callers who may not use the accounts; without added accounts nothing changes for them. Tests: test_rotation_together.py -k log."
+hash: "span2:add637bf256c17a8"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -233,6 +317,24 @@ hash: "span2:41529d8c57da81ff"
 quote: "quote:3923205af0bec48a"
 written: "2026-12-23"
 commit: "c598d28"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/accounts.py"
+symbol: "load"
+ordinal: 0
+kind: "trap"
+text: "On Windows accounts.json cannot be opened for a moment while a CLI command or the dashboard replaces it (PermissionError, 2 of 44,267 loads). load() tries again for BUSY_WAITS (0.7 s) only where no event loop runs; on the loop it raises _Busy at once. A request must go through server/shared.once_readable (app._chosen, moving.in_group), which sleeps on the loop and calls again while AccountsUnreadable.busy: a new caller of load_groups() or RUNTIMES.choose() on the request path needs that too. configured() answers as it did a moment ago. Tests: test_accounts.py refuse_opening, test_account_groups.py -k replaced."
+evidence: "`if _on_a_loop():`"
+hash: "span2:41529d8c57da81ff"
+quote: "quote:3923205af0bec48a"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -302,6 +404,18 @@ hash: "span2:7188a23c6a3af9fa"
 quote: "quote:72e78125fc0cf10d"
 written: "2026-12-18"
 commit: "b84227a"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/breaker.py"
+symbol: "Breaker"
+ordinal: 0
+kind: "how"
+text: "Two accounts that meet a captcha or a block within 10 minutes stop moves because of one for 10 minutes, for EVERY group: the one thing groups have in common, on purpose. Moves at limits go on. solved() takes a captcha back, but what it already stopped stays stopped. In tests one BREAKER is shared by the process; moving.clear() clears it. Tests: test_moving_captcha.py."
+hash: "span2:d594eb9aaaa70f9a"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -456,6 +570,22 @@ hash: "span2:b2a321a2793e3a73"
 written: "2026-12-23"
 commit: "c4b5c00"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "_hard_block"
+ordinal: 0
+kind: "how"
+text: "wait_for_human (and the keeper, _keep) uses _hard_block to begin the local cooldown on _state(page): the captcha state of the account whose tab it is (page.account, None = module CAPTCHA). A new block is noted at BREAKER (two accounts within 10 minutes stop moves at captchas and blocks). block_seconds reads get_settings(), not transport settings. CaptchaState.block records the detecting CDPPage separately from the public snapshot, increments blocks only on a new cooldown, and block_started_on(page) gives the active generation's local start in seconds only on that exact attachment. BrowserTransport._human records the last gate load and generation on QwenBlocked. _check_block checks the active generation again after the DevTools await; _check_block_load obtains a fresh block_error for the decision. Tests: test_recheck_tab.py, test_hidden_tab.py, test_block_cooldown.py, test_accounts_state.py, test_moving_captcha.py."
+hash: "span2:732bed0a546cbacb"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -484,6 +614,22 @@ hash: "span2:22491ea717bdb7bf"
 written: "2026-12-23"
 commit: "c4b5c00"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "_solve"
+ordinal: 0
+kind: "how"
+text: "This task belongs to the wait_for_human flow, not dashboard status reads. _auto_solve assigns the running task to _state(page)._solve, so waiters join it only within one account; CaptchaState.solving checks that task, independently of pending (the waiter count). It brings its tab forward only when no other account's window has the person (FRONT.free). BrowserTransport.recheck_captcha checks both flags and does not call wait_for_human. Tests: test_recheck_tab.py for the busy states; test_accounts_state.py for two accounts; test_front_window.py; test_captcha_solver.py is a separate suite with a real headless Chrome."
+hash: "span2:08a1bf5296c87d5b"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -498,6 +644,20 @@ hash: "span2:6ce442a666a42802"
 quote: "quote:0891d47e9c26917c"
 written: "2026-12-17"
 commit: "58deec6"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "attend"
+ordinal: 0
+kind: "how"
+text: "User's rule: show the captcha page of the account whose request needs it. A request that has only the person attends until leave(); one that goes on elsewhere (`now`, or `wait` with another account to go to) does not. The first to attend a left_over captcha (nobody solved it in its 3 minutes, nobody waits) has the keeper raise the window and sound again, and wait_for_human sends one more phone alert, once for all that wait together. After the wait it is only kept again and gives the window free. Tests: test_captcha_again.py, for every way in and out."
+evidence: "`again = self.left_over`"
+hash: "span2:b6ce30dd631b1e6b"
+quote: "quote:244f51524ec90b05"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -538,6 +698,34 @@ text: "begin resets _handed only at zero waiters; hand_to_human returns True and
 hash: "span2:247b9201801b4468"
 written: "2026-12-20"
 commit: "29392b1"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "hand_to_human"
+ordinal: 0
+kind: "how"
+text: "begin resets _handed only at zero waiters; hand_to_human returns True and increments handed_to_human once per episode. wait_for_human uses the return to note the captcha at BREAKER and to schedule the phone alert, not the first waiter's arrival or the repeated beep loop. A second alert for the same captcha comes only from attend(). The block kind still reaches handoff when block_backoff is 0 but the phone alert is skipped. See tests/test_phone_alert.py, tests/test_captcha_again.py."
+hash: "span2:247b9201801b4468"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/captcha.py"
+symbol: "keep"
+ordinal: 0
+kind: "how"
+text: "Only with QWEN_PROXY_ROTATE on and QWEN_PROXY_ROTATE_CAPTCHA not `never` (_kept()): a task (_keep) counts as a waiter until the captcha is gone, so CaptchaState.pending stays True after the requests left (also seen by QWEN_CODE_MODE=fallback and the stall guard). While there is one, it alone raises the window and sounds, for everybody. A keeper whose tab is gone is replaced. BrowserTransport.close ends it (forget()). With `never` there is no task and each request raises and sounds itself. Tests: test_moving_captcha.py, test_captcha_again.py."
+hash: "span2:dc9eb29e4a5f12f4"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -604,6 +792,18 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/chat_cache.py"
+symbol: "_open_with"
+ordinal: 0
+kind: "how"
+text: "What a handoff writes into the plan (chars, handoff, tail, task), so that _store makes a record that later turns reuse, and that rollover.rebuild can move. _remember also keeps the summary by project and chain (_openings, bounded by max_chats): a reply that is asked for again finds no record, as its chat has gone on, and handoff_of finds it there."
+hash: "span2:9e6beb47f70df5fd"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/chat_cache.py"
 symbol: "_roll_over"
 ordinal: 0
 kind: "how"
@@ -634,6 +834,25 @@ quote: "quote:4981fb0b31f90a3b"
 written: "2026-12-24"
 commit: "c598d28"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/chat_cache.py"
+symbol: "_roll_over"
+ordinal: 0
+kind: "how"
+text: "Entered from chat()'s new-chat path when _plan saw \"too large\" (unless the turn came with a summary: ChatRequest.carry). Mode = QWEN_PROXY_ROLLOVER (unknown -> full). The request's fallback.SendBudget (request.sends, or a new one) is shared: ChatCache.ask runs the summary turn in the OLD chat (tools=None, fallback=True, history=None, hold=None and smaller=None so that any model may summarize also while the turn itself may move, sends = the request's one share for summaries, budget.summaries, else _Share(budget) = half of budget.left rounded down), so summary + turn + their backups never exceed MAX_SENDS (8) per client request. handoff.answer sends it and turns a 429 at the end of the share into SummaryFailed -> full history, not a 429. old.busy while it runs; reply cached in old.asked keyed by old.parent_id (a re-run never asks twice). rollover.decide re-raises AuthError/CaptchaRequired/RateLimited; start(): summary -> reduced messages + _title_text, and _remember keeps the opening for a reply asked for again; the old record is deleted at the new chat's reusable DoneEvent, before the yield. The size limit uses the cache's own model list (self._live)."
+evidence: "`return await self.ask(old, turn, backend, prompt, budget.summaries or _Share(budget))`"
+see_also: "tests/test_forwarding.py test_a_rollover_request_sends_at_most_the_budget..., test_a_summary_turn_out_of_its_share...; tests/test_rollover_wiring.py; tests/test_moving.py -k rolled_over"
+hash: "span2:09e7a4e615cda496"
+quote: "quote:27879297a7671a26"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -643,10 +862,10 @@ ordinal: 0
 kind: "trap"
 text: "Whether the outgrown chat's record is dropped depends on the SETTING (QWEN_PROXY_ROLLOVER), not decision.mode: summary drops it on a reusable done even if the summary failed and the turn fell back to full; full keeps it. turn_plan resets summarized if a summary was asked, else carries old.summarized."
 evidence: "`if (mode == \"summary\" and isinstance(event, DoneEvent) and event.reusable`"
-hash: "span2:5d4dbc83adfc4c49"
+hash: "span2:09e7a4e615cda496"
 quote: "quote:e904d43394d4b893"
 written: "2026-12-24"
-commit: "c598d28"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -661,6 +880,37 @@ hash: "span2:4f4ce6b9a9429fc0"
 written: "2026-12-19"
 commit: "afe2c42"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/chat_cache.py"
+symbol: "_store"
+ordinal: 0
+kind: "how"
+text: "Record key = _link(plan.end, message_key(reply)), plan.end = chain over the REQUEST's non-system messages (style-seeded); record.chars = plan.chars + _chars(reply). A reused turn counts what the chat holds, not the client's whole history after a summary. New records copy plan.handoff/plan.tail/plan.task (task: rollover.Reduced.task, only of a chat that a handoff opened) so a rejected follow-up can be moved with rollover.rebuild. A non-None summarized counter advances with each stored reply."
+see_also: "tests/test_rollover_wiring.py; tests/test_handoff.py; _scratch/rollover/mutants.py reuse_counts_whole_history"
+hash: "span2:b0ac38e6d867fb2b"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/chat_cache.py"
+symbol: "ask"
+ordinal: 0
+kind: "trap"
+text: "For a smaller backup model on the same account the old chat is busy with the very turn that asks for the summary: `mine` lets it ask, and the record must stay busy after, so the end is `= mine`, not False. Asked once per reply of the old chat (old.asked). Tests: test_handoff.py, test_rollover_wiring.py."
+evidence: "`old.busy = mine`"
+hash: "span2:1667ebcf041d1e48"
+quote: "quote:46ed8ec9f1cf3726"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -672,6 +922,44 @@ text: "ChatRequest.on_leave(chat_id, why): why is \"rejected\" or \"stalled\" (c
 hash: "span2:3176689fd24b700f"
 written: "2026-12-18"
 commit: "8258931"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/chat_estimate.py"
+symbol: "_outdated"
+ordinal: 0
+kind: "how"
+text: "More was sent surely together (_first: from the last refusal until the shortest period after its end) without a refusal than every measure the periods agree in allows: then the periods before it are dropped, for the running period and for each earlier one. A measure passed alone is left out instead: it is not what Qwen counts. A limit that Qwen raised is only seen once more was sent than before. Tests: test_chat_estimate.py."
+hash: "span2:69beb7839a2a104a"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/chat_estimate.py"
+symbol: "_period"
+ordinal: 0
+kind: "how"
+text: "Between which bounds the limit was in one period. The shortest time Qwen can count is the longest wait it announced (recovers_at - t, at least 1 h), the longest a day. A period that fits into the shortest counts whole; of a longer one the least is what was sent since recovers_at - shortest, the most the last day. None (left out) when the last send is over an hour before the limit, with fewer than 10 sure sends, a chat limit inside, or bounds more than a factor of 2 apart; also with an hour or more without any send (Hole, from send_log._holes, over all accounts) or a clock set back in the part that counted. Assumes the count starts at zero after a limit; a sliding window is not modelled. Tests: test_chat_estimate.py, whose last test plays a 5 h meter."
+hash: "span2:e3bfc1a97952e1ae"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/chat_estimate.py"
+symbol: "estimate"
+ordinal: 0
+kind: "trap"
+text: "An `at_least` share needs more than that the last pause was short. A message on Qwen's website in ANY pause since the last limit (the night before) begins a period nobody sees, and every later one starts at another time than the record says. Only until the shortest period has passed since the limit ended can none have begun and ended unseen. The meters that showed it: _scratch/swarm/data/meters2.py. Confidence is never more than `low`."
+evidence: "`elif now - last.free > shortest:`"
+hash: "span2:9738fc8689d8d595"
+quote: "quote:72ee146fd091d252"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -726,6 +1014,22 @@ text: "Port 0 or WireGuard pre-binds with _reserve_sockets in ExitStack; set_set
 hash: "span2:bdb3da9f928acc67"
 written: "2026-12-24"
 commit: "c598d28"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/cli.py"
+symbol: "_serve"
+ordinal: 0
+kind: "how"
+text: "Port 0 or WireGuard pre-binds with _reserve_sockets in ExitStack; set_settings gets the actual port before MCP/guards. One uvicorn.Server for both sockets, proxy_headers=False with a tunnel. Plain CLI nonzero single-host uses uvicorn.run. Passing server_type (tray_worker) replaces the banner and uses a single Server instance even on that path, sockets=None for uvicorn to bind; only then timeout_graceful_shutdown is STOP_REPLIES_SECONDS, as the tray ends the process 15 s after a stop: Ctrl+C in a terminal waits for open replies without that limit. ending.arm(True) for as long as it serves lets app.shutdown end a process that still waits for a thread. Tests: test_wireguard_serve (mock sockets), test_quiet_serve and test_tray_worker (real loopback), test_shutdown."
+hash: "span2:e3bdb3261d6048a1"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -800,6 +1104,20 @@ text: "Makes a prompt fit once an upload limit left tool results and text files 
 hash: "span2:792518647235d29b"
 written: "2026-12-23"
 commit: "b3a529d"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "_smaller"
+ordinal: 0
+kind: "how"
+text: "A backup model that is sent less than the one asked for gets the conversation with a summary (ChatRequest.smaller = ChatCache._smaller). It gives the turn's slot back while the summary is written and takes it again after: the summary's turns need a slot of the same account, and with QWEN_PROXY_MAX_CONCURRENT=1 it would wait for itself. goes() is called only once the files are prepared, so a failure leaves the plan as it was. Tests: test_handoff.py."
+evidence: "`slot.release()  # its turns need one`"
+hash: "span2:6f6ba9e7fff40e99"
+quote: "quote:0f99d80d67a07497"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -997,6 +1315,24 @@ quote: "quote:401dfe37ade3de1c"
 written: "2026-12-24"
 commit: "c598d28"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "create_chat"
+ordinal: 0
+kind: "trap"
+text: "A remembered model limit (known = usage.model_limit(model), raised without a send) must NOT go through _undo: that would make the backup an edit-style branch of a message never sent (reused chat) or return None (client-chosen chat with QWEN_PROXY_REFUSAL_UNDO=0), i.e. no forward and a 429. It uses undo \"again\" (same target). A stall uses \"new_chat\" (Qwen may still write in the stalled chat) or nothing. `limits` is what the account's limits were as THIS send begins; only that object is ended by its DoneEvent, so take it per attempt. An account in request.sends.stopped raises that error at once (a captcha or block a summary met). request.may_send is awaited before each attempt (the account may be switched off by now). request.hold (server/moving.py) is asked right before reason_for, after the limit is noted, only for the requested model with nothing shown: True raises, so another account takes the same model before a backup does. A caller's own API key (own False) neither reads nor writes the account's limits. For an added account request.account is overwritten with its id first. Uploads happen in _prepare, before model_limit is looked at. A limit met by chats/new is recorded here (SENDS.limit), a remembered one not again. Tests: test_forwarding, test_limits_read, test_accounts_state, test_send_log, test_moving, test_rotation_together."
+evidence: "`undo = \"again\"  # nothing was sent: the next model goes where this one would have`"
+hash: "span2:d3b071a00ded52e1"
+quote: "quote:401dfe37ade3de1c"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -1110,6 +1446,44 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/front_window.py"
+symbol: "Front"
+ordinal: 0
+kind: "how"
+text: "notify.focus_chrome asks claim(); when it is not that account's turn, _follow raises it later (notify.bring_forward). _need ranks: 2 a captcha or login the person can solve, 1 a hard block or a captcha that is only kept any more (CaptchaState.left_over: its time is over and nobody waits), 0 nothing. The one in front stays until it is over or another ranks higher. asked=True (Show the browser) always wins. What only brings a tab forward without needing the person asks free(). conftest clears FRONT. Tests: test_front_window.py, test_captcha_again.py."
+hash: "span2:4505e5eee9f8e5a8"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/handoff.py"
+symbol: "_in_the_old_chat"
+ordinal: 0
+kind: "how"
+text: "The question for a summary runs in a task of its own, with captcha.AGAIN set to request.may_send, the check of the account that WRITES; the turn's own AGAIN is about the account it goes to. Without that, an account switched off during a captcha would still get the post again. Nothing is asked when its Chrome does not run or _kept_from says that anything known keeps the model away there (a limit does until its time is over: a summary is never the probe). Tests: test_rotation_together.py -k \"switched_off or check_after_a_captcha\"."
+evidence: "`AGAIN.set(request.may_send)  # about this account, not the one the turn goes to`"
+hash: "span2:3e5e77a9195e8b69"
+quote: "quote:f6328d43cca3a48d"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/handoff.py"
+symbol: "hand_off"
+ordinal: 0
+kind: "how"
+text: "From a Leaving (the conversation of one request: its known summary, writers, sends, deadline) and a Target (size function, cap, limit, writer) to the messages that open the new chat. Raises ConversationTooLong when there is no usable summary; a limit, captcha, block or refused login of the target's own writer passes. A captcha, block, chat limit or refused login of the old account stops every model there (Leaving.stopped), and a captcha handed to a person is left at once: the target writes the summary instead. All of it counts in the request's clock (waits.waiting) and in one share of its sends (Leaving.share). Leaving.planned says without a send whether it can work. Used by moving._carry, ChatCache._smaller; Qwen Code writes none. Tests: test_handoff.py."
+hash: "span2:efd1a0e3a55880c3"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/keep.py"
 symbol: "KeepFilter"
 ordinal: 0
@@ -1169,6 +1543,18 @@ text: "The project's only token estimate for text: characters at REUSE_CHARS_PER
 hash: "span2:30805f205f8b628d"
 written: "2026-12-23"
 commit: "b3a529d"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/notify.py"
+symbol: "_focus_os_window"
+ordinal: 0
+kind: "how"
+text: "Raises only the process that chrome_process.process_of names for the page's DevTools port; unknown means none is raised, as it could be another account's. Page.bringToFront comes first (bring_forward). All steps share _FOCUS_OS_TIMEOUT through one `until`. A fake of it takes (title, page). Tests: test_chrome_process.py, test_b_notify.py; no test raises a real window."
+hash: "span2:939c775cf320a311"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -1255,6 +1641,24 @@ hash: "span2:cc424e1ca8db0a10"
 quote: "quote:1d3f0a89c7cb4bb7"
 written: "2026-12-23"
 commit: "c4b5c00"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/relogin.py"
+symbol: "ReloginState"
+ordinal: 0
+kind: "trap"
+text: "The cooldown and refused passwords are persisted in relogin_state.json next to the config file (an added account: accounts/<id>/relogin_state.json, the path= argument) and re-read on every cooldown()/refused() call; clear() resets only memory and keeps the path. A test (or code) that wants a truly fresh state must also unlink the file. The static ReloginState.path() is the default account's file; _file() is the instance's. cooldown() is max(in-memory age clock (clocks.age_clock), file wall-clock last_attempt), clamped to _COOLDOWN. `waiting` (wall time) is set while a person is asked to log in: front_window ranks that window like a captcha, and the status shows it as login.waiting."
+evidence: "`self.__init__(self._clock, self._wall, path=self._path)`"
+hash: "span2:b6ffdbfd6501c166"
+quote: "quote:1d3f0a89c7cb4bb7"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -1358,6 +1762,24 @@ quote: "quote:b102219cb4a44d26"
 written: "2026-12-23"
 commit: "ce96ca2"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/rollover.py"
+symbol: "_has_tool_call"
+ordinal: 0
+kind: "how"
+text: "summary_problem already rejects a leading _ENVELOPE and native markup. For offered tools: tools._tagged_head/_tagged_batch for prefixed tagged recoveries, then _missing_args_batch (an arguments { missing, whatever prose precedes it), then _only_reading(quiet=True: no log line with tool names for a summary), then _find even when these fail. A batch that _find rejected for a reason in tools._WHOLE or for _TORN also counts as a call unless more than PROSE_LIMIT prose follows its end (an example). One quoted inline is _MID_SENTENCE and accepted. split_tool_calls instead skips _find for tagged ones and may log reply excerpts via _warn_leftovers. Tests: test_rollover.py (714-character raw path via decide, fallback, excerpt suppression, repeated pairs), test_missing_args_open.py -k \"summary or rejected\", test_inner_quotes.py -k summary, test_only_reading.py -k summary."
+evidence: "`if _only_reading(body, tools, quiet=True)[0]:`"
+hash: "span2:0b5642f848fb1b43"
+quote: "quote:0fbdf70baa1ed977"
+written: "2026-12-24"
+commit: "fab794a"
+by: "coder"
 ---
 
 ---
@@ -1386,6 +1808,25 @@ hash: "span2:fd8f981c99f41893"
 quote: "quote:22290a36d444e57e"
 written: "2026-12-20"
 commit: "7071170"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/rollover.py"
+symbol: "reduce"
+ordinal: 0
+kind: "how"
+text: "Called by decide (a chat that outgrew its limit: for the reserve, and again for a usable summary) and by handoff.Leaving.planned (task=True). The group containing the first new non-system message (core) and everything later stay even if over cap. tail_budget reserves _size(messages[core:]) plus the opening (_opening: with `task` the messages of task_turns word for word, then the summary pair naming the files) as if everything before core were summarized; it adds whole earlier groups from the end up to the share and remaining cap, skipping an orphan result before core. _assemble keeps system/developer messages before tail, the opening for the final tail, then messages[tail:]. _size uses chat_cache._chars on non-system messages. Reduced.dropped counts non-system messages before tail and Reduced.task the kept ones; rebuild uses both to restore the same cut and file list on a move."
+evidence: "`out = _assemble(messages, tail, _opening(messages, tail, summary, kept))`"
+see_also: "tests/test_rollover.py, tests/test_file_parts.py, tests/test_rollover_wiring.py, tests/test_handoff.py"
+hash: "span2:60191744f24cf176"
+quote: "quote:b56b504fc947e046"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -1447,6 +1888,60 @@ hash: "span2:689c36b1feadba26"
 written: "2026-12-24"
 commit: "c598d28"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/rotation.py"
+symbol: "Turn"
+ordinal: 0
+kind: "how"
+text: "Driven by server/moving.Moving for the web chat and, as code_moving._CodeTurn, for Qwen Code (where the turn's OWN account too is passed over when it cannot be used: no conversation lives there). A caller: Turn(..., home=) with the same home as ordered(); next() gives an account; on an error before output ask may_leave(exc, sent=), True -> next(), False -> raise final(exc); landed() at the first event. next() raises RuntimeError unless may_leave let the last account go, and the verdict() when nobody is left. An account moved to is left for any failure before a send, and after one when it cannot be used. final() gives the verdict for a limit, and for a failure the turn may still leave when only its sends are used up; for a block on the current account it looks at the others first (all out, one at a limit -> the verdict); else the failure is told as it is. The turn's own account (Turn.own: home, else the first enabled) is also given out when it is in trouble the rules do not move for, so it ends there as without a group. No account twice for the same model. Backup model: once per turn, only on the own account and only when nothing but the asked model is the matter there: next() gives it again with backup=True, or holds() (ChatRequest.hold) answers False there, which counts as that attempt; holds() is True on every other account. By default captchas and blocks move nothing (Rules). Tests: test_rotation.py, test_moving.py, test_code_moving.py."
+hash: "span2:55d895ef0c5a3a65"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/rotation.py"
+symbol: "_no_limit"
+ordinal: 0
+kind: "trap"
+text: "why_not answers None when a probe is due although the limit still holds. A conversation that returns to the first account would be that probe, with its whole history, every 15 minutes: that is why returning() looks at usage.limits() here once more. Tests: test_rotation.py, test_account_order.py."
+evidence: "`for kind, model, _, _ in member.runtime.usage.limits())`"
+hash: "span2:980fe3db873c45a3"
+quote: "quote:0d6673c5b2f904f0"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/rotation.py"
+symbol: "by_use"
+ordinal: 0
+kind: "how"
+text: "Sorts the queue but leaves Turn.own the group's first account. So the least used account is treated as one the turn goes TO (moving.usable, signed_in, place, size), and one nobody ever signed in to, always the least used, is passed over. Turn.why_left is None when a new conversation simply starts there, so neither loop records a move. Both loops call it before the first next(), with send_log.recent_sends. Tests: test_account_order.py, test_code_order.py."
+hash: "span2:4c8d0df4763516d3"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/rotation.py"
+symbol: "verdict"
+ordinal: 0
+kind: "how"
+text: "The error of the account that is back first, naming what keeps the others. A block that ends first is told as the limit of another account (429, with the block's time), as the group as a whole is not blocked; 503 only when no trouble is a RateLimited. code_moving._told does the same for a web block next to Qwen Code's limits, and Turn.final for a block on the turn's own account. Clients read the time from usable_at. Tests: test_rotation.py, test_rotation_together.py."
+hash: "span2:203cf926ad35c247"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -1456,6 +1951,20 @@ text: "The on-disk record of sends, limit episodes and uploads per account (send
 hash: "shape2:dee4188b3735f8dd"
 written: "2026-12-23"
 commit: "9b007ca"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/send_log.py"
+kind: "where"
+text: "The on-disk record of sends, limit episodes and uploads per account (sends.db, SQLite). SENDS.send/limit/upload record; totals/periods/report read (blocking; `qwen-proxy usage history`, GET /ui/api/usage/history); estimates gives GET /ui/api/usage/estimate (chat_estimate.py does the arithmetic); recent / the async recent_sends give the order least_used its counts (USE_WAIT at most, None = not known). Send paths: web = client._turn (every turn, retry, backup, summary, speech), ended in client._recorded; TTS stream = tts.speech (kind voice); browser second post = browser._posting_again; Qwen Code = code/backend._post begins, CodeStream.finish/close ends, router makes the Send. Uploads: client.upload. Limits outside a send: client.create_chat (chats/new) and client._timed_upload (files/parse). Not sends: titles, warmup, activity, model/usage reads, video polling. Tests: tests/test_send_log.py, test_accounts_api.py, test_account_order.py."
+hash: "shape2:b732e07faea6a2db"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -1475,6 +1984,20 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/send_log.py"
+symbol: "_holes"
+ordinal: 0
+kind: "trap"
+text: "A row stamped later than rows written after it means that the clock was set back, and every period between the two times is left out of the estimate. A test that sends in real time first and then moves the clock back gets no estimate; one row stamped far ahead by a wrong clock keeps the share away until that time has passed. Tests: test_accounts_api.py (fixture clock)."
+evidence: "`(chat_estimate.QUIET,)).fetchall()`"
+hash: "span2:929e9aa7fbfc729d"
+quote: "quote:cbe9215b3b2d2f32"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/send_log.py"
 symbol: "_open"
 ordinal: 0
 kind: "trap"
@@ -1485,6 +2008,24 @@ quote: "quote:62aa19e590caae47"
 written: "2026-12-24"
 commit: "c598d28"
 by: "reviewer"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/send_log.py"
+symbol: "_open"
+ordinal: 0
+kind: "trap"
+text: "Two things this os.open must keep. 1) Only for a file that is not there: opening and closing an existing sends.db beside SQLite drops all of this process's locks on it on POSIX, a reading thread's too. 2) os.O_BINARY: in Windows text mode the C runtime cut a last byte of 0x1A off the file, and SQLite then read a short page zero-filled (quick_check ok, a later DELETE \"malformed\"; shown 2026-12-23 with _scratch/moving_review/damaged_sends.db). _whole now finds a file cut short, and _set_aside/_mended put the byte back when that is all it lacks. Tests: test_send_log.py."
+evidence: "`if not path.exists():  # closing any handle on a file drops all of this process's locks on it (POSIX), a reader's too`"
+hash: "span2:0a412e09854068ae"
+quote: "quote:1b632e20c25e3d8e"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -1512,6 +2053,20 @@ text: "How a limit episode ends: the first accepted send (or upload) that STARTE
 hash: "span2:8adace2f93f81c14"
 written: "2026-12-23"
 commit: "c07ca78"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/send_log.py"
+symbol: "_reading"
+ordinal: 0
+kind: "trap"
+text: "Another process that is just making sends.db shows a file with a page, user_version 0 and no table (PRAGMA auto_vacuum writes it before the schema): that is an empty record, not \"written by another version\". Seen on 2026-12-24 when the disk stalled for seconds. flush() here waits 10 s at most, so on such a disk a reader can also miss the newest rows: a test calls SENDS.flush(60) first. Tests: test_send_log.py -k just_being_made."
+evidence: "`yield None  # it is just being made: _open's first PRAGMA writes a page before there is a table`"
+hash: "span2:8fd1eaff09189f34"
+quote: "quote:0b5b94385fb19962"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -1689,6 +2244,20 @@ hash: "span2:221737a01b927f22"
 quote: "quote:8b9353d34664561c"
 written: "2026-12-23"
 commit: "9b007ca"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_Readings"
+ordinal: 0
+kind: "how"
+text: "Uniform-cost search over the tokens of one damaged batch: each step takes a token as it is, leaves a mark ({ } [ ] , :) out, or puts one in; strings and plain values are never touched or reordered. Rank = 2 * edits, +1 once an edit is doubtful (_doubtful for a mark put in, _lossy for one left out, _suspect for a token that stands as written but can hide a loss). A state is (token index, stack of _Level, beside), and each step is checked against the offered schemas (_after, _opened), so a free-form object or a list without items gives no reading at all. only() goes up to _EDITS (6) edits, then _MARGIN (2) more past the first reading found: a second reading there, a doubtful first one, an undamaged batch (rank < 2) or more than _READING_STEPS gives None. seen keeps at most two beginnings per state: enough to know that there are two readings. _calls re-decodes the written text strictly and runs _checked_calls. None does not say which of these it was. Tests: tests/test_only_reading.py; fuzz and mutants in _scratch/only_reading (fuzz.py, mutants.py)."
+evidence: "`stop = 2 * (rank // 2 + _MARGIN + 1)`"
+hash: "span2:71a21738dc92c463"
+quote: "quote:aca810a1d485e5cd"
+written: "2026-12-24"
+commit: "fab794a"
 by: "coder"
 ---
 
@@ -1937,6 +2506,24 @@ hash: "span2:8213aa48e882a5e6"
 quote: "quote:2a336d6048164de1"
 written: "2026-12-23"
 commit: "e792729"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_find"
+ordinal: 0
+kind: "how"
+text: "Build names + schemas once; native and legacy calls block JSON starts, then _json_calls fills data and between using the same schemas. Native/legacy starts inside data are removed. Closed fences followed by >PROSE_LIMIT prose reject their calls (a fence with less after it runs). Walk non-native call ends from the last: the first with >PROSE_LIMIT prose after (markup and between excluded) rejects all ending there or earlier; both filters compare spans, not membership in a list (thousands of calls were quadratic there). Sort by start, add _frames and _surplus markup, then de-duplicate by (name, sorted arguments JSON). Both split_tool_calls and rollover._has_tool_call use _find: split passes pairs=allow_missing_args_open (also the scanner's repair flag), rollover keeps the default True so a recoverable batch is never accepted as a summary. It never calls _only_reading: both callers do. `rejected` can hold _TORN: calls that were read but taken back because one beside them is damaged (_torn_apart)."
+evidence: "`json_calls = _json_calls(text, names, blocked, rejected, dropped, scanner, data, between, schemas, pairs)`"
+hash: "span2:06135209e3fd4c65"
+quote: "quote:2a336d6048164de1"
+written: "2026-12-24"
+commit: "fab794a"
 by: "coder"
 ---
 
@@ -2246,6 +2833,24 @@ quote: "quote:4400fc28f6d554e9"
 written: "2026-12-23"
 commit: "c4b5c00"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_json_calls"
+ordinal: 0
+kind: "how"
+text: "A _DIRECT marker inside scanner.object_end selects direct salvage. A start in scanner.short counts only when decoded strictly and _all_offered passes; else, unless ordinary salvage reads it, it is data up to _batch_end (_SHORT or _MID_SENTENCE). A parsed wrapper with a guarded start, a misplaced key or calls run together in an item tries keyed, then \"pairs\" salvage; else _REPEATED. Failed ordinary salvage with a guarded start and nothing earlier retries mixed mode. An envelope still unread goes to _inner_quotes (unless _later_batch finds a whole batch that ends the reply), then _with_separator, which needs an announcing lead-in (_shown) where _inner_quotes needs none. A guarded one falls through to the guarded rejection. A read envelope that lost a } inside its list is _SHORT when _two_places finds a second place. torn is set by any call-shaped object left unread: no separator is put back after it. An envelope nobody read (with pairs) goes to unwhole; its items may still be read one by one, and at the end _torn_apart takes them back (_TORN) when another call of the batch stayed unread. An object WITHOUT the wrapper with _run_together goes to runs; _bare_batches widens runs to their outermost list, _bare_run recovers the FIRST batch, else all are _REPEATED. Tests: test_missing_args_open, test_agent_envelopes, test_tool_leak_tag, test_repeated_pairs, test_inner_quotes, test_missing_comma, test_only_reading."
+evidence: "`rejected.append((pos, end, _SHORT if placed else _MID_SENTENCE))`"
+hash: "span2:f29e1f1e21843c5c"
+quote: "quote:4400fc28f6d554e9"
+written: "2026-12-24"
+commit: "fab794a"
+by: "coder"
 ---
 
 ---
@@ -2291,6 +2896,34 @@ hash: "span2:3db6bdd6cdf4b157"
 quote: "quote:fe53886c4026d2c0"
 written: "2026-12-23"
 commit: "c4b5c00"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_only_reading"
+ordinal: 0
+kind: "how"
+text: "Guards around _Readings: the batch is the reply's first call and ends it (a </tool> may follow), its line is not indented, no prose or an announced action before it (_shown, on the same line too, then without </tool>), no bracket left open in that prose, every string whole (_tokens must reach the end within _READING_TOKENS), none that looks never escaped, no call twice. Asked only when every older reader kept no call, so it never corrects a wrong call of an older rule. Logs one INFO line with the marks and tool names, unless quiet."
+evidence: "`if stop != end or any(raw[0] == '\"' and \"\\\\\" in raw and _NOT_ESCAPED.search(raw[1:-1]) for raw, *_ in tokens):`"
+hash: "span2:f4b7737133f0e5f9"
+quote: "quote:8103cd74204fabc3"
+written: "2026-12-24"
+commit: "fab794a"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_only_reading"
+ordinal: 0
+kind: "trap"
+text: "The local model's repair (mlx_repair.repair, called by client.py) is asked only when split_tool_calls returned no call, so nearly every batch it was written for (one or two missing separators) is now read here first and never reaches it. Left for it: a colon missing before a value that is itself an argument name (\"query\" \"limit\"), and two missing separators plus a string that looks never escaped. A test that sends test_mlx_repair.BAD and expects a model request sees 0 attempts: use test_mlx_repair.UNSURE, as test_tool_counts.py does; the `local` fixture of test_mlx_repair.py switches _only_reading off instead."
+evidence: "`only = _Readings(tokens, _schemas(tools, unique=True)).only()`"
+hash: "span2:f4b7737133f0e5f9"
+quote: "quote:13e4dc9711a8ec6d"
+written: "2026-12-24"
+commit: "fab794a"
 by: "coder"
 ---
 
@@ -2349,6 +2982,20 @@ hash: "span2:df4edc09ac2c06d2"
 quote: "quote:a69eda6933e208a7"
 written: "2026-12-23"
 commit: "e792729"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "_torn_apart"
+ordinal: 0
+kind: "how"
+text: "All calls of a batch or none, for a batch that did not parse as a whole but whose items were read one by one. Returns the batch's span (then _json_calls drops every call in it, reason _TORN) when, outside the calls that were read, a name of an offered tool or an \"arguments\" key without a name is left. None, so the read calls still run: no call was read, the list has no ] (cut, or a mention), a damaged string hides the rest, or only a call to a tool that is not offered is left (an intact batch drops that one too). A blank line after a bracket ends the batch. The name and keys of a UseTool whose inner call was read do not count, also when its \"name\" is gone. Only runs with pairs (finished replies). Tests: test_only_reading.py -k \"beside_an_unreadable or holds_no_call_back\", test_tool_leak_tag.py -k \"only_lost_its_brace\"."
+evidence: "`return (start, end) if known or left.count('\"arguments\"') > len(called) else None`"
+hash: "span2:66432ec315ef72ca"
+quote: "quote:4adb22592b36a726"
+written: "2026-12-24"
+commit: "fab794a"
 by: "coder"
 ---
 
@@ -2498,6 +3145,24 @@ quote: "quote:092d22c961046dcd"
 written: "2026-12-23"
 commit: "ce96ca2"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/tools.py"
+symbol: "split_tool_calls"
+ordinal: 0
+kind: "how"
+text: "Before _find, _tagged_head detects candidate </tool> ends (including cut tags); only _tag_in_prose sends an intact, schema-checked, unique batch with intervening text and no further call syntax back to ordinary parsing. _tagged_batch and _missing_args_batch handle two all-or-none repairs only when allow_missing_args_open is true; the same flag is passed to _find as pairs (calls run together in one object, recovered in _salvage; any number of calls without their own }, repaired in _balanced; unescaped quotes in argument strings, recovered in _inner_quotes). _missing_args_batch counts only when _shown is false for the prose before it. _only_reading is asked last on each of the three paths: after _tagged_batch gave nothing, for a reply matching _MISSING_ARGS_OPEN that stays text otherwise (it never reaches _find), and after _find when it kept no call and there is no native markup. When it gives nothing either, a tagged or missing-opener reply stays text whole, even native markup. With no call kept, a lone <tool_call> line is stripped unless _find rejected something for a reason in _WHOLE: that reply stays byte for byte. Tests: test_tool_close_tag.py, test_tool_close_delivery.py, test_missing_args_open.py, test_brace_delivery.py, test_repeated_pairs.py, test_inner_quotes.py, test_only_reading.py."
+evidence: "`if batch and not _shown(prose):`"
+hash: "span2:4b045261a8260670"
+quote: "quote:092d22c961046dcd"
+written: "2026-12-24"
+commit: "fab794a"
+by: "coder"
 ---
 
 ---
@@ -2511,6 +3176,23 @@ hash: "span2:e88e63d5b51ed86e"
 written: "2026-12-22"
 commit: "b3e709b"
 by: "frontend"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/tray.py"
+symbol: "_Tray"
+ordinal: 0
+kind: "how"
+text: "pystray setup only signals ready. The GUI thread starts the worker, ignores stale polls and skips equal idle views. Pystray rebuilds the menu after callbacks, so submit refreshes that menu only for window actions. Windows tick clears ready before icon.stop() so Tk never pumps after pystray posts WM_STOP. Install requires the confirmed _View by identity; _install rechecks the complete ProxyStatus, including wireguard. Opening the app again (request file or macOS reopen event) is answered in tick by _reopen; during Quit it sets reopening, so main() relaunches after unlock. self.stopped remembers a user Stop even if the server later reports error. _cancel_start is the only call into the worker's ProxyProcess from the GUI thread: before queueing Start and after queueing Stop (both while an automatic retry is on), every tick while quitting, and once before the join at the end. tick raises when the worker thread is gone, as Quit would wait for it for ever."
+see_also: "tests/test_windows_tray.py, tests/test_mac_window.py, tests/test_tray_menu.py, tests/test_tray_show.py"
+hash: "span2:072790d3b82a3626"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -2651,6 +3333,22 @@ hash: "span2:01d431f2a58339c6"
 written: "2026-12-20"
 commit: "0156b3d"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/updates.py"
+symbol: "UpdateState"
+ordinal: 0
+kind: "how"
+text: "UPDATES: installed() = pip direct_url.json vcs_info.commit_id (git install), else file:// URL + git_head, else package checkout, else unknown. check(): off -> no request; cached CHECK_EVERY 12 h unless force, by clocks.age_clock (goes on while the computer sleeps). GET /repos/{repo}/commits/main; validate the full lowercase 40-hex SHA before storing latest. For a known, differing install use /compare/{installed}...{latest_sha} (not the branch), behind = compare's ahead_by. A failed fetch or invalid SHA can retain previous behind: inspect status['error'] before behind. conftest replaces UPDATES._fetch with an offline fake."
+hash: "span2:001c2564e147249e"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -2707,6 +3405,36 @@ hash: "span2:42603ea0833cb914"
 written: "2026-12-23"
 commit: "c07ca78"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/usage.py"
+symbol: "UsageState"
+ordinal: 0
+kind: "how"
+text: "One per web account (USAGE: the default's). read() gathers the 5 parts (_READS) in parallel through transport.fetch_entitlement, unwrap()s the envelope, keeps each part's last good value when a later read fails, caches CACHE_SECONDS (180). use_reset_card re-reads, POSTs once, 409 read like the FE. Limits met by turns: chat_limited (one dict or None), model_limits (by model_key), upload (one dict or None). Each note_*_limit stores a NEW dict; note_*_ok(before) ends the limit only if it is still the object seen when that send began (client.create_chat takes `limits` right before each send). `since` (upload: seen_at) stays from the first refusal while the limit holds. No reset time: chat and upload are over after _NO_RESET_SECONDS (a day). Three kinds of question: model_limit()/upload_limit() use up the probe (one send per MODEL_PROBE_SECONDS, 900) and are only for the code about to send; limit_of()/chat_limit()/limit_of_uploads() only look, and answer None too once a probe is due; limits() lists every limit that holds, also with a probe due (rotation._no_limit, the Accounts page). chat()/models()/uploads() are the display. A caller's own API key (client._own_login) neither reads nor writes any of them. Wall clock = self._wall (tests monkeypatch it). Tests: test_limits_read.py, test_usage.py, test_model_limit.py, test_upload_limit.py."
+hash: "span2:414ef80216895366"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/usage.py"
+symbol: "UsageState"
+ordinal: 0
+kind: "trap"
+text: "read_at and parts_at are self._clock() (clocks.age_clock, which goes on while the computer sleeps), not time.monotonic(): on macOS and Linux the two differ. A test that sets them must use USAGE._clock(); with time.monotonic() it passes on Windows only. Tests: test_clocks.py."
+evidence: "`clock: Callable[[], float] = age_clock`"
+hash: "span2:414ef80216895366"
+quote: "quote:6989d929711ec2c2"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -2720,6 +3448,18 @@ hash: "span2:6198245f748f0438"
 quote: "quote:3cb0064fbf641566"
 written: "2026-12-23"
 commit: "b3a529d"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/waits.py"
+symbol: "left"
+ordinal: 1
+kind: "how"
+text: "The clock of the client's request (a ContextVar set in chat_completions; the event pump's task sees the same object). It stands still until app.web_turn calls go_on(): Qwen Code may have the request first. A new wait takes min(its own limit, waits.left()), and `with waits.waiting():` when it is inside the turn's events, where Moving._attempts stops the clock (waits.answering). The wait for a person uses person_left(), which keeps MOVE (60 s) for the next account; PERSON + MOVE = WHOLE, so raise WHOLE with either. Outside a request left() is inf; Chrome starts run in an empty context: no clock. Tests patch waits.WHOLE/STREAM/PERSON/MOVE (begin() reads them per request): test_moving_captcha.numbers, test_rotation_at_once.py -k one_clock."
+hash: "span2:83f417e228355bed"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 

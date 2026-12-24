@@ -3,14 +3,40 @@
 Written through codemap_write. One entry per --- block; values are JSON. Freshness is computed when read, never stored here.
 
 ---
+file: "src/qwen_proxy/server/ui/assets/accounts.js"
+symbol: "createAccounts"
+ordinal: 0
+kind: "where"
+text: "Accounts tab over GET /ui/api/accounts (poll 15 s, rebuilt only when the JSON changed, not while a dialog is open or a change is under way). Focus survives a rebuild through data-key/focusOn(). direct() = changes on a card (switch, order), saver() = changes in a dialog. unchanged()/vacant() read again before each PUT, which replaces the whole group. `error` with configured=false is the untrusted caller, not a damaged file. Add and sign in only show the CLI commands. Tests: tests/ui/accounts.test.mjs."
+hash: "span:ad271249fca9249f"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/accounts.js"
+symbol: "createAccounts"
+ordinal: 0
+kind: "how"
+text: "Only the newest state is drawn: load() drops an answer when a change was answered since it began (`answered`) or a later read is drawn (`shownRead`); send() wraps every change and tells its caller to read again when another change was answered meanwhile. rotation.js learn() counts its lists for the same reason."
+evidence: "`const old = () => began !== answered || read < shownRead;`"
+hash: "span:ad271249fca9249f"
+quote: "quote:ee8142ae002c921a"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
 file: "src/qwen_proxy/server/ui/assets/app.css"
 kind: "trap"
 text: "A .visually-hidden span (position:absolute) inside a scroll box whose ancestors are all static can lengthen the document (earlier measurement: scrollHeight 2866 on a 900 px chat page). Buttons, including #verify's Jump Desktop link, and scroll boxes are positioned here; preserve that when adding a scroll container or an icon button with a hidden label. At <=450px the endpoint copy button uses absolute positioning inside a relative .endpoint."
 evidence: "`.btn, .icon-btn, .seg-btn, .chat-scroll, .log-view, .table-wrap, .dialog-body, .palette-list, .msg, .att-tray { position: relative; }`"
-hash: "content:f1691712b42ec431"
+hash: "content:ed4ac0116bba2902"
 quote: "quote:541b64df3c163685"
-written: "2026-12-20"
-commit: "0156b3d"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -24,6 +50,22 @@ hash: "span:464f4d60a32a841f"
 written: "2026-12-20"
 commit: "0156b3d"
 by: "frontend"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/app.js"
+symbol: "beat"
+ordinal: 0
+kind: "how"
+text: "One heartbeat reads /ui/api/status and discards the snapshot when statusRevision changed meanwhile (recheck, entering or leaving #verify, document hidden). updateCaptchas(health) comes first and on its own: captchas.pick chooses the account shown, updateCaptcha draws it (health.code only for the default account). #verify polls every 5 s and returns before overview, usage and MCP updates; it shares the banner's Show the browser and Recheck proxy tab buttons and the watchWebCooldown(blocked.remaining) clock with verify.js. Only recheckTab posts /captcha/recheck; both buttons send {account} for an added one (whose()). Outside #verify: learnStatus(health.accounts) remembers the labels, status.update feeds createConnections (server.base_url, health.mcp_url) and createAssistance (health.mlx, health.tool_calls), usage.setSeveral says whether there are several accounts. tabs.mcp.updateEndpoint also runs when that tab is hidden. /ui/api/mcp is a separate downstream list. Tests: tests/ui/{overview,cooldown,recheck,captcha_accounts,account_names}.test.mjs."
+hash: "span:6131b464582d96fc"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -36,6 +78,22 @@ hash: "span:553a6d1f5f135de3"
 written: "2026-12-20"
 commit: "29392b1"
 by: "frontend"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/app.js"
+symbol: "select"
+ordinal: 0
+kind: "how"
+text: "\"#verify/<id>\" is the page of an added account: route() splits the hash, select sets `opened` and captchas.choose(account); the same tab with another account only redraws. Entering #verify closes native dialogs topmost first before verifyPanel.focus(). On either boundary select calls syncDashboard() after the URL is set (history.replaceState does not emit hashchange). dom.js watchDashboard deduplicates transitions and also handles document visibility. Usage refresh passes dashboardVisible as shouldSend to api.js send so the guard runs after awaiting session(), including token retry. A new tab goes into TABS, `tabs`, index.html and tests/ui/assets.mjs loadDashboard. tests/ui/verify_navigation.test.mjs simulates delayed session, Enter, hash and replaceState exit, delayed dialog close; verify_account.test.mjs the account in the address."
+hash: "span:c5217f00e4b89d40"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -50,6 +108,18 @@ quote: "quote:13c3236f2a4f695d"
 written: "2026-12-18"
 commit: "b84227a"
 by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/captchas.js"
+symbol: "createCaptchas"
+ordinal: 0
+kind: "how"
+text: "Which account the banner and #verify are about; draws nothing. pick(health, opened): the account in the page's address stays, open or not; else the one chosen by a click, then a pending one before a blocked one, then the one shown, then who has waited longest. A login left to the person counts as a captcha that waits (login: true). A status without the accounts changes nothing for 12 s (accounts.json is just being replaced). Tests: tests/ui/captcha_accounts.test.mjs, verify_account.test.mjs."
+hash: "span:5edcbd643a2673b4"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -74,6 +144,30 @@ text: "Overview tab's Qwen Code card (app.js passes code.section to createStatus
 hash: "span:8492743a5ffbb266"
 written: "2026-12-20"
 commit: "29392b1"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/estimate.js"
+symbol: "shareOf"
+ordinal: 0
+kind: "how"
+text: "The words of a row and the ends of its bar. With at_least (used_pct is then [X, 100]) only the low end says something: \"at least X%\", and nothing for less than 1. Why a figure is missing or low is the server's `reason`, shown as it comes: the page has no texts of its own for it. Tests: tests/ui/rotation.test.mjs."
+hash: "span:22fbe3525251fac3"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/estimate.js"
+symbol: "usedRange"
+ordinal: 0
+kind: "how"
+text: "used_pct of GET /ui/api/usage/estimate as whole percents: ends closer than 2 points are moved 5 apart, so it never reads as one exact figure, except 0 to 1 (hardly anything used). Equal ends stay equal and usedText says \"about\". Rows of Qwen Code are dropped in load(); a 404 hides the block. Tests: tests/ui/rotation.test.mjs."
+hash: "span:d5c861b788bb0aac"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
@@ -104,6 +198,24 @@ quote: "quote:e704fe6bcb2c1dc6"
 written: "2026-12-18"
 commit: "2280c41"
 by: "frontend"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/limits.js"
+symbol: "liveText"
+ordinal: 0
+kind: "trap"
+text: "All countdown spans share one setInterval started lazily by the first liveText (stopLive ??= everySecond(...)) and stopped when no span is left to draw: gone from the page, or in a tab that called pauseLive(panel) when it was left (resumeLive starts it again; the Accounts tab does). A Node test that fakes timers (mock.timers setInterval) must be the FIRST to create a liveText in its file, or the real interval from an earlier test is still running and the faked ticks never fire; after mock.timers.reset() the module keeps a dead timer id, so later tests in that file get no ticks. tests/ui/limits.test.mjs orders its countdown test first for this reason."
+evidence: "`stopLive ??= everySecond(tickLive);`"
+hash: "span:02254561555a055b"
+quote: "quote:e704fe6bcb2c1dc6"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -116,6 +228,16 @@ hash: "span:6bf2404abadf5528"
 written: "2026-12-18"
 commit: "b84227a"
 by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/mcp.js"
+kind: "where"
+text: "MCP tab. The names of the tools that qwen-proxy itself offers are written out in its text and must be kept in step with mcp/server.py TOOL_SPECS by hand; the servers listed below them are the downstream ones of GET /ui/api/mcp. app.js beat calls updateEndpoint also while the tab is hidden."
+hash: "shape:dc7d51f9dc07bbd7"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -142,6 +264,16 @@ quote: "quote:9516e49415bff55a"
 written: "2026-12-18"
 commit: "b84227a"
 by: "frontend"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/rotation.js"
+kind: "where"
+text: "Words for rotation events, account labels (learn/learnStatus/learnFor/nameOf), the request details' Account and Moved rows, moving.place's notes in words (NOTES), and the checkboxes of QWEN_PROXY_ROTATE_ON (eventChoices writes the text field, which is what is saved). A new event in rotation.EVENTS needs a line in EVENTS and, if it can be set, in CHOICES; without one it shows as its plain name. Labels: each id is asked for once; a list without the id makes it \"a removed account\"; `unread` holds the ids whose list could not be read (shown with the label the row carries, asked again, but not after a 404); on a server without GET /accounts the labels of the status are used. Tests: tests/ui/rotation.test.mjs, account_names.test.mjs."
+hash: "shape:d55c92c1787e6b2c"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -199,4 +331,20 @@ hash: "span:b1695388a3b92d4e"
 written: "2026-12-20"
 commit: "29392b1"
 by: "frontend"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/verify.js"
+symbol: "createVerify"
+ordinal: 0
+kind: "how"
+text: "Standalone /ui#verify (or #verify/<account id>) in a sibling main. app.js select moves the two actual banner buttons and captchaAsides (the note and \"Also waiting for you\") into createVerify.enter(), restores on exit; it never creates a second action path. update(captcha, {label, solved, others}) names the account when there are several; \"Solved\" is shown only for a captcha that was open while this page was. Only pending or blocked shows the fixed Jump Desktop link. Static phoneAlerts() details sit outside the status updates with a fixed ntfy web link, no configuration lookup. app.js beat feeds update and watchWebCooldown feeds countdown. dom.js watchDashboard gates code, usage and update pollers; usage.js also checks dashboardVisible after GET /usage to stop a stale response posting /usage/refresh after navigation. tests/ui/verify.test.mjs loads app.js via loadDashboard(t,responses,'#verify') with mocked fetch; verify_account.test.mjs."
+hash: "span:24d86e024d94baba"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---

@@ -206,6 +206,24 @@ quote: "quote:8435593a4f9cb5b8"
 written: "2026-12-23"
 commit: "9b007ca"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/code/backend.py"
+symbol: "_send"
+ordinal: 0
+kind: "how"
+text: "Prompt-cache markers are added at send time (_send -> cache_markers COPY). A CodeBadRequest whose message _about_markers() accepts (names cache_control/ephemeral, or the content's string/array shape and none of image/video/audio/multimodal/download/url/file/inappropriate/policy/safety) is resent ONCE unmarked; CodeBackend.markers (one per Qwen Code account; there is no process-wide CACHE any more) goes False (one WARNING) only when that resend succeeds. A resend that fails raises its own error and leaves the markers on. Each post is a row in the record of sends (_post begins it; the refused one is ended here). `posting` is called in _post after access_token() and right before the POST, not again for the unmarked resend: code_moving books a move there. Tests: test_code_cache.py (tiff/download not resent; resend 400/503 keeps markers), test_send_log.py, test_code_moving.py."
+evidence: "`self.markers = False`"
+hash: "span2:215693f6e0a0431a"
+quote: "quote:ea6ab61d17cac66c"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -308,6 +326,34 @@ hash: "span2:1c28cb859287806d"
 written: "2026-12-23"
 commit: "9b007ca"
 by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/code/router.py"
+symbol: "CodeRoute"
+ordinal: 0
+kind: "how"
+text: "One per Qwen Code login; CODE is the default's, account_runtime.CodeRuntime.route an added one's; self.account names whose rows its turns are in send_log (\"default\" or the Code account's own id, also when a linked browser account chose it). self.web is the web account whose weekly %, projects and captcha/block it uses (DEFAULT_WEB, the linked browser account once CodeRuntime.confirm found the same login on both, or NoWeb). Two callers: app._code_turn uses serve (one account), server/code_moving.CodeMoving uses attempt (the accounts of a group). may_take says whether the mode lets this turn go to Qwen Code at all. decide = wanted(body) (the request and the settings alone) plus this account's login, limits, web state and reserve. Fallback requires web_down (given by a group, else _web_down()) or stalled; an unknown weekly % sends prefer to the web, fallback to Code with one warning per stale period. serve returns None when the turn goes to the web; stalled=True records why a web stall stands if Code cannot take it. continues=(head, role) continues in the web response via _stream. _attempt marks a relayed stream error on the request summary. Whether the gateway takes cache markers is CodeBackend.markers, per account."
+hash: "span2:7ec91b3ef5c807e8"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
+---
+
+---
+file: "src/qwen_proxy/code/router.py"
+symbol: "attempt"
+ordinal: 0
+kind: "how"
+text: "serve() without the swallowing: a response, or Unserved(reason, event, error). error None: nothing was sent; event is set only for this account's own limits (code_quota, code_rate, reserve). A code/ id's errors are raised. leave_to_web counts `fallbacks` and writes the reason; serve calls it, and code_moving once it knows that no other account takes the turn. Tests: test_code_router.py, test_code_moving.py."
+hash: "span2:43e787d4abf5bc3e"
+written: "2026-12-24"
+commit: "389bc71"
+by: "coder"
 ---
 
 ---
@@ -335,6 +381,22 @@ text: "CodeRoute.run inlines text files before carrying project instructions, bu
 hash: "span2:9309218b09e0fcc1"
 written: "2026-12-23"
 commit: "9b007ca"
+by: "coder"
+retired: true
+reason: "replaced by coder, 2026-12-24"
+retired_by: "coder"
+retired_at: "2026-12-24"
+---
+
+---
+file: "src/qwen_proxy/code/router.py"
+symbol: "run"
+ordinal: 0
+kind: "how"
+text: "CodeRoute.run inlines text files before carrying project instructions (instruction=: read once by code_moving for all accounts of a group; else project=, else project_id), building the gateway payload and deduping, then makes the turn's send_log.Send; the empty-reply retry (here and in _stream) is send.repeat(). `posting` goes through to CodeBackend._post. Streamed: first relay then _stream via _attempt, retry/move to web on _empty, continuations rewrite to the same _Sent head and role. _Watch counts calls per choice and attempt. Non-streamed: include_usage, history=False, _drain under _while_connected, close in finally, retry empty once or raise UseWeb, drop_reasoning when disabled. Just before _json_response overwrite timing.tool_calls from all CodeAnswer.result() messages: it assembles only deltas and creates a new slot for each unindexed id. Tests: test_tool_counts.py, test_code_empty.py, test_stall_guard.py, test_file_parts.py, test_send_log.py, test_code_moving.py."
+hash: "span2:404b887476e3fd83"
+written: "2026-12-24"
+commit: "389bc71"
 by: "coder"
 ---
 
