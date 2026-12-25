@@ -139,6 +139,8 @@ export function createAccounts(panel, { openSettings = null } = {}) {
   const groups = () => rowsOf(data.groups).filter((group) => group.name);
   const alone = () => !groups().length && !KINDS.some((kind) => all(kind).some((account) => !account.default));
   const accountOf = (kind, id) => all(kind).find((account) => account.id === id);
+  // Whether a group has a second account that is on, as rotation.moving_groups says it.
+  const canMove = () => groups().some((group) => KINDS.some((kind) => listOf(group[kind]).filter((id) => accountOf(kind, id)?.enabled).length > 1));
   const errorFor = (key) => (problem?.key === key ? el("div", { class: "inline-error", role: "alert", text: problem.text }) : null);
 
   function todo(kind, account) {
@@ -230,13 +232,15 @@ export function createAccounts(panel, { openSettings = null } = {}) {
     if (!rules || typeof rules !== "object") return null;
     const events = listOf(rules.events).map(eventText);
     const words = !rules.on ? "A turn that meets a limit fails there, even when another account of its group is free."
+      : !canMove() ? "No group has a second account that is on, so no turn moves."
       : [`A turn goes to the next account of its group at: ${events.join(", ") || "nothing yet"}.`, CAPTCHA[rules.captcha],
         rules.order === "least_used" ? "New conversations start on the least used account." : null,
-        rules.return ? "A conversation goes back to the group's first account once that works again." : null].filter(Boolean).join(" ");
+        rules.return ? "A conversation goes back to the group's first account once that works again." : null,
+        "Using several accounts to get past limits may break Qwen's terms."].filter(Boolean).join(" ");
     return el("div", { class: "rotation-line card" },
       el("div", { class: "rotation-head" }, el("strong", { text: "Moving at a limit" }), rules.on ? badge("on", "ok") : badge("off", "outline")),
       el("p", { text: words }),
-      openSettings ? el("button", { class: "btn-link", type: "button", text: "Change it in Settings", "data-key": "settings", onclick: () => openSettings(ROTATE) }) : null);
+      openSettings ? el("button", { class: "btn-link", type: "button", text: rules.on ? "Change it or switch it off in Settings" : "Change it in Settings", "data-key": "settings", onclick: () => openSettings(ROTATE) }) : null);
   }
 
   function solo() {

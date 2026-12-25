@@ -1,4 +1,5 @@
-"""A web chat turn that goes to the next account of its group when a limit stops it (``QWEN_PROXY_ROTATE``).
+"""A web chat turn that goes to the next account of its group when a limit stops it (``QWEN_PROXY_ROTATE``, on by default; a
+group without a second enabled account never gets here: :func:`web_rules`).
 
 Public API: WEB_EVENTS, HOMES, MOVES, clear, web_rules, Carried, Placed, Prepared, Moving, usable, signed_in,
 open_account, held, place, not_running, check_group, in_group,
@@ -430,7 +431,7 @@ class Moving:
         more = prompt_chars(await _instruction(ready) if arrives else ready.project.instruction)
         if moved or arrives:
             ready.chat.carry = self._carry(member, ready, more)
-        elif ready.use_cache and handoff.enabled():
+        elif ready.use_cache and handoff.enabled(moves=True):
             ready.chat.carry = partial(handoff.again, member.runtime, ready.chat, more)
         if (moved or arrives) and ready.chat.carry is None:
             from ..client import new_chat_chars
@@ -439,7 +440,7 @@ class Moving:
 
     def _carry(self, member: Member, ready: Prepared, more: int) -> Callable[[], Awaitable[Any]] | None:
         """``ChatRequest.carry``: the summary the conversation has already goes along, and one is made when it is too long."""
-        if not (ready.use_cache and handoff.enabled()):
+        if not (ready.use_cache and handoff.enabled(moves=True)):
             return None
         if self._leaving is None:
             own = self.turn.own
@@ -454,7 +455,7 @@ class Moving:
 
     def _summary_fits(self, member: Member, more: int = 0) -> bool:
         """Whether an account that is not sent the whole conversation (and ``more`` with it) can go on with a summary."""
-        if not handoff.enabled():
+        if not handoff.enabled(moves=True):
             return False
         own = self.turn.own.runtime  # type: ignore[union-attr]
         asked = replace(self._request(), account=own.id)

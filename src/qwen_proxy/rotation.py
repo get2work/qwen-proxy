@@ -2,7 +2,7 @@
 no network, nothing sent. ``server.moving`` drives a :class:`Turn` for the web chat, ``server.code_moving`` one for Qwen Code.
 
 Public API: EVENTS, CAPTCHA, RESERVE, ORDERS, CAPTCHA_MODES, UNKNOWN_SECONDS, parse_events, Rules, current_rules, event_of,
-Member, members, first, Ask, Trouble, why_not, returning, ordered, routes, Turn, verdict, Homes.
+Member, members, first, moving_groups, Ask, Trouble, why_not, returning, ordered, routes, Turn, verdict, Homes.
 
 A turn starts at its conversation's *home* (:class:`Homes`), else at the group's first account, and :class:`Turn` hands out
 one account after the other: only members of the group, none twice for the same model, none once output began. When every
@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from . import accounts
 from .accounts import BROWSER, CODE, DEFAULT, Accounts, Group
 from .errors import (
     AccountDisabled,
@@ -26,6 +27,7 @@ from .errors import (
     AccountNotSignedIn,
     AuthError,
     CaptchaRequired,
+    ConfigError,
     ConversationTooLong,
     ModelQuotaExhausted,
     ModelUnavailable,
@@ -40,14 +42,15 @@ from .errors import (
 
 __all__ = [
     "EVENTS", "CAPTCHA", "RESERVE", "ORDERS", "CAPTCHA_MODES", "UNKNOWN_SECONDS", "parse_events", "Rules", "current_rules",
-    "event_of", "Member", "members", "first", "Ask", "Trouble", "why_not", "returning", "ordered", "routes", "Turn", "verdict",
-    "Homes",
+    "event_of", "Member", "members", "first", "moving_groups", "Ask", "Trouble", "why_not", "returning", "ordered", "routes",
+    "Turn", "verdict", "Homes",
 ]
 
 # What can move a turn, by QWEN_PROXY_ROTATE_ON. A captcha and Qwen Code's reserve have settings of their own.
 EVENTS = ("chat_limit", "model_limit", "upload_limit", "block", "code_quota", "code_rate")
 DEFAULT_EVENTS = "chat_limit,model_limit,upload_limit,code_quota"  # not block: it is a risk for the next account too
 CAPTCHA, RESERVE = "captcha", "code_reserve"
+_OF_A_LIST = {BROWSER: ("chat_limit", "model_limit", "upload_limit", "block", CAPTCHA), CODE: ("code_quota", "code_rate", RESERVE)}
 _OF_THE_MODEL = ("model_limit", "no_model")  # the account can still answer with another model
 ORDERS = ("list", "least_used")
 CAPTCHA_MODES = ("never", "wait", "now")
@@ -151,6 +154,21 @@ def members(known: Accounts, group: Group, kind: str, runtime: Callable[[Any], A
 def first(candidates: Iterable[Member]) -> Member | None:
     """The account a request of the group runs on: the first enabled one."""
     return next((m for m in candidates if m.enabled), None)
+
+
+def moving_groups(known: Accounts | None = None) -> list[Group]:
+    """The groups in which something moves a turn: one of their lists has a second enabled account. None with the rules off, or
+    when accounts.json cannot be used (``known``: what it holds)."""
+    rules = current_rules()
+    if not rules.on:
+        return []
+    try:
+        known = accounts.load() if known is None else known
+    except ConfigError:
+        return []
+    return [group for group in known.groups
+            if any(sum(m.enabled for m in members(known, group, kind)) > 1 and any(map(rules.leaves, events))
+                   for kind, events in _OF_A_LIST.items())]
 
 
 @dataclass(frozen=True)

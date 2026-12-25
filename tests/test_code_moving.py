@@ -25,6 +25,7 @@ from qwen_proxy.code.auth import CodeAuth
 from qwen_proxy.code.backend import CodeBackend
 from qwen_proxy.errors import QuotaExhausted, RateLimited, UpstreamStalled
 from qwen_proxy.server import code_moving, moving
+from qwen_proxy.settings import Settings, set_settings
 from test_accounts_server import weekly
 from test_code_empty import empty_raw
 from test_file_parts import file_part, fresh  # noqa: F401 (autouse)
@@ -729,18 +730,41 @@ async def test_the_reserve_of_one_code_account_ends_with_its_week(world, codes, 
 
 
 @BOTH
-async def test_one_code_account_without_a_web_account_says_when_it_is_back(world, codes, stream):  # noqa: F811
-    """Without a group's knowledge it was a 400 that asks for the web chat."""
+@pytest.mark.parametrize("changes", [{}, {"rotate": False}, {"rotate": True}], ids=["not set", "off", "on"])
+async def test_one_code_account_without_a_web_account_says_when_it_is_back(world, codes, changes, stream):  # noqa: F811
+    """Whatever the setting: nothing moves here, and a 400 that asks for the web chat would tell clients not to try again."""
+    set_settings(Settings(chat_title="", update_check=False, code_mode="prefer", **changes))
     one_code()
     codes.one.chat = [out(400)]
     for _ in range(2):
         reply = await ask(world, stream=stream)
         assert reply.status_code == 429 and 380 <= int(reply.headers["Retry-After"]) <= 401
+        assert error(reply)["code"] == "insufficient_quota"
     assert asked(codes) == (1, 0, 0) and world.default.calls == []
     runtime("one").route.state.clear()
     codes.one.chat = [slow(60)]
     reply = await ask(world, stream=stream)
     assert error(reply)["code"] == "rate_limit_exceeded" and 50 <= int(reply.headers["Retry-After"]) <= 61
+
+
+@BOTH
+async def test_with_rotation_off_two_code_accounts_without_a_web_account_are_as_before(world, codes, stream):  # noqa: F811
+    use(code_mode="prefer", rotate=False)
+    group(Group("office", (), (CODE_A, CODE_B), other_projects=True))
+    codes.one.chat = [out(400)]
+    reply = await ask(world, stream=stream)
+    assert reply.status_code == 400 and "has no browser account" in reply.text and asked(codes) == (1, 0, 0)
+
+
+@BOTH
+@pytest.mark.parametrize("changes", [{}, {"rotate": False}], ids=["not set", "off"])
+async def test_a_group_whose_browser_account_is_off_still_says_so(world, codes, changes, stream):  # noqa: F811
+    set_settings(Settings(chat_title="", update_check=False, code_mode="prefer", **changes))
+    configure(browser_account(ID_A, "one", 9301), browser_account(ID_B, "two", 9302, enabled=False), code_account(CODE_A, "code one", ID_A),
+              groups=(Group("office", (ID_B,), (CODE_A,), other_projects=True),))
+    codes.one.chat = [out(400)]
+    reply = await ask(world, stream=stream)
+    assert reply.status_code == 403 and "is disabled" in reply.text and asked(codes) == (1, 0, 0)
 
 
 @BOTH
@@ -754,10 +778,9 @@ async def test_fallback_without_a_web_account_goes_by_the_login_of_the_code_acco
 
 
 @BOTH
-@pytest.mark.parametrize("webs", [(ID_B, ID_A), (ID_B,)], ids=["two", "one"])
-async def test_fallback_with_one_code_account_looks_at_the_groups_web_account(world, codes, webs, stream):  # noqa: F811
+async def test_fallback_with_one_code_account_looks_at_the_groups_web_accounts(world, codes, stream):  # noqa: F811
     use(code_mode="fallback")
-    one_code(*webs)                                                                 # "code one" is linked to ID_A
+    one_code(ID_B, ID_A)                                                            # "code one" is linked to ID_A
     RUNTIMES._web[ID_A].captcha.block(300, "300")
     world.b.replies = [qwen_sse("web b")]
     assert said(await ask(world, stream=stream)) == "web b" and asked(codes) == (0, 0, 0)

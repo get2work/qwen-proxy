@@ -62,13 +62,15 @@ class UploadRefused(SummaryFailed):
     """Qwen takes no upload of a long tool result that a summary is asked of."""
 
 
-def enabled(settings: Any = None) -> bool:
-    """Without chat reuse the next turn would need a summary again, so there is none then."""
+def enabled(settings: Any = None, *, moves: bool) -> bool:
+    """``moves``: whether the turn has another account to go to (``server.moving``); only then does ``auto`` follow rotation, so that
+    nobody with one account gets summaries for a smaller backup model that they did not ask for. Without chat reuse the next turn
+    would need a summary again, so there is none then."""
     from .settings import get_settings
 
     settings = settings or get_settings()
     mode = settings.handoff.strip().lower()
-    return settings.reuse_chats and (mode == "summarize" or mode == "auto" and settings.rotate)
+    return settings.reuse_chats and (mode == "summarize" or mode == "auto" and settings.rotate and moves)
 
 
 @dataclass(frozen=True)

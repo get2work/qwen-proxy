@@ -359,8 +359,26 @@ test("groups, order, projects, the linked login and Qwen's own weekly figure are
   assert.match(text, /every project in no other group/);
   assert.equal(named(panel, "Rename default"), undefined, "the default login is not in accounts.json");
   assert.match(panel.querySelector(".server").textContent, /Your first login, always on/);
-  named(panel, "Change it in Settings").click();
+  assert.match(text, /get past limits may break Qwen's terms/);
+  named(panel, "Change it or switch it off in Settings").click();
   assert.deepEqual(opened, ["QWEN_PROXY_ROTATE"]);
+});
+
+test("moving is on by default, and says that nothing moves while no group has a second account that is on", async (t) => {
+  const off = three();
+  off.browser[2].enabled = false;
+  const single = { ...three(), groups: [{ name: "office", browser: [WORK], code: [CODE], projects: [], other_projects: true }] };
+  for (const body of [off, single, { ...three(), groups: [] }]) {
+    const { panel, accounts } = await page(t, body);
+    const line = panel.querySelector(".rotation-line").textContent;
+    assert.match(line, /No group has a second account that is on, so no turn moves/);
+    assert.doesNotMatch(line, /goes to the next account|terms/);
+    accounts.hide();
+    panel.remove();
+  }
+  const no = { ...three(), rotation: { on: false, captcha: "never", events: ["chat_limit"] } };
+  const { panel } = await page(t, no);
+  assert.match(panel.querySelector(".rotation-line").textContent, /off.*A turn that meets a limit fails there.*Change it in Settings/);
 });
 
 test("sign-in and removal give the exact command", async (t) => {

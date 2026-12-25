@@ -84,7 +84,7 @@ from ..mlx_support import MLX, MLX_HEADER
 from ..model_info import prompt_chars
 from ..models import DEFAULT_MODEL, FALLBACK_MODELS, ModelRef, expand_variants, parse_model_id, project_variants
 from ..projects import ProjectDetails, ProjectRef
-from ..rotation import Ask, Member
+from ..rotation import Ask, Member, moving_groups
 from ..settings import check_settings, display_url, get_settings
 from . import code_moving, eventlog, moving, shared
 from .dashboard import install_dashboard
@@ -1036,6 +1036,11 @@ def _accounts_health() -> dict[str, Any]:
     return {} if found is None else {"accounts": found}
 
 
+def _rotation_health() -> dict[str, Any]:
+    moves = moving.MOVES.moves or moving_groups()  # those of before stay, also when the second account was switched off since
+    return {"rotation": moving.MOVES.health()} if get_settings().rotate and moves else {}
+
+
 def _model_cards(ids: list[str], backend: ChatBackend | None, *, with_projects: bool = False) -> list[dict[str, Any]]:
     from ..model_info import model_card, overrides_from
     from ..projects import configured_names
@@ -1109,7 +1114,7 @@ def health_body(trusted: bool = True) -> dict[str, Any]:
             "wait": None, "setup": None, "upload": None,
         }),
         **(_health_part("accounts", _accounts_health, {}) if trusted else {}),  # only once accounts were added
-        **({"rotation": moving.MOVES.health()} if trusted and settings.rotate else {}),
+        **(_health_part("rotation", _rotation_health, {}) if trusted else {}),  # only where a turn can move
     }
 
 
@@ -1270,6 +1275,9 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
             log.error("bad setting %s", problem)
         if settings.ui:
             log.info("dashboard: %s/ui", display_url(settings))
+        if groups := moving_groups():
+            log.info("a turn that meets a limit goes to the next account of its group (%s); `qwen-proxy config set QWEN_PROXY_ROTATE 0` "
+                     "and a restart switch that off", ", ".join(group.name for group in groups))
         # In the background, so the server answers at once; a request meanwhile waits for the same browser.
         browser_done = asyncio.Event()
         starting = asyncio.ensure_future(_background(browser_done)) if backend_factory is None else None

@@ -32,7 +32,7 @@ from aiohttp import WSMsgType, web
 
 from account_fakes import ID_A, ID_B, browser_account, configure
 from code_fakes import answer, answer_events, json_of, sse_bytes, stream_of
-from qwen_proxy import accounts, cli, live_check, updates
+from qwen_proxy import accounts, cli, live_check, settings_store, updates
 from qwen_proxy.account_runtime import RUNTIMES
 from qwen_proxy.accounts import DEFAULT, Group
 from qwen_proxy.captcha import CAPTCHA
@@ -44,7 +44,7 @@ from qwen_proxy.live_check import CHECKS, HARMLESS, OTHER, harmless
 from qwen_proxy.send_log import SENDS
 from qwen_proxy.server import app as app_module
 from qwen_proxy.server import eventlog
-from qwen_proxy.settings import Settings, get_settings, set_settings
+from qwen_proxy.settings import SETTINGS, Settings, get_settings, set_settings
 from qwen_proxy.usage import USAGE
 from test_code_moving import codes, left  # noqa: F401 (fixture)
 from test_file_parts import fresh  # noqa: F401 (autouse)
@@ -330,7 +330,8 @@ async def world(tmp_path):
 
     def use(**changes):
         set_settings(Settings(**{"port": port, "proxy_url": f"http://127.0.0.1:{port}", "chat_title": "", "update_check": False,
-                                 "send_log": False} | changes))
+                                 "send_log": False} | changes,
+                              sources={s.key: "config" for s in SETTINGS if s.attr in changes}))      # as when the person set them
 
     use()
     configure(browser_account(ID_B, LABEL, chrome), groups=(GROUP,))
@@ -943,6 +944,35 @@ async def test_settings_that_were_not_changed_or_not_put_back(world):
     assert done.code == 0 and values() == before and "every setting" in done.to_send
 
 
+@pytest.mark.parametrize(("his", "wanted", "after"), [(None, None, None), ("0", "1", "0"), ("1", None, "1")], ids=["not set", "off", "on"])
+async def test_what_he_had_comes_back_and_what_he_never_set_is_not_set(world, his, wanted, after):
+    world.use(send_log=True)
+    if his is not None:
+        settings_store.set_value("QWEN_PROXY_ROTATE", his)
+        get_settings().set("QWEN_PROXY_ROTATE", his, source="config")
+    before = settings_store.stored_values()
+    await used_more(world)
+    done = await with_person(world, "move", Now_back_to_what_it_was="s")
+    changed = [value for key, value in done.person.changed if key == "QWEN_PROXY_ROTATE"]
+    assert changed == ([] if wanted is None else [wanted]) and settings_store.stored_values() != before, done.text
+    done = await with_person(world, "undo")
+    assert "every setting" in done.to_send and settings_store.stored_values() == before, done.text
+    assert before.get("QWEN_PROXY_ROTATE") == after and get_settings().rotate is (after != "0")
+    assert ("QWEN_PROXY_ROTATE is set to off" in done.to_send) == (after == "0")
+    assert ("config unset QWEN_PROXY_ROTATE" in (await kit(world, "look")).to_send) == (after == "0")
+
+
+async def test_a_default_he_typed_in_himself_counts_as_put_back(world):
+    """The page has no reset for it then, so the check must not go on asking for one."""
+    world.use(send_log=True)
+    world.out.mkdir(exist_ok=True)
+    (world.out / "only-for-you-state.json").write_text('{"settings": {"QWEN_PROXY_ROTATE_ORDER": null}}')
+    settings_store.set_value("QWEN_PROXY_ROTATE_ORDER", "list")
+    get_settings().set("QWEN_PROXY_ROTATE_ORDER", "list", source="config")
+    done = await with_person(world, "undo")
+    assert done.person.changed == [] and "every setting" in done.to_send, done.text
+
+
 async def test_a_no_after_the_first_message_is_no_result(world):
     world.use(send_log=True)
     before = values()
@@ -981,8 +1011,8 @@ async def test_a_conversation_moves_with_file_picture_and_project(world):
     assert sent(world) == (start[0] + 1, start[1] + 1) and bound("move") in done.text
     assert "moved back to account 1. Reason: return" in done.to_send and "account 1 knew what was said on account 2" in done.to_send
     assert values() == before and "close your coding tools" in done.text
-    assert {key for key, _ in done.person.changed} == {"QWEN_PROXY_ROTATE", "QWEN_PROXY_ROTATE_ORDER", "QWEN_PROXY_ROTATE_RETURN",
-                                                       "QWEN_PROJECT_HEADER", "QWEN_PROJECTS_ALLOWED", "QWEN_CODE_MODE"}
+    assert {key for key, _ in done.person.changed} == {"QWEN_PROXY_ROTATE_ORDER", "QWEN_PROXY_ROTATE_RETURN", "QWEN_PROJECT_HEADER",
+                                                       "QWEN_PROJECTS_ALLOWED", "QWEN_CODE_MODE"}   # moving is on already
     assert world.two.projects["live-check"]["custom_instruction"].startswith("End every answer with")
     assert "mine" not in done.to_send and "used more often" in (await with_person(world, "move", "--model", "qwen3.7-max")).to_send
 
@@ -1056,7 +1086,7 @@ async def test_a_poor_summary_is_seen(world):
 
 async def test_limits_and_moves_are_read_and_never_made(world):
     done = await kit(world, "happened")
-    assert "no move is on record. Moving at a limit is on: no" in done.to_send and done.code == 3
+    assert "no move is on record. Moving at a limit is on: yes" in done.to_send and done.code == 3
     proven(world)
     world.use(rotate=True, send_log=True)
     world.one.replies = [qwen_sse("one", usage=(40, 1)), chat_limit()]

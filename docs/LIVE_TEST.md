@@ -1,6 +1,6 @@
 # Live test with two real accounts
 
-Moving between [several accounts](ACCOUNTS.md) has only been tested with a pretend Qwen. These checks help you try the real thing. They tell you what to do, ask before every step that sends something to Qwen, and write a short result that you can send to us.
+[Several accounts](ACCOUNTS.md) were tried once with two real logins, on a Mac on 24 December 2026. Both answered, also at the same time, and nothing was shared. A conversation moved from one account to the other with its file, picture, project instruction and history (reason `return`), and a closed Chrome was opened and still signed in. **Not seen for real yet: a move at a limit, a move at a captcha, and Qwen Code with two logins.** These checks help you try it yourself. They tell you what to do, ask before every step that sends something to Qwen, and write a short result that you can send to us.
 
 > **Using several Qwen accounts to get past limits may break Qwen's terms. Qwen could restrict or close any of them, your main one included.** Use a second account that you can afford to lose.
 
@@ -124,7 +124,7 @@ In the middle it asks you to quit qwen-proxy, close account 2's Chrome and start
 
 ### Step 5: A real move
 
-**Close your coding tools and other programs that use qwen-proxy first.** For a few minutes this check has you switch moving on, and that counts for everything that uses qwen-proxy: other conversations could go to account 2 as well. Open them again when the check says that the settings are back.
+**Close your coding tools and other programs that use qwen-proxy first.** For a few minutes this check has you change which account comes first, and that counts for everything that uses qwen-proxy: other conversations could go to account 2 as well. Open them again when the check says that the settings are back.
 
 ```sh
 qwen-proxy live-check move
@@ -132,7 +132,7 @@ qwen-proxy live-check move
 
 qwen-proxy has no pretend limit. This check starts a conversation on account 2 and then lets it go back to account 1. That is a real move, only for another reason than a limit.
 
-- It asks you to make a small project in chat.qwen.ai and to change a few settings on the dashboard. It says which ones, looks whether they are right, and has you put them back at the end.
+- It asks you to make a small project in chat.qwen.ai and to change a few settings on the dashboard. It says which ones, looks whether they are right, and has you put them back at the end. **Reset to default** is a small link under the setting.
 - **You should see** that both accounts had the file, the picture and the project's instruction.
 - **If it says that it needs a model that account 1 used more often:** work with account 1 as usual for a while, then try again.
 
@@ -179,14 +179,13 @@ A very long conversation does not fit into a new chat, so the new account first 
 
 ### Step 9: When it happens, look here
 
-Switch moving on and work as usual:
+Just work as usual: with both accounts in one group, a turn that meets a limit goes to the other account by itself. At a captcha it does so only if you want it:
 
 ```sh
-qwen-proxy config set QWEN_PROXY_ROTATE 1
 qwen-proxy config set QWEN_PROXY_ROTATE_CAPTCHA wait
 ```
 
-Restart qwen-proxy after that. When one of the things below happened, run this **before you restart qwen-proxy again**, because it then forgets most of it:
+Restart qwen-proxy after that. If `qwen-proxy live-check look` says that `QWEN_PROXY_ROTATE` is set to off and you did not do that, type `qwen-proxy config unset QWEN_PROXY_ROTATE` too: the first version of these checks left it so. When one of the things below happened, run this **before you restart qwen-proxy again**, because it then forgets most of it:
 
 ```sh
 qwen-proxy live-check happened
@@ -197,7 +196,7 @@ qwen-proxy live-check happened
 | **A chat limit** | The answer comes from the other account, and it still knows the conversation |
 | **The upload limit** | Text files still work: their text goes into the message. A message with a new picture, PDF or Office file goes to the other account |
 | **Qwen Code's weekly limit** | The other Qwen Code login answers |
-| **A captcha** | A sound, the right Chrome in front, and the alert on your phone opens the page of that account. After 3 minutes the other account answers |
+| **A captcha** | A sound, the right Chrome in front, and the alert on your phone opens the page of that account. With the setting above the other account answers after 3 minutes |
 | **A long conversation at a limit** | It goes on with a summary |
 
 The result says which kind of limit Qwen reported and when it should be over. **Please also tell us whether it really was over then.**
@@ -212,14 +211,16 @@ Leave out what you did not do.
    qwen-proxy live-check undo
    ```
 
-   The check `undo` says which settings are still different, and lists the address of every test chat in both accounts, whatever your chats are named. Delete those chats at Qwen by hand. **Go by the addresses, not by the names:** summaries of your own moved conversations are called `Handoff summary` too. It also reminds you of the project `live-check`. If you stopped `summary` halfway, a `Handoff summary` chat from that time can be missing in the list: look for it in both accounts.
-2. Stop moving, and remove the group:
+   The check `undo` says which settings are still different (one that you had never set goes back to its default), and lists the address of every test chat in both accounts, whatever your chats are named. Delete those chats at Qwen by hand. **Go by the addresses, not by the names:** summaries of your own moved conversations are called `Handoff summary` too. It also reminds you of the project `live-check`. If you stopped `summary` halfway, a `Handoff summary` chat from that time can be missing in the list: look for it in both accounts.
+2. Remove the group. Without it nothing moves:
 
    ```sh
-   qwen-proxy config unset QWEN_PROXY_ROTATE
-   qwen-proxy config unset QWEN_PROXY_ROTATE_CAPTCHA
    qwen-proxy accounts group remove main
+   qwen-proxy config unset QWEN_PROXY_ROTATE_CAPTCHA
+   qwen-proxy config unset QWEN_PROXY_ROTATE
    ```
+
+   The last line is for those who set it with an earlier version of this guide. To keep the group but stop the moving, use `qwen-proxy config set QWEN_PROXY_ROTATE 0` instead.
 
 3. Quit account 2's Chrome. On a Mac, click on its window and press Cmd+Q: the red button does not quit it. Then remove the account:
 

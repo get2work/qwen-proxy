@@ -404,9 +404,14 @@ class OneCode(_NextToWeb):
 
     @classmethod
     def of(cls, chosen: Chosen, body: Mapping[str, Any], messages: Sequence[Mapping[str, Any]]) -> OneCode | None:
-        """None when rotation is off, or this caller may not know of the group."""
-        off = not rotation.current_rules().on or chosen.group is None or chosen.only_default or chosen.known is None
-        return None if off or chosen.code is None else cls(chosen, body, messages)
+        """None when this caller may not know of the group, or the turn runs as without one: rotation is off, or the group has no
+        second web account to go to. Without any in its list the turn can end nowhere but here, so its limit is told with
+        rotation off too."""
+        if chosen.code is None or chosen.group is None or chosen.only_default or chosen.known is None:
+            return None
+        webs, codes = (sum(m.enabled for m in rotation.members(chosen.known, chosen.group, kind)) for kind in (BROWSER, CODE))
+        counts = webs > 1 and rotation.current_rules().on if chosen.group.browser else codes == 1
+        return cls(chosen, body, messages) if counts else None
 
     def web_down(self, *, stalled: bool) -> bool | None:
         """For ``CodeRoute.serve``; None: it does not matter for this turn."""

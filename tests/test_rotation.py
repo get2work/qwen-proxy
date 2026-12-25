@@ -57,8 +57,8 @@ def turn(*queue: Member, known: dict[Member, Trouble] | None = None, rules: Rule
 
 
 def test_the_settings_are_the_rules():
-    assert rotation.current_rules(Settings()) == Rules()
-    assert Rules().on is False and Rules().captcha == "never" and Rules().reserve is True
+    assert rotation.current_rules(Settings()) == Rules(True)
+    assert Rules().captcha == "never" and Rules().reserve is True
     assert Rules().events == {"chat_limit", "model_limit", "upload_limit", "code_quota"}  # a block is a risk for the next one
     assert rotation.parse_events("chat_limit,block") == {"chat_limit", "block"} and rotation.CAPTCHA_MODES == ("never", "wait", "now")
     assert not ON.leaves("captcha") and not ON.leaves("block")
@@ -73,7 +73,7 @@ def test_the_settings_are_the_rules():
 
 def test_a_bad_value_means_the_default(caplog):
     settings = load_settings(environ={"QWEN_PROXY_ROTATE_ON": "everything", "QWEN_PROXY_ROTATE_CAPTCHA": "maybe"})
-    assert rotation.current_rules(settings) == Rules() and "QWEN_PROXY_ROTATE_ON" in caplog.text
+    assert rotation.current_rules(settings) == Rules(True) and "QWEN_PROXY_ROTATE_ON" in caplog.text
 
 
 @pytest.mark.parametrize(("exc", "kind", "event"), [

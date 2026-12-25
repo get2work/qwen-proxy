@@ -65,7 +65,7 @@ async def test_without_accounts_json_only_the_defaults_are_there():
         body = await shown(http)
     assert body == {
         "configured": False, "error": None,
-        "rotation": {"on": False, "captcha": "never", "order": "list", "return": False,
+        "rotation": {"on": True, "captcha": "never", "order": "list", "return": False,
                      "events": ["chat_limit", "model_limit", "upload_limit", "code_quota"]},
         "browser": [{"id": "default", "label": "default", "default": True, "enabled": True, "group": None, "running": None,
                      "signed_in": None, "login_problem": None, "limits": []}],

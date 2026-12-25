@@ -404,6 +404,22 @@ def test_a_group_from_the_command_line(used, capsys):
     assert [g.name for g in accounts.load().groups] == ["rest"] and len(list(accounts.load())) == 3
 
 
+def test_who_makes_a_group_with_two_accounts_learns_that_turns_move(used, capsys, monkeypatch):
+    def told(*args: str) -> int:
+        assert run("group", *args) == 0
+        found = [line for line in capsys.readouterr().out.splitlines() if "meets a limit" in line]
+        assert all("QWEN_PROXY_ROTATE 0" in line and "may break Qwen's terms" in line for line in found)
+        return len(found)
+
+    assert told("add", "office") == told("use", "office", "work", "code") == 0       # one account
+    assert told("use", "office", "work", "home", "code") == 1
+    assert told("rest", "office") == told("projects", "office", "app") == told("list") == 0   # not again
+    assert run("disable", "home") == 0 and told("use", "office", "work", "home") == 0
+    assert run("enable", "home") == 0
+    monkeypatch.setenv("QWEN_PROXY_ROTATE", "0")
+    assert told("use", "office", "work", "home") == 0
+
+
 def test_giving_a_group_a_project_says_which_chats_stay_behind(used, capsys):
     for chat_id, owner in (("00000004", ID_B), ("00000005", None), ("00000006", ID_A)):
         record = chat(f"{chat_id}-0000-4000-8000-000000000000", owner)

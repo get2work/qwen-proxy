@@ -4,14 +4,14 @@ qwen-proxy can use more than one Qwen account. Then you can:
 
 - send one project's work to one account and another project's work to another;
 - choose the account for a single request;
-- turn on moving: when one account is at a limit, another account of the same group takes the next turn;
+- go on when one account is at a limit: another account of the same group takes the turn. That is [on by default](#moving-at-a-limit) and does nothing until a group has a second account;
 - see each account's limits, and make the groups, on the dashboard's Accounts page.
 
 Without added accounts nothing changes.
 
 > **Using several accounts to get past limits may break Qwen's terms. Qwen could restrict or close any of them, the one you already use included.** qwen-proxy cannot tell you whether it is allowed for you. Nothing here hides that the accounts are used from the same computer. Try it first with an account you can afford to lose.
 
-> **Not tested with real accounts.** Moving between accounts has only been tested against simulated ones. Nobody has checked that two real accounts have separate limits, that a captcha or block on one leaves the other alone, or how Qwen reacts to the moves. [Live test with two real accounts](LIVE_TEST.md) leads you through trying it, step by step.
+> **Not seen for real yet: a move at a limit, a move at a captcha, and Qwen Code with two logins.** On 24 December 2026 two real accounts were tried on a Mac. Both answered, also at the same time, and nothing was shared. A conversation moved from one account to the other with its file, picture, project instruction and history; its reason was `return` (going back to the first account), not a limit. The second account's closed Chrome was opened and was still signed in. Everything else is only tested against simulated accounts. Nobody has checked that two real accounts have separate limits, that a captcha or block on one leaves the other alone, or how Qwen reacts to the moves. [Live test with two real accounts](LIVE_TEST.md) leads you through trying it, step by step.
 
 Words used here: the **default account** is the login qwen-proxy always had: the Chrome of [`warmup`](../README.md#chrome-login-default) (or an API key) and, if you use it, one Qwen Code login. A **browser account** is a chat.qwen.ai login with its own Chrome. A **Qwen Code account** is a Qwen Code login. A **group** is a list of accounts that may stand in for each other.
 
@@ -50,12 +50,13 @@ You need Python 3.10 or newer, Chrome (or Chromium, Edge, Brave) and one Qwen lo
    qwen-proxy accounts group rest main
    ```
 
-5. Turn moving on, if you want it, then start the server (restart it if it runs):
+5. Start the server (restart it if it runs):
 
    ```sh
-   qwen-proxy config set QWEN_PROXY_ROTATE 1
    qwen-proxy
    ```
+
+   When one account is at a limit, the other one now takes the turn. If you do not want that, [switch it off](#moving-at-a-limit).
 
 If you use the menu bar app, install it from the same environment ([how](../README.md#menu-bar-and-notification-area)) and restart it after a `config set`.
 
@@ -83,7 +84,7 @@ The same steps, in PowerShell:
    qwen-proxy accounts group rest main
    ```
 
-5. `qwen-proxy config set QWEN_PROXY_ROTATE 1`, then start `qwen-proxy` (restart it if it runs).
+5. Start `qwen-proxy` (restart it if it runs). When one account is at a limit, the other one now takes the turn. If you do not want that, [switch it off](#moving-at-a-limit).
 
 In a new PowerShell window, type the `Activate.ps1` line again first.
 
@@ -174,7 +175,9 @@ curl http://127.0.0.1:8090/v1/chat/completions -H "X-Qwen-Account: work" \
 
 ## Moving at a limit
 
-**Off by default.** Turn it on with `qwen-proxy config set QWEN_PROXY_ROTATE 1`, then restart. It needs a group with a second enabled account. The next account takes the turn with the same model and the whole history your client sent.
+**On by default** for a group with a second enabled account. The next account takes the turn with the same model and the whole history your client sent. Without such a group nothing changes.
+
+**To switch it off:** `qwen-proxy config set QWEN_PROXY_ROTATE 0`, then restart, or switch off *Move at a limit* in the dashboard's Settings. `qwen-proxy config unset QWEN_PROXY_ROTATE` brings the default back.
 
 | Event | What the proxy does, with moving on | Setting | Default |
 |---|---|---|---|
@@ -184,7 +187,7 @@ curl http://127.0.0.1:8090/v1/chat/completions -H "X-Qwen-Account: work" \
 | Qwen Code weekly limit used up (402) | Moves to the next Qwen Code account | `code_quota` in `QWEN_PROXY_ROTATE_ON` | moves |
 | Qwen Code rate limit (429) | Error, or the web route, as without a group. Moves only if you add it | `code_rate` in `QWEN_PROXY_ROTATE_ON` | stays |
 | Qwen Code's reserve reached, or weekly % not known | Turns that you did not ask for with a `code/` id move. A `code/` id may use the reserve | `QWEN_PROXY_ROTATE_RESERVE`, `QWEN_CODE_RESERVE` | `1`, `20` |
-| Conversation too long for where it would go | Goes on there with a summary. [More](#what-is-kept) | `QWEN_PROXY_HANDOFF` | `auto`: on with moving |
+| Conversation too long for where it would go | Goes on there with a summary. [More](#what-is-kept) | `QWEN_PROXY_HANDOFF` | `auto`: on for a turn that can move |
 | Every account of the group is out | One error with the time the first account is back (`Retry-After`): a 429 when at least one of them is at a limit, also when the others are blocked; a 503 when none is. A captcha that nobody solved on the conversation's own web account is told as a captcha (503) while Qwen Code is not at a limit too | | |
 | Captcha that needs you | The request waits for you, as without a group. It moves only if you choose that. [More](#captchas-and-blocks) | `QWEN_PROXY_ROTATE_CAPTCHA` | `never` |
 | Hard block (Qwen refuses this Chrome for a while) | Error, as without a group. Moves only if you add it. [More](#captchas-and-blocks) | `block` in `QWEN_PROXY_ROTATE_ON` | stays |
@@ -219,9 +222,9 @@ curl http://127.0.0.1:8090/v1/chat/completions -H "X-Qwen-Account: work" \
 
 **A group with one usable Qwen Code account** has nowhere to move a Qwen Code turn: it runs as without a group, login problems included. These still follow the group:
 
-- `fallback` looks at the group's web account, not at the linked one.
+- With two or more web accounts, `fallback` looks at those, not at the linked one.
 - With two or more web accounts, a conversation that Qwen Code cannot take now is measured, with its project's instruction, before it goes to the first of them, as in the last point above. Without a summary (`QWEN_PROXY_HANDOFF=off`) one that is too long gets the 429, where without a group it would be sent all the same. When all web accounts are at their limits, `Retry-After` counts the Qwen Code account too.
-- In a group without a web account, a `prefer` turn gets the 429 with the time Qwen Code is back.
+- In a group without any browser account, a `prefer` turn gets the 429 with the time Qwen Code is back, also with `QWEN_PROXY_ROTATE=0`.
 
 ### Captchas and blocks
 
@@ -261,7 +264,7 @@ Not kept: the old Qwen chat itself (it stays in the old account), that account's
 
 **Project files are not copied.** Every file must already be in the other account's project, with the same name and size. If one is missing, or the files cannot be read, the turn does not go there: Qwen would answer without them. The log says so once.
 
-**A conversation that is too long** for where it would go is carried on there with a summary (`QWEN_PROXY_HANDOFF`: `auto`, the default, does it while moving is on). The new chat gets the system text, your first task and your open question as you wrote them, a summary of the earlier part, and the latest messages word for word with their tool calls and results. Files of the summarized part are attached again.
+**A conversation that is too long** for where it would go is carried on there with a summary (`QWEN_PROXY_HANDOFF`: `auto`, the default, does it for turns that have another account to go to). The new chat gets the system text, your first task and your open question as you wrote them, a summary of the earlier part, and the latest messages word for word with their tool calls and results. Files of the summarized part are attached again.
 
 - The whole history goes whenever a chat there can hold it.
 - When only the model is limited, another model of the old account writes the summary in the old chat, which still holds everything: with qwen4-max used up, qwen3.8-max summarizes and qwen4-max of the next account goes on. Only the model you asked for, your backup models and qwen3.8-max are asked.
@@ -272,14 +275,14 @@ Not kept: the old Qwen chat itself (it stays in the old account), that account's
 - When a captcha appears while a summary is written, that account is asked nothing more for this request: the next account writes it, or you get the captcha error (503) if no other can.
 - Kept summaries are in memory. After a restart, or 2 hours without a turn, the conversation starts at the group's first account again, with a new summary if that one cannot take the whole.
 
-`QWEN_PROXY_HANDOFF=off` turns this off. Set to `summarize` it also works without moving, for a [backup model](../README.md#backup-models-and-refusals) with a smaller context window. It needs [chat reuse](../README.md#chat-reuse).
+`QWEN_PROXY_HANDOFF=off` turns this off. Set to `summarize` it also works without a second account, for a [backup model](../README.md#backup-models-and-refusals) with a smaller context window. It needs [chat reuse](../README.md#chat-reuse).
 
 ## How to see it
 
 - **Dashboard** (`/ui`): the *Accounts* page shows every account with its state and limits, the groups and the latest moves. The details of a request name its account, and *Moved* says from which account to which, and why. Filter for "moved".
-- **`/health`**: `accounts`, and `rotation` when moving is on. `rotation` also says what goes on now: Chromes being started, captchas that wait, the 10 minutes after two of them. Only for this computer and trusted WireGuard peers. For anybody else the dashboard leaves the added accounts out everywhere, shows of an error only its code, and does not show the log once accounts were added: a line can name one.
+- **`/health`**: `accounts`, and `rotation` when moving is on and a group has a second enabled account. `rotation` also says what goes on now: Chromes being started, captchas that wait, the 10 minutes after two of them. Only for this computer and trusted WireGuard peers. For anybody else the dashboard leaves the added accounts out everywhere, shows of an error only its code, and does not show the log once accounts were added: a line can name one.
 - **The reply**: the `X-Qwen-Account` header and the `qwen_account` field name the account by id when a group was used. In a stream the header names the account at the start, the last chunk the one that answered. A reply of Qwen Code has the header only.
-- **Log**: one line per move.
+- **Log**: one line at the start that names the groups in which turns move, and one line per move.
 - **Terminal**: `qwen-proxy accounts list`; `qwen-proxy usage history`, where the send that moved is a `move` and one that asked for a summary a `summary`.
 
 A move is listed when the turn goes out to the other account. One that was only looked at is none; one whose Qwen Code login the gateway then refuses is. Emails and tokens are never shown.
@@ -288,7 +291,7 @@ A move is listed when the turn goes out to the other account. One that was only 
 
 | What you see | Fix |
 |---|---|
-| Nothing moves | Check: `QWEN_PROXY_ROTATE` is `1` and you restarted; the group has a second enabled account; the request's project is in that group (or the group is `rest`); the request is not in [What never moves](#what-never-moves); the other account is signed in; its project has the same files |
+| Nothing moves | Check: `QWEN_PROXY_ROTATE` is not `0` (`qwen-proxy config list`). If you did not set that yourself, the first version of the [live test](LIVE_TEST.md) left it so: `qwen-proxy config unset QWEN_PROXY_ROTATE`, then restart. The group has a second enabled account; the request's project is in that group (or the group is `rest`); the request is not in [What never moves](#what-never-moves); the other account is signed in; its project has the same files |
 | 401 `account_not_signed_in` | Nobody is signed in there, or Qwen says that the sign-in is no longer valid. `qwen-proxy accounts login ID`, sign in, leave the window open |
 | 503 `account_login_unchecked` | Qwen could not be asked whose login it is, or gave no usable answer; the message has the HTTP status. Your sign-in may be fine: try again. If the log says the same of the default account, the check itself fails: update qwen-proxy |
 | 409 `account_wrong_login` | The Chrome or Code login is another Qwen login than the account's. Sign in with the right one, or remove the account and add it again |
@@ -338,7 +341,7 @@ Each account has its own Chrome (started at its first request, closed by the pro
 - The dashboard's Accounts page, the estimate in its Usage dialog, the captcha banner, the verification page and the request details cover every account. The rest of the dashboard, `qwen-proxy usage` (except `usage history`), `doctor` and `chats` (with prune and delete) work on the default account only.
 - `QWEN_PROXY_AUTO_LOGIN=password` is for the default account. `google` works for all.
 - `QWEN_PROJECT_ID` names a project of one login. In a group whose first account is another login it is a 400.
-- Without `QWEN_PROXY_ROTATE`, `QWEN_CODE_MODE=fallback` looks at the captcha of the browser account linked to the Qwen Code account, not at the group's first browser account.
+- With `QWEN_PROXY_ROTATE=0`, or with one browser account in the group, `QWEN_CODE_MODE=fallback` looks at the captcha of the browser account linked to the Qwen Code account, not at the group's first browser account.
 - Qwen file objects that a client sends itself (`files`) are not traced to the account they were uploaded with.
 - The refusal and backup-model counters are shared.
 - A Qwen Code login is compared with the other added accounts, not with the default Qwen Code login.

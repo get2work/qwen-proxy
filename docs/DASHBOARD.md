@@ -24,7 +24,8 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   needs nothing it shows whichever account does. So it is for an unknown id and for a viewer that is not shown the
   added accounts.
 - **Accounts.** The browser and [Qwen Code accounts](ACCOUNTS.md) with their state, group and current limits; the groups with their
-  accounts in order of use and their projects; and the latest moves. *New group*, *Edit* and *Delete* change the groups, the
+  accounts in order of use and their projects; what moves a turn at a limit, or that no group has a second account that is on; and the
+  latest moves. *New group*, *Edit* and *Delete* change the groups, the
   arrow buttons the order, *Rename* and the switch an added account. Adding, signing in and removing open a Chrome or a login,
   so they stay in the terminal: the page gives the exact command with a copy button. It reads `GET /ui/api/accounts` every 15 s
   while it is open. A save first reads the group again and is refused when it was changed somewhere else, because it replaces the

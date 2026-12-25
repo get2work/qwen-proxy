@@ -432,7 +432,7 @@ class ChatCache:
 
     async def _run(self, request: ChatRequest, backend: ChatBackend, plan: _Plan, *, reusing: bool) -> AsyncIterator[StreamEvent]:
         record = plan.record if reusing else None
-        if handoff.enabled():
+        if handoff.enabled(moves=request.hold is not None):  # server.moving gives one
             request = dataclasses.replace(request, sends=request.sends or fallback.SendBudget())
             request.smaller = partial(self._smaller, request, backend, plan)
         held: ToolCallsEvent | None = None

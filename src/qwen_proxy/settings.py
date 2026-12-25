@@ -115,7 +115,7 @@ class SettingSpec:
     off: Any = None
     """What the server uses instead of a value ``check`` refuses at start: the feature turned off."""
     soft: bool = False
-    """Bad values warn and fall back to the default (``off`` for ntfy) when settings load, instead of
+    """Bad values warn and fall back to the default (``off`` for ntfy and QWEN_PROXY_ROTATE) when settings load, instead of
     stopping the program. ``config set`` still refuses them."""
     choices: tuple[Choice, ...] = ()
     """The only values allowed (compared case-insensitively, in their stored form: a bool as 1/0)."""
@@ -439,9 +439,10 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 "With several Qwen accounts, the least time between sends of two different accounts; each account also "
                 "has its own pacing, as above (0 = off).", off=0.5, soft=True, minimum=0, maximum=60, step=0.1,
                 unit="s"),
-    SettingSpec("QWEN_PROXY_ROTATE", "bool", "rotate", False,
+    SettingSpec("QWEN_PROXY_ROTATE", "bool", "rotate", True,
                 "Let a turn that meets a limit go to the next account of its group. A web chat turn's Chrome is started when it "
-                "does not run; a Qwen Code turn goes to the next Qwen Code account.", soft=True),
+                "does not run; a Qwen Code turn goes to the next Qwen Code account. Without a group that has a second account it "
+                "does nothing. Using several accounts to get past limits may break Qwen's terms.", off=False, soft=True),
     SettingSpec("QWEN_PROXY_ROTATE_ON", "str", "rotate_on", "chat_limit,model_limit,upload_limit,code_quota",
                 "Which limits move a turn: chat_limit, model_limit, upload_limit, block, code_quota, code_rate "
                 "(comma-separated), or off. block can cost the next account a block too.", check=_check_rotate_on, off="off", soft=True,
@@ -470,10 +471,11 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 soft=True),
     SettingSpec("QWEN_PROXY_HANDOFF", "str", "handoff", "auto",
                 "What happens when a limit sends a conversation to another account or a backup model that cannot take all of "
-                "it. Without a value it follows account rotation (QWEN_PROXY_ROTATE): summarize while that is on, off while it "
-                "is off. Set to summarize it also works with rotation off, for a backup model with a smaller context window.",
+                "it. Without a value it follows account rotation (QWEN_PROXY_ROTATE): summarize for a turn that has another "
+                "account of its group to go to while that is on, else off. Set to summarize it also works for everybody else, for "
+                "a backup model with a smaller context window.",
                 off="off", soft=True, choices=(
-                    Choice("auto", "Like rotation", "Summarize while account rotation is on, else off."),
+                    Choice("auto", "Like rotation", "Summarize where a turn can move to another account, else off."),
                     Choice("summarize", "Summarize",
                            "It goes on there with a summary of its earlier part and the latest messages. The summary costs a "
                            "few sends."),
@@ -667,7 +669,7 @@ class Settings:
     newchat_jitter: float = 1.0
     max_per_minute: int = 0
     account_gap: float = 0.5
-    rotate: bool = False
+    rotate: bool = True
     rotate_on: str = "chat_limit,model_limit,upload_limit,code_quota"
     rotate_captcha: str = "never"
     rotate_order: str = "list"
@@ -928,7 +930,7 @@ def load_settings(
     ``flags`` maps setting KEYs to raw strings (None = flag not given); the CLI
     converts its options to keys. ``environ``/``cwd``/``config_path`` default to the
     real process values and exist for tests. Raises ConfigError naming the key and
-    source of a bad value. Invalid ``soft`` settings warn and revert to defaults (off for ntfy);
+    source of a bad value. Invalid ``soft`` settings warn and revert to defaults (off for ntfy and QWEN_PROXY_ROTATE);
     a rejected assistant destination or model also turns assistance off.
     """
     layers = read_layers(flags, environ=environ, cwd=cwd, config_path=config_path)
@@ -948,10 +950,10 @@ def load_settings(
                 if not spec.soft:
                     raise ConfigError(f"{exc} (from {source})") from None
                 invalid.add(spec.attr)
-                if spec.attr.startswith("ntfy_"):
-                    # A typo must never select a link containing the private WireGuard address.
+                if spec.attr.startswith("ntfy_") or spec.attr == "rotate":
+                    # A typo must never select a link containing the private WireGuard address, nor use another account.
                     values[spec.attr] = spec.off
-                    logger.warning("%s (from %s); using %s", exc, source, spec.off or "nothing")
+                    logger.warning("%s (from %s); using %s", exc, source, format_value(spec, spec.off) or "nothing")
                 else:
                     values[spec.attr] = spec.default_value()
                     logger.warning("%s (from %s); using the default %s", exc, source,

@@ -58,10 +58,10 @@ class Breaker:
 
 
 def _in_use() -> bool:
-    from .rotation import CAPTCHA, current_rules
+    from .rotation import CAPTCHA, current_rules, moving_groups
 
     rules = current_rules()
-    return rules.leaves(CAPTCHA) or rules.leaves("block")
+    return (rules.leaves(CAPTCHA) or rules.leaves("block")) and bool(moving_groups())
 
 
 BREAKER = Breaker()

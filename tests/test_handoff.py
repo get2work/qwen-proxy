@@ -1015,5 +1015,6 @@ def test_what_a_handoff_opened_can_be_built_again_after_more_turns():
 def test_without_a_value_it_follows_rotation(value, alone, rotating):
     for rotate, on in (("0", alone), ("1", rotating)):
         environ = {"QWEN_PROXY_ROTATE": rotate} | ({"QWEN_PROXY_HANDOFF": value} if value else {})
-        assert handoff.enabled(load_settings(environ=environ)) is on
+        assert handoff.enabled(load_settings(environ=environ), moves=True) is on
+        assert handoff.enabled(load_settings(environ=environ), moves=False) is alone      # nowhere to go to: as with rotation off
     assert SPECS_BY_KEY["QWEN_PROXY_HANDOFF"].default == "auto"

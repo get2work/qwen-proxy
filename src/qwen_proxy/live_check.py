@@ -796,6 +796,9 @@ class Kit:
 
     @staticmethod
     def same(row: dict[str, Any], value: Any) -> bool:
+        """``value`` None: not set. A default that somebody typed in counts as that too: the page offers no reset for it."""
+        if value is None:
+            return row.get("source") == "default" or Kit.same(row, row.get("default") or "")
         now, wanted = str(row.get("value") or "").strip(), str(value or "").strip()
         if row.get("kind") == "bool":
             return (now.lower() in ("1", "true", "yes", "on")) == (wanted.lower() in ("1", "true", "yes", "on"))
@@ -813,7 +816,8 @@ class Kit:
             raise Stop("the dashboard cannot change {keys}: the environment, a .env file or the command line sets it. Nothing was sent", keys=fixed)
         if not todo:
             return
-        self.keep(settings={**{key: rows[key].get("value") for key in todo}, **self.state.get("settings", {})})
+        had = {key: None if rows[key].get("source") == "default" else rows[key].get("value") for key in todo}  # None: he never set it
+        self.keep(settings={**had, **self.state.get("settings", {})})
         if not self.click(todo, "For this check a few settings have to be different. They are put back at the end.\n   They count for "
                                 "everything that uses qwen-proxy: close your coding tools and other programs that use it until then, or their\n"
                                 "   conversations can go to the other account too."):
@@ -830,8 +834,10 @@ class Kit:
             for key, value in todo.items():
                 row = rows[key]
                 choice = next((c["label"] for c in row.get("choices") or [] if str(c["value"]) == str(value)), None)
-                how = ("switch it " + ("on" if str(value) == "1" else "off") if row.get("kind") == "bool" else
-                       f'choose "{choice}"' if choice else "click Reset to default" if value in (None, "") else
+                unset = self.state.get("settings", {}).get(key, "") is None and self.same({**row, "value": value}, row.get("default") or "")
+                how = ("click Reset to default" if value in (None, "") or unset else
+                       "switch it " + ("on" if str(value) == "1" else "off") if row.get("kind") == "bool" else
+                       f'choose "{choice}"' if choice else
                        f"it must hold exactly: {', '.join(str(value).split(','))}" if row.get("kind") == "list" else f"type exactly this: {value}")
                 say(f'      - card "{row["card"]}", "{row["label"]}" ({key}): {how}')
             if not by_hand("change them now."):
@@ -866,6 +872,14 @@ class Kit:
             self.put_back(check, {*wanted, *also})
             raise
         self.put_back(check, {*wanted, *also})
+
+    def switched_off(self, check: Check) -> None:
+        """The first version of these checks put moving back by switching it off, when that was the default."""
+        with contextlib.suppress(Stop):
+            row = self.settings().get("QWEN_PROXY_ROTATE") or {}
+            if row.get("source") == "config" and self.same(row, "0"):
+                check.note("QWEN_PROXY_ROTATE is set to off, so nothing moves at a limit. If you did not do that yourself, the first version of "
+                           "these checks left it so. `qwen-proxy config unset QWEN_PROXY_ROTATE` and a restart switch moving on")
 
     @staticmethod
     def no_code(rows: dict[str, dict[str, Any]]) -> dict[str, str]:
@@ -948,6 +962,7 @@ class Kit:
         rules = page["rotation"]
         check.note("moving at a limit is on: {on}; at a captcha: {captcha}; order: {order}", on=rules.get("on"), captcha=rules.get("captcha"),
                    order=rules.get("order"))
+        self.switched_off(check)
         check.note("Qwen Code logins: {count}. The check `code` needs two", count=sum(bool(r.get("logged_in")) for r in page["code"]))
         with contextlib.suppress(Stop):
             sends = self.sends()
@@ -1613,6 +1628,7 @@ class Kit:
             self.put_back(check)
         if not self.state.get("settings"):
             check.good("every setting that these checks had changed is as it was")
+        self.switched_off(check)
         ours = self.our_chats()
         if not ours:
             check.good("no chat of these checks is left on record")

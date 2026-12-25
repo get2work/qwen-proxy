@@ -803,7 +803,7 @@ def _accounts_action(args: argparse.Namespace) -> int:
 
 
 def _accounts_group(args: argparse.Namespace) -> int:
-    from . import account_changes, accounts
+    from . import account_changes, accounts, rotation
 
     if args.group_action == "list":
         known = accounts.load()
@@ -825,6 +825,9 @@ def _accounts_group(args: argparse.Namespace) -> int:
         print(_group_line(after, group))
     for note in account_changes.notes(before, after, changed):
         print(f"note: {note}")
+    if args.group_action == "use" and changed[0] in rotation.moving_groups(after):
+        print("note: a turn that meets a limit now goes to the group's next account, and using several accounts to get past limits may "
+              "break Qwen's terms; `qwen-proxy config set QWEN_PROXY_ROTATE 0` and a restart switch that off")
     return 0
 
 
