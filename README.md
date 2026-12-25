@@ -2,7 +2,7 @@
 
 **Use your own [chat.qwen.ai](https://chat.qwen.ai) account as a local, OpenAI-compatible API** (`http://127.0.0.1:8090/v1`), so any OpenAI client, such as [Enma Studio](https://enma.studio/), an editor, an SDK or a coding agent, can talk to Qwen models like `qwen4-max`.
 
-![The qwen-proxy dashboard in dark mode, Overview tab: the navigation rail on the left, the usage strip at the top, the weekly Agent limit at 72.5% with the plan, credits and reset cards, the recent chat requests with their median times and a sparkline, and the account checks](.github/readme/dashboard-status.png)
+![The qwen-proxy dashboard in dark mode, Overview tab: the navigation rail on the left and the usage strip at the top; the API and MCP addresses beside the local assistance status, the weekly Agent limit at 72.5% with the plan, credits and reset cards, the recent chat requests with their median times and a chart, and the account checks](.github/readme/dashboard-status.png)
 
 qwen-proxy is an unofficial project: read the [Disclaimer](#disclaimer) before you use it.
 
@@ -340,16 +340,16 @@ A rail on the left groups the tabs:
 
 | Tab | What it is for |
 |---|---|
-| **Overview** | Your limits, the latest chat requests (typical total and first-byte time, errors), the account checks with *Re-read the account*, health tiles, the [Qwen Code](#qwen-code-route) card with its login, the update notice, reset cards and credits |
+| **Overview** | The API and MCP addresses, local assistance, your limits, the latest chat requests (typical total and first-byte time, errors), the account checks with *Re-read the account*, health tiles, the [Qwen Code](#qwen-code-route) card with its login, the update notice, reset cards and credits |
 | **Chat** | A chat with the proxy's own models, with file and image attachments ([below](#the-chat-tab)) |
 | **Requests** | The last 200 requests: model, project, chat, route, status and a timing bar split into its phases; filters for errors, running, web chat and Qwen Code; click a row for the details |
 | **Logs** | The last 2000 log lines, live, with keys and tokens masked |
 | **Accounts** | Your [Qwen accounts](docs/ACCOUNTS.md), their limits, and the groups in which they stand in for each other |
 | **Projects** | The [Qwen Projects](#qwen-projects) qwen-proxy may use, their folders and the default |
 | **Qwen chats** | The chats qwen-proxy created, to prune or forget |
-| **MCP** | Your [MCP servers](#let-qwen-use-tools) and their tools |
+| **MCP** | The address [other agents](#use-qwen-from-other-agents) connect to, and your [MCP servers](#let-qwen-use-tools) with their tools |
 | **Models** | The models and their context windows, and the backup-model rules |
-| **Settings** | Every [setting](#configuration), grouped, with drop-downs, switches and number fields |
+| **Settings** | Every [setting](#configuration), grouped on five sub-tabs with one search over all of them, with drop-downs, switches and number fields |
 
 The usage strip at the top shows on every tab. The open tab is in the address (`/ui#requests`), so a reload or a bookmark comes back to it. Below 900 px wide the rail becomes a bar across the top.
 
@@ -357,7 +357,7 @@ The usage strip at the top shows on every tab. The open tab is in the address (`
 
 **Command palette and shortcuts.** `Ctrl+K` (`Cmd+K` on a Mac), or the search button in the top bar, opens a palette: go to any tab, switch the mode, open the usage details, start a new chat or attach files. `/` jumps to the open tab's filter, or to the chat's message box. The tabs can be walked with the arrow keys.
 
-![The dashboard's Requests tab in dark mode: the filters, a summary of the typical turn, and one row per request with its model, project, route (code or web), status, duration and tokens; one row is open and shows the route that answered and its time split into setup, first byte, model silent and answer](.github/readme/dashboard-requests.png)
+![The dashboard's Requests tab in dark mode: the filters, a summary of the typical turn, and one row per request with its model, project, chat, route (code or web), status, duration and tokens; one row is open and shows the route that answered and its time split into setup, first byte, model silent, thinking and answer](.github/readme/dashboard-requests.png)
 
 `QWEN_PROXY_UI=0` or `qwen-proxy --no-ui` turns it off: everything under `/ui` is then 404. The API the page uses is described in [docs/DASHBOARD.md](docs/DASHBOARD.md).
 
@@ -367,7 +367,7 @@ The Chat tab talks to the proxy's own `/v1/chat/completions` the way an agent do
 
 Attach files with the clip button or `Ctrl+U`, by dropping them on the tab, or by pasting (a pasted screenshot becomes a PNG). The page checks the [limits](#file-attachments) before it sends: up to 20 MB a file, and per message up to 5 files besides images and 5 images (more are not added, and the page says so); PDF, Word, Excel, PowerPoint, text and images are accepted. A `code/` model reads only images and text files, so the page warns before it sends another kind there, which Qwen Code then refuses. The conversation and its attachments stay in the page's memory only and are gone when you reload, start a new chat or close the tab; only the chosen model is remembered.
 
-![The dashboard's Chat tab in dark mode: a message to qwen4-max-thinking with an image, a Markdown file and a PDF attached, and the reply with its folded reasoning, a table and a list, then the time to the first token, the total and the token counts](.github/readme/dashboard-chat.png)
+![The dashboard's Chat tab in dark mode: a message to qwen4-max-thinking with an image of a bar chart, a Markdown file and a PDF attached, and the reply with its folded reasoning, a table and a list, then the model that answered, the time to the first token, the total and the token counts](.github/readme/dashboard-chat.png)
 
 *API key* in the chat's header takes a Qwen API key for the chat's requests, needed only when the server has no Qwen login of its own ([browser-less mode](#browser-less-mode) without `QWEN_API_KEY`).
 
@@ -1136,7 +1136,7 @@ qwen-proxy speaks MCP in both directions. Both need the `mcp` extra (see [Instal
 | [Other agents ask Qwen](#use-qwen-from-other-agents) | `ask_qwen`, `list_qwen_models` and `qwen_agent` over Streamable HTTP | `http://127.0.0.1:8090/mcp` (default) |
 | [Qwen uses your tools](#let-qwen-use-tools) | `qwen_agent` hands Qwen a task it may solve with the tools of your MCP servers | `qwen-proxy mcp add fetch -- uvx mcp-server-fetch` |
 
-![The dashboard's MCP tab in dark mode: three MCP servers (fetch, filesystem and a switched-off github server) with their commands or URLs, timeouts and how many tools are always allowed, and buttons to add a server or import from Claude Code](.github/readme/dashboard-mcp.png)
+![The dashboard's MCP tab in dark mode: the local MCP address for other agents and its three tools, then three MCP servers Qwen can use (fetch, filesystem and a switched-off github server) with their commands or URLs, timeouts and how many tools are always allowed, and buttons to add a server or import from Claude Code](.github/readme/dashboard-mcp.png)
 
 ### Use Qwen from other agents
 
@@ -1158,7 +1158,7 @@ Or put the same URL in `.mcp.json`:
 
 **Migrating from stdio?** The `qwen-proxy-mcp` command has been removed. If your agent used it or `qwen-portal-mcp`, remove the old entry (`claude mcp remove qwen` in Claude Code), start `qwen-proxy` yourself and register the URL above. This doesn't affect third-party stdio servers in the proxy's `mcp.json`.
 
-Keep `qwen-proxy` running. `/mcp` works with `--no-ui` and accepts only local clients by default. With [WireGuard](#wireguard) enabled, permitted peers use the private address instead of `127.0.0.1`. The dashboard's **MCP** tab is for the other direction: [tools Qwen can use](#let-qwen-use-tools).
+Keep `qwen-proxy` running. `/mcp` works with `--no-ui` and accepts only local clients by default. With [WireGuard](#wireguard) enabled, permitted peers use the private address instead of `127.0.0.1`. The dashboard's **MCP** tab shows this URL, and manages the other direction: [tools Qwen can use](#let-qwen-use-tools).
 
 Your agent gets three tools:
 
@@ -1312,7 +1312,7 @@ qwen-proxy config unset QWEN_PROJECT_FROM_PROMPT
 qwen-proxy config path            # where the file is
 ```
 
-![The dashboard's Settings tab in light mode, filtered to QWEN_CODE: the Qwen Code group with a drop-down for the route ("First"), a number field for the reserve, the list of models, switches for the prompt cache markers and for dedupe, and the User-Agent field](.github/readme/dashboard-settings.png)
+![The dashboard's Settings tab in light mode: the search field over all settings, "Changed only", the five sub-tabs with how many settings each has changed, and on "Accounts & login" the Login group, where Auto login is set to Google and marked as changed from its default, with a link to reset it](.github/readme/dashboard-settings.png)
 
 <details>
 <summary><b>Details:</b> value formats, Windows paths, <code>.env</code> files, and which flags exist</summary>
