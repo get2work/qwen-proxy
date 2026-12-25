@@ -205,13 +205,13 @@ test("page heartbeat feeds both tabs; Settings opens at the locked mode even wit
   const search = settings.querySelector(".input-search");
   search.value = "Timeout";
   $("panel-status").querySelector(".assistance .btn-link").click();
-  assert.equal(location.hash, "settings");
-  location.hash = "#settings";
+  assert.equal(location.hash, "settings/models");
+  location.hash = "#settings/models";
   window.dispatchEvent(new Event("hashchange"));
   await idle();
   assert.equal(settings.hidden, false);
   assert.equal(search.value, "");
-  assert.equal(document.activeElement.textContent, "Local assistance");
+  assert.match(document.activeElement.textContent, /^Local assistance/);
   const locked = settings.querySelector(".setting");
   assert.equal(locked.hidden, false);
   assert.equal(locked.querySelector("select, input"), null);
@@ -229,7 +229,8 @@ test("page heartbeat feeds both tabs; Settings opens at the locked mode even wit
   assert.match(settings.textContent, /QWEN_PROXY_MLX_MODEL_ID local-model/);
   search.value = "not found";
   search.dispatchEvent(new Event("input"));
-  settings.querySelector(".settings-tools .btn-link").click();
+  assert.equal(locked.hidden, true);
+  settings.querySelector(".state .btn").click();
   assert.equal(locked.hidden, false);
   responses.status.health.mcp_url = null;
   location.hash = "#mcp";

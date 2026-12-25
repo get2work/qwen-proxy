@@ -380,11 +380,12 @@ test("no limit ticked is off, and Escape brings the ticks back", async (t) => {
   assert.equal(boxes.chat_limit.checked, true);
 });
 
-test("the Accounts tab opens the rotation settings by key, whatever their group is called", async (t) => {
+test("the Accounts tab opens the rotation setting by key, whatever its group is called", async (t) => {
   const { panel, page } = await settings(t);
-  globalThis.location.hash = "#settings";
   page.reveal("QWEN_PROXY_ROTATE");
-  await settle();
-  assert.equal(document.activeElement, panel.querySelector(".group-title"));
-  assert.equal(panel.querySelector(".group-link").getAttribute("href"), "#accounts");
+  assert.equal(globalThis.location.hash, "settings/QWEN_PROXY_ROTATE");
+  page.go("QWEN_PROXY_ROTATE"); // app.js, at the hashchange
+  assert.equal(document.activeElement, panel.querySelector(".setting-label"));
+  assert.equal(panel.querySelector(".setting").classList.contains("is-found"), true);
+  assert.equal(panel.querySelector("a.group-link").getAttribute("href"), "#accounts");
 });

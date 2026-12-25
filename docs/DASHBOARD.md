@@ -35,7 +35,26 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   its confidence and what it rests on; or "at least 36%", with the server's reason, when only the lower end is known. Before that it says
   what is missing. The percentage of the *Agent limit* above it is Qwen's own.
 - **With several accounts** the usage strip, the Overview's *Weekly Agent limit* and the Usage dialog say that they are about the default account.
-- **Settings.** The limits that move a turn (`QWEN_PROXY_ROTATE_ON`) also have a checkbox each; they write the list into the text field, and *Save* stores it.
+- **Settings.** The groups of `GET /ui/api/settings` are cards on five sub-tabs (`settings.js` `SETTINGS_TABS`), one open at a time:
+
+  | sub-tab | address | cards |
+  |---|---|---|
+  | Accounts & login | `#settings` or `#settings/accounts` | Login, Accounts, Qwen Code |
+  | Captchas & pacing | `#settings/captchas` | Captchas, Pacing |
+  | Chats & projects | `#settings/chats` | Chats, Projects |
+  | Models & answers | `#settings/models` | Models, Refusals, Local assistance |
+  | System | `#settings/system` | Browser, Server, MCP, Updates and usage |
+
+  A group the page does not know (a newer server) shows on a sixth one, *Other* (`#settings/other`).
+  `#settings/QWEN_PROXY_ROTATE` opens the sub-tab of that setting, scrolls to it and marks it for a moment. Reload and Back work with
+  all of them, and the command palette lists the sub-tabs.
+  *Search all settings* looks through every sub-tab for all the words typed, in the label, the `QWEN_...` name, the description,
+  the choices, the card's name and the current value (never of a secret, nor what is typed but not saved). Each card found says which sub-tab it is in, as a link to it there; clearing the field brings back
+  the sub-tab that was open. *Changed only* shows what differs from its default, also from all sub-tabs. Such a setting has a line at its
+  edge and the word "changed", and each sub-tab counts its own; while a search or *Changed only* is on, that number is instead how many it found there. A saved value that waits for a restart counts, and its row says "saved, needs restart".
+  What is typed but not saved stays while the sub-tab or the search changes (not over a reload): its sub-tab has a dot,
+  and *Not saved yet* links to each such setting that is not on the screen.
+  The limits that move a turn (`QWEN_PROXY_ROTATE_ON`) also have a checkbox each; they write the list into the text field, and *Save* stores it.
 - **Per-model limits.** Qwen can stop one model (say Qwen4-Max) while the account's chat limit and the other models
   are fine; the usage object lists those in `models` (see `GET /ui/api/usage`). While one is listed the strip says so in
   the warning colour beside "Chat available" ("Qwen4-Max limit reached · back in 11h 10m", "reset time unknown", or

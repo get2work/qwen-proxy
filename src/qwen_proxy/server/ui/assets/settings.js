@@ -1,10 +1,26 @@
-// Settings tab: one card per group, one control per setting chosen by its `input`, saved per row.
+// Settings tab: sub-tabs that hold one card per group, one control per setting chosen by its `input`, saved per row.
 // Secrets are write-only: the field starts empty and only what is typed into it is ever sent.
 
 import { get, post } from "./api.js";
-import { ASSISTANCE, lockedSetup } from "./assistance.js";
+import { lockedSetup } from "./assistance.js";
 import { ROTATE, ROTATE_ON, eventChoices } from "./rotation.js";
-import { el, setText, setBadge, stateBox, fmtTime, fill, copyText } from "./dom.js";
+import { el, setText, setTitle, setBadge, stateBox, fmtTime, fill, copyText } from "./dom.js";
+
+// The sub-tabs and the groups (dashboard._GROUPS) in each, in display order. `id` is the address: "#settings/<id>".
+export const SETTINGS_TABS = [
+  { id: "accounts", name: "Accounts & login", groups: ["Login", "Accounts", "Qwen Code"] },
+  { id: "captchas", name: "Captchas & pacing", groups: ["Captchas", "Pacing"] },
+  { id: "chats", name: "Chats & projects", groups: ["Chats", "Projects"] },
+  { id: "models", name: "Models & answers", groups: ["Models", "Refusals", "Local assistance"] },
+  { id: "system", name: "System", groups: ["Browser", "Server", "MCP", "Updates and usage"] },
+];
+// For the groups of a newer server; not there while it is empty.
+const OTHER = { id: "other", name: "Other", groups: [] };
+const ALL_TABS = [...SETTINGS_TABS, OTHER];
+const FOUND_MS = 2500;
+
+const tabOf = (group) => SETTINGS_TABS.find((tab) => tab.groups.includes(group)) ?? OTHER;
+const isKey = (name) => /^QWEN_\w+$/i.test(name);
 
 // Sources that win over the config file the dashboard writes: [badge, note].
 const OVERRIDE = {
@@ -89,33 +105,40 @@ function serverMessage(s, error) {
  */
 export function createSettings(panel, { code = null } = {}) {
   const search = el("input", {
-    class: "input input-search", type: "search", placeholder: "Filter by name, KEY or help", "aria-label": "Filter settings", "data-shortcut": "/",
+    class: "input input-search", type: "search", placeholder: "Search all settings", "aria-label": "Search all settings", "data-shortcut": "/",
     oninput: applyFilter,
   });
   const changedOnly = el("input", { type: "checkbox", onchange: applyFilter });
-  const assistanceLink = el("button", { class: "btn-link", type: "button", text: ASSISTANCE, hidden: true,
-    onclick: () => goToGroup(ASSISTANCE) });
+  const changedCount = el("span", { class: "seg-count num" });
+  const strip = el("div", { class: "segmented settings-tabs", role: "tablist", "aria-label": "Settings by topic", hidden: true });
+  const unsaved = el("p", { class: "callout settings-unsaved", "aria-live": "polite", hidden: true });
   const count = el("span", { class: "muted small", "aria-live": "polite" });
   const updated = el("span", { class: "muted small" });
   const state = stateBox();
   const pathNote = el("p", { class: "muted small settings-path" });
   const groupsNode = el("div");
-  const noMatch = el("div", { class: "state", hidden: true },
-    el("div", { class: "state-title", text: "No setting matches the filter" }),
-    el("button", { class: "btn", type: "button", text: "Clear the filter", onclick: clearFilter }));
+  const noMatchTitle = el("div", { class: "state-title" });
+  const noMatchText = el("div", { class: "state-text" });
+  const noMatch = el("div", { class: "state", hidden: true }, noMatchTitle, noMatchText,
+    el("button", { class: "btn", type: "button", text: "Show all settings", onclick: clearFilter }));
 
   panel.append(
     el("div", { class: "panel-head" }, el("h2", { text: "Settings" }), el("span", { class: "spacer" }), updated),
     el("div", { class: "toolbar settings-tools" }, search,
-      el("label", { class: "check" }, changedOnly, "Changed from default"), assistanceLink, count),
-    pathNote, state.node, groupsNode, noMatch,
+      el("label", { class: "check" }, changedOnly, el("span", {}, "Changed only ", changedCount)), count),
+    strip, unsaved, state.node, groupsNode, noMatch, pathNote,
   );
 
   const rows = new Map();
   const groupLinks = [];
+  let tabs = []; // those that have settings, as { id, name, button, count, dot, jump, panel, cards }
+  let active = SETTINGS_TABS[0].id;
+  let filtering = false;
   let layout = "";
   let hasData = false;
-  let wanted = "";
+  let wanted = ""; // a group's name or a setting's key to scroll to once the settings are there
+  let found = null;
+  let foundTimer = null;
 
   // ---- building a row ----
 
@@ -205,6 +228,7 @@ export function createSettings(panel, { code = null } = {}) {
     row.sourceBadge = el("span", { class: "badge", hidden: true });
     row.restart = el("span", { class: "badge badge-warn", text: "needs restart", title: "A change applies after qwen-proxy restarts", hidden: true });
     row.note = el("p", { class: "inline-note setting-note", hidden: true });
+    row.changedMark = el("span", { class: "setting-changed", text: "changed", hidden: true });
     row.defaultText = el("span", { class: "setting-default" });
     row.reset = el("button", { class: "btn-link setting-reset", type: "button", text: "Reset to default", hidden: true,
       onclick: () => save(row, null) });
@@ -213,13 +237,14 @@ export function createSettings(panel, { code = null } = {}) {
     let title;
     if (setting.locked) {
       control = lockedControl(row);
-      title = el("span", { class: "setting-label", text: setting.label || setting.key });
+      title = el("span", { class: "setting-label", tabindex: "-1", text: setting.label || setting.key });
     } else {
       control = [field(row), row.hint];
-      title = el("label", { class: "setting-label", id: `${id}-label`, for: id, text: setting.label || setting.key });
+      title = el("label", { class: "setting-label", id: `${id}-label`, for: id, tabindex: "-1", text: setting.label || setting.key });
     }
     const separatorNote = row.input === "list" && !setting.locked ? el("div", { class: "setting-hint", text: separator(setting)[1] }) : null;
-    row.defaultLine = el("div", { class: "setting-default-line" },
+    row.title = title;
+    row.defaultLine = el("div", { class: "setting-default-line" }, row.changedMark,
       row.secretState ? [row.secretState, el("span", { text: "the stored value is never shown" })] : row.defaultText, row.reset);
 
     row.node = el("div", { class: "setting" },
@@ -244,11 +269,13 @@ export function createSettings(panel, { code = null } = {}) {
     if (!row.save) return;
     const s = row.setting;
     row.save.disabled = Boolean(s.locked || s.overridden) || !isDirty(row) || row.busy;
+    row.dirty = isDirty(row);
   }
 
   // The user changed the field: a shown error no longer describes it.
   function markDirty(row) {
     syncSave(row);
+    syncTabs();
     row.field.classList.remove("is-invalid");
     row.field.removeAttribute("aria-invalid");
     if (row.message.className === "setting-msg inline-error") {
@@ -272,11 +299,6 @@ export function createSettings(panel, { code = null } = {}) {
     setText(row.extra, `${value} (not one of the listed choices)`);
   }
 
-  function changed(s) {
-    if (inputOf(s) === "secret") return Boolean(s.value);
-    return s.source !== "default" && !same(s, s.value, s.default);
-  }
-
   function show(row, s) {
     row.setting = s;
     const override = s.overridden ? OVERRIDE[s.source] ?? OVERRIDE.env : null;
@@ -284,14 +306,25 @@ export function createSettings(panel, { code = null } = {}) {
     else if (s.source === "config") setBadge(row.sourceBadge, "in the config file", "accent");
     row.sourceBadge.hidden = !override && s.source !== "config";
     row.sourceBadge.title = override ? `${s.key} comes from ${s.source === "flag" ? "a flag" : s.source === "env" ? "the environment" : "a .env file"}` : "";
-    row.restart.hidden = !s.restart;
     row.note.hidden = !override;
     setText(row.note, override ? override[1] : "");
 
     // A saved value that waits for a restart: the server still reports the running one, so keep showing the saved one.
-    if (row.pending !== undefined && same(s, s.value, row.pending ?? s.default)) delete row.pending;
+    // A server that names it (`pending`) also knows it after a reload of the page.
+    if (s.pending !== undefined && row.input !== "secret") {
+      if (s.pending !== null && s.restart && !s.overridden) row.pending = s.pending;
+      else delete row.pending;
+    } else if (row.pending !== undefined && same(s, s.value, row.pending ?? s.default)) delete row.pending;
+    row.restart.hidden = !s.restart;
+    setText(row.restart, row.pending !== undefined ? "saved, needs restart" : "needs restart");
     const current = row.pending !== undefined ? row.pending ?? s.default : s.value;
     const differs = row.input === "secret" ? Boolean(s.value) : !same(s, current, s.default) && (s.source !== "default" || row.pending !== undefined);
+    // Searched as the page shows it; nothing of a secret, not even that it is set.
+    const now = s.kind === "secret" || row.input === "secret" ? "" : current ?? s.default ?? "";
+    row.value = now === "" ? "" : display(s, now).toLowerCase();
+    row.changed = differs;
+    row.changedMark.hidden = !differs;
+    row.node.classList.toggle("is-changed", differs);
 
     if (row.input !== "secret") setText(row.defaultText, `default: ${display(s, s.default)}`);
     row.reset.hidden = Boolean(s.locked || s.overridden) || row.input === "secret" || !differs
@@ -394,74 +427,186 @@ export function createSettings(panel, { code = null } = {}) {
       if (row.input === "toggle") setText(row.state, row.field.checked ? "On" : "Off");
       else syncSave(row);
       row.choices?.sync();
+      syncTabs();
       if (row.message.className === "setting-msg inline-error" && row.input !== "toggle") row.field.focus();
     }
   }
 
-  // ---- filter ----
+  // ---- sub-tabs ----
 
-  function clearFilter() {
+  /** The address of the open sub-tab; the first one is "#settings". */
+  function address() {
+    return !tabs.length || active === tabs[0].id ? "settings" : `settings/${active}`;
+  }
+
+  function openTab(id) {
+    active = tabs.length && !tabs.some((tab) => tab.id === id) ? tabs[0].id : id;
     search.value = "";
     changedOnly.checked = false;
     applyFilter();
+  }
+
+  function onTabKey(event, tab) {
+    const at = tabs.indexOf(tab);
+    const moves = { ArrowRight: at + 1, ArrowDown: at + 1, ArrowLeft: at - 1, ArrowUp: at - 1, Home: 0, End: tabs.length - 1 };
+    if (!(event.key in moves)) return;
+    event.preventDefault();
+    const next = tabs[(moves[event.key] + tabs.length) % tabs.length];
+    openTab(next.id);
+    // Not an entry in the browser's history for every key.
+    history.replaceState(null, "", `#${address()}`);
+    next.button.focus();
+  }
+
+  function makeTab({ id, name }, cards) {
+    const tab = { id, name, cards };
+    tab.count = el("span", { class: "seg-count num" });
+    tab.said = el("span", { class: "visually-hidden" });
+    tab.dot = el("span", { class: "settings-dot", "aria-hidden": "true", hidden: true });
+    tab.button = el("button", { class: "seg-btn", type: "button", role: "tab", id: `settings-tab-${id}`, "aria-controls": `settings-panel-${id}`,
+      onclick() {
+        openTab(id);
+        if (location.hash.slice(1) !== address()) location.hash = address();
+      }, onkeydown: (event) => onTabKey(event, tab) }, name, tab.count, tab.said, tab.dot);
+    tab.jump = el("div", { class: "settings-jump", role: "group", "aria-label": `Cards in ${name}` },
+      cards.map((card) => el("button", { class: "btn-link", type: "button", text: card.name, onclick: () => goTo(card.name) })));
+    tab.panel = el("section", { id: `settings-panel-${id}`, role: "tabpanel", "aria-labelledby": tab.button.id }, tab.jump, cards.map((card) => card.node));
+    for (const card of cards) card.tab = tab;
+    return tab;
+  }
+
+  /** What changed (while a filter is on: what it found) and what is not saved, per sub-tab; the callout names the unsaved ones that are not on the screen. */
+  function syncTabs() {
+    let changes = 0;
+    for (const tab of tabs) {
+      const own = tab.cards.flatMap((card) => card.rows);
+      const changed = own.filter((row) => row.changed).length;
+      changes += changed;
+      const dirty = own.some((row) => row.dirty);
+      const number = filtering ? own.filter((row) => !row.node.hidden).length : changed;
+      const said = filtering ? " found" : " changed";
+      setText(tab.count, number || "");
+      setText(tab.said, `${number ? said : ""}${dirty ? ", not saved yet" : ""}`);
+      tab.dot.hidden = !dirty;
+      setTitle(tab.button, [number ? `${number}${said}${filtering ? "" : " from the default"}` : null, dirty ? "Something here is not saved yet" : null].filter(Boolean).join(". "));
+    }
+    setText(changedCount, changes || "");
+    strip.classList.toggle("is-filtering", filtering);
+    const away = [...rows.values()].filter((row) => row.dirty && (row.node.hidden || row.card.tab.panel.hidden));
+    const key = away.map((row) => row.setting.key).join();
+    if (unsaved.dataset.key === key) return; // typing must not take the focus off a link
+    unsaved.dataset.key = key;
+    unsaved.hidden = !away.length;
+    fill(unsaved, "Not saved yet: ", away.map((row, index) => [index ? ", " : null,
+      el("button", { class: "btn-link", type: "button", text: row.setting.label || row.setting.key, onclick: () => reveal(row.setting.key) }),
+      ` in ${row.card.tab.name}`]), ".");
+  }
+
+  // ---- search ----
+
+  function clearFilter() {
+    openTab(active);
     search.focus();
   }
 
+  function wordsOf(row, group) {
+    const s = row.setting;
+    return [s.key, s.label, s.help, group, ...(s.choices ?? []).flatMap((c) => [c.label, c.value, c.hint]), row.choices?.node.textContent]
+      .filter(Boolean).join("\n").toLowerCase();
+  }
+
+  /** The open sub-tab, or with a search or "Changed only" what matches in all of them. */
   function applyFilter() {
-    const text = search.value.trim().toLowerCase();
-    const has = (...values) => values.some((v) => v && String(v).toLowerCase().includes(text));
+    const words = search.value.toLowerCase().split(/[\s"“”]+/).filter(Boolean);
+    filtering = words.length > 0 || changedOnly.checked;
     let shown = 0;
-    for (const group of groupsNode.children) {
-      const groupHit = text && has(group.dataset.name);
-      let groupAny = false;
-      for (const node of group.querySelectorAll(".setting")) {
-        const s = rows.get(node.dataset.key).setting;
-        const choices = (s.choices ?? []).flatMap((c) => [c.label, c.value]);
-        const visible = (!changedOnly.checked || changed(s)) && (!text || groupHit || has(s.key, s.label, s.help, ...choices));
-        node.hidden = !visible;
-        groupAny ||= visible;
-        shown += visible;
+    for (const tab of tabs) {
+      let any = false;
+      for (const card of tab.cards) {
+        for (const row of card.rows) row.node.hidden = !((!changedOnly.checked || row.changed) && words.every((word) => row.words.includes(word) || row.value.includes(word)));
+        const hits = card.rows.filter((row) => !row.node.hidden).length;
+        card.node.hidden = !hits;
+        card.where.hidden = !filtering;
+        any ||= hits > 0;
+        shown += hits;
       }
-      group.hidden = !groupAny;
+      const open = tab.id === active;
+      tab.panel.hidden = filtering ? !any : !open;
+      tab.jump.hidden = filtering || tab.cards.length < 2;
+      tab.button.setAttribute("aria-selected", String(open && !filtering));
+      tab.button.tabIndex = open ? 0 : -1;
     }
-    const filtering = Boolean(text) || changedOnly.checked;
     setText(count, !rows.size ? "" : filtering ? `${shown} of ${rows.size} shown` : `${rows.size} settings`);
     noMatch.hidden = shown > 0 || !rows.size;
+    setText(noMatchTitle, words.length ? `Nothing found for "${search.value.trim()}"` : "Nothing is changed");
+    setText(noMatchText, !words.length ? "Every setting has its default." : changedOnly.checked ? "Only the changed settings were searched." : "All sub-tabs were searched. Try fewer or other words.");
+    syncTabs();
   }
 
   // ---- loading ----
 
+  function makeCard(group) {
+    const card = { name: group.name, rows: [] };
+    const id = `set-group-${slug(group.name)}`;
+    card.where = el("button", { class: "btn-link group-link", type: "button", text: `in ${tabOf(group.name).name}`, hidden: true, onclick() {
+      const hits = card.rows.filter((row) => !row.node.hidden);
+      goTo(hits.length === 1 ? hits[0].setting.key : card.name);
+      history.replaceState(null, "", `#${address()}`);
+    } });
+    card.title = el("h3", { class: "group-title", id, tabindex: "-1" }, group.name, card.where);
+    if (group.name === "Qwen Code" && code) {
+      const link = el("button", { class: "btn-link group-link", type: "button", text: "Log in and see its status",
+        onclick: () => code.reveal() });
+      groupLinks.push(link);
+      card.title.append(link);
+    }
+    if (group.settings.some((s) => s.key === ROTATE)) card.title.append(el("a", { class: "group-link", href: "#accounts", text: "See your accounts and groups" }));
+    card.node = el("section", { class: "group", "aria-labelledby": id, "data-name": group.name },
+      card.title,
+      group.description ? el("p", { class: "group-desc", text: group.description }) : null,
+      group.settings.map((setting) => {
+        const row = makeRow(setting);
+        row.node.dataset.key = setting.key;
+        row.card = card;
+        row.words = wordsOf(row, group.name);
+        rows.set(setting.key, row);
+        card.rows.push(row);
+        return row.node;
+      }));
+    return card;
+  }
+
+  function build(groups) {
+    const drafts = [...rows.values()].filter((row) => row.dirty).map((row) => [row.setting.key, row.field.value]);
+    rows.clear();
+    groupLinks.length = 0;
+    const place = ({ name }) => tabOf(name).groups.indexOf(name);
+    tabs = ALL_TABS.map((tab) => [tab, groups.filter((group) => tabOf(group.name) === tab).sort((a, b) => place(a) - place(b))])
+      .filter(([, own]) => own.length).map(([tab, own]) => makeTab(tab, own.map(makeCard)));
+    if (!tabs.some((tab) => tab.id === active)) active = tabs[0]?.id ?? active;
+    fill(strip, tabs.map((tab) => tab.button));
+    fill(groupsNode, tabs.map((tab) => tab.panel));
+    strip.hidden = !tabs.length;
+    return drafts;
+  }
+
   function render(data) {
-    const groups = Array.isArray(data.groups) ? data.groups : [];
-    assistanceLink.hidden = !groups.some((group) => group.name === ASSISTANCE && group.settings?.length);
+    const groups = (Array.isArray(data.groups) ? data.groups : []).filter((group) => group.settings?.length);
     fill(pathNote, data.path ? el("span", {}, "Saved to ", el("span", { class: "mono", text: data.path })) : "");
     const shape = JSON.stringify(groups.map((g) => [g.name, g.description ?? null,
-      (g.settings ?? []).map((s) => [s.key, inputOf(s), Boolean(s.locked), s.choices ?? null, s.unit ?? null, s.min ?? null, s.max ?? null, s.step ?? null])]));
-    if (shape !== layout) {
-      layout = shape;
-      rows.clear();
-      groupLinks.length = 0;
-      fill(groupsNode, ...groups.map((group, index) => {
-        const title = el("h3", { class: "group-title", id: `set-group-${index}`, tabindex: "-1", text: group.name });
-        if (group.name === "Qwen Code" && code) {
-          const link = el("button", { class: "btn-link group-link", type: "button", text: "Log in and see its status",
-            onclick: () => code.reveal() });
-          groupLinks.push(link);
-          title.append(link);
-        }
-        if (group.settings?.some((s) => s.key === ROTATE)) title.append(el("a", { class: "group-link", href: "#accounts", text: "See your accounts and groups" }));
-        return el("section", { class: "group", "aria-labelledby": title.id, "data-name": group.name },
-          title,
-          group.description ? el("p", { class: "group-desc", text: group.description }) : null,
-          (group.settings ?? []).map((setting) => {
-            const row = makeRow(setting);
-            row.node.dataset.key = setting.key;
-            rows.set(setting.key, row);
-            return row.node;
-          }));
-      }));
+      g.settings.map((s) => [s.key, inputOf(s), Boolean(s.locked), s.choices ?? null, s.unit ?? null, s.min ?? null, s.max ?? null, s.step ?? null])]));
+    const drafts = shape === layout ? [] : build(groups);
+    layout = shape;
+    for (const group of groups) for (const setting of group.settings) show(rows.get(setting.key), setting);
+    // What was typed before a restarted server offered other settings.
+    for (const [key, value] of drafts) {
+      const row = rows.get(key);
+      if (!row?.field || row.input === "toggle") continue;
+      row.field.value = value;
+      row.choices?.sync();
+      showHint(row);
+      syncSave(row);
     }
-    for (const group of groups) for (const setting of group.settings ?? []) show(rows.get(setting.key), setting);
     for (const link of groupLinks) link.hidden = !code.available();
     if (!groups.length) state.empty("No settings reported");
     else state.hide();
@@ -479,26 +624,59 @@ export function createSettings(panel, { code = null } = {}) {
       if (hasData) setText(updated, `Not updated: ${error.message}`);
       else state.error(error.message, () => load());
     }
-    if (hasData && wanted) {
-      goToGroup(wanted);
-      wanted = "";
+    arrive();
+  }
+
+  // ---- addresses ----
+
+  function arrive() {
+    if (!hasData || !wanted) return;
+    const name = wanted;
+    wanted = "";
+    goTo(name);
+  }
+
+  /** Opens the sub-tab with the group of that name or the setting of that key, scrolls to it and marks a setting. */
+  function goTo(name) {
+    const row = rows.get(name.toUpperCase());
+    const card = row?.card ?? tabs.flatMap((tab) => tab.cards).find((own) => own.name === name);
+    if (!card) {
+      search.value = name; // so the page says that there is none
+      applyFilter();
+      return;
     }
+    openTab(card.tab.id);
+    (row?.node ?? card.node).scrollIntoView({ block: "start" });
+    (row?.title ?? card.title).focus({ preventScroll: true });
+    clearTimeout(foundTimer);
+    found?.classList.remove("is-found");
+    found = row?.node ?? null;
+    found?.classList.add("is-found");
+    if (found) foundTimer = setTimeout(() => found.classList.remove("is-found"), FOUND_MS);
   }
 
-  function goToGroup(name) {
-    const group = [...groupsNode.children].find((node) => node.dataset.name === name) ?? rows.get(name)?.node.closest(".group");
-    if (!group) return;
-    if (group.hidden || (name === ASSISTANCE && (search.value || changedOnly.checked))) clearFilter();
-    group.scrollIntoView({ block: "start" });
-    group.querySelector(".group-title").focus({ preventScroll: true });
+  /** The part of the address after "#settings/": "" for the first sub-tab, a sub-tab's id, or a setting's key. */
+  function go(place) {
+    if (place && !ALL_TABS.some((tab) => tab.id === place)) wanted = place;
+    else {
+      openTab(place || (tabs[0] ?? SETTINGS_TABS[0]).id);
+      if (strip.getBoundingClientRect().top < 0) panel.scrollIntoView({ block: "start" });
+    }
+    arrive();
   }
 
-  /** Shows the group named `name`, or the one with the setting of that key: switches to the Settings tab (its show() loads the page), then scrolls to it. */
+  /** Switches to the Settings tab at a sub-tab (its id), a group (its name) or a setting (its key). */
   function reveal(name) {
-    wanted = name;
-    if (location.hash === "#settings") load(true);
-    else location.hash = "settings";
+    let place = name;
+    if (!isKey(name) && !ALL_TABS.some((tab) => tab.id === name)) {
+      place = tabOf(name).id;
+      wanted = name;
+    }
+    if (location.hash === `#settings/${place}`) {
+      go(place);
+      load(true);
+    } else location.hash = `settings/${place}`;
   }
 
-  return { show: () => load(), hide() {}, reveal };
+  return { show: () => load(), hide() {}, reveal, go, address };
 }

@@ -3,6 +3,9 @@ _GROUPS): every input type, select choices, number ranges that `config set` and 
 
 from __future__ import annotations
 
+import json
+import re
+
 import pytest
 
 from qwen_proxy import cli, settings_store
@@ -268,6 +271,14 @@ def test_every_setting_sits_in_one_described_group():
                                                             "QWEN_PROXY_ROLLOVER"]
     moving = next(g for g in groups if g["name"] == "Accounts")
     assert [row["key"] for row in moving["settings"]] == [*(k for k in SPECS_BY_KEY if k.startswith("QWEN_PROXY_ROTATE")), "QWEN_PROXY_HANDOFF"]
+
+
+def test_every_group_has_a_sub_tab_of_its_own_on_the_page():
+    """A group settings.js does not name would land under "Other": put a new one into its SETTINGS_TABS."""
+    page = (dashboard.UI_DIR / "assets" / "settings.js").read_text(encoding="utf-8")
+    tabs = page.split("SETTINGS_TABS = [", 1)[1].split("\n];", 1)[0]
+    listed = [name for groups in re.findall(r"groups: (\[.*?\])", tabs) for name in json.loads(groups)]
+    assert sorted(listed) == sorted(name for name, _, _ in dashboard._GROUPS)
 
 
 def test_rollover_is_a_select_of_summary_and_full_that_applies_live():

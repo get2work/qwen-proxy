@@ -14,7 +14,7 @@ import { createAccounts } from "./accounts.js";
 import { createProjects } from "./projects.js";
 import { createChats } from "./chats.js";
 import { createMcp } from "./mcp.js";
-import { createSettings } from "./settings.js";
+import { createSettings, SETTINGS_TABS } from "./settings.js";
 import { createModels } from "./models.js";
 import { initTheme, openAppearance, toggleMode } from "./theme.js";
 import { initPalette, register } from "./palette.js";
@@ -279,15 +279,16 @@ const tabs = {
   settings: createSettings(panels.settings, { code }),
 };
 
-/** `account`: the added one whose verification page it is. */
-function select(id, { focus = false, account = null } = {}) {
+/** `account`: the added one whose verification page it is. `place`: what the address names inside the tab (Settings). */
+function select(id, { focus = false, account = null, place = null } = {}) {
   const verifying = id === "verify";
   if (!verifying && !TABS.includes(id)) id = "status";
   const other = verifying && account !== opened;
   opened = verifying ? account : null;
   if (verifying) captchas.choose(account);
-  const hash = opened ? `${id}/${opened}` : id;
+  const hash = opened ? `${id}/${opened}` : id !== "settings" ? id : place === null ? tabs.settings.address() : location.hash.slice(1);
   if (id === current) {
+    if (id === "settings" && place !== null) tabs.settings.go(place);
     if (!other) return;
     if (location.hash.slice(1) !== hash) history.replaceState(null, "", `#${hash}`);
     if (lastHealth) updateCaptchas(lastHealth);
@@ -329,6 +330,7 @@ function select(id, { focus = false, account = null } = {}) {
   // replaceState, unlike back/forward, does not fire hashchange.
   if (verifying || leaving) syncDashboard();
   document.title = `${verifying ? "Verification" : $(`tab-${id}`).dataset.label} · qwen-proxy`;
+  if (id === "settings" && place !== null) tabs.settings.go(place);
   if (!document.hidden) tabs[id].show();
   heartbeat.now();
 }
@@ -347,10 +349,10 @@ tabButtons.forEach((button, index) => {
   });
 });
 
-/** The tab in the address, and in "#verify/<id>" the account. */
+/** The tab in the address, in "#verify/<id>" the account, and in "#settings/<place>" a sub-tab or a setting. */
 function route() {
-  const [id, account] = location.hash.slice(1).split("/");
-  select(id, { account: account || null });
+  const [id, rest = ""] = location.hash.slice(1).split("/");
+  select(id, { account: rest || null, place: rest });
 }
 
 window.addEventListener("hashchange", route);
@@ -384,6 +386,9 @@ TABS.forEach((id, index) => register({
   keywords: id === "status" ? "status health checks" : id === "chats" ? "history prune delete" : id === "accounts" ? "accounts groups rotation login" : id,
   run: () => select(id, { focus: true }),
 }));
+for (const { id, name, groups } of SETTINGS_TABS) {
+  register({ id: `settings-${id}`, group: "Settings", label: `Settings: ${name}`, iconName: "settings", keywords: groups.join(" "), run: () => openSettings(id) });
+}
 register({ id: "mode", group: "Appearance", label: "Switch between light and dark", iconName: "moon", keywords: "theme dark light mode", run: toggleMode });
 register({ id: "system", group: "Appearance", label: "Follow the system's light or dark setting", iconName: "monitor", keywords: "theme mode auto", run: () => window.qpTheme.setMode("system") });
 register({ id: "appearance", group: "Appearance", label: "Appearance and accent colour", iconName: "palette", keywords: "theme accent colour color", run: openAppearance });
