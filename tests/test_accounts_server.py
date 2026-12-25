@@ -16,6 +16,7 @@ from aiohttp import web
 from account_fakes import (
     CODE_A,
     CODE_B,
+    HANGS,
     ID_A,
     ID_B,
     LoginChrome,
@@ -29,7 +30,7 @@ from account_fakes import (
 )
 from code_fakes import FakeQwenCode, json_of
 from fakes import REFUSED
-from qwen_proxy import accounts, cdp
+from qwen_proxy import accounts, cdp, relogin
 from qwen_proxy.account_runtime import DEFAULT_WEB, RUNTIMES
 from qwen_proxy.accounts import Group
 from qwen_proxy.client import QwenClient
@@ -287,6 +288,19 @@ async def test_a_refused_login_reaches_the_client_without_naming_it(world):
     world.a.tab().token = None
     refused(await ask(world.http, "work"), 401, "account_not_signed_in")
     assert sent(world) == (0, 1, 0)
+
+
+async def test_a_login_check_that_hangs_sends_nothing_and_is_repeated_at_the_next_request(world, monkeypatch):
+    world.a.tab().says = HANGS
+    with monkeypatch.context() as short:
+        short.setattr(relogin, "_ASK_TIMEOUT", 0.1)
+        for _ in range(2):
+            asked = world.a.asked()
+            message = refused(await ask(world.http, "work"), 503, "account_login_unchecked")
+            assert "Qwen did not say who is signed in (no answer)" in message and world.a.asked() > asked
+    assert sent(world) == (0, 0, 0) and world.a.created == []
+    world.a.tab().says = None
+    assert (await ask(world.http, "work")).status_code == 200 and sent(world) == (0, 1, 0)
 
 
 @pytest.mark.parametrize(("says", "status", "code", "signed_in", "words"), [

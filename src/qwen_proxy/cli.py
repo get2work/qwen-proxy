@@ -1,5 +1,5 @@
-"""The qwen-proxy command: serve (default), config, mcp, warmup, accounts, chats, doctor, usage, update, code, tray,
-notify-test.
+"""The qwen-proxy command: serve (default), config, mcp, warmup, accounts, chats, doctor, usage, update, live-check,
+code, tray, notify-test.
 
 Public API: main, pick_port, settings_from_args.
 
@@ -21,7 +21,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
@@ -48,7 +48,8 @@ SERVER_APP = "qwen_proxy.server.app:app"
 STOP_REPLIES_SECONDS = 2  # under the tray: replies still running at a stop get this long (tray_process._STOP_TIMEOUT)
 PORT_SEARCH = 100
 FIRST_ACCOUNT_PORT = 9223  # 9222 is the default account's Chrome
-_COMMANDS = ("serve", "config", "mcp", "warmup", "accounts", "chats", "doctor", "usage", "update", "code", "tray", "notify-test")
+_COMMANDS = ("serve", "config", "mcp", "warmup", "accounts", "chats", "doctor", "usage", "update", "live-check", "code", "tray",
+             "notify-test")
 _LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "trace")
 
 
@@ -239,8 +240,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ureset = usub.add_parser("reset", help="use a reset card: restores the weekly Agent limit only (asks first)")
     ureset.add_argument("grant_id", nargs="?", metavar="GRANT_ID", help="the card to use (default: the only one)")
     ureset.add_argument("--yes", "-y", action="store_true", help="use it without asking")
-    update = sub.add_parser("update", help="is a newer qwen-proxy on GitHub? prints the pip command (never updates)")
+    update = sub.add_parser("update", help="is a newer qwen-proxy on GitHub? prints the command that updates it (installs nothing)")
     update.add_argument("--check", action="store_true", help="ask GitHub now")
+    sub.add_parser("live-check", add_help=False,  # live_check has the parser
+                   help="lead you through trying two real Qwen accounts (docs/LIVE_TEST.md)")
+
     code = sub.add_parser("code", help="the Qwen Code login of the code route (api.qwen.ai, weekly Agent limit)")
     cosub = code.add_subparsers(dest="action", metavar="{login,status,logout}", required=True)
     clogin = cosub.add_parser("login", help="log in with Qwen Code's device flow (approve the code in a browser)")
@@ -960,7 +964,36 @@ def _accounts_open(account: BrowserAccount) -> int:
     code = asyncio.run(warmup(get_settings(), account))
     if code:
         _err(f"the account is added; try again with: qwen-proxy accounts login {account.id}")
-    return code
+        return code
+    return _accounts_wait(account) if _isatty() else 0
+
+
+def _accounts_wait(account: BrowserAccount) -> int:
+    """Until Qwen confirmed the sign-in, by the check that the server makes before it uses the account."""
+    from . import accounts
+    from .errors import AccountError
+    from .warmup import LOGIN_WAIT, wait_for_login
+
+    again = f"The account is kept; `qwen-proxy accounts login {account.id}` checks its sign-in again"
+    print(f"Waiting for the sign-in, at most {LOGIN_WAIT / 60:g} minutes. Ctrl+C stops the waiting and keeps the account.", flush=True)
+    try:
+        login = asyncio.run(wait_for_login(account))
+    except KeyboardInterrupt:
+        print(f"\nStopped waiting. {again}.")
+        return 130
+    if login.email is None:
+        _err(f"not confirmed: {login.problem}. {again}.")
+        return 1
+    try:
+        accounts.check_login(account, login.email)
+    except AccountError as exc:
+        _err(f"error: {exc.message}")
+        return 1
+    print(f"Qwen confirmed the sign-in of account {account.label}. Leave that window open.")
+    with suppress(ConfigError):
+        if accounts.known_login(accounts.DEFAULT) is None:
+            print("note: whether the default account has another login is checked when the server uses both")
+    return 0
 
 
 def _code_auth(account: CodeAccount):
@@ -1355,7 +1388,7 @@ async def _doctor_report(settings: Settings) -> int:
     if settings.update_check:
         status = await UPDATES.check(settings)
         say(True if status["behind"] == 0 else None,
-            UPDATES.summary() + (f"; update with: {status['command']}" if status["behind"] else ""))
+            UPDATES.summary() + ("; `qwen-proxy update` says how to update" if status["behind"] else ""))
     else:
         say(None, "update check: off (QWEN_PROXY_UPDATE_CHECK=off)")
     _, key = _login_of(settings)
@@ -1598,7 +1631,9 @@ async def _usage_reset(args: argparse.Namespace, state, transport, token: str | 
 
 
 def _update(args: argparse.Namespace) -> int:
-    from .updates import UPDATES
+    from importlib.util import find_spec
+
+    from .updates import UPDATES, parse_repo, python_here, update_command
 
     settings = settings_from_args(args)
     set_settings(settings)
@@ -1615,8 +1650,23 @@ def _update(args: argparse.Namespace) -> int:
         print(f"latest     {latest['short']}  {latest.get('date') or ''}  {latest.get('message') or ''}".rstrip())
     if settings.update_check:
         print(f"status     {UPDATES.summary()}")
-    print(f"to update  {status['command']}")
+    # Not status["command"], which /health and the dashboard show: it has no path in it, and its "python" can be another one.
+    lines = [update_command(parse_repo(status["repo"]), python_here())]
+    if find_spec("pip") is None:  # as in an environment made by uv
+        lines.insert(0, f"{python_here()} -m ensurepip")
+    print(f"\nNothing was installed. To update, stop qwen-proxy, copy and run {'this line' if len(lines) == 1 else 'these lines, one by one'}"
+          f"{' in PowerShell' if sys.platform == 'win32' else ''}, then start qwen-proxy again:\n")
+    print("\n".join(lines))
     return 0
+
+
+def _live_check(argv: list[str]) -> int:
+    from .live_check import main as check
+
+    try:
+        return check(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
 
 
 # ---------------------------------------------------------------------------
@@ -1725,7 +1775,10 @@ def _tray(args: argparse.Namespace) -> int:
 
 
 def _split_command(argv: list[str]) -> tuple[list[str], list[str] | None]:
-    """Split ``mcp add NAME -- CMD ARGS`` so the server's own flags never reach argparse."""
+    """Take out what argparse must not see: the server's own flags in ``mcp add NAME -- CMD ARGS``, and all that follows
+    ``live-check``."""
+    if argv and argv[0] == "live-check":
+        return argv[:1], argv[1:]
     if argv and argv[0] == "mcp" and "--" in argv:
         index = argv.index("--")
         return argv[:index], argv[index + 1:]
@@ -1764,6 +1817,8 @@ def main(argv: list[str] | None = None) -> int:
             return _usage(args)
         if args.command == "update":
             return _update(args)
+        if args.command == "live-check":
+            return _live_check(command or [])
         if args.command == "code":
             return _code(args)
         if args.command == "notify-test":

@@ -13,6 +13,7 @@ import pytest
 
 from account_fakes import (
     CODE_A,
+    HANGS,
     ID_A,
     ID_B,
     LoginChrome,
@@ -41,6 +42,7 @@ from qwen_proxy.errors import (
     QuotaExhausted,
     QwenBlocked,
     UpstreamStalled,
+    UpstreamTimeout,
     WrongLogin,
 )
 from qwen_proxy.projects import ProjectRef
@@ -504,6 +506,32 @@ async def test_a_failed_look_at_the_default_login_never_fails_its_request(browse
     assert await browsers.default.logged_in() is True
     assert await browsers.default.fetch_json("/api/v2/x") == {"ok": 1}
     with pytest.raises(ConnectionLost):                                  # an added account is not used unchecked
+        await browsers.ta.logged_in()
+
+
+async def test_a_check_that_hangs_never_fails_the_default_accounts_request(browsers, monkeypatch, caplog):
+    s = browsers
+    monkeypatch.setattr(relogin, "_ASK_TIMEOUT", 0.1)
+    s.main.tab().says = HANGS
+    for _ in range(2):
+        assert await s.default.fetch_json("/api/v2/x") == {"ok": 1}
+        assert await s.default.logged_in() is True
+    assert s.main.asked() == 1                                           # not again for this token
+    [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "default account: Qwen did not say who is signed in (no answer)" in warning
+
+
+async def test_a_tab_that_hangs_at_the_check_is_left_to_the_default_accounts_request(browsers, monkeypatch):
+    real = BrowserTransport._call
+
+    async def call(self, page, name, args=None, *, timeout=30):
+        if name == "token":
+            raise UpstreamTimeout("Runtime.evaluate: no DevTools reply within 30 s")
+        return await real(self, page, name, args, timeout=timeout)
+
+    monkeypatch.setattr(BrowserTransport, "_call", call)
+    assert await browsers.default.logged_in() is True
+    with pytest.raises(UpstreamTimeout):
         await browsers.ta.logged_in()
 
 

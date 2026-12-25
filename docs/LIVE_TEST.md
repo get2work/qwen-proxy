@@ -29,19 +29,36 @@ Moving between [several accounts](ACCOUNTS.md) has only been tested with a prete
 
 ## Part 1: Get ready
 
-**On Windows,** use PowerShell, write `python` instead of `python3`, and activate with `& $HOME\qwen-proxy-venv\Scripts\Activate.ps1`.
+The commands are the same on a Mac (in Terminal) and on Windows (in PowerShell). Type `qwen-proxy` the way you always start it.
 
-1. Quit qwen-proxy and update it. The checks come with it:
+1. **Quit qwen-proxy:** press Ctrl+C in its window, or choose **Quit Qwen Proxy** in the menu bar or notification area app.
+2. **Update it.** The checks come with the update. Type:
 
    ```sh
-   source ~/qwen-proxy-venv/bin/activate
-   python3 -m pip install --force-reinstall --no-deps "qwen-proxy[mcp] @ git+https://github.com/get2work/qwen-proxy.git"
+   qwen-proxy update
    ```
 
-   If you installed it in another folder, use that one in the first line.
+   This installs nothing yet. It prints a long line that ends with `qwen-proxy.git"`. Copy that whole line, paste it into the same window and press Enter. Wait until it is done. (If `to update` stands in front of `python -m pip` in it, see below.)
 
-2. Start qwen-proxy as usual, and look at the address it shows, normally `http://127.0.0.1:8090`. If it is another one, add `--url http://127.0.0.1:NUMBER` to every check.
-3. Open a second Terminal window for the checks, and type the first line (`source ...`) there too.
+   In the app you can choose **Check for Updates** and then **Install Update...** instead. Then it starts again by itself.
+3. **Start qwen-proxy again** as usual, and look at the address it shows, normally `http://127.0.0.1:8090`. If it is another one, add `--url http://127.0.0.1:NUMBER` to every check.
+4. **Open a second window** for the checks.
+
+### If it prints `to update` and `python -m pip`
+
+Then your qwen-proxy is still an old version. Its line looks like this:
+
+```
+to update  python -m pip install --force-reinstall --no-deps "qwen-proxy[mcp] @ git+https://github.com/get2work/qwen-proxy.git"
+```
+
+The words `to update` are not part of the command, and the command only works with the right Python. You need this once:
+
+- **On a Mac:**
+  1. Type `command -v qwen-proxy`. It shows where qwen-proxy is: a path that ends with `/qwen-proxy`. If there is an `=` in it, the path is what comes after that.
+  2. Type `head -1`, a space and that path. It shows `#!` and another path. That is the right Python.
+  3. Type that second path without the `#!`, then a space. Behind it, paste the end of the line that `qwen-proxy update` printed, from `-m pip` on. So `to update  python` is left out. Then press Enter.
+- **On Windows,** activate the environment that you installed qwen-proxy in, for example with `& $HOME\qwen-proxy-venv\Scripts\Activate.ps1`. Then run the line from `python` on, without `to update`.
 
 ## Part 2: Add the second account
 
@@ -51,7 +68,7 @@ Moving between [several accounts](ACCOUNTS.md) has only been tested with a prete
    qwen-proxy accounts add browser spare
    ```
 
-2. A new Chrome window opens. Sign in to chat.qwen.ai there **with the second account**. Take care that it is the right one: the first login that qwen-proxy sees there stays that account's.
+2. A new Chrome window opens. Sign in to chat.qwen.ai there **with the second account**. Take care that it is the right one: the first login that qwen-proxy sees there stays that account's. The Terminal waits and tells you when Qwen has confirmed it. Leave that Chrome window open.
 3. Put both accounts into one group, account 1 first:
 
    ```sh
@@ -71,7 +88,7 @@ After each one, copy everything between `copy from here` and `to here` and send 
 ### Step 1: Is everything ready
 
 ```sh
-python3 -m qwen_proxy.live_check look
+qwen-proxy live-check look
 ```
 
 **You should see** that one group holds both accounts. `signed in: not known` for account 2 is fine.
@@ -79,18 +96,20 @@ python3 -m qwen_proxy.live_check look
 ### Step 2: The Chrome windows
 
 ```sh
-python3 -m qwen_proxy.live_check chrome
+qwen-proxy live-check chrome
 ```
 
 It tells you what to click. For each thing you can type `s` to skip it.
 
 - **You should see** the window of account 2 come to the front, not your own Chrome.
+- **All three Chromes have the same icon.** Your own is the one with your tabs and bookmarks. Those of qwen-proxy show only chat.qwen.ai.
+- **When it asks you to quit your own Chrome,** press Cmd+Q on a Mac. Closing the window is not enough there. If it still runs, the check says so and you can try again.
 - **macOS may ask** whether the Terminal may control "System Events". Allow it, start the check again, and tell us that it asked. qwen-proxy itself may ask once more later.
 
 ### Step 3: Both accounts answer
 
 ```sh
-python3 -m qwen_proxy.live_check all
+qwen-proxy live-check all
 ```
 
 It does `look`, `accounts`, `side-by-side` and `followup`. **You should see** `PASSED` four times. If a captcha appears, solve it in the window that shows it, and tell us about it.
@@ -98,7 +117,7 @@ It does `look`, `accounts`, `side-by-side` and `followup`. **You should see** `P
 ### Step 4: A restart
 
 ```sh
-python3 -m qwen_proxy.live_check restart
+qwen-proxy live-check restart
 ```
 
 In the middle it asks you to quit qwen-proxy, close account 2's Chrome and start qwen-proxy again. **You should see** account 2's Chrome open by itself, already signed in. That the conversation goes on in a new chat after a restart is normal.
@@ -108,7 +127,7 @@ In the middle it asks you to quit qwen-proxy, close account 2's Chrome and start
 **Close your coding tools and other programs that use qwen-proxy first.** For a few minutes this check has you switch moving on, and that counts for everything that uses qwen-proxy: other conversations could go to account 2 as well. Open them again when the check says that the settings are back.
 
 ```sh
-python3 -m qwen_proxy.live_check move
+qwen-proxy live-check move
 ```
 
 qwen-proxy has no pretend limit. This check starts a conversation on account 2 and then lets it go back to account 1. That is a real move, only for another reason than a limit.
@@ -122,7 +141,7 @@ qwen-proxy has no pretend limit. This check starts a conversation on account 2 a
 ### Step 6: Sound and phone
 
 ```sh
-python3 -m qwen_proxy.live_check alerts
+qwen-proxy live-check alerts
 ```
 
 Without phone alerts it only tests the sound. **You should see** `CAPTCHA test` on the phone. That test alert opens no page of an account, so the check shows you the address that a real one would open.
@@ -140,7 +159,7 @@ qwen-proxy accounts group use main default spare spare-code
 **The approval page must open in account 2's Chrome and show the second login.** If not, do not approve it, and tell us. If nothing opens, copy the printed link into account 2's Chrome. Then:
 
 ```sh
-python3 -m qwen_proxy.live_check code
+qwen-proxy live-check code
 ```
 
 **You should see** both logins answer. The move itself can only be tried when login 1 has less of its week left than login 2.
@@ -150,7 +169,7 @@ python3 -m qwen_proxy.live_check code
 Close other programs that use qwen-proxy, as in step 5.
 
 ```sh
-python3 -m qwen_proxy.live_check summary
+qwen-proxy live-check summary
 ```
 
 A very long conversation does not fit into a new chat, so the new account first writes a summary. This check sends a made-up conversation of about 100,000 characters to account 2 and counts how many of its ten decisions survive.
@@ -170,7 +189,7 @@ qwen-proxy config set QWEN_PROXY_ROTATE_CAPTCHA wait
 Restart qwen-proxy after that. When one of the things below happened, run this **before you restart qwen-proxy again**, because it then forgets most of it:
 
 ```sh
-python3 -m qwen_proxy.live_check happened
+qwen-proxy live-check happened
 ```
 
 | What happens | What you should see |
@@ -190,7 +209,7 @@ Leave out what you did not do.
 1. Start qwen-proxy, then:
 
    ```sh
-   python3 -m qwen_proxy.live_check undo
+   qwen-proxy live-check undo
    ```
 
    The check `undo` says which settings are still different, and lists the address of every test chat in both accounts, whatever your chats are named. Delete those chats at Qwen by hand. **Go by the addresses, not by the names:** summaries of your own moved conversations are called `Handoff summary` too. It also reminds you of the project `live-check`. If you stopped `summary` halfway, a `Handoff summary` chat from that time can be missing in the list: look for it in both accounts.
@@ -229,13 +248,16 @@ The other files there are for the checks themselves. Do not send those either.
 
 | It says | Do this |
 |---|---|
-| `No module named 'qwen_proxy'` or `'qwen_proxy.live_check'` | This Python is not the one that has the new qwen-proxy. On a Mac, `head -1 "$(command -v qwen-proxy)"` shows the right one after `#!`: write that path instead of `python3`, in part 1 too. On Windows, activate the environment first (part 1) |
-| `no such file or directory` after `source ...` | You installed qwen-proxy without that folder. Leave this line out |
+| `invalid choice: 'live-check'` | qwen-proxy is still the old version. Do the update in part 1 |
+| `command not found: qwen-proxy`, or that it `is not recognized` | Activate the environment that you installed it in, in every new window: `source ~/qwen-proxy-venv/bin/activate` on a Mac, `& $HOME\qwen-proxy-venv\Scripts\Activate.ps1` on Windows. If you chose another folder, use that one |
+| `No module named pip` during the update | Run the same Python with `-m ensurepip`, then the update line again |
+| `are not the same version` | Quit qwen-proxy and start it again. If it stays, two versions are installed: tell us |
 | `nothing answers at the proxy's address` | Start qwen-proxy. If it shows another address, use `--url` |
 | `Another live check runs already` | Finish it, or press Ctrl+C in its window |
 | `has no Accounts page` | Update qwen-proxy (part 1) and restart it |
 | `needs a second account`, `no group holds both` | Part 2 |
 | `is not signed in` | `qwen-proxy accounts login spare`, or `qwen-proxy warmup` for account 1 |
+| `gave no usable answer to the question who is signed in` | Your sign-in is not to blame. Try again in a few minutes. If it stays, update qwen-proxy (part 1) and tell us |
 | `is already at Qwen's chat limit` | Wait until the time it gives. Nothing was sent |
 | `has a captcha or a block open now` | Solve it in that account's Chrome, or wait. Do not keep trying |
 | `sends turns to Qwen Code first` | Do what it says, and change it back afterwards |

@@ -59,6 +59,8 @@ You need Python 3.10 or newer, Chrome (or Chromium, Edge, Brave) and one Qwen lo
 
 If you use the menu bar app, install it from the same environment ([how](../README.md#menu-bar-and-notification-area)) and restart it after a `config set`.
 
+In a new Terminal window, type the `source` line again first, or `qwen-proxy` is not found. To update later, see [Updates](../README.md#updates).
+
 ### Windows
 
 The same steps, in PowerShell:
@@ -83,6 +85,8 @@ The same steps, in PowerShell:
 
 5. `qwen-proxy config set QWEN_PROXY_ROTATE 1`, then start `qwen-proxy` (restart it if it runs).
 
+In a new PowerShell window, type the `Activate.ps1` line again first.
+
 ### Qwen Code accounts
 
 Only if you use the [Qwen Code route](../README.md#qwen-code-route):
@@ -99,9 +103,9 @@ qwen-proxy accounts login spare-code      # Qwen Code's device login, approved i
 | Command | What it does |
 |---|---|
 | `accounts list` | Every account, its id, and where its login is kept |
-| `accounts add browser LABEL` | A free DevTools port and a new profile folder, then Chrome to sign in. `--profile PATH`, `--port N`, `--no-open` |
+| `accounts add browser LABEL` | A free DevTools port and a new profile folder, then Chrome to sign in. In a terminal it waits, at most 10 minutes, until Qwen confirms the sign-in; Ctrl+C stops the waiting and keeps the account. `--profile PATH`, `--port N`, `--no-open` |
 | `accounts add code LABEL` | A Qwen Code account. `--link ACCOUNT`, `--credentials PATH` |
-| `accounts login ID` | Opens the account's Chrome, or runs the device login. `--no-browser` only prints the link |
+| `accounts login ID` | Opens the account's Chrome and waits in the same way, or runs the device login. `--no-browser` only prints the link |
 | `accounts rename ID LABEL` | The id stays the same |
 | `accounts enable ID`, `accounts disable ID` | A disabled account refuses requests |
 | `accounts group ...` | Which accounts a project uses: see [Groups](#groups) |

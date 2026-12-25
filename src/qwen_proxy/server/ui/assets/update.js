@@ -55,7 +55,7 @@ export function createUpdate(slot) {
     const node = el("div", { class: "update-details" }, kv,
       el("div", { class: "update-command-row" }, command, copyButton, copyNote),
       el("div", { class: "toolbar" }, checkButton, checkNote),
-      el("p", { class: "inline-note", text: "qwen-proxy never updates itself. Run the command, then restart qwen-proxy." }));
+      el("p", { class: "inline-note", text: "qwen-proxy never updates itself. Run the command with the Python that qwen-proxy is installed in, then restart qwen-proxy. In a terminal, `qwen-proxy update` prints it with the full path of that Python." }));
 
     function render() {
       const mine = data?.installed;

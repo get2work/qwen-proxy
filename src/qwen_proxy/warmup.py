@@ -1,24 +1,25 @@
 """Qwen-proxy warmup: open Chrome for login/captcha.
 
-Public API: warmup.
+Public API: warmup, wait_for_login, LOGIN_WAIT.
 
 Starts Chrome with the configured profile or attaches to an existing browser.
 Makes sure a chat.qwen.ai tab is open so the user can log in or finish a
 captcha before the first request needs it. An added account's Chrome (its own
-profile and port) opens the same way.
+profile and port) opens the same way, and :func:`wait_for_login` sees when somebody signed in there.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 import time
 from typing import TYPE_CHECKING
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 
-from .contracts import QWEN_BASE_URL
+from .contracts import QWEN_BASE_URL, Login
 from .errors import TransportError
 from .settings import Settings
 
@@ -26,6 +27,8 @@ if TYPE_CHECKING:
     from .accounts import BrowserAccount
 
 _LAUNCH_WAIT = 20.0
+LOGIN_WAIT = 600.0
+_LOOK_EVERY, _ASK_EVERY = 2.0, 10.0  # s: for a token in the tab; Qwen, about a token it did not confirm
 
 
 async def _open_qwen_tab(port: int) -> None:
@@ -60,7 +63,7 @@ async def warmup(settings: Settings, account: BrowserAccount | None = None) -> i
         try:
             profile = profile_path(settings.browser_profile) if account is None else account.path
             await launch_chrome(
-                port=port, profile=profile, headless=False, executable=settings.browser_choice,
+                port=port, profile=profile, headless=False, executable=settings.browser_choice, own_session=account is not None,
             )
         except (OSError, TransportError) as exc:
             print(f"error: could not start the browser: {exc} (QWEN_PROXY_BROWSER_PATH or --browser picks it)",
@@ -81,3 +84,38 @@ async def warmup(settings: Settings, account: BrowserAccount | None = None) -> i
         f"with the Qwen login that account {account.label} is for: the first one the proxy sees there stays its login")
     print(f"Log in at {QWEN_BASE_URL}/ in that window (and finish any captcha), {then}.")
     return 0
+
+
+async def _qwen_tab(port: int) -> dict | None:
+    """An open chat.qwen.ai tab. Never a new one: during a sign-in the only tab can be at Google."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.get(f"http://127.0.0.1:{port}/json/list") as resp:
+                targets = await resp.json(content_type=None)
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        return None
+    return next((t for t in (targets if isinstance(targets, list) else []) if t.get("type") == "page" and t.get("webSocketDebuggerUrl")
+                 and urlsplit(t.get("url", "")).hostname == urlsplit(QWEN_BASE_URL).hostname), None)
+
+
+async def wait_for_login(account: BrowserAccount) -> Login:
+    """The login in ``account``'s Chrome once Qwen names it; else the last answer, after :data:`LOGIN_WAIT` s or when that
+    Chrome was closed."""
+    from .cdp import CDPPage, probe
+    from .relogin import whose_login
+
+    login, deadline = Login("none"), time.monotonic() + LOGIN_WAIT
+    while True:
+        tab = await _qwen_tab(account.port)
+        if tab is not None:
+            with contextlib.suppress(TransportError):  # the tab was closed or goes to another page
+                page = await CDPPage.connect(tab["webSocketDebuggerUrl"], _target=tab)
+                try:
+                    login = await whose_login(page)
+                finally:
+                    await page.close()
+        elif not await probe(account.port):
+            return login
+        if login.email or time.monotonic() > deadline:
+            return login
+        await asyncio.sleep(_LOOK_EVERY if login.state == "none" else _ASK_EVERY)

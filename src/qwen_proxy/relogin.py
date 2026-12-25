@@ -40,7 +40,7 @@ from .captcha import visible_captcha
 from .cdp import CDPPage
 from .clocks import age_clock
 from .contracts import AUTHS_URL, QWEN_BASE_URL, Login, read_login
-from .errors import ConnectionLost, TransportError
+from .errors import ConnectionLost, TransportError, UpstreamTimeout
 from .front_window import FRONT
 from .settings import config_file_path, get_settings
 
@@ -63,6 +63,7 @@ _HAND_OFF_WAIT = 180.0   # for the person, as a captcha
 _BEEP_EVERY = 30.0
 _FOCUS_TIMEOUT = 5.0
 _POLL = 0.25
+_ASK_TIMEOUT = 15.0      # for Qwen's answer whose login it is; _AUTH_JS gives up a little earlier
 _KEEP_REFUSED = 20      # fingerprints kept in the state file
 _ROUNDS = 100_000       # PBKDF2 rounds of a fingerprint
 
@@ -141,7 +142,7 @@ _AUTH_JS = r"""(async () => {
     const r = await fetch(__URL__, {credentials: 'include', redirect: 'error', headers: {
       Authorization: 'Bearer ' + t, Accept: 'application/json', source: 'web', ...(v ? {Version: v[1]} : {}),
       Timezone: new Date().toString().replace(/\s*\(.*\)\s*$/, ''), 'X-Request-Id': crypto.randomUUID(),
-      'x-request-origin': location.origin}});
+      'x-request-origin': location.origin}, signal: AbortSignal.timeout(13000)});
     const d = await r.json().catch(() => null) || {};
     const u = d.data && typeof d.data === 'object' ? d.data : d;
     return {token: true, status: r.status, answer: {success: d.success, data: {id: !!u.id, email: u.email, code: u.code}}};
@@ -337,12 +338,12 @@ async def remember(page: CDPPage) -> None:
 
 
 async def whose_login(page: CDPPage) -> Login:
-    """The login in the tab, asked from Qwen with the page's token."""
+    """The login in the tab, asked from Qwen with the page's token. Of the errors only ConnectionLost gets out."""
     try:
-        value = await page.evaluate(_AUTH_JS, await_promise=True, timeout=15)
+        value = await page.evaluate(_AUTH_JS, await_promise=True, timeout=_ASK_TIMEOUT)
     except ConnectionLost:
         raise
-    except TransportError:
+    except (TransportError, UpstreamTimeout):
         value = None
     if not isinstance(value, dict):
         return Login("unknown")
@@ -418,7 +419,7 @@ async def _attempt(page: CDPPage, method: str, base: str, headless: bool, email:
                 raise _Stop(f"the login could not be confirmed: {login.problem}")
         except _Stop as stop:
             reason = stop.reason
-        except TransportError as exc:  # the browser went away or refused a command; never a secret in it
+        except (TransportError, UpstreamTimeout) as exc:  # the browser went away, hangs or refused a command; never a secret in it
             reason = f"the browser failed: {exc.message}"
         if reason is None:
             _seen(page, login)
@@ -449,7 +450,7 @@ async def _call(page: CDPPage, args: dict[str, Any]) -> Any:
         return await page.evaluate(_PAGE_JS.replace("__ARGS__", json.dumps(args)), await_promise=False, timeout=10)
     except ConnectionLost:
         raise
-    except TransportError:  # a navigation under the read
+    except (TransportError, UpstreamTimeout):  # a navigation under the read, or a page that hangs
         return None
 
 

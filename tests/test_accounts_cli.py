@@ -8,14 +8,16 @@ import asyncio
 import json
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
-from account_fakes import CODE_A, CODE_B, ID_A, ID_B, browser_account, code_account, configure, link
+from account_fakes import CODE_A, CODE_B, HANGS, ID_A, ID_B, LoginChrome, browser_account, code_account, configure, link
 from code_fakes import FakeQwenCode
-from qwen_proxy import accounts, cdp, cli, warmup
+from fakes import REFUSED
+from qwen_proxy import accounts, cdp, cli, relogin, warmup
 from qwen_proxy.accounts import BrowserAccount, CodeAccount, Group
 from qwen_proxy.chat_log import CHATS, ChatRecord
 from qwen_proxy.code import tab
@@ -37,7 +39,8 @@ def chrome(monkeypatch):
     async def probe(port=9222):
         return {"Browser": "Chrome"} if port in fake.running else None
 
-    async def launch(*, port, profile, headless, executable):
+    async def launch(*, port, profile, headless, executable, own_session):
+        assert own_session                                              # a Ctrl+C while it waits must not end this Chrome
         fake.launched.append({"port": port, "profile": profile, "headless": headless})
         fake.running.add(port)
         return object()
@@ -133,6 +136,92 @@ def test_a_broken_file_is_an_error_and_is_not_overwritten(capsys):
         assert run(*args) == 1
         assert "invalid JSON" in capsys.readouterr().err
     assert accounts.accounts_path().read_text(encoding="utf-8") == "{broken"
+
+
+# -- waiting for the sign-in -------------------------------------------------------------------
+
+
+@pytest.fixture
+async def signing_in(chrome, monkeypatch):
+    """Account "work", whose Chrome runs with a chat.qwen.ai tab that nobody is signed in to, in a terminal."""
+    monkeypatch.setattr(cli, "_isatty", lambda: True)
+    monkeypatch.setattr(warmup, "_LOOK_EVERY", 0.01)
+    monkeypatch.setattr(warmup, "_ASK_EVERY", 0.01)
+    async with LoginChrome("me") as real:
+        tab = real.add_tab("https://chat.qwen.ai/")
+        tab.token = None
+        chrome.running = {real.port}
+        [work] = configure(browser_account(ID_A, "work", real.port)).browser
+        yield SimpleNamespace(chrome=real, tab=tab, account=work)
+
+
+async def test_it_waits_until_qwen_names_the_login_and_opens_no_tab(signing_in, capsys):
+    s = signing_in
+    waiting = asyncio.create_task(asyncio.to_thread(run, "login", "work"))
+    while s.tab.asked < 3:
+        assert not waiting.done()
+        await asyncio.sleep(0.01)
+    s.tab.url = "https://accounts.google.com/signin?continue=https://chat.qwen.ai/"
+    await asyncio.sleep(0.1)
+    asked, s.tab.token = s.tab.asked, "SECRET-token"
+    await asyncio.sleep(0.1)
+    assert s.tab.asked <= asked + 1 and not waiting.done()                 # nothing is asked on a page of somebody else
+    s.tab.url = "https://chat.qwen.ai/"
+    assert await asyncio.wait_for(waiting, 10) == 0
+    out = capsys.readouterr()
+    assert "Waiting for the sign-in, at most 10 minutes" in out.out and "Qwen confirmed the sign-in of account work" in out.out
+    assert "default account has another login" in out.out and "@" not in out.out + out.err and "SECRET" not in out.out + out.err
+    assert accounts.known_login(ID_A) and s.chrome.new_tabs == 0
+
+
+async def test_a_sign_in_with_the_default_accounts_login_is_refused_as_the_server_does(signing_in, capsys):
+    signing_in.tab.token = "token"
+    accounts.note_default_login("me@example.com")
+    assert await asyncio.to_thread(run, "login", "work") == 1
+    out = capsys.readouterr()
+    assert "same Qwen login as the default account" in out.err and "confirmed" not in out.out and "@" not in out.err
+    assert accounts.known_login(ID_A) is None and accounts.load().find("work")
+
+
+@pytest.mark.parametrize(("token", "says", "why"), [
+    (None, None, "nobody is signed in"), ("t", (200, REFUSED), "Qwen says that the sign-in is no longer valid"), ("t", (502, {}), "Qwen did not say who is signed in (HTTP 502)"),
+    ("t", HANGS, "Qwen did not say who is signed in (no answer)")])
+async def test_without_a_confirmed_sign_in_it_ends_after_a_while_and_says_why(signing_in, monkeypatch, token, says, why, capsys):
+    monkeypatch.setattr(warmup, "LOGIN_WAIT", 0.5)
+    monkeypatch.setattr(relogin, "_ASK_TIMEOUT", 0.1 if says == HANGS else 15.0)
+    signing_in.tab.token, signing_in.tab.says = token, says
+    began = time.monotonic()
+    assert await asyncio.to_thread(run, "login", "work") == 1 and time.monotonic() - began < 5
+    err = capsys.readouterr().err
+    assert f"not confirmed: {why}" in err and f"The account is kept; `qwen-proxy accounts login {ID_A}`" in err
+    assert signing_in.tab.asked > 1 and accounts.known_login(ID_A) is None and accounts.load().find("work")
+
+
+async def test_it_does_not_wait_for_a_chrome_that_was_closed(signing_in, chrome):
+    chrome.running = set()
+    await signing_in.chrome.crash()
+    assert (await asyncio.wait_for(warmup.wait_for_login(signing_in.account), 5)).state == "none"
+
+
+async def test_without_a_terminal_it_does_not_wait(signing_in, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_isatty", lambda: False)
+    monkeypatch.setattr(warmup, "LOGIN_WAIT", 0.2)
+    assert await asyncio.to_thread(run, "login", "work") == 0
+    assert signing_in.tab.asked == 0 and "Waiting" not in capsys.readouterr().out
+
+
+def test_ctrl_c_ends_the_waiting_and_keeps_the_new_account(monkeypatch, capsys):
+    async def interrupted(account):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_isatty", lambda: True)
+    monkeypatch.setattr(warmup, "wait_for_login", interrupted)
+    try:
+        code = run("add", "browser", "work")
+    except KeyboardInterrupt:  # would end the whole test run
+        code = None
+    assert code == 130
+    assert "Stopped waiting. The account is kept" in capsys.readouterr().out and accounts.load().find("work")
 
 
 # -- remove ------------------------------------------------------------------------------------

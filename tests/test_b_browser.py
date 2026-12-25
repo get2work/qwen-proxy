@@ -334,7 +334,8 @@ class FakeChrome:
             async for msg in ws:
                 data = json.loads(msg.data)
                 result = tab.command(conn, data["method"], data.get("params") or {})
-                await ws.send_str(json.dumps({"id": data["id"], "result": result}))
+                if result is not None:  # None: the page hangs
+                    await ws.send_str(json.dumps({"id": data["id"], "result": result}))
         finally:
             tab.conns.remove(conn)
         return ws

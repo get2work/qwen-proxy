@@ -1,6 +1,7 @@
 """Checks of a running qwen-proxy with two real Qwen accounts, for the person at its computer (docs/LIVE_TEST.md).
 
-Public API: main, harmless, HARMLESS, OTHER, CHECKS. Started with ``python3 -m qwen_proxy.live_check CHECK``; nothing else imports it.
+Public API: main, harmless, HARMLESS, OTHER, CHECKS. Started with ``qwen-proxy live-check CHECK`` or
+``python -m qwen_proxy.live_check CHECK``; the server never imports it.
 
 It asks the running proxy over HTTP, as any program does, and asks the person before every step that sends something to Qwen. It
 changes no setting itself: it says what to click on the dashboard, looks whether that worked, and has it put back.
@@ -18,6 +19,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import hashlib
 import http.client
 import json
 import os
@@ -56,7 +58,6 @@ MARK = "qwen-proxy live check"  # every message of a person's turn begins with i
 PROJECT = "live-check"
 PLAN = ("look", "accounts", "side-by-side", "followup")  # what `all` does
 WINDOWS, MAC = sys.platform == "win32", sys.platform == "darwin"
-SELF = ("python" if WINDOWS else "python3") + " -m qwen_proxy.live_check"
 TERMS = ("Using several Qwen accounts to get past limits may break Qwen's terms. Qwen could restrict or close any of them, your main one "
          "included. Use a second account that you can afford to lose.")
 
@@ -86,6 +87,7 @@ CAPTCHAS = {
 }
 PROBLEMS = {
     "account_not_signed_in": "{who} is not signed in. `qwen-proxy accounts login NAME` opens its Chrome: sign in there",
+    "account_login_unchecked": "Qwen gave no usable answer to the question who is signed in on {who}; this is not your sign-in",
     "account_wrong_login": "{who} is signed in with a Qwen login that belongs to another account. Each account needs a login of its own",
     "account_disabled": "{who} is switched off. `qwen-proxy accounts enable NAME` switches it on",
     "unknown_account": "{who} is not known to the proxy. `qwen-proxy accounts list` shows the names",
@@ -97,6 +99,9 @@ PROBLEMS = {
 }
 LOG = re.compile(r"Qwen's (?:chat limit|limit for|daily file-upload limit is|file-upload limit)|the (?:Qwen Code )?turn (?:goes from|stays on)|"
                  r"captcha|the captcha in|accounts .* met a captcha|Handoff:|Chat rollover: |no browser on DevTools port|Qwen Code account ")
+
+# The program itself on a Mac, not one of its helpers (".../MacOS/Google Chrome Helper --type=...") and not Chrome Canary.
+MAIN_CHROME = re.compile(r"/Contents/MacOS/Google Chrome(?: (?:-|/|\w+:).*)?$")
 
 WORDS = """apple bank basket bell bird blanket boat bottle branch bread bridge brush bucket button candle carpet castle chair cherry clock
 cloud coffee copper cotton cradle curtain desk door drum eagle engine feather fence field finger flag flour forest garden glass hammer
@@ -132,6 +137,11 @@ def moment(text: Any) -> datetime | None:
     except ValueError:
         return None
     return found if 2020 <= found.year < 2100 else None
+
+
+def short(commit: Any) -> str:
+    """A git commit in 7 digits; nothing else gets through."""
+    return commit[:7] if isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit) else "not known"
 
 
 class Stop(Exception):
@@ -396,7 +406,7 @@ class Proxy:
 def ran(*command: str) -> str | None:
     """What a command of the system printed, or None when it failed."""
     try:
-        done = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout if done.returncode == 0 else None
@@ -528,10 +538,7 @@ class Kit:
         self.to_send, self.to_keep = self.out / f"send-this-{stamp}.txt", self.out / f"only-for-you-{stamp}.txt"
         self.state_file = self.out / "only-for-you-state.json"
         self.state: dict[str, Any] = {}
-        commit = updates.installed().commit or ""
-        self.head = (f"qwen-proxy live check, {time.strftime('%Y-%m-%d %H:%M')}, "
-                     f"{'Windows' if WINDOWS else 'Mac' if MAC else 'another system'}, Python {sys.version_info[0]}.{sys.version_info[1]}, "
-                     f"version {commit[:7] if re.fullmatch('[0-9a-f]{7,64}', commit) else 'not known'}")
+        self.began, self.own_version = time.strftime("%Y-%m-%d %H:%M"), short(updates.installed().commit)
 
     # -- what is kept between two starts ----------------------------------------------
 
@@ -548,10 +555,32 @@ class Kit:
         self.state.update(changes)
         _write_atomic(self.state_file, json.dumps(self.state, indent=1))
 
+    def logins(self) -> str | None:
+        """Which two accounts these are, and which Qwen logins they have now. That they are two logins was seen for these only."""
+        try:
+            pair = sorted((a.name, accounts.known_login(a.name)) for a in (self.account(1), self.account(2)))
+        except (ConfigError, Stop):
+            return None
+        return hashlib.sha256(json.dumps(pair).encode()).hexdigest()
+
     # -- what is known about the proxy ------------------------------------------------
 
     def look(self) -> None:
         self.health = self.proxy.health()
+
+    @property
+    def version(self) -> str:
+        """Of the running proxy, which an update does not change before a restart."""
+        found: Any = self.health
+        for name in ("update", "installed", "commit"):
+            found = found.get(name) if isinstance(found, dict) else None
+        return short(found)
+
+    @property
+    def head(self) -> str:
+        return (f"qwen-proxy live check, {self.began}, {'Windows' if WINDOWS else 'Mac' if MAC else 'another system'}, "
+                f"Python {sys.version_info[0]}.{sys.version_info[1]}, version {self.version}"
+                + (f", these checks are from {self.own_version}" if self.own_version != self.version else ""))
 
     def added(self) -> list[dict[str, Any]]:
         found = self.health.get("accounts")
@@ -627,7 +656,7 @@ class Kit:
         title = "{first}"
         with contextlib.suppress(Stop):
             title = str((self.settings().get("QWEN_PROXY_CHAT_TITLE") or {}).get("value"))
-        say("\n   `undo` lists the address of every chat that these checks make at Qwen, so that you can delete them." + (
+        say("\n   `qwen-proxy live-check undo` lists the address of every chat that these checks make at Qwen, so that you can delete them." + (
             f' Their names have "{MARK}" in them.' if "{first}" in title else
             " Your setting QWEN_PROXY_CHAT_TITLE gives them names that do not show where they come from."))
 
@@ -737,7 +766,8 @@ class Kit:
         which = ("the Chrome qwen-proxy has always used" if account.name == "default" else
                  f"the Chrome that opened when you added {account.label}")
         say(f"\n   Now look yourself, because only you can see which Qwen login really got the messages.\n"
-            f"   Go to {which}: that is the one of {who}. Open the address in a new tab there.")
+            f"   Go to {which}: that is the one of {who}. Open the address in a new tab there.\n"
+            "   Just say what you see: both y and n can be the right answer.")
         answered = []
         for chats, right in ((there, True), (gone, False)):
             for chat, word in chats:
@@ -750,7 +780,7 @@ class Kit:
                                 "the chat of {who} is NOT in the Chrome of {who}: another login may have got the message", who=who)
                 else:
                     if said is not None:
-                        self.keep(two_logins=not said)
+                        self.keep(two_logins=None if said else self.logins())
                     check.asked(None if said is None else not said, "the chat of {other} is not in the Chrome of {who}",
                                 "the chat of {other} is also in the Chrome of {who}: both accounts may be one Qwen login", who=who, other=other)
         check.seen = check.seen or bool(answered) and None not in answered
@@ -820,7 +850,7 @@ class Kit:
         self.keep(settings=left)
         still = [key for key in mine if key in left]
         if still:
-            check.unsure("not put back yet: {keys}. `undo` says how", keys=still)
+            check.unsure("not put back yet: {keys}. `qwen-proxy live-check undo` says how", keys=still)
         else:
             check.note("the settings are back to what they were")
 
@@ -889,6 +919,8 @@ class Kit:
     def ready_or_not(self, check: Check) -> None:
         page = self.page()
         check.good("qwen-proxy answers, and it has the Accounts page")
+        if "not known" not in (self.version, self.own_version) and self.version != self.own_version:
+            check.note("the running qwen-proxy and these checks are not the same version. After an update, quit qwen-proxy and start it again")
         try:
             one, two = self.account(1), self.account(2)
         except Stop as exc:
@@ -899,6 +931,9 @@ class Kit:
             row = next((r for r in page["browser"] if isinstance(r, dict) and r.get("id") == account.name), {})
             if row.get("signed_in") is False:
                 check.bad("{who} is NOT signed in", who=account.who)
+            elif row.get("login_problem"):
+                check.unsure(PROBLEMS["account_login_unchecked"], who=account.who)
+                check.mine(f"the proxy's words: {row['login_problem']}")
             else:
                 check.note("{who}: signed in: {signed}, its Chrome is open: {running}", who=account.who, signed=row.get("signed_in"),
                            running=row.get("running"))
@@ -1082,7 +1117,7 @@ class Kit:
             check.unsure("account 2's Chrome was still open, so this does not show that a closed one is opened")
         elif answers_on(port):
             check.good("account 2's Chrome was closed, and it is open now")
-            check.asked(told("Did account 2's Chrome open by itself, without asking you to sign in?"),
+            check.asked(told("Did account 2's Chrome open by itself, already signed in?"),
                         "account 2's Chrome opened by itself and was still signed in", "account 2's Chrome did not open by itself, or asked for a login")
         else:
             check.bad("account 2 answered, but its Chrome is still closed: something else answered")
@@ -1125,7 +1160,8 @@ class Kit:
                 return
             if first.account != two.name:
                 check.unsure("the conversation began on {who}, not on account 2, so nothing moved. Is account 2's Chrome open and signed in, does "
-                             "it have the model {model}, and does its project live-check, if it has one, hold no other files? The check `accounts` opens that Chrome",
+                             "it have the model {model}, and does its project live-check, if it has one, hold no other files? "
+                             "`qwen-proxy live-check accounts` opens that Chrome",
                              who=self.whose(first.account), model=self.model)
                 return
             self.carried(check, two, first, words[0], numbers[0], rule)
@@ -1425,9 +1461,6 @@ class Kit:
             raise Stop("this check is only for a Mac or Windows")
         first, second = self.options.first_port, self.second_port()
         self.pids = {1: process_on(first), 2: process_on(second)}
-        if self.options.after_quit:
-            self.after_quit(check)
-            return
         if self.pids[2] is None:
             raise Stop("the Chrome of account 2 is not open. `qwen-proxy accounts login NAME` opens it")
         if self.pids[1] is None:
@@ -1466,8 +1499,21 @@ class Kit:
         return found[0]
 
     def own_chromes(self) -> set[int]:
-        """The person's own Chrome: every one that is not of the proxy."""
-        return {int(p) for p in (ran("pgrep", "-x", "Google Chrome") or "").split()} - set(self.pids.values()) if MAC else set()
+        """The person's own Chrome on a Mac: every one that runs, is not about to end, and was not started for the proxy."""
+        found = set()
+        for line in (ran("ps", "-axww", "-o", "pid=,stat=,command=") or "").splitlines() if MAC else ():
+            pid, state, command = (*line.split(None, 2), "", "", "")[:3]
+            if MAIN_CHROME.search(command) and "--remote-debugging-port" not in command and not {"E", "Z"} & set(state):
+                found.add(int(pid))
+        return found - set(self.pids.values())
+
+    def own_chrome_is_gone(self) -> bool:
+        end = time.monotonic() + self.options.click  # one that is quitting is still there for a moment
+        while self.own_chromes():
+            if time.monotonic() > end:
+                return False
+            time.sleep(0.3)
+        return True
 
     def to_the_front(self, check: Check, port: int) -> None:
         """What happens at a captcha, with the code that does it: account 2's window must come forward, not another Chrome's."""
@@ -1515,24 +1561,27 @@ class Kit:
         slowest = round(on_the_tab(port, slowest_second))
         check.either(slowest < 1500, "covered for {wait} seconds, account 2 was not slowed down: a second took at most {ms} ms",
                      "covered for {wait} seconds, account 2 was slowed down: a second took up to {ms} ms", wait=wait, ms=slowest)
-        if MAC:
-            say(f"\n   Open Activity Monitor, choose Energy, and find the line with the process number (PID) {self.pids[2]}.")
-            check.asked(told('Does it say "No" in the column App Nap?'), "macOS does not put account 2's Chrome to sleep (App Nap: No)",
-                        "macOS puts account 2's Chrome to sleep (App Nap: Yes)")
 
     def links(self, check: Check, *ports: int) -> None:
         """A link in another program must not open where a proxy account is signed in."""
-        if not by_hand("Quit YOUR OWN Chrome only: " + ("close all its windows" if WINDOWS else "click on its window and press Cmd+Q")
-                       + ". Leave the two of the proxy open. After Enter this check opens https://example.com, as a click on a link in a mail would."):
-            check.unsure("where links open was skipped")
-            return
-        if self.own_chromes():
-            check.unsure("your own Chrome is still open, so where links open was not tried")
-            return
-        if process_on(ports[1]) != self.pids[2]:
-            check.unsure("the Chrome of account 2 was closed instead, so where links open was not tried. `qwen-proxy accounts login NAME` opens it "
-                         "again")
-            return
+        how = ("close all its windows." if WINDOWS else
+               "click on its window and press Cmd+Q. Closing the window is not enough, because Chrome goes on running without one.")
+        task = ("Quit YOUR OWN Chrome only, and leave the two of the proxy open. They all have the same icon: yours is the one with your own tabs "
+                f"and bookmarks, and those of the proxy show only chat.qwen.ai. To quit it, {how}")
+        still = ""
+        while True:
+            if not by_hand(f"{still}{task} After Enter this check opens https://example.com, as a click on a link in a mail would."):
+                check.unsure("your own Chrome is still open, so where links open was not tried" if still else "where links open was skipped")
+                return
+            gone = self.own_chrome_is_gone()
+            for number, port in enumerate(ports, 1):
+                if self.pids[number] is not None and process_on(port) != self.pids[number]:
+                    check.unsure("the Chrome of {who} was closed instead, so where links open was not tried. `qwen-proxy warmup` opens that of the "
+                                 "default account again, `qwen-proxy accounts login NAME` that of an added one", who=ONE if number == 1 else TWO)
+                    return
+            if gone:
+                break
+            still = "Your own Chrome still runs. Try again: "
 
         def examples() -> int:
             count = 0
@@ -1555,17 +1604,6 @@ class Kit:
         check.either(examples() <= before, "with your own Chrome closed, a link from another program does not open in a Chrome of the proxy",
                      "with your own Chrome closed, a link from another program opens in a Chrome of the proxy. Close that tab, and keep your own "
                      "Chrome open while you use the proxy")
-
-    def after_quit(self, check: Check) -> None:
-        if self.pids[1] is None:
-            check.good("the Chrome of the default account closed together with qwen-proxy")
-        else:
-            check.unsure("the Chrome of the default account is still open. That is right if you opened it yourself (`qwen-proxy warmup`), and "
-                         "wrong if qwen-proxy did")
-        if self.pids[2] is not None:
-            check.good("the Chrome of account 2, which you opened yourself, stayed open")
-        else:
-            check.unsure("the Chrome of account 2 is closed. That is right if qwen-proxy opened it, and wrong if you did")
 
     # -- undoing ------------------------------------------------------------------------------------------------
 
@@ -1590,7 +1628,7 @@ class Kit:
             self.keep(chats=[], deleted=[*self.state.get("deleted", []), *ours])
             check.good("you deleted the {count} chats of these checks", count=len(ours))
         else:
-            check.unsure("{count} chats of these checks are still at Qwen. `undo` lists them again", count=len(ours))
+            check.unsure("{count} chats of these checks are still at Qwen. `qwen-proxy live-check undo` lists them again", count=len(ours))
 
     def our_chats(self) -> dict[str, str]:
         """Chat id -> account id: what the answers named, and what the proxy recorded for a message that begins with :data:`MARK` (one
@@ -1608,8 +1646,13 @@ class Kit:
         code, halted = 0, False
         try:
             self.load()
-            if name not in ("chrome", "undo"):
+            try:
                 self.look()
+            except Stop:
+                if name not in ("chrome", "undo"):  # these two work without the proxy
+                    raise
+            if self.state.get("two_logins") is True and (now := self.logins()):  # from the first version, which did not keep of which two
+                self.keep(two_logins=now if len(self.state["whose"]) == 2 else None)
             if not self.state.get("told"):
                 say(f"\nPlease read this once: {TERMS}")
                 self.keep(told=True)
@@ -1638,8 +1681,9 @@ class Kit:
                 except Exception as exc:  # a field of another kind than expected: the other checks can still tell something
                     check.bad("this check does not understand an answer of the running proxy. Is it as new as this check?")
                     check.mine(f"{type(exc).__name__}: {exc}")
-                if check.eyes and check.result == PASSED and not self.state.get("two_logins"):
-                    check.unsure("that the two accounts are two Qwen logins is not proven yet. Do the check `all` first")
+                if check.eyes and check.result == PASSED and self.state.get("two_logins") != (self.logins() or "unknown"):
+                    check.unsure("that the two accounts are two Qwen logins is not proven yet, or an account or its login changed since. Do "
+                                 "`qwen-proxy live-check all` first, with the same --second NAME if you use one")
                 self.save()
         except Stop as exc:
             say(f"\nCould not start: {exc}")
@@ -1651,7 +1695,7 @@ class Kit:
                 self.checks[-1].verdict = STOPPED
                 self.checks[-1].note("stopped with Ctrl+C. Messages of this check already sent or on their way: {count}", count=self.checks[-1].sent)
         if self.state.get("settings") and self.checks:
-            self.checks[-1].unsure("settings may still be different from before. `undo` says how to put them back")
+            self.checks[-1].unsure("settings may still be different from before. `qwen-proxy live-check undo` says how to put them back")
         self.save()
         self.tell()
         results = {c.result for c in self.checks}
@@ -1776,7 +1820,7 @@ def parser() -> argparse.ArgumentParser:
     shared.add_argument("--model", default=MODEL, help="the model to ask (default: %(default)s)")
     shared.add_argument("--out", default=str(folder()), metavar="FOLDER", help="where the results go (default: %(default)s)")
     shared.set_defaults(click=6.0, second_port=None)
-    top = argparse.ArgumentParser(prog=SELF, description="Checks of a running qwen-proxy with real Qwen accounts. docs/LIVE_TEST.md explains them.")
+    top = argparse.ArgumentParser(prog="qwen-proxy live-check", description="Checks of a running qwen-proxy with real Qwen accounts. docs/LIVE_TEST.md explains them.")
     commands = top.add_subparsers(dest="command", required=True, metavar="CHECK")
     for name, (title, _, _) in CHECKS.items():
         one = commands.add_parser(name, help=title, parents=[shared])
@@ -1784,7 +1828,6 @@ def parser() -> argparse.ArgumentParser:
             one.add_argument("--second-port", type=int, help="the DevTools port of account 2's Chrome (default: from accounts.json)")
         if name == "chrome":
             one.add_argument("--first-port", type=int, default=DEFAULT_PORT, help="that of account 1's Chrome (default: %(default)s)")
-            one.add_argument("--after-quit", action="store_true", help="only look which Chromes are open after you quit qwen-proxy")
             one.add_argument("--covered", type=float, default=120, metavar="SECONDS", help="how long the window stays covered")
         if name in ("chrome", "code"):
             one.add_argument("--click", type=float, default=6.0, metavar="SECONDS", help="how long you have for a click")

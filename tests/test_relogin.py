@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -28,7 +29,7 @@ from fakes import auths
 from qwen_proxy import cdp, notify, relogin
 from qwen_proxy.cdp import CDPPage
 from qwen_proxy.contracts import Login
-from qwen_proxy.errors import TransportError
+from qwen_proxy.errors import ConnectionLost, TransportError, UpstreamTimeout
 from qwen_proxy.relogin import Outcome, ReloginState, check_method, check_setup, method_of, remember, whose_login
 from qwen_proxy.settings import Settings, set_settings
 from test_captcha_solver import Chrome
@@ -171,6 +172,7 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
     def _auths(self, path: str) -> None:
         site, host = self.server, self.headers["Host"].split(":")[0]
         site.asked.append((host, path, dict(self.headers)))
+        time.sleep(site.scenario.get("slow", 0))
         auth = self.headers.get("Authorization", "")
         email = unquote(auth.removeprefix("Bearer tok-")) if auth.startswith("Bearer tok-") else None
         there = "https://auth.qwen.ai" if host == "localhost" else "https://chat.qwen.ai"
@@ -340,6 +342,47 @@ async def test_what_qwen_answers_is_told_apart(open_page, site, says, login):
     site.scenario["auths"] = says
     assert await whose_login(await open_page("/", token="a-dead-token")) == login
     assert [path for _, path, _ in site.asked] == ["/api/v2/auths/"]
+
+
+@pytest.mark.parametrize("who", ["the page", "DevTools"])
+async def test_a_question_that_hangs_ends_by_itself(open_page, site, monkeypatch, who):
+    site.scenario["slow"] = 3
+    page = await open_page("/", token="tok-" + quote(USER))
+    if who == "the page":
+        assert "timeout(13000)" in relogin._AUTH_JS
+        monkeypatch.setattr(relogin, "_AUTH_JS", relogin._AUTH_JS.replace("timeout(13000)", "timeout(300)"))
+    else:
+        monkeypatch.setattr(relogin, "_ASK_TIMEOUT", 0.3)
+    assert await whose_login(page) == Login("unknown") and site.asked
+
+
+async def test_a_lost_tab_is_no_unknown_login():
+    class Lost:
+        async def evaluate(self, *args, **options):
+            raise ConnectionLost("the tab went away")
+
+    with pytest.raises(ConnectionLost):
+        await whose_login(Lost())
+
+
+@pytest.mark.parametrize("what", ["the page", "a command"])
+async def test_a_chrome_that_hangs_is_left_to_a_person(open_page, site, monkeypatch, caplog, what):
+    use("google")
+    page, real = await open_page("/auth" if what == "the page" else "/c/blank"), CDPPage.send
+    monkeypatch.setattr(relogin, "_PAGE_WAIT", 0.2)
+
+    async def send(self, method, params=None, *, timeout=30):
+        if method == "Page.navigate" if what == "a command" else "/*relogin*/" in str(params):
+            raise UpstreamTimeout(f"{method}: no DevTools reply within {timeout:g} s")
+        return await real(self, method, params, timeout=timeout)
+
+    monkeypatch.setattr(CDPPage, "send", send)
+    if what == "a command":
+        monkeypatch.setattr(relogin, "_on_login_page", lambda state: False)
+    outcome = await relogin.relogin(page, base=site.qwen)
+    assert (outcome.result, outcome.method) == ("failed", "google") and "leaving it to a person" in caplog.text
+    assert outcome.reason == ('no "Continue with Google" button on the Qwen login page' if what == "the page" else
+                              "the browser failed: Page.navigate: no DevTools reply within 15 s")
 
 
 async def test_without_a_token_nobody_is_asked(open_page, site):

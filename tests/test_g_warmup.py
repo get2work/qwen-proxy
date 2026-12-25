@@ -24,10 +24,10 @@ class FakeCdp:
             return None
         return {"Browser": "Chrome"} if self.probes > self.up_after else None
 
-    async def launch_chrome(self, *, port, profile, headless, executable):
+    async def launch_chrome(self, *, port, profile, headless, executable, own_session):
         if self.launch_error:
             raise self.launch_error
-        self.launched.append({"port": port, "profile": profile, "headless": headless, "executable": executable})
+        self.launched.append({"port": port, "profile": profile, "headless": headless, "executable": executable} | ({"own_session": True} if own_session else {}))
         return object()
 
     async def open_tab(self, port):

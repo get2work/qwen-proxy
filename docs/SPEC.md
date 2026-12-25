@@ -516,11 +516,13 @@ qwen-proxy mcp [--mcp-config PATH] list | add NAME [--env K=V]... [--timeout S] 
               | remove NAME | enable NAME | disable NAME | tools NAME [--timeout 20] | path
               | import claude [NAMES...] [--all] [--project DIR]... [--dry-run]
 qwen-proxy warmup [--browser PATH]  # attach on 9222 or launch a visible browser; open chat.qwen.ai
-qwen-proxy accounts list | add browser LABEL | add code LABEL | login ID | rename ID LABEL | enable ID | disable ID | remove ID  # docs/ACCOUNTS.md
+qwen-proxy accounts list | add browser LABEL | add code LABEL | login ID | rename ID LABEL | enable ID | disable ID | remove ID  # docs/ACCOUNTS.md; add browser and login wait for the sign-in in a terminal (warmup.LOGIN_WAIT)
 qwen-proxy accounts group list | add NAME | remove NAME | use NAME ACCOUNT... | drop ACCOUNT | projects NAME [PROJECT...] | rest NAME [--off]
 qwen-proxy notify-test             # send one test alert to the configured ntfy topic
 qwen-proxy chats list | prune | retitle [--older-than AGE] [--dry-run] [--yes] | forget ID... | path
 qwen-proxy usage history [--days N] [--json]  # what sends.db holds, per account and model (§7); no request
+qwen-proxy update [--check]  # what is installed, what is new, and the line that updates it, with this Python's path; installs nothing
+qwen-proxy live-check CHECK [options]  # docs/LIVE_TEST.md; every argument goes to live_check.main
 ```
 - Headless is the only mode: run uvicorn on the main thread; Ctrl+C stops it. Lifespan shutdown writes the records of chats and sends first (`RECORDS_SECONDS`, 1.5 s at most, on daemon threads: a disk that hangs delays nothing further), then closes everything at once (the browser transport and a Chrome we launched, the added accounts, Qwen Code) in `SHUTDOWN_SECONDS` (6.5 s) at most: the tray ends the process 15 s after it asked. Under the tray, replies still running get 2 s first (`cli.STOP_REPLIES_SECONDS`). A Qwen Code token refresh that is not answered in 4 s is given up; a pair that has arrived is always saved. What closing changed is written last (1 s at most). A thread that is still stuck after that does not keep the process: `serve` ends it 1.5 s later (`ending.py`, exit code 1). `chats.json` is replaced whole, so a write that is cut off leaves the old file.
 - At startup, show the default model, the Web UI (`/ui` when enabled), the OpenAI base URL (`/v1`), `/v1/models` and `/v1/chat/completions`. The `MCP (HTTP)` line shows the local `/mcp` URL (§3.1) or why it is unavailable. With the second listener enabled, the `WireGuard` line gives its private address, actual port and available paths.

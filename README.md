@@ -88,7 +88,7 @@ flowchart LR
 | Try a model myself, with files | The dashboard's Chat tab, `http://127.0.0.1:8090/ui#chat` | [The Chat tab](#the-chat-tab) |
 | Send a PDF or other file with a request | A `file` content part | [File attachments](#file-attachments) |
 | Change a setting | `qwen-proxy config set KEY VALUE`, or the dashboard's Settings tab | [Configuration](#configuration) |
-| Update qwen-proxy | **Check for Updates** in the control window, or `qwen-proxy update` for the manual command | [Updates](#updates) |
+| Update qwen-proxy | **Check for Updates** in the control window, or run the line that `qwen-proxy update` prints | [Updates](#updates) |
 | Delete old chats it created | `qwen-proxy chats prune` | [Chat titles and cleanup](#chat-titles-and-cleanup) |
 | Let Claude Code or another local agent ask Qwen | Choose Streamable HTTP and paste the **MCP (HTTP)** URL printed by `qwen-proxy` | [Use Qwen from other agents](#use-qwen-from-other-agents) |
 | Understand an error | Look up its `code` | [Errors](#errors), [Troubleshooting](#troubleshooting) |
@@ -307,13 +307,17 @@ qwen-proxy never installs updates automatically. The dashboard and CLI only chec
 
 **macOS and Windows:** Choose **Check for Updates**. If **Install Update…** is enabled in the [control window](docs/desktop.md#subsequent-updates), review the commit and confirm. The controller stops its server, installs that commit in the same virtual environment and relaunches without a terminal. Only pip installs from the official Git URL in a writable, isolated virtual environment qualify.
 
-**Manual update:** If you use the [menu bar or notification area app](#menu-bar-and-notification-area), choose **Quit Qwen Proxy** and repeat its install steps in the same virtual environment. Otherwise, stop qwen-proxy and run:
+**Manual update:** Stop qwen-proxy. In the [menu bar or notification area app](#menu-bar-and-notification-area), choose **Quit Qwen Proxy**. Then run:
 
-```powershell
-python -m pip install --force-reinstall --no-deps "qwen-proxy[mcp] @ git+https://github.com/get2work/qwen-proxy.git"
+```sh
+qwen-proxy update
 ```
 
-`qwen-proxy update` prints the status and that command (`--check` asks GitHub again).
+**This installs nothing.** It prints the status and the line that updates qwen-proxy, with the full path of the Python that qwen-proxy runs on. Copy that line and run it, then start qwen-proxy again. You don't need to activate the virtual environment. `--check` asks GitHub again.
+
+- **If it prints `to update` in front of `python -m pip`,** your version is older than this. The command begins at `python` and works only in the activated virtual environment; [here is how to do it without one](docs/LIVE_TEST.md#if-it-prints-to-update-and-python--m-pip).
+- **If a package is missing after an update,** run the line again without `--no-deps`. For the app, repeat its [install steps](#menu-bar-and-notification-area).
+- The dashboard and `/health` show the command with plain `python`, because they never show a path of your computer's Python.
 
 <details>
 <summary><b>Details:</b> how the update check works, and how to turn it off</summary>
@@ -1568,6 +1572,7 @@ qwen-proxy code {login [--no-browser] | status | logout}
 qwen-proxy doctor [--browser PATH]
 qwen-proxy usage [--json] [--browser PATH] [history [--days N] [--json] | reset [GRANT_ID] [--yes]]
 qwen-proxy update [--check]
+qwen-proxy live-check CHECK [--url URL] [--first NAME] [--second NAME] [--model MODEL] [--out FOLDER]   # docs/LIVE_TEST.md
 qwen-proxy --version
 ```
 

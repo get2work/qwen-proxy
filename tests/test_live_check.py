@@ -1,4 +1,4 @@
-"""live_check.py as a real second process (as ``python -m qwen_proxy.live_check``) against create_app on a free local port: the real
+"""live_check.py as a real second process (as ``qwen-proxy live-check``) against create_app on a free local port: the real
 client, chat record, request list and moves, with one fake Qwen per account that remembers its chats. ``Person`` does what the check
 prints, word for word: it changes settings over the dashboard's own API, as the page does, and looks into the fake account whose
 Chrome it is sent to. Every run also proves that the text to send holds only sentences of the source with harmless values.
@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -31,14 +32,14 @@ from aiohttp import WSMsgType, web
 
 from account_fakes import ID_A, ID_B, browser_account, configure
 from code_fakes import answer, answer_events, json_of, sse_bytes, stream_of
-from qwen_proxy import accounts, live_check
+from qwen_proxy import accounts, cli, live_check, updates
 from qwen_proxy.account_runtime import RUNTIMES
 from qwen_proxy.accounts import DEFAULT, Group
 from qwen_proxy.captcha import CAPTCHA
 from qwen_proxy.chat_cache import CACHE
 from qwen_proxy.chat_log import CHATS
 from qwen_proxy.client import QwenClient
-from qwen_proxy.errors import CaptchaRequired, QuotaExhausted, RateLimited, UpstreamRejected
+from qwen_proxy.errors import CaptchaRequired, LoginUnchecked, QuotaExhausted, RateLimited, UpstreamRejected
 from qwen_proxy.live_check import CHECKS, HARMLESS, OTHER, harmless
 from qwen_proxy.send_log import SENDS
 from qwen_proxy.server import app as app_module
@@ -58,7 +59,7 @@ FORBIDDEN = (8090, 9222)
 # The second process: no connection but to this computer, the person's answers over HTTP, and the commands of a Mac.
 BOOT = """
 import builtins, os, runpy, sys, threading, _thread
-import asyncio, aiohttp, qwen_proxy.accounts, qwen_proxy.code.auth, qwen_proxy.notify
+import asyncio, aiohttp, qwen_proxy.accounts, qwen_proxy.cli, qwen_proxy.code.auth, qwen_proxy.notify
 def hook(event, args):
     if event == "socket.connect" and isinstance(args[1], tuple):
         host, port = args[1][:2]
@@ -91,14 +92,26 @@ if os.environ.get("KIT_INTERRUPT_QUESTION"):
     builtins.input = ask
 if os.environ.get("KIT_MAC"):
     import json, pathlib, subprocess, types
-    mac, real_print = types.SimpleNamespace(last=None, **json.loads(os.environ["KIT_MAC"])), print
+    mac, real_print = types.SimpleNamespace(**{"last": None, "tries": 1, "closing": 0, "wrong": "", **json.loads(os.environ["KIT_MAC"])}), print
     def fake(command, **kwargs):
         tool, code, out = os.path.basename(command[0]), 0, ""
         if tool == "lsof":
             pid = mac.listen.get(command[3].rpartition(":")[2])
             code, out = (0, f"{pid}\\n") if pid else (1, "")
-        elif tool == "pgrep":
-            out = "\\n".join(map(str, [*mac.listen.values(), *mac.own]))
+        elif tool == "ps":
+            app = "/Applications/Google Chrome.app/Contents"
+            helper = app + "/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"
+            out = "\\n".join([
+                *(f"  {pid} S    {app}/MacOS/Google Chrome --remote-debugging-port={port} --user-data-dir=/x" for port, pid in mac.listen.items()),
+                f"  900 S    {app}/MacOS/Google Chrome --user-data-dir=/y --remote-debugging-port=9333",   # a third account
+                f"  901 S    {helper} --type=renderer", "  902 S    /Library/Google/GoogleUpdater/GoogleUpdater --server",
+                "  903 S    /Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary", "  904 Z    (Google Chrome)",
+                f"  905 SE   {app}/MacOS/Google Chrome", "  906 Ss   vi /Contents/MacOS/Google Chrome.txt",
+                *(f"  {pid} S    {app}/MacOS/Google Chrome{' https://a.example/' * (pid % 2)}" for pid in mac.own)])
+            if mac.closing and mac.quit:
+                mac.closing -= 1
+                if not mac.closing:
+                    mac.own = []
         elif tool == "lsappinfo" and command[1] == "front":
             code, out = (0, "ASN:0x0-0x1a01a:\\n") if mac.sees else (1, "")
         elif tool == "lsappinfo":
@@ -120,15 +133,20 @@ if os.environ.get("KIT_MAC"):
     def obeyed(prompt=""):
         said = real_input(prompt)
         if mac.quitting:
-            mac.own, mac.quitting = [], False
+            mac.tries, mac.quitting = mac.tries - 1, False
+            if mac.wrong:
+                mac.listen.pop(mac.wrong)
+            elif not mac.tries:
+                mac.quit = True
+                mac.own = mac.own if mac.closing else []
         return said
     def watched(*args, **kwargs):
         mac.quitting = "Quit YOUR OWN" in str(args)
         real_print(*args, **kwargs)
-    mac.quitting = False
+    mac.quitting = mac.quit = False
     builtins.print, builtins.input, subprocess.run, sys.platform = watched, obeyed, fake, "darwin"
-sys.argv = ["live_check", *sys.argv[1:]]
-runpy.run_module("qwen_proxy.live_check", run_name="__main__", alter_sys=True)
+sys.argv = ["qwen-proxy", "live-check", *sys.argv[1:]]
+runpy.run_module("qwen_proxy", run_name="__main__", alter_sys=True)
 """
 
 
@@ -182,7 +200,7 @@ _VALUE = rf"(?:{_WORD}|-?\d{{1,3}}(?:,\d{{3}}){{0,2}}(?:\.\d)?|20\d\d-\d\d-\d\d 
 _LINE = re.compile("|".join(sorted({"".join(
     f"{_VALUE}(?:, {_VALUE})*" if n % 2 else re.escape(part) for n, part in enumerate(re.split(r"\{(\w+)\}", text)))
     for text in sentences()})))
-_REST = re.compile(r"qwen-proxy live check, 20\d\d-\d\d-\d\d \d\d:\d\d, (Windows|Mac|another system), Python 3\.\d+, version ([0-9a-f]{7}|not known)|"
+_REST = re.compile(r"qwen-proxy live check, 20\d\d-\d\d-\d\d \d\d:\d\d, (Windows|Mac|another system), Python 3\.\d+, version ([0-9a-f]{7}|not known)(, these checks are from ([0-9a-f]{7}|not known))?|"
                    r"(?P<check>[a-z-]+): (?P<result>PASSED|FAILED|NOT PROVEN|NOT RUN|STOPPED) \((?P<sent>\d+) messages?\)|"
                    r"\(\+ good, - bad, \? not proven, i information\)")
 
@@ -322,7 +340,7 @@ async def world(tmp_path):
 
     def connect():
         """``mixed``: a proxy that sends the messages for account 2 to the login of account 1."""
-        it.account = RUNTIMES.web(next(a for a in accounts.load().browser if a.id == ID_B))
+        it.account = RUNTIMES.web(accounts.load().browser[0])
         it.account._client = QwenClient(it.one if it.mixed else it.two, account=it.account)
 
     async def open_chrome():
@@ -701,6 +719,29 @@ async def test_look_finds_what_is_not_ready(world):
     assert done.checks["look"].result == "NOT PROVEN" and "no group holds both accounts" in done.to_send
 
 
+async def test_a_login_that_qwen_did_not_name_is_not_called_signed_out(world):
+    world.account.switches.logged_in, world.account.switches.login_problem = None, "Qwen did not say who is signed in (HTTP 502)"
+    done = await kit(world, "look")
+    sentence = "Qwen gave no usable answer to the question who is signed in on account 2; this is not your sign-in"
+    assert done.checks["look"].result == "NOT PROVEN" and f"? {sentence}" in done.to_send and "HTTP 502" not in done.to_send and "HTTP 502" in done.own
+    world.two.replies = [LoginUnchecked("account geheim: Qwen did not say who is signed in (HTTP 502)")]
+    done = await with_person(world, "followup")
+    assert f"- {sentence}" in done.to_send and "is not signed in" not in done.text, done.text
+
+
+async def test_the_version_is_that_of_the_running_proxy(world):
+    updates.UPDATES.installed = updates.installed()                         # the kit finds the same
+    done = await kit(world, "look")
+    assert "these checks" not in done.to_send
+    updates.UPDATES.installed = updates.Installed("1", "a" * 40, "git")
+    for name in ("look", "undo"):
+        done = await kit(world, name)
+        assert re.search(r"version aaaaaaa, these checks are from (\w{7}|not known)$", done.to_send.splitlines()[0]), done.text
+        assert name != "look" or "from not known" in done.to_send or "are not the same version" in done.to_send
+    updates.UPDATES.installed = updates.Installed("1", "acme-merger", "git")
+    assert "version not known" in (await kit(world, "look")).to_send
+
+
 async def test_a_chat_that_the_other_account_may_use_is_found(world, monkeypatch):
     monkeypatch.setattr(CHATS, "get", lambda *_: None)                    # the proxy no longer knows whose chat it is
     done = await with_person(world, "accounts")
@@ -753,6 +794,32 @@ async def test_a_restart_that_went_wrong(world):
     world.two.opens = opens
     done = await with_person(world, "restart", open_by_itself="n")
     assert done.checks["restart"].result == "FAILED"
+
+
+async def test_the_proof_of_two_logins_ends_with_a_new_login_or_account(world):
+    async def result() -> tuple[str, bool]:
+        done = await with_person(world, "restart")
+        return done.checks["restart"].result, "two Qwen logins is not proven yet, or an account or its login changed" in done.to_send
+
+    accounts.note_default_login("me@example.com")
+    assert (await with_person(world, "accounts")).code == 0 and await result() == ("PASSED", False)
+    accounts.note_default_login("other@example.com")
+    assert await result() == ("NOT PROVEN", True)
+    assert (await with_person(world, "accounts")).code == 0 and await result() == ("PASSED", False)
+    configure(browser_account(ID_A, "new", accounts.load().browser[0].port), groups=(Group("office", (DEFAULT, ID_A), other_projects=True),))
+    world.connect()
+    assert await result() == ("NOT PROVEN", True)
+
+
+@pytest.mark.parametrize(("second", "result"), [(ID_B, "PASSED"), (ID_A, "NOT PROVEN")], ids=["the same", "replaced"])
+async def test_the_state_of_the_first_version_still_counts_for_its_own_accounts(world, second, result):
+    proven(world)
+    state = {"told": True, "two_logins": True, "whose": {"default": "account 1", second: "account 2"},
+             "chats": [{"id": "chat-from-before", "account": "default"}]}
+    (world.out / "only-for-you-state.json").write_text(json.dumps(state))
+    done = await with_person(world, "restart")
+    assert done.checks["restart"].result == result and "may break Qwen's terms" not in done.text, done.text
+    assert "/c/chat-from-before" in (await with_person(world, "undo")).text
 
 
 # -- limits, captchas, missing things --------------------------------------------------------------------------------------------------
@@ -1054,18 +1121,18 @@ async def test_qwen_code_moves_between_two_logins(world, codes):  # noqa: F811
     codes.one.chat, codes.two.chat = [echo] * 9, [echo] * 9
     left(ID_A, 40.0)
     left(ID_B, 80.0)
-    done = await with_person(world, "code")
+    done = await with_person(world, "code", "--first", "one", "--second", "two")
     check = done.checks["code"]
     assert (check.result, check.signs, check.sent) == ("PASSED", "++i+i+", 3) and "went on to Qwen Code account 2" in done.to_send, done.text
     assert (len(codes.one.chat_bodies), len(codes.two.chat_bodies)) == (1, 2) and sent(world) == (0, 0) and bound("code") in done.text
     assert values() == before and ("QWEN_CODE_RESERVE", "40") in done.person.changed and "example.com" not in done.to_send
-    assert (await with_person(world, "code", did_the_approval_page="n")).checks["code"].result == "FAILED"
-    assert (await with_person(world, "code", did_the_approval_page="")).checks["code"].result == "NOT PROVEN"
+    assert (await with_person(world, "code", "--first", "one", "--second", "two", did_the_approval_page="n")).checks["code"].result == "FAILED"
+    assert (await with_person(world, "code", "--first", "one", "--second", "two", did_the_approval_page="")).checks["code"].result == "NOT PROVEN"
     left(ID_A, 90.0)
-    done = await with_person(world, "code")
+    done = await with_person(world, "code", "--first", "one", "--second", "two")
     assert done.checks["code"].result == "NOT PROVEN" and "the move was not tried" in done.to_send
     codes.one.chat = [lambda request, body: echo(request, {**body, "messages": "nothing else: hello"})]
-    assert (await with_person(world, "code")).checks["code"].result == "FAILED"
+    assert (await with_person(world, "code", "--first", "one", "--second", "two")).checks["code"].result == "FAILED"
 
 
 async def test_qwen_code_needs_two_logins_in_a_group(world):
@@ -1126,11 +1193,11 @@ async def mac(chromes, *args, say="", **changes):
 
 async def test_a_good_mac(tmp_path):
     async with two_chromes(tmp_path) as chromes:
-        done = await mac(chromes, say="eeye")
-        assert (done.checks["chrome"].result, done.checks["chrome"].signs) == ("PASSED", "++++++"), done.text
+        done = await mac(chromes, say="eee")
+        assert (done.checks["chrome"].result, done.checks["chrome"].signs) == ("PASSED", "+++++"), done.text
         assert chromes.asked == ["Browser.getWindowForTarget", "Page.bringToFront"] + ["Runtime.evaluate"] * 6   # the proxy's own code
         assert "the window of account 2 came to the front" in done.to_send and "took at most 1,0" in done.to_send
-        done = await mac(chromes, say="eeye", obeys=False)                   # macOS ignores the first way: System Events
+        done = await mac(chromes, say="eee", obeys=False)                   # macOS ignores the first way: System Events
         assert done.checks["chrome"].result == "PASSED" and "still the one from the last time" in done.to_send, done.text
         again = await mac(chromes, say="sss")
         assert again.checks["chrome"].result == "NOT PROVEN" and again.to_send.count("skipped") == 3 and again.checks["chrome"].sent == 0
@@ -1138,9 +1205,9 @@ async def test_a_good_mac(tmp_path):
 
 async def test_a_mac_with_every_problem(tmp_path):
     async with two_chromes(tmp_path, slow=4.0) as chromes:
-        done = await mac(chromes, say="eene", obeys=False, by_name=11, opens=str(chromes.opened))
-        assert (done.checks["chrome"].result, done.checks["chrome"].signs) == ("FAILED", "++-i---"), done.text
-        for words in ("the wrong window was in front", "the Chrome of account 1: yes", "up to 4,000 ms", "(App Nap: Yes)", "opens in a Chrome of the proxy"):
+        done = await mac(chromes, say="eee", obeys=False, by_name=11, opens=str(chromes.opened))
+        assert (done.checks["chrome"].result, done.checks["chrome"].signs) == ("FAILED", "++-i--"), done.text
+        for words in ("the wrong window was in front", "the Chrome of account 1: yes", "up to 4,000 ms", "opens in a Chrome of the proxy"):
             assert words in done.to_send, words
         # Without lsappinfo the person says what is in front.
         assert "+ the window of account 2 came" in (await mac(chromes, say="eyss", sees=False)).to_send
@@ -1149,13 +1216,23 @@ async def test_a_mac_with_every_problem(tmp_path):
         assert "both accounts are in one and the same Chrome" in both.to_send and both.checks["chrome"].result == "FAILED"
 
 
-async def test_a_mac_without_the_second_chrome_and_after_quitting(tmp_path):
+async def test_quitting_the_own_chrome_can_be_tried_again(tmp_path):
     async with two_chromes(tmp_path) as chromes:
-        one, two = map(str, chromes.ports)
-        done = await mac(chromes, listen={one: 11})
+        done = await mac(chromes, say="eeeee", tries=3)
+        assert done.checks["chrome"].result == "PASSED" and done.text.count("still runs") == 2, done.text
+        done = await mac(chromes, say="eees", tries=3)
+        assert done.checks["chrome"].signs == "+++++?" and "is still open, so where links open was not tried" in done.to_send
+        done = await mac(chromes, "--click", "1.5", say="eee", closing=2)   # it takes a moment to end
+        assert done.checks["chrome"].result == "PASSED" and "still runs" not in done.text, done.text
+        for number, port in enumerate(chromes.ports, 1):
+            done = await mac(chromes, say="eee", wrong=str(port))
+            assert f"the Chrome of account {number} was closed instead" in done.to_send and "opens in a" not in done.to_send
+
+
+async def test_a_mac_without_the_second_chrome(tmp_path):
+    async with two_chromes(tmp_path) as chromes:
+        done = await mac(chromes, listen={str(chromes.ports[0]): 11})
         assert done.code == 3 and "Chrome of account 2 is not open" in done.to_send
-        assert (await mac(chromes, "--after-quit", listen={two: 22})).checks["chrome"].signs == "++"
-        assert (await mac(chromes, "--after-quit", listen={one: 11})).checks["chrome"].signs == "??"
         configure()
         assert "is not clear" in (await mac(chromes)).to_send and chromes.asked == []
 
@@ -1264,13 +1341,35 @@ async def test_a_proxy_that_talks_nonsense_afterwards(tmp_path, chat):
 
 
 def test_the_guide_names_every_check_and_nothing_else():
-    named = set(re.findall(r"qwen_proxy\.live_check ([a-z-]+)", GUIDE))
+    named = set(re.findall(r"^ *qwen-proxy live-check ([a-z-]+)$", GUIDE, re.MULTILINE))
     assert named == {*CHECKS, "all"} - {"accounts", "side-by-side", "followup"}
-    assert all(f"`{name}`" in GUIDE for name in CHECKS)
+    assert all(f"`{name}`" in GUIDE for name in CHECKS) and "live_check" not in GUIDE and "python3 -m" not in GUIDE
     for file in ("README.md", "docs/ACCOUNTS.md"):
         assert "LIVE_TEST.md" in (Path(__file__).resolve().parent.parent / file).read_text(encoding="utf-8"), file
 
 
+def test_the_command_hands_everything_over(monkeypatch, capsys):
+    assert cli.main(["live-check", "--help"]) == 0
+    assert "usage: qwen-proxy live-check" in capsys.readouterr().out
+    assert cli.main(["live-check"]) == 2 and cli.main(["live-check", "chrome", "--after-quit"]) == 2
+    got = []
+    monkeypatch.setattr(live_check, "main", lambda argv: got.append(argv) or 3)
+    assert cli.main(["live-check", "chrome", "--second", "two", "--port", "--", "-h"]) == 3
+    assert got == [["chrome", "--second", "two", "--port", "--", "-h"]]
+
+
+async def test_the_module_can_still_be_started_itself(tmp_path):
+    url = f"http://127.0.0.1:{free_port()}"
+    process = await asyncio.create_subprocess_exec(sys.executable, "-B", "-m", "qwen_proxy.live_check", "look", "--url", url, "--out", str(tmp_path / "out"),
+                                                   stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    printed, _ = await asyncio.wait_for(process.communicate(), 60)
+    assert process.returncode == 2 and b"nothing answers at" in printed
+
+
 def test_the_server_never_imports_it():
     package = Path(live_check.__file__).parent
-    assert not [p.name for p in package.rglob("*.py") if p.name != "live_check.py" and "live_check" in p.read_text(encoding="utf-8")]
+    assert not [p.name for p in package.rglob("*.py") if p.name not in ("live_check.py", "cli.py")
+                and "live_check" in p.read_text(encoding="utf-8")]
+    loaded = subprocess.run([sys.executable, "-B", "-c", "import sys, qwen_proxy.cli, qwen_proxy.server.app; print('qwen_proxy.live_check' in sys.modules)"],
+                            capture_output=True, text=True, timeout=60)
+    assert loaded.stdout.strip() == "False", loaded

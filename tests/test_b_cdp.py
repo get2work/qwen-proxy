@@ -227,7 +227,7 @@ def test_chrome_candidates_are_existing_paths(tmp_path, monkeypatch):
 
 class FakeProc:
     def __init__(self, args, **kw):
-        self.args = args
+        self.args, self.options = args, kw
         self.terminated = False
         FakeProc.last = self
 
@@ -260,6 +260,10 @@ async def test_launch_uses_profile_flags_and_waits_for_devtools(monkeypatch, tmp
                  "--no-default-browser-check", "--disable-blink-features=AutomationControlled",
                  "--disable-background-networking", "--headless=new"):
         assert flag in args
+    assert proc.options["start_new_session"] is False
+    answers = iter([{"Browser": "x"}])
+    proc = await cdp.launch_chrome(port=9333, profile=profile, headless=False, executable=exe, own_session=True)
+    assert proc.options["start_new_session"] is True
 
 
 async def test_failed_launch_terminates_the_process(monkeypatch, tmp_path):

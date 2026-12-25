@@ -27,22 +27,27 @@ from test_integration_chat import qwen_sse
 ID_A, ID_B = "browser-aaaaaaaaaaaa", "browser-bbbbbbbbbbbb"
 CODE_A, CODE_B = "code-aaaaaaaaaaaa", "code-bbbbbbbbbbbb"
 BASE = "http://127.0.0.1:8090"
+HANGS = "hangs"
 
 
 class LoginTab(FakeTab):
     """A chat.qwen.ai tab signed in as ``email``; counts how often Qwen was asked who that is. ``says``: another answer of
-    Qwen's, as (HTTP status, JSON)."""
+    Qwen's, as (HTTP status, JSON), or HANGS: DevTools gets no reply to that question (shorten relogin._ASK_TIMEOUT)."""
 
     def __init__(self, chrome, tid, url, email) -> None:
         super().__init__(chrome, tid, url)
         self.email = email
         self.asked = 0
-        self.says: tuple[int | None, dict] | None = None
+        self.says: tuple[int | None, dict] | str | None = None
+
+    def command(self, conn, method, params):
+        result = super().command(conn, method, params)
+        return None if self.says == HANGS and params.get("expression") == relogin._AUTH_JS else result
 
     def evaluate(self, expression):
         if expression == relogin._AUTH_JS:
             self.asked += 1
-            if not self.token:
+            if not self.token or self.says == HANGS:
                 return {"token": False}
             url = re.search(r"fetch\(['\"]([^'\"]+)", expression)[1]
             status, answer = self.says or auths(url, self.email)

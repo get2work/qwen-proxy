@@ -1,6 +1,6 @@
 """Is a newer qwen-proxy on GitHub? It only reports, and shows the pip command; it never updates itself.
 
-Public API: CHECK_EVERY, TIMEOUT, Installed, installed, parse_repo, update_command, UpdateState, UPDATES.
+Public API: CHECK_EVERY, TIMEOUT, Installed, installed, parse_repo, update_command, python_here, UpdateState, UPDATES.
 
 What is installed: the package version, and the commit it came from: pip's ``direct_url.json`` (``vcs_info.commit_id``)
 for a ``git+https`` install, else the git HEAD of the folder for an editable install or a source checkout. That is
@@ -16,6 +16,8 @@ import asyncio
 import json
 import logging
 import re
+import shlex
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
@@ -28,8 +30,8 @@ from urllib.parse import unquote, urlsplit
 from . import __version__
 from .clocks import age_clock
 
-__all__ = ["CHECK_EVERY", "TIMEOUT", "Installed", "installed", "parse_repo", "update_command", "UpdateState",
-           "UPDATES"]
+__all__ = ["CHECK_EVERY", "TIMEOUT", "Installed", "installed", "parse_repo", "update_command", "python_here",
+           "UpdateState", "UPDATES"]
 
 log = logging.getLogger(__name__)
 
@@ -62,8 +64,19 @@ def parse_repo(value: str) -> str:
     return "/".join(pieces)
 
 
-def update_command(repo: str) -> str:
-    return f'python -m pip install --force-reinstall --no-deps "qwen-proxy[mcp] @ git+https://github.com/{repo}.git"'
+def python_here() -> str:
+    """The Python that runs this, to paste into PowerShell on Windows, else into the shell. For the terminal only: the
+    path can name the person."""
+    path = sys.executable or "python"
+    if sys.platform != "win32":
+        return shlex.quote(path)
+    if re.fullmatch(r"[\w.:\\-]+", path):  # as it is, it works in cmd too
+        return path
+    return "& '" + re.sub("(['\u2018-\u201b])", r"\1\1", path) + "'"  # PowerShell takes the curly ones for quotes too
+
+
+def update_command(repo: str, python: str = "python") -> str:
+    return f'{python} -m pip install --force-reinstall --no-deps "qwen-proxy[mcp] @ git+https://github.com/{repo}.git"'
 
 
 # ---------------------------------------------------------------------------
@@ -333,6 +346,7 @@ class UpdateState:
 
     async def watch(self) -> None:
         """At start, then every :data:`CHECK_EVERY` s: check; the first time it is behind, one INFO line."""
+        self._installed()  # now: an update can replace the files while this still runs the old code
         while True:
             settings = _settings()
             if settings.update_check:

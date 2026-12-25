@@ -7,6 +7,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import shutil
+import subprocess
+import sys
 
 import pytest
 
@@ -235,6 +238,16 @@ async def test_watch_checks_at_start_and_logs_one_info_line_when_behind(caplog):
     assert github.asked == [COMMITS, COMPARE]
 
 
+async def test_a_running_server_keeps_the_version_it_started_with():
+    found = [Installed("0.1.0", MINE, "git")]
+    checker = UpdateState(fetch=GitHub(), find=lambda: found[-1])
+    set_settings(Settings(update_check=False))
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(checker.watch(), 0.05)
+    found.append(Installed("0.1.0", LATEST, "git"))                       # pip replaced the files meanwhile
+    assert checker.status()["installed"]["commit"] == MINE
+
+
 async def test_the_repo_setting_is_used(monkeypatch):
     github = GitHub({"https://api.github.com/repos/me/fork/commits/main": (200, {"sha": MINE})})
     status = await state(github).check(Settings(update_repo="https://github.com/me/fork"))
@@ -263,13 +276,54 @@ def github(monkeypatch):
     return fake
 
 
-def test_cli_update_prints_the_status_and_the_command(github, capsys):
+def test_cli_update_prints_the_status_and_a_line_to_copy(github, capsys, monkeypatch):
+    monkeypatch.setattr(sys, "executable", "/opt/qwen/bin/python" if sys.platform != "win32" else r"C:\qwen\Scripts\python.exe")
     assert cli.main(["update"]) == 0
     out = capsys.readouterr().out
     assert "commit aaaaaaa (git)" in out and "3 commits behind" in out and "Add usage" in out
-    assert 'to update  python -m pip install --force-reinstall --no-deps "qwen-proxy[mcp] @ git+' in out
+    assert "Nothing was installed" in out and "ensurepip" not in out
+    assert out.splitlines()[-1] == (f'{sys.executable} -m pip install --force-reinstall --no-deps '
+                                    '"qwen-proxy[mcp] @ git+https://github.com/get2work/qwen-proxy.git"')
     assert cli.main(["update"]) == 0 and len(github.asked) == 2  # cached in this process
     assert cli.main(["update", "--check"]) == 0 and len(github.asked) == 4
+
+
+def test_cli_update_without_pip_says_how_to_get_it(github, capsys, monkeypatch):
+    from importlib import util
+
+    real = util.find_spec
+    monkeypatch.setattr(util, "find_spec", lambda name, *more: None if name == "pip" else real(name, *more))
+    assert cli.main(["update"]) == 0
+    first, second = capsys.readouterr().out.splitlines()[-2:]
+    assert first == f"{updates.python_here()} -m ensurepip" and " -m pip install " in second
+
+
+def test_the_path_of_this_python_is_quoted_for_the_shell(monkeypatch):
+    for platform, path, shown in (
+            ("darwin", "/Users/me/.venvs/qwen-proxy/bin/python", "/Users/me/.venvs/qwen-proxy/bin/python"),
+            ("darwin", "/Users/me/my env/bin/python3", "'/Users/me/my env/bin/python3'"),
+            ("win32", r"C:\Users\J\u00fcrgen\venv\Scripts\python.exe", r"C:\Users\J\u00fcrgen\venv\Scripts\python.exe"),
+            ("win32", r"C:\Program Files\Python\python.exe", r"& 'C:\Program Files\Python\python.exe'"),
+            ("win32", "C:\\O'Brien\\O\u2019Brien\\python.exe", "& 'C:\\O''Brien\\O\u2019\u2019Brien\\python.exe'")):
+        monkeypatch.setattr(sys, "platform", platform)
+        monkeypatch.setattr(sys, "executable", path)
+        assert updates.python_here() == shown
+
+
+def test_the_shell_of_this_system_runs_the_line(tmp_path, monkeypatch):
+    windows = sys.platform == "win32"
+    shell = shutil.which("powershell" if windows else "sh")
+    if shell is None:
+        pytest.skip("no shell")
+    python = tmp_path / "O'Brien's own $HOME" / ("python.cmd" if windows else "python")
+    python.parent.mkdir()
+    python.write_text("@echo ran %*\n" if windows else '#!/bin/sh\necho ran "$@"\n', encoding="utf-8")
+    python.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(python))
+    line = updates.update_command("get2work/qwen-proxy", updates.python_here())
+    done = subprocess.run([shell, *(["-NoProfile", "-Command"] if windows else ["-c"]), line], capture_output=True, text=True, timeout=60)
+    said = done.stdout.replace('"', "").strip()
+    assert said == ("ran -m pip install --force-reinstall --no-deps qwen-proxy[mcp] @ git+https://github.com/get2work/qwen-proxy.git"), done
 
 
 def test_cli_update_off_asks_nothing(github, capsys, monkeypatch):
@@ -289,6 +343,6 @@ def test_health_and_dashboard(github):
         assert again.json()["behind"] == 3 and len(github.asked) == 2  # forced checks: at most every 30 s
         health = http.get("/health").json()["update"]
         status = http.get("/ui/api/status").json()
-    assert health["behind"] == 3 and health["command"].startswith("python -m pip install")
+    assert health["behind"] == 3 and health["command"].startswith("python -m pip install")  # no path here
     [row] = [r for r in status["doctor"] if r["id"] == "update"]
     assert row["state"] == "warn" and "3 commits behind" in row["detail"] and row["fix"] == health["command"]

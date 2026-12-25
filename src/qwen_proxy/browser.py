@@ -894,7 +894,7 @@ class BrowserTransport:
         if self.account.id is not None:
             await self._compare_login(page)
             return
-        with contextlib.suppress(TransportError):  # its request goes on, and reports a lost tab itself
+        with contextlib.suppress(TransportError, UpstreamTimeout):  # its request goes on, and reports a lost or hanging tab itself
             await self._compare_login(page)
 
     async def _compare_login(self, page: CDPPage) -> None:

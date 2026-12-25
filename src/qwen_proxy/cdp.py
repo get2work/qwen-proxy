@@ -189,9 +189,11 @@ def _prepare_profile(profile: Path) -> None:
 
 async def launch_chrome(
     *, port: int, profile: Path, headless: bool, executable: str | os.PathLike[str] | None,
+    own_session: bool = False,
 ) -> subprocess.Popen:
     """Start a Chromium-based browser with remote debugging on ``port`` and wait until it answers.
 
+    ``own_session``: on a Mac or Linux a Ctrl+C in the terminal does not end the browser too.
     ``executable`` is resolved with :func:`find_browser` (None = auto-detect).
     Raises TransportError for browser, profile or startup failures. On timeout, or
     when the caller is cancelled, terminate only the process we started.
@@ -204,6 +206,7 @@ async def launch_chrome(
         proc = subprocess.Popen(
             _chrome_args(executable, port, profile, headless),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=own_session,
         )
     except OSError as exc:
         raise TransportError(f"cannot start {executable}: {exc}") from exc
