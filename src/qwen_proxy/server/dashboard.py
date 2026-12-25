@@ -39,6 +39,7 @@ from .. import __version__
 from ..contracts import ChatBackend, is_chat_id, is_chat_uuid
 from ..errors import ConfigError, InvalidRequest, QwenError, classify
 from ..mcp.config import DEFAULT_TIMEOUT, ServerEntry
+from ..restarting import AT_START as _RESTART
 from ..settings import (
     SETTINGS,
     SPECS_BY_KEY,
@@ -52,6 +53,7 @@ from ..settings import (
 from ..wireguard import trusted
 from . import eventlog
 from .accounts_api import add_routes as add_account_routes
+from .control_api import add_routes as add_control_routes
 
 __all__ = ["UI_DIR", "ASSET_TYPES", "CSP", "LOCKED", "install_dashboard", "UiHeaders"]
 
@@ -88,15 +90,6 @@ LOCKED = frozenset({
 })
 LOCKED_NOTE = "change this with `qwen-proxy config set`"
 _LEVELS = {"DEBUG": logging.DEBUG, "INFO": logging.INFO, "WARNING": logging.WARNING, "ERROR": logging.ERROR}
-# Settings the dashboard does not apply live, including the legacy MCP settings.
-_RESTART = {
-    "QWEN_HOST", "QWEN_PORT", "QWEN_DEBUG", "QWEN_BROWSER", "QWEN_BROWSER_HEADLESS", "QWEN_PROXY_BROWSER_PATH",
-    "QWEN_CHROME", "QWEN_BROWSER_PROFILE", "QWEN_PROXY_UI", "QWEN_PROXY_URL", "QWEN_PROXY_MCP_MODEL",
-    "QWEN_PROXY_MCP_TIMEOUT", "QWEN_PROXY_MCP_LOG_LEVEL", "QWEN_PROXY_WIREGUARD",
-    "QWEN_PROXY_NTFY_URL", "QWEN_PROXY_NTFY_TARGET",
-    "QWEN_PROXY_MLX_MODE", "QWEN_PROXY_MLX_MODEL", "QWEN_PROXY_MLX_PORT", "QWEN_PROXY_MLX_URL",
-    "QWEN_PROXY_MLX_MODEL_ID", "QWEN_PROXY_MLX_TIMEOUT", "QWEN_PROXY_MLX_AUTO_UPDATE", "QWEN_PROXY_MLX_REVIEW",
-}
 # (name, what the group is for, its settings in display order)
 _GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("Login", "How qwen-proxy logs in to chat.qwen.ai, and how it logs back in after a logout.",
@@ -336,7 +329,8 @@ def _setting_row(spec: SettingSpec, settings: Settings, stored: dict[str, str]) 
     return {
         "key": spec.key, "label": spec.label or _label(spec.key), "help": spec.help,
         "kind": "str" if spec.kind in ("path", "float") else spec.kind, "value": shown, "source": source,
-        "default": default, "restart": spec.key in _RESTART, "overridden": source in ("flag", "env", ".env"),
+        # A locked one is changed in config.env only, which the running server does not read again.
+        "default": default, "restart": spec.key in _RESTART or spec.key in LOCKED, "overridden": source in ("flag", "env", ".env"),
         "locked": spec.key in LOCKED, "input": spec.input_type,
         "choices": [{"value": c.value, "label": c.label, "hint": c.hint} for c in spec.choices] or None,
         "min": spec.minimum, "max": spec.maximum, "step": spec.step_size, "unit": spec.unit,
@@ -1316,6 +1310,7 @@ def install_dashboard(
         return _projects_body(state, "; ".join(notes) or None)
 
     add_account_routes(router, writes, get_backend, current_backend, signed_in)
+    add_control_routes(router, writes)
 
     @router.api_route("/ui/{rest:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def nothing_here(rest: str) -> None:

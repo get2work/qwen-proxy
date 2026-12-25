@@ -1,6 +1,6 @@
 """The end of the server's process, although something hangs (a disk that does not answer).
 
-Public API: within, ended, arm, process_ends.
+Public API: within, ended, arm, serving, process_ends.
 
 The interpreter waits for every ordinary thread before it exits, ``asyncio.to_thread``'s included, so one stuck write would
 keep the process alive. What the shutdown writes runs on daemon threads instead (:func:`within`), and ``serve`` arms a last
@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-__all__ = ["within", "ended", "arm", "process_ends"]
+__all__ = ["within", "ended", "arm", "serving", "process_ends"]
 
 _POLL = 0.01
 _server: object | None = None  # the run of ``serve`` this process is for
@@ -52,6 +52,11 @@ def arm(on: bool) -> None:
     app, or goes on after ``serve``, is never ended."""
     global _server
     _server = object() if on else None
+
+
+def serving() -> bool:
+    """Whether ``serve`` runs the server of this process."""
+    return _server is not None
 
 
 def process_ends(seconds: float) -> None:

@@ -210,6 +210,19 @@ test("Qwen Code chosen with it follows by itself once somebody is signed in, als
   assert.equal(p.server.writes.length, 2, "it is asked for once");
 });
 
+test("the page can say what a reload would lose: the form that was changed, and a wish for Qwen Code", async (t) => {
+  assert.deepEqual(createAccounts(el("section")).unsaved(), [], "the tab was never opened");
+  const p = await page(t, one());
+  assert.deepEqual(p.accounts.unsaved(), [], "the name that was offered is nobody's work");
+  p.panel.querySelectorAll("input").find((node) => node.dataset.key === "new-code").checked = true;
+  assert.deepEqual(p.accounts.unsaved(), ["the new account"]);
+  await p.press("Add and open Chrome");
+  await p.sign(SPARE, "waiting");
+  assert.deepEqual(p.accounts.unsaved(), ["Qwen Code for spare"]);
+  await p.sign(SPARE, "confirmed");
+  assert.deepEqual(p.accounts.unsaved(), [], "the server has it now");
+});
+
 /** A new account with Qwen Code ticked, whose sign-in is waited for; the dialog is closed. */
 async function withWish(t, options) {
   const p = await page(t, one(), options);

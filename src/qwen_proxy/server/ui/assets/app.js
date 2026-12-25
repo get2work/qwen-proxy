@@ -8,6 +8,7 @@ import { createStatus } from "./status.js";
 import { createVerify } from "./verify.js";
 import { createChat } from "./chat.js";
 import { createRequests } from "./requests.js";
+import { createRestart } from "./restart.js";
 import { learnStatus } from "./rotation.js";
 import { createLogs } from "./logs.js";
 import { createAccounts } from "./accounts.js";
@@ -210,7 +211,7 @@ function updateCaptcha(captcha, code, who = captchaOf) {
 }
 
 function updateOffline() {
-  if (online === false) {
+  if (online === false && !restart.under()) {
     const last = lastAnswerAt();
     setText(offlineSince, `${last ? `Last answer at ${fmtTime(last)}. ` : ""}Retrying every 5 s; this clears by itself when it answers again.`);
     if (!offlineBanner.isConnected) offlineSlot.append(offlineBanner);
@@ -236,6 +237,18 @@ const usage = createUsage(topbar);
 const update = createUpdate(topbar);
 const openSettings = (name) => tabs.settings.reveal(name);
 const code = createCode({ openSettings });
+const restart = createRestart($("banner-restart"), {
+  openSettings,
+  unsaved: [
+    () => tabs.settings.unsaved().map((name) => `${name} in Settings`),
+    () => code.unsaved() && "when to use Qwen Code on the Overview",
+    () => tabs.accounts.unsaved().map((name) => `${name} in Accounts`),
+    () => chat.kept() && "your chat in the Chat tab",
+    // One without a field, like the steps of a sign-in, has nothing to lose.
+    () => [...document.querySelectorAll("dialog")].some((dialog) => dialog.open && dialog.querySelector("input, select, textarea")) && "the open dialog",
+  ],
+  cleaning: () => tabs.chats.cleaning(),
+});
 
 // ---- tabs ----
 
@@ -245,6 +258,7 @@ const status = createStatus(panels.status, {
   hero: usage.hero,
   usageSection: usage.section,
   sections: [code.section, update.section],
+  restart: restart.overview,
   onChecks(count) {
     const badgeNode = $("status-count");
     badgeNode.hidden = count === 0;
@@ -278,7 +292,7 @@ const tabs = {
   chats: createChats(panels.chats),
   mcp: createMcp(panels.mcp),
   models: createModels(panels.models, { usage }),
-  settings: createSettings(panels.settings, { code }),
+  settings: createSettings(panels.settings, { code, restart }),
 };
 
 /** `account`: the added one whose verification page it is. `place`: what the address names inside the tab (Settings). */
@@ -436,6 +450,7 @@ async function beat() {
     console.error("could not show the status", error);
     status.fail(error);
   }
+  restart.read();
   // The overview's latency chart: the same ring buffer the Requests tab reads, only while the overview shows.
   if (current === "status") {
     try {

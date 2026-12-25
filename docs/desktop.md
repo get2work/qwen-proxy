@@ -21,6 +21,13 @@ Use these steps for a tray-only version or a manual upgrade. On Windows, the lau
 ## Use the window and menu
 
 - Use **Start**, **Stop** or **Restart** in the window or menu. **Stop** leaves the app open. **Restart** reloads saved settings.
+- **Restart from the dashboard.** **Restart now** is in the bar above every tab while saved settings wait for a restart, and always on **Overview** beside **Health**. It asks the app for the same **Restart**, also from another device over WireGuard. Replies still running get 2 seconds, then they are cut off. A sign-in in progress ends, and every Chrome that qwen-proxy started closes; the dashboard asks first.
+  - If the dashboard doesn't come back within two minutes, look at the app's icon: it says why, and **Start** tries again.
+  - After an update installed from a terminal, quit the app and open it again once. Until then the dashboard can't restart the server.
+- **If the server doesn't start with new settings,** the app puts back the ones that can be the cause and starts it again. The window or menu says so, and the dashboard lists what was put back and why. This applies to **Restart** and **Start**, from the app or the dashboard, and also to settings you edited in `config.env` yourself.
+  - Only settings that differ from the last start that worked go back, and nothing you change while the app is trying. A busy port undoes only the port. After a failure that names no setting, the new ones that are only read at a start go back; a restart from the dashboard puts back everything that was waiting for it.
+  - If the server doesn't start with the old settings either, they were not the cause. Then `config.env` holds your new ones again, and the app shows the error itself. Only a setting that is certainly wrong, such as a port that another program uses, stays put back.
+  - The app remembers the last start that worked until you quit it. Nothing is put back at its first start, and that includes the one after an update.
 - Choose **Open Dashboard** from the menu to open the local web UI in your browser.
 - **Closing the window only hides it.** Open Qwen Proxy again from Finder or the Start menu, or choose **Show Window** from the icon's menu, to bring it back. Opening it again also restarts a server that failed, but not one you stopped. **Quit** in the window or **Quit Qwen Proxy** in the menu exits the app and stops only the server it started.
 
@@ -33,7 +40,7 @@ Use these steps for a tray-only version or a manual upgrade. On Windows, the lau
 - **Windows:** Open it again from the Start menu. After a few seconds, a message explains how to quit the running copy.
 - **macOS:** The same message can appear, but macOS may pass the request to the running copy instead, and then nothing happens. If **Qwen Proxy** is listed under **Force Quit** in the Apple menu, quit it there. Menu bar apps may not be listed. Otherwise, run `pkill -f 'qwen_proxy\.tray'` in Terminal. Then open the app again.
 
-**Already running in a terminal?** If the app detects that proxy on the configured port, it shows the local links but can't stop, restart or update it. Press `Ctrl+C` in the original terminal, wait for the app to show **Stopped**, then choose **Start**.
+**Already running in a terminal?** If the app detects that proxy on the configured port, it shows the local links but can't stop, restart or update it, and neither can the dashboard. Press `Ctrl+C` in the original terminal, wait for the app to show **Stopped**, then choose **Start**.
 
 ## Connections
 
@@ -62,6 +69,6 @@ If the app started the proxy with a [WireGuard listener](../README.md#wireguard)
 
 **Launch at Login** in the menu is off by default. It applies to your account starting at your next login. Reinstalling the launcher keeps your choice.
 
-The app reads your [saved settings](../README.md#configuration) (`~/.qwen-proxy/config.env` by default). Use `qwen-proxy config set KEY VALUE` and restart the server rather than relying on shell variables or one-off flags.
+The app reads your [saved settings](../README.md#configuration) (`~/.qwen-proxy/config.env` by default). Change them on the dashboard's **Settings** tab, or with `qwen-proxy config set KEY VALUE` and a restart, rather than relying on shell variables or one-off flags.
 
 If the app starts before the WireGuard tunnel is ready at login, connect the tunnel. The app keeps retrying for up to 2 minutes; after that, choose **Start**.

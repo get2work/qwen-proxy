@@ -254,5 +254,5 @@ export function createChats(panel) {
     });
   }
 
-  return { show, hide() {} };
+  return { show, hide() {}, cleaning: cleanup.busy };
 }

@@ -40,7 +40,7 @@ function median(values) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-export function createStatus(panel, { refresh, onChecks, openSettings, hero = null, usageSection = null, sections = [] }) {
+export function createStatus(panel, { refresh, onChecks, openSettings, hero = null, usageSection = null, sections = [], restart = null }) {
   const updated = el("span", { class: "muted small num", "aria-live": "off" });
   const refreshButton = el("button", { class: "btn btn-sm", type: "button", onclick: () => refresh() }, icon("refresh", { size: 15 }), "Refresh");
   const state = stateBox();
@@ -94,7 +94,7 @@ export function createStatus(panel, { refresh, onChecks, openSettings, hero = nu
         el("div", { class: "card-head" }, el("h3", { id: "checks-title", text: "Checks" }), el("span", { class: "spacer" }), recheckNote, recheckButton),
         checks)),
     el("section", { class: "section", "aria-labelledby": "health-title" },
-      el("div", { class: "section-head" }, el("h3", { id: "health-title", text: "Health" }), server), tileList),
+      el("div", { class: "section-head" }, el("h3", { id: "health-title", text: "Health" }), server, restart), tileList),
     sections,
     usageSection,
   );

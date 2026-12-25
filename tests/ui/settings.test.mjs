@@ -197,10 +197,37 @@ test("what differs from its default is marked, counted on its sub-tab and shown 
   assert.equal(tab("Accounts").textContent, "Accounts & login");
   const marked = panel.querySelectorAll(".setting-changed").filter((node) => !node.hidden);
   assert.equal(marked.length, 2);
-  assert.match(row(second.key).textContent, /saved, needs restart/);
+  assert.match(row(second.key).textContent, /waits for a restart/);
   assert.equal(row(second.key).querySelector("input").checked, true, "the saved value");
   changedOnly(true);
   assert.deepEqual(shown(), [captcha.key, second.key]);
+});
+
+test("a saved value that waits says so as the bar does, whoever saved it, and a secret says only that", async (t) => {
+  const body = { groups: groups() };
+  const [server, terminal] = body.groups[11].settings;
+  const [secret, flag] = body.groups[0].settings;
+  Object.assign(server, { restart: true });
+  Object.assign(terminal, { value: "old", default: "old", pending: "new", restart: false });
+  Object.assign(secret, { input: "secret", kind: "secret", value: null, default: null, pending: "set", restart: false });
+  Object.assign(flag, { value: "a", default: "", pending: "b", source: "flag", overridden: true, restart: true });
+  const { row, field, input } = await open(t, body);
+  const badge = (key) => row(key).querySelector(".setting-meta").textContent;
+  const shown = (key) => row(key).querySelectorAll(".badge").filter((node) => !node.hidden).map((node) => node.textContent);
+  assert.deepEqual([shown(server.key), shown(terminal.key), shown(secret.key)], [["needs restart"], ["waits for a restart"], ["waits for a restart", "set"]]);
+  assert.equal(field(terminal.key).value, "new");
+  assert.ok(!badge(flag.key).includes("waits"), "a restart does not bring it in");
+  assert.equal(row(terminal.key).querySelector(".btn-link").hidden, true, "no button without a restart from the page");
+  const answer = globalThis.fetch;
+  globalThis.fetch = async (url, options) => (options.method !== "POST" ? answer(url, options)
+    : Response.json({ ok: true, applied: false, restart: true, note: "takes effect the next time qwen-proxy starts" }));
+  t.after(() => { globalThis.fetch = answer; });
+  server.pending = "typed";
+  input(field(server.key), "typed");
+  row(server.key).querySelectorAll("button").find((node) => node.textContent === "Save").click();
+  await settle();
+  assert.equal(row(server.key).querySelector(".setting-msg").textContent, "Saved. It waits for a restart.");
+  assert.deepEqual(shown(server.key), ["waits for a restart"]);
 });
 
 test("with nothing changed the filter says that", async (t) => {

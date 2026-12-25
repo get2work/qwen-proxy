@@ -81,7 +81,7 @@ def test_default_command_and_launch_failure(monkeypatch):
         assert options["creationflags"] & subprocess.CREATE_NO_WINDOW
     else:
         assert options["start_new_session"]
-    assert command == [str(python), "-I", "-u", "-m", "qwen_proxy.tray_worker"]
+    assert command == [str(python), "-I", "-u", "-m", "qwen_proxy.tray_worker", "--app", "QWEN_HOST=env"]
     assert options["stdin"] == options["stdout"] == subprocess.PIPE
     assert options["stderr"] == subprocess.DEVNULL
 

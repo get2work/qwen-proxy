@@ -81,10 +81,16 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   *Search all settings* looks through every sub-tab for all the words typed, in the label, the `QWEN_...` name, the description,
   the choices, the card's name and the current value (never of a secret, nor what is typed but not saved). Each card found says which sub-tab it is in, as a link to it there; clearing the field brings back
   the sub-tab that was open. *Changed only* shows what differs from its default, also from all sub-tabs. Such a setting has a line at its
-  edge and the word "changed", and each sub-tab counts its own; while a search or *Changed only* is on, that number is instead how many it found there. A saved value that waits for a restart counts, and its row says "saved, needs restart".
+  edge and the word "changed", and each sub-tab counts its own; while a search or *Changed only* is on, that number is instead how many it found there. A saved value that waits for a restart counts, and its row says "waits for a restart".
   What is typed but not saved stays while the sub-tab or the search changes (not over a reload): its sub-tab has a dot,
   and *Not saved yet* links to each such setting that is not on the screen.
   The limits that move a turn (`QWEN_PROXY_ROTATE_ON`) also have a checkbox each; they write the list into the text field, and *Save* stores it.
+- **Restart.** While saved settings wait for a restart, a bar on every tab names them and has *Restart now*; so does the row of each in Settings. Without any,
+  *Restart now* is on the Overview beside *Health*, and *Restart qwen-proxy* in the command palette (`restart.js`). It works while the Qwen Proxy app runs the server
+  ([desktop.md](desktop.md#use-the-window-and-menu)); otherwise the server's reason stands there instead. The page asks first only when it costs something: replies that run,
+  a sign-in or a cleanup of old chats under way, another address afterwards, or what is typed and not saved, also when it could not check that. Then it waits, usually 5 to 15 seconds, and
+  loads the same tab again; after two minutes it says where to look. If something was typed since, it offers *Reload* instead. Settings that kept the server from
+  starting and were put back are listed on every tab, each with *Open the setting*, until *OK*.
 - **Per-model limits.** Qwen can stop one model (say Qwen4-Max) while the account's chat limit and the other models
   are fine; the usage object lists those in `models` (see `GET /ui/api/usage`). While one is listed the strip says so in
   the warning colour beside "Chat available" ("Qwen4-Max limit reached · back in 11h 10m", "reset time unknown", or
@@ -336,6 +342,14 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   With several accounts the banner names the account (*Account work: ...*) and lists the others that wait for you; click one
   to change to it. The one that has waited longest comes first, and the one shown stays until it is over. Its buttons and its link act on the named account. A login that is left to you
   (`health.login.waiting`, or the account's) shows there too.
+- `GET /ui/api/control` **(addition)** → `{"id", "restart": {"possible","reason","message","under_way"}, "running_requests", "signing_in": [label],
+  "waiting": [{"key","label","secret","pending"}], "after": {"url","moves","message"}|null, "put_back": [{"key","label","secret","refused","back","why","at"}]}`
+  (`server/control_api.py`). `id` is new at each start of the server. `reason` is null or `terminal`, `no_app`, `old_app` or `not_allowed`
+  (`control_api.may_restart`: this computer or a trusted WireGuard peer), with a sentence in `message`. `running_requests` counts the `/v1`
+  requests without a complete answer. `signing_in` names the sign-ins that a restart would end: `Qwen Code` for the default Qwen Code login, else the
+  account's label; empty for a viewer that may not use the accounts. `waiting` is every row of `GET /ui/api/settings` with a `pending` that no flag, environment or `.env` file
+  overrides. `after` is where the caller finds the dashboard after a restart; `moves`: not here. `put_back` lists what the app undid after
+  a failed start, whoever asked for that start, from `~/.qwen-proxy/put-back.json`; a secret is only `"set"`.
 - `GET /ui/api/projects` →
   `{"default", "allowed", "map", "from_prompt", "header", "known", "last", "warning", "models": [str], "restart": bool, "entries": [...], "note": str|null}`.
   `entries` cover every configured name (allowed, mapped, default), each
@@ -428,6 +442,15 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
 
 ## Routes that start something, and write routes
 
+- `POST /ui/api/control/restart` `{"id"}` **(addition)** → 202 `{"id","after"}` once the app that runs the server has said that it restarts it (at most 10 s). `id` is the
+  one of `GET /ui/api/control`: a page that has missed a restart gets a 409 `other_start` instead of a second one. Who asks at the same time gets the same answer. 403
+  `not_allowed`; 409 `terminal`, `no_app`, `old_app`, `update`, `stopping`, `busy` or `no_answer`, each with a sentence. The server asks on the pipe on which it
+  reported its start, and the app answers on the server's stdin, so no other program or user can ask the app (`restarting.py`). With the
+  request goes what the server runs on for each waiting setting. If the start fails, the app writes back those that can be the cause and that
+  nobody has changed since, and starts again. If that start fails too, only what is proven stays back (a port in use, a value that cannot be used); the others are the
+  person's again and are not in `put_back`. For its own **Restart** and **Start** it compares with `config.env` as of the last start that worked
+  ([desktop.md](desktop.md#use-the-window-and-menu)).
+- `POST /ui/api/control/put-back/seen` `{}` → the control object, after `put_back` was cleared.
 - `POST /ui/api/accounts` `{"kind": "browser", "label", "take_over"?}` or `{"kind": "code", "label", "browser": id|null, "take_over"?}` **(addition)** → the new
   `GET /ui/api/accounts` object with `"added": id`. Adds the account and starts its sign-in, as the next route does. `take_over` (default false): it joins, as the last
   one, the group of the account with the same Qwen login, else the default account's, else the one for other projects; without any, a group `main` is made, the default

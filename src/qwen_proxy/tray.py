@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import __version__, tray_install, tray_process, tray_show
+from .restarting import RESTARTING
 from .tray_icon import image
 
 __all__ = ["main"]
@@ -26,6 +27,7 @@ _POLL = 2.0
 _LINK_RETRY = 30.0
 _START_RETRY = 5.0
 _START_RETRY_FOR = 120.0
+_ASK_SECONDS = 8.0  # restarting.ANSWER_SECONDS is longer.
 _PROGRESS = {
     "start": "Starting…", "stop": "Stopping…", "restart": "Restarting…", "quit": "Quitting…",
     "open": "Opening dashboard…", "check": "Checking for updates…", "login": "Changing login setting…",
@@ -181,8 +183,10 @@ def _perform(process: Any, action: str, view: _View) -> str:
             return f"Could not open {name} in your browser"
     elif action == "start":
         process.start()
+        return getattr(process, "notice", "")
     elif action == "restart":
         process.restart()
+        return getattr(process, "notice", "")
     elif action == "stop":
         process.stop()
     return ""
@@ -253,6 +257,7 @@ def _worker(commands: queue.Queue, results: queue.Queue, windowed: bool = False,
                     notice, target = _offer()
                 elif action == "retry":
                     process.start()
+                    notice = getattr(process, "notice", "") or notice
                 else:
                     notice = _perform(process, action, view)
             except Exception as exc:
@@ -321,7 +326,7 @@ class _Tray:
         self.relaunch = False
         self.window_warning = ""
         self.window = window_factory(self) if window_factory else None
-        self.process = None  # The worker's. Only cancel() may be called from here.
+        self.process = None  # The worker's. Only cancel(), asked() and answer() may be called from here.
         self.worker = threading.Thread(
             target=_worker, name="tray-proxy",
             args=(self.commands, self.results, self.window is not None,
@@ -391,6 +396,23 @@ class _Tray:
         if cancel:
             with suppress(Exception):  # Then the worker finishes at its own pace.
                 cancel()
+
+    def _answer_dashboard(self) -> None:
+        """A restart that the dashboard asks for is the one of the button here. One under way answers the server that it stops; a
+        server that is only just up waits for a restart of its own."""
+        waited = getattr(self.process, "asked", lambda: None)()
+        if waited is None:
+            return
+        if self.busy == "install":
+            self.process.answer("update")
+        elif self.closing or self.busy == "stop":
+            self.process.answer("stopping")
+        elif waited >= _ASK_SECONDS:  # The dashboard gives up, too. A native menu can hold us that long.
+            self.process.answer("busy")
+        elif self.enabled("restart"):
+            self.process.answer(RESTARTING)  # Before the worker can close the pipe.
+            self.last = ("", 0.0)  # The debounce is for double clicks.
+            self.submit("restart")
 
     def reopen(self) -> None:
         """The user opened the app again. The next tick answers."""
@@ -471,6 +493,7 @@ class _Tray:
                 self.icon.update_menu()
                 if self.window:
                     self.window.refresh()
+            self._answer_dashboard()
             self.icon.title = self.title()
             mark = {"start": "starting", "restart": "starting", "quit": "stopping", "stop": "stopping",
                     "install": "stopping"}.get(self.busy, self.view.state)

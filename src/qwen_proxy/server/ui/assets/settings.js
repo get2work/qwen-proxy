@@ -20,6 +20,8 @@ const ALL_TABS = [...SETTINGS_TABS, OTHER];
 const FOUND_MS = 2500;
 
 const tabOf = (group) => SETTINGS_TABS.find((tab) => tab.groups.includes(group)) ?? OTHER;
+// The server's note on a saved value that waits, which the page says as its bar does.
+const AT_NEXT_START = "takes effect the next time qwen-proxy starts";
 const isKey = (name) => /^QWEN_\w+$/i.test(name);
 
 // Sources that win over the config file the dashboard writes: [badge, note].
@@ -71,6 +73,12 @@ function display(s, value) {
   return String(value);
 }
 
+/** A value in the words of its row: On or Off, a choice's label, and the default for none. */
+export function shownValue(s, value) {
+  const now = value ?? s.default;
+  return inputOf(s) === "toggle" ? (on(now) ? "On" : "Off") : display(s, now);
+}
+
 function same(s, a, b) {
   const input = inputOf(s);
   if (input === "toggle") return on(a) === on(b);
@@ -101,9 +109,10 @@ function serverMessage(s, error) {
 
 /**
  * `code` (optional): the Status tab's Qwen Code card, `{ available(), reveal(), refresh() }`, for the link in the
- * Qwen Code group and to re-read it after one of its settings is saved.
+ * Qwen Code group and to re-read it after one of its settings is saved. `restart` (optional): restart.js, for the rows
+ * that wait for a restart.
  */
-export function createSettings(panel, { code = null } = {}) {
+export function createSettings(panel, { code = null, restart = null } = {}) {
   const search = el("input", {
     class: "input input-search", type: "search", placeholder: "Search all settings", "aria-label": "Search all settings", "data-shortcut": "/",
     oninput: applyFilter,
@@ -227,6 +236,7 @@ export function createSettings(panel, { code = null } = {}) {
     row.message = el("div", { id: `${id}-msg`, class: "setting-msg", "aria-live": "polite" });
     row.sourceBadge = el("span", { class: "badge", hidden: true });
     row.restart = el("span", { class: "badge badge-warn", text: "needs restart", title: "A change applies after qwen-proxy restarts", hidden: true });
+    row.restartNow = el("button", { class: "btn-link", type: "button", text: "Restart now", hidden: true, onclick: () => restart.ask() });
     row.note = el("p", { class: "inline-note setting-note", hidden: true });
     row.changedMark = el("span", { class: "setting-changed", text: "changed", hidden: true });
     row.defaultText = el("span", { class: "setting-default" });
@@ -251,7 +261,7 @@ export function createSettings(panel, { code = null } = {}) {
       el("div", { class: "setting-info" },
         el("div", { class: "setting-title" }, title, el("span", { class: "setting-key mono", text: setting.key })),
         setting.help ? el("p", { class: "setting-help", id: `${id}-help`, text: setting.help }) : null,
-        el("div", { class: "setting-meta" }, row.sourceBadge, row.restart,
+        el("div", { class: "setting-meta" }, row.sourceBadge, row.restart, row.restartNow,
           setting.locked ? el("span", { class: "badge badge-outline", text: "locked" }) : null),
         row.note),
       el("div", { class: "setting-control" }, control, separatorNote, row.defaultLine, row.message));
@@ -284,6 +294,12 @@ export function createSettings(panel, { code = null } = {}) {
     }
   }
 
+  function syncRestart(row) {
+    row.restart.hidden = !row.setting.restart && !row.waits;
+    setText(row.restart, row.waits ? "waits for a restart" : "needs restart");
+    row.restartNow.hidden = !row.waits || !restart?.possible();
+  }
+
   function showHint(row) {
     if (row.input === "select") setText(row.hint, choiceOf(row.setting, row.field.value)?.hint ?? "");
   }
@@ -310,13 +326,13 @@ export function createSettings(panel, { code = null } = {}) {
     setText(row.note, override ? override[1] : "");
 
     // A saved value that waits for a restart: the server still reports the running one, so keep showing the saved one.
-    // A server that names it (`pending`) also knows it after a reload of the page.
+    // A server that names it (`pending`) also knows it after a reload of the page, and what a terminal has saved.
     if (s.pending !== undefined && row.input !== "secret") {
-      if (s.pending !== null && s.restart && !s.overridden) row.pending = s.pending;
+      if (s.pending !== null && !s.overridden) row.pending = s.pending;
       else delete row.pending;
     } else if (row.pending !== undefined && same(s, s.value, row.pending ?? s.default)) delete row.pending;
-    row.restart.hidden = !s.restart;
-    setText(row.restart, row.pending !== undefined ? "saved, needs restart" : "needs restart");
+    row.waits = row.pending !== undefined || (s.pending ?? null) !== null && !s.overridden;
+    syncRestart(row);
     const current = row.pending !== undefined ? row.pending ?? s.default : s.value;
     const differs = row.input === "secret" ? Boolean(s.value) : !same(s, current, s.default) && (s.source !== "default" || row.pending !== undefined);
     // Searched as the page shows it; nothing of a secret, not even that it is set.
@@ -344,9 +360,10 @@ export function createSettings(panel, { code = null } = {}) {
     }
     if (row.input === "secret") {
       row.original = "";
-      setBadge(row.secretState, s.value ? "set" : "not set", s.value ? "ok" : "outline");
-      row.field.placeholder = s.overridden ? "" : s.value ? "Type a new value to replace it" : "Type a value";
-      row.clear.hidden = !s.value || Boolean(s.overridden);
+      const saved = row.waits ? s.pending : s.value;
+      setBadge(row.secretState, saved ? "set" : "not set", saved ? "ok" : "outline");
+      row.field.placeholder = s.overridden ? "" : saved ? "Type a new value to replace it" : "Type a value";
+      row.clear.hidden = !saved || Boolean(s.overridden);
       row.clear.disabled = row.busy;
       syncSave(row);
       return;
@@ -401,14 +418,15 @@ export function createSettings(panel, { code = null } = {}) {
       // restart: live after a restart. applied false without restart: a flag, env var or .env value wins (the note says which).
       const live = result.applied !== false;
       row.message.className = `setting-msg ${live && !result.restart ? "inline-ok" : "inline-note"}`;
-      const outcome = result.restart ? "Restart qwen-proxy to apply it." : live ? "Applied." : null;
-      const note = result.note ? `${String(result.note).charAt(0).toUpperCase()}${String(result.note).slice(1)}.`.replace(/\.\.$/, ".") : null;
+      const outcome = result.restart ? "It waits for a restart." : live ? "Applied." : null;
+      const note = result.note && result.note !== AT_NEXT_START ? `${String(result.note).charAt(0).toUpperCase()}${String(result.note).slice(1)}.`.replace(/\.\.$/, ".") : null;
       const what = value === null ? (row.input === "secret" ? "Cleared." : "Back to the default.") : "Saved.";
       setText(row.message, [what, note ?? outcome].filter(Boolean).join(" "));
       if (row.input !== "toggle" && row.input !== "secret") row.original = row.field.value;
       if (result.restart && row.input !== "secret") row.pending = value;
       else delete row.pending;
       if (s.key.startsWith("QWEN_CODE_")) code?.refresh();
+      restart?.read();
       await load(true);
     } catch (error) {
       row.message.className = "setting-msg inline-error";
@@ -678,5 +696,10 @@ export function createSettings(panel, { code = null } = {}) {
     } else location.hash = `settings/${place}`;
   }
 
-  return { show: () => load(), hide() {}, reveal, go, address };
+  restart?.onChange(() => rows.forEach(syncRestart));
+
+  /** The labels of what is typed and not saved. */
+  const unsavedLabels = () => [...rows.values()].filter((row) => row.dirty).map((row) => row.setting.label || row.setting.key);
+
+  return { show: () => load(), hide() {}, reveal, go, address, unsaved: unsavedLabels };
 }

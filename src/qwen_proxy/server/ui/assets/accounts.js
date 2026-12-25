@@ -741,7 +741,9 @@ export function createAccounts(panel, { openSettings = null } = {}) {
         : option(takesOver, `Let it take over when ${others(home)} meets a limit`, "Work goes on with this account until the other one is free again."),
       option(wants, "Also use Qwen Code with it", "Only if you use Qwen Code through qwen-proxy. It asks for one more approval after the sign-in."),
       el("p", { class: "callout", role: "note", text: TERMS }), error.node);
-    return { node, name, cancel, save };
+    const filled = () => JSON.stringify([name.value, takesOver.checked, pick.value, wants.checked]);
+    const offered = filled();
+    return { node, name, cancel, save, edited: () => filled() !== offered };
   }
 
   function openAdd() {
@@ -1061,5 +1063,8 @@ export function createAccounts(panel, { openSettings = null } = {}) {
       polling.stop();
       pauseLive(panel);
     },
+    /** What only this page knows, for the question before a reload. */
+    unsaved: () => (!data ? [] // this tab was never opened
+      : [alone() && inline?.edited() ? "the new account" : null, ...[...wantsCode].map((id) => `Qwen Code for ${nameOf(id)}`)].filter(Boolean)),
   };
 }

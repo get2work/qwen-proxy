@@ -340,6 +340,7 @@ class RequestLog:
         self._open: dict[str, RequestSummary] = {}
         self._lock = threading.Lock()
         self._tool_calls = 0
+        self.running = 0  # requests whose answer is not complete; counted on the event loop
 
     @property
     def tool_calls(self) -> int:
@@ -505,6 +506,7 @@ class RequestRecorder:
 
         token = _CURRENT.set(summary)
         timed = timings.CURRENT.set(summary.timing)
+        REQUESTS.running += 1
         try:
             await self.app(scope, receive, recording)
         except asyncio.CancelledError:
@@ -516,6 +518,7 @@ class RequestRecorder:
             summary.error = summary.error or _error_text(exc)
             raise
         finally:
+            REQUESTS.running -= 1
             timings.CURRENT.reset(timed)
             _CURRENT.reset(token)
             keep(complete=False)

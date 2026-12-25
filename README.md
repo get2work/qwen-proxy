@@ -241,7 +241,7 @@ qwen-proxy config set QWEN_PROJECT_FROM_PROMPT 1
 qwen-proxy config set QWEN_PROJECTS_ALLOWED my-app,other-app
 ```
 
-Restart `qwen-proxy` after a `config set`.
+Restart `qwen-proxy` after a `config set`. If the [Qwen Proxy app](docs/desktop.md) runs it: **Restart now** on the dashboard, in the bar above every tab or on **Overview** beside **Health**, or **Restart** from the app's icon.
 
 <details>
 <summary><b>Details:</b> how Enma's projects map to Qwen Projects, and how to check it works</summary>
@@ -396,7 +396,7 @@ timing qwen4-max@my-app: total 35.2s = wait 0.0 + first byte 0.8 + waiting 3.3 +
 - Chats qwen-proxy created: delete them at Qwen (you type `DELETE <n>` once, also for the button that takes all old ones) or forget them.
 - The Qwen Code login, and in the same card when to use it: the **Log in to Qwen Code** button (see [Qwen Code route](#qwen-code-route)).
 
-**What it cannot do:** show a key, token or any other secret; change your Qwen account or its settings; stop or restart the server; run a command. Its Chat tab sends chats through the same `/v1` API as any client, not through the dashboard's own routes.
+**What it cannot do:** show a key, token or any other secret; change your Qwen account or its settings; stop the server; run a command. It can restart the server only while the [Qwen Proxy app](docs/desktop.md#use-the-window-and-menu) runs it. Its Chat tab sends chats through the same `/v1` API as any client, not through the dashboard's own routes.
 
 **Security.** The page is plain local files with a strict Content-Security-Policy, loads nothing from elsewhere and cannot be framed, and like the API it is refused to foreign `Host` names and web pages (it gets no CORS). Reading never starts anything: no `GET` under `/ui/api` starts an MCP server, calls Qwen or changes a file, and one sent by another site's page (`Sec-Fetch-Site` other than `same-origin` or `none`) is refused, so a link or image elsewhere cannot even read it. Everything else (every change, listing an MCP server's tools, which starts it, and listing Claude Code's servers) is a `POST`, `PUT` or `DELETE` that needs a session token and must pass the [same-origin checks](#request-checks), so scripts and other tools cannot make changes by accident. Every MCP server added, edited, deleted or imported is logged at WARNING with its masked command line. These checks keep other sites out, not other users. Keep the server on loopback unless you trust every [WireGuard peer](#wireguard) you allow to administer it.
 

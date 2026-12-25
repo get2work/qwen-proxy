@@ -100,6 +100,10 @@ class SignIns:
         found = self._all.get(account_id)
         return found is not None and found.open
 
+    def labels(self) -> list[str]:
+        """The accounts somebody is signing in to now."""
+        return [found.label for found in self._all.values() if found.open]
+
     def tasks(self) -> list[asyncio.Future[None]]:
         return [found.task for found in self._all.values() if not found.task.done()]
 

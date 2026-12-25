@@ -360,5 +360,5 @@ export function createCode({ openSettings = null } = {}) {
     }
   });
 
-  return { section, reveal, refresh, available: () => !gone && data !== null };
+  return { section, reveal, refresh, available: () => !gone && data !== null, unsaved: () => modeShown !== null && mode.value !== modeShown };
 }

@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from typing import BinaryIO
@@ -99,13 +100,26 @@ def _failure(exc: BaseException) -> dict[str, int | str]:
     return {"error": "crash_logged" if _log(whole) else "crash", "type": type(exc).__name__}
 
 
+def _app(argv: Sequence[str]) -> dict[str, str] | None:
+    """What the app says after ``--app``: where the host and port that it puts into the environment come from. None: an app of
+    a version that does not listen for a restart."""
+    from .settings import SOURCES
+
+    if argv[:1] != ["--app"]:
+        return None
+    sources = dict(word.split("=", 1) for word in argv[1:] if "=" in word)
+    return {key: source for key, source in sources.items() if key in ("QWEN_HOST", "QWEN_PORT") and source in SOURCES}
+
+
 def _serve(reply: BinaryIO) -> int:
     import uvicorn
 
-    from . import cli
+    from . import cli, restarting
     from .settings import get_settings
 
     stopping = threading.Event()
+    sources = _app(sys.argv[1:])
+    restarting.APP.started = True
 
     def watch_parent() -> None:
         # A separate reader avoids holding sys.stdin's lock at interpreter shutdown.
@@ -114,6 +128,7 @@ def _serve(reply: BinaryIO) -> int:
                 for line in commands:
                     if line.rstrip(b"\r\n") == b"stop":
                         break
+                    restarting.APP.hear(line)
         except OSError:
             pass
         stopping.set()
@@ -154,6 +169,12 @@ def _serve(reply: BinaryIO) -> int:
             # Uvicorn enters this only after lifespan startup and *all* listeners are ready.
             try:
                 settings = get_settings()  # Installed by cli._serve after reserving the sockets.
+                for key, source in (sources or {}).items():
+                    if source != "env":  # Only pinned by the app: a saved value does count at the next start.
+                        settings.sources[key] = source
+                        os.environ.pop(key, None)
+                if sources is not None:
+                    restarting.APP.listen(os.fdopen(os.dup(reply.fileno()), "wb"))
                 _report(reply, port=self.config.port, ui=settings.ui, wireguard=settings.wireguard)
             except OSError:  # Parent disappeared during startup. Still run lifespan shutdown.
                 self.should_exit = True

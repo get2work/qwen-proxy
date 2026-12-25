@@ -605,6 +605,13 @@ input.switch:focus-visible { outline: 2px solid var(--focus); outline-offset: 2p
 .banner-sub, .banner-note { color: var(--text-muted); }
 .banner-note { display: block; margin-top: var(--s-1); overflow-wrap: anywhere; }
 .banner-note:empty { display: none; }
+.banner + .banner { margin-top: var(--s-2); }
+.banner-plain { border-color: var(--border-strong); background: var(--surface); }
+.banner-plain .banner-icon { color: var(--accent-ink); }
+.banner-text, .restart-cost { overflow-wrap: anywhere; }
+.put-back { display: grid; gap: var(--s-1); margin: var(--s-1) 0 0; padding: 0; list-style: none; }
+.restart-note { flex-basis: 100%; margin: 0; }
+.setting-meta .btn-link { padding-inline: var(--s-1); font-size: var(--text-xs); }
 
 /* ---- standalone verification ---- */
 
