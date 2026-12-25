@@ -344,10 +344,12 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   `{"exhausted", "recovers_at" (ISO, approximate, or null), "seen_at", "message"}`; the Usage dialog shows it.
 - `GET /ui/api/accounts` **(addition)** → `{"configured", "error", "rotation": {"on","captcha","order","return","events"}, "browser": [...],
   "code": [...], "groups": [{"name","browser","code","projects","other_projects"}], "moves": [...]}`, times ISO in UTC, unknown values null.
-  A browser row: `{"id","label","default","enabled","running","signed_in","group","limits": [{"kind","model","since","until"}]}`; a Qwen Code
-  row has `logged_in`, `verified`, `linked_browser` and `weekly_left_pct` in place of `running` and `signed_in`. Limit kinds: chat, model, upload,
+  A browser row: `{"id","label","default","enabled","running","signed_in","login_problem","group","limits": [{"kind","model","since","until"}]}`; a Qwen Code
+  row has `logged_in`, `verified`, `linked_browser` and `weekly_left_pct` in place of `running`, `signed_in` and `login_problem`. Limit kinds: chat, model, upload,
   captcha, block, code_quota, code_rate, reserve. It starts no Chrome and asks Qwen nothing: `running` is true while a tab is attached, false for a
-  minute after a Chrome could not be started, else null; `signed_in` is what the last check said; `weekly_left_pct` is null when older than 30
+  minute after a Chrome could not be started, else null; `signed_in` is what the last check said, and
+  `login_problem` one sentence on why it did not confirm the login (null when it did): `signed_in` is then false when nobody is signed in or Qwen
+  refuses the sign-in, and null when Qwen did not say. For the default account, whose chats go on, it is only told; `weekly_left_pct` is null when older than 30
   minutes. After a restart `limits` is empty until a turn meets one again. `moves`: `{"time","request_id","route","model","from","to","reason","note"}`,
   the newest 20 of the kept requests that are over. No email, path or token is in it.
 - `GET /ui/api/usage/estimate` **(addition)** → `{"recording","since","rows": [{"account","route","model","period_start","sends","prompt_tokens","tokens_complete",

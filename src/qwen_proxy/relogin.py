@@ -1,6 +1,6 @@
 """Logging the Chrome tab back in to chat.qwen.ai by itself (``QWEN_PROXY_AUTO_LOGIN``).
 
-Public API: METHODS, Outcome, ReloginState, RELOGIN, check_method, check_setup, method_of, remember, signed_in_email,
+Public API: METHODS, Outcome, ReloginState, RELOGIN, check_method, check_setup, method_of, remember, whose_login,
 relogin.
 
 ``google`` opens the login page (the logged-out chat page's "Log in", else ``/auth``), clicks "Continue with
@@ -39,7 +39,7 @@ from urllib.parse import urlsplit
 from .captcha import visible_captcha
 from .cdp import CDPPage
 from .clocks import age_clock
-from .contracts import QWEN_BASE_URL
+from .contracts import AUTHS_URL, QWEN_BASE_URL, Login, read_login
 from .errors import ConnectionLost, TransportError
 from .front_window import FRONT
 from .settings import config_file_path, get_settings
@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from .settings import Settings
 
 __all__ = ["METHODS", "Outcome", "ReloginState", "RELOGIN", "check_method", "check_setup", "method_of", "remember",
-           "signed_in_email", "relogin"]
+           "whose_login", "relogin"]
 
 log = logging.getLogger(__name__)
 
@@ -130,20 +130,23 @@ _PAGE_JS = r"""((A) => {
   };
 })(/*relogin*/__ARGS__)"""
 
-# The existing auth check (client.logged_in: GET /api/v1/auths/), from the page with its token.
+# The auth check (client.logged_in asks the same for an API key), from the page with its token and the site's headers (FE 0.3.74
+# V0). Only what read_login needs leaves the page. A redirect must not carry the token to another host.
 _AUTH_JS = r"""(async () => {
   let t = null;
   try { t = localStorage.getItem('token'); } catch (e) {}
-  if (!t) return {ok: false};
+  if (!t) return {token: false};
   try {
-    const r = await fetch('/api/v1/auths/', {credentials: 'include',
-      headers: {Authorization: 'Bearer ' + t, Accept: 'application/json', source: 'web'}});
-    const d = await r.json().catch(() => null);
-    if (r.status !== 200 || !d || d.success === false) return {ok: false};
+    const v = document.documentElement.outerHTML.match(/qwen-chat-fe\/([\d.]+)\//);
+    const r = await fetch(__URL__, {credentials: 'include', redirect: 'error', headers: {
+      Authorization: 'Bearer ' + t, Accept: 'application/json', source: 'web', ...(v ? {Version: v[1]} : {}),
+      Timezone: new Date().toString().replace(/\s*\(.*\)\s*$/, ''), 'X-Request-Id': crypto.randomUUID(),
+      'x-request-origin': location.origin}});
+    const d = await r.json().catch(() => null) || {};
     const u = d.data && typeof d.data === 'object' ? d.data : d;
-    return {ok: !!(u.id || u.email || u.token), email: typeof u.email === 'string' ? u.email : null};
-  } catch (e) { return {ok: false}; }
-})()"""
+    return {token: true, status: r.status, answer: {success: d.success, data: {id: !!u.id, email: u.email, code: u.code}}};
+  } catch (e) { return {token: true, status: null, answer: {}}; }
+})()""".replace("__URL__", json.dumps(AUTHS_URL))
 
 _CONSENT_PATHS = ("/consent", "/oauth/id", "/oauth/legacy")
 
@@ -330,13 +333,20 @@ async def remember(page: CDPPage) -> None:
     """While the tab is logged in: note its Qwen account, so a Google chooser can pick it later (``google`` only)."""
     if method_of(get_settings()) != "google":
         return
-    _seen(page, await _confirm(page, wait=0))
+    _seen(page, await whose_login(page))
 
 
-async def signed_in_email(page: CDPPage) -> str | None:
-    """The email of the login in the tab, asked from Qwen; None when it did not say. Never logged."""
-    info = await _confirm(page, wait=0)
-    return str((info or {}).get("email") or "").strip() or None
+async def whose_login(page: CDPPage) -> Login:
+    """The login in the tab, asked from Qwen with the page's token."""
+    try:
+        value = await page.evaluate(_AUTH_JS, await_promise=True, timeout=15)
+    except ConnectionLost:
+        raise
+    except TransportError:
+        value = None
+    if not isinstance(value, dict):
+        return Login("unknown")
+    return read_login(value["answer"], value["status"]) if value.get("token") else Login("none")
 
 
 async def relogin(page: CDPPage, *, base: str = QWEN_BASE_URL, headless: bool = False) -> Outcome:
@@ -393,7 +403,7 @@ async def _attempt(page: CDPPage, method: str, base: str, headless: bool, email:
     popups = _Popups(page)
     try:
         state = await _probe(page)
-        if state.get("host") == host and state.get("token") and await _confirm(page, wait=0):
+        if state.get("host") == host and state.get("token") and (await whose_login(page)).state == "in":
             return Outcome("already", method)
         _state(page).note_attempt()  # another process meets the cooldown while this one still logs in
         log.info("auto-login: the Qwen tab is logged out; logging in (%s)", method)
@@ -403,32 +413,32 @@ async def _attempt(page: CDPPage, method: str, base: str, headless: bool, email:
                 await _google(page, base, host, popups)
             else:
                 await _password(page, base, host, email, password)
-            info = await _confirm(page, wait=_PAGE_WAIT)
-            if info is None:
-                raise _Stop("the login did not hold (Qwen's auth check said no)")
+            login = await _confirm(page, wait=_PAGE_WAIT)
+            if login.state != "in":
+                raise _Stop(f"the login could not be confirmed: {login.problem}")
         except _Stop as stop:
             reason = stop.reason
         except TransportError as exc:  # the browser went away or refused a command; never a secret in it
             reason = f"the browser failed: {exc.message}"
         if reason is None:
-            _seen(page, info)
+            _seen(page, login)
             await popups.close(targets=True)
             log.warning("auto-login: logged back in to Qwen (%s)", method)
             return Outcome("logged_in", method)
         await popups.close(targets=False)
-        info = await _hand_off(page, host, reason, headless)
-        if info is not None:
-            _seen(page, info)
+        login = await _hand_off(page, host, reason, headless)
+        if login is not None:
+            _seen(page, login)
             await popups.close(targets=True)
             log.warning("auto-login: logged in to Qwen by a person")
-        return Outcome("by_person" if info is not None else "failed", method, reason)
+        return Outcome("by_person" if login is not None else "failed", method, reason)
     finally:
         await popups.close(targets=False)
 
 
-def _seen(page: CDPPage, info: dict[str, Any] | None) -> None:
-    if info and info.get("email"):
-        _state(page).email = str(info["email"]).strip().lower()
+def _seen(page: CDPPage, login: Login) -> None:
+    if login.email:
+        _state(page).email = login.email.lower()
 
 
 # -- the page ------------------------------------------------------------------------------------
@@ -483,21 +493,14 @@ async def _click(page: CDPPage, target: str, email: str | None = None) -> bool:
     return True
 
 
-async def _confirm(page: CDPPage, *, wait: float) -> dict[str, Any] | None:
-    """The auth check from the page; retried for ``wait`` s while the page still navigates. None = not logged in."""
+async def _confirm(page: CDPPage, *, wait: float) -> Login:
+    """:func:`whose_login`; asked again for ``wait`` s while the page still navigates."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + wait
     while True:
-        try:
-            value = await page.evaluate(_AUTH_JS, await_promise=True, timeout=15)
-        except ConnectionLost:
-            raise
-        except TransportError:
-            value = None
-        if isinstance(value, dict) and value.get("ok"):
-            return value
-        if loop.time() >= deadline:
-            return None
+        login = await whose_login(page)
+        if login.state == "in" or loop.time() >= deadline:
+            return login
         await asyncio.sleep(_POLL)
 
 
@@ -702,7 +705,7 @@ async def _alert_loop() -> None:
         await asyncio.sleep(_BEEP_EVERY)
 
 
-async def _hand_off(page: CDPPage, host: str, reason: str, headless: bool) -> dict[str, Any] | None:
+async def _hand_off(page: CDPPage, host: str, reason: str, headless: bool) -> Login | None:
     """As for a captcha: the phone alert, the window to the front, a beep every ``_BEEP_EVERY`` s, and a wait for the login."""
     from . import notify, phone_alert
 
@@ -710,8 +713,7 @@ async def _hand_off(page: CDPPage, host: str, reason: str, headless: bool) -> di
         log.warning("auto-login: %s; headless Chrome cannot show it to a person", reason)
         return None
     log.warning("auto-login: %s; leaving it to a person", reason)
-    login = _state(page)
-    login.waiting = login._wall()
+    _state(page).waiting = _state(page)._wall()
     phone_alert.schedule(get_settings(), getattr(page, "account", None), login=True)
     if notify.focus_enabled():
         with contextlib.suppress(Exception):
@@ -719,15 +721,16 @@ async def _hand_off(page: CDPPage, host: str, reason: str, headless: bool) -> di
     alerts = asyncio.ensure_future(_alert_loop())
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _HAND_OFF_WAIT
+    login = Login("none")
     try:
         while loop.time() < deadline:
             state = await _probe(page)
             if state.get("host") == host and state.get("token"):
-                info = await _confirm(page, wait=0)
-                if info is not None:
-                    return info
+                login = await whose_login(page)
+                if login.state == "in":
+                    return login
             await asyncio.sleep(_POLL)
-        log.warning("auto-login: nobody logged in to Qwen within %g s", _HAND_OFF_WAIT)
+        log.warning("auto-login: no login to Qwen within %g s: %s", _HAND_OFF_WAIT, login.problem)
         return None
     finally:
         alerts.cancel()

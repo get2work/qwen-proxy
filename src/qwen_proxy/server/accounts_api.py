@@ -112,7 +112,8 @@ def _running(web: Any, transport: Any) -> bool | None:
 
 
 def _browser(web: Any, transport: Any) -> dict[str, Any]:
-    return {"running": _running(web, transport), "signed_in": web.switches.logged_in, "limits": _web_limits(web)}
+    return {"running": _running(web, transport), "signed_in": web.switches.logged_in, "login_problem": web.switches.login_problem,
+            "limits": _web_limits(web)}
 
 
 def _code(route: Any) -> dict[str, Any]:
@@ -137,8 +138,8 @@ def _accounts_body(known: Accounts, error: str | None, logins: Mapping[str, tupl
     browser = [row(BROWSER, None, **_browser(DEFAULT_WEB, getattr(default, "transport", None)))]
     for account in known.browser:
         web = RUNTIMES._web.get(account.id)  # one that no request used yet is not made for this
-        browser.append(row(BROWSER, account, **({"running": None, "signed_in": None, "limits": []} if web is None else _browser(
-            web, web.client().transport if web.started else None))))
+        browser.append(row(BROWSER, account, **({"running": None, "signed_in": None, "login_problem": None, "limits": []}
+                                                if web is None else _browser(web, web.client().transport if web.started else None))))
     code = [row(CODE, None, logged_in=DEFAULT_CODE.route.auth.load() is not None, verified=None, linked_browser=DEFAULT,
                 **_code(DEFAULT_CODE.route))]
     for account in known.code:

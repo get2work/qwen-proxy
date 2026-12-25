@@ -33,6 +33,9 @@ from .errors import InvalidRequest, QwenError
 # Constants (spec §2.1, §2.4, §2.10)
 
 QWEN_BASE_URL = "https://chat.qwen.ai"
+# Whose login a token is, as chat.qwen.ai itself asks (FE 0.3.74). Its own /api/v1/auths/ refuses good logins
+# and its /api/v2/auths/ names nobody (seen 2026-12-24).
+AUTHS_URL = "https://auth.qwen.ai/api/v2/auths/"
 DEFAULT_MODEL = "qwen4-max"
 
 CHAT_TYPES: tuple[str, ...] = (
@@ -297,6 +300,37 @@ def new_call_id() -> str:
 
 # ---------------------------------------------------------------------------
 # Small value types
+
+
+@dataclass(frozen=True)
+class Login:
+    """What is known about a login: ``in``; ``none``, there is no token; ``over``, Qwen refuses the token; ``unknown``, Qwen
+    could not be asked or did not say. ``status``: the HTTP status, None without an answer. Never log ``email``."""
+
+    state: Literal["in", "none", "over", "unknown"]
+    email: str | None = field(default=None, repr=False)
+    status: int | None = None
+
+    @property
+    def problem(self) -> str:
+        """Why there is no email to compare, without blaming the sign-in for a check that failed."""
+        if self.state == "none":
+            return "nobody is signed in to chat.qwen.ai"
+        if self.state == "over":
+            return "Qwen says that the sign-in is no longer valid"
+        how = "no answer" if self.status is None else f"HTTP {self.status}"
+        return f"Qwen did not say who is signed in ({how}{', no email' if self.state == 'in' else ''})"
+
+
+def read_login(answer: JsonDict, status: int | None = 200) -> Login:
+    """The answer of :data:`AUTHS_URL`. A refused token is an HTTP 200 too, with ``success: false`` and a code."""
+    data = answer.get("data") if isinstance(answer.get("data"), dict) else answer
+    if status == 401 or str(data.get("code") or "").lower() in ("unauthorized", "invalid token"):
+        return Login("over", status=status)
+    if status != 200 or answer.get("success") is False or not (data.get("id") or data.get("email")):
+        return Login("unknown", status=status)
+    email = data.get("email")
+    return Login("in", email.strip() or None if isinstance(email, str) else None, status)
 
 
 @dataclass(frozen=True)

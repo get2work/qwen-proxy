@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import httpx
 
+from fakes import auths
 from qwen_proxy import accounts, relogin
 from qwen_proxy.accounts import Accounts, BrowserAccount, CodeAccount, Group
 from qwen_proxy.browser import BrowserTransport
@@ -28,17 +30,23 @@ BASE = "http://127.0.0.1:8090"
 
 
 class LoginTab(FakeTab):
-    """A chat.qwen.ai tab signed in as ``email``; counts how often Qwen was asked who that is."""
+    """A chat.qwen.ai tab signed in as ``email``; counts how often Qwen was asked who that is. ``says``: another answer of
+    Qwen's, as (HTTP status, JSON)."""
 
     def __init__(self, chrome, tid, url, email) -> None:
         super().__init__(chrome, tid, url)
         self.email = email
         self.asked = 0
+        self.says: tuple[int | None, dict] | None = None
 
     def evaluate(self, expression):
         if expression == relogin._AUTH_JS:
             self.asked += 1
-            return {"ok": bool(self.token), "email": self.email}
+            if not self.token:
+                return {"token": False}
+            url = re.search(r"fetch\(['\"]([^'\"]+)", expression)[1]
+            status, answer = self.says or auths(url, self.email)
+            return {"token": True, "status": status, "answer": answer}
         return super().evaluate(expression)
 
 

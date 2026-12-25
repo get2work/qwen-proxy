@@ -13,6 +13,7 @@ with :func:`classify`; the body is always ``{"error": {"message", "type", "code"
 | AccountDisabled, AccountForbidden | 403 | invalid_request_error | account_disabled / account_forbidden |
 | AccountConflict, WrongLogin | 409 | invalid_request_error | account_conflict / account_wrong_login |
 | AccountsUnreadable    | 503  | server_error          | accounts_unreadable      |
+| LoginUnchecked        | 503  | server_error          | account_login_unchecked  |
 | AuthError, KeyExpired | 401  | authentication_error  | invalid_api_key          |
 | KeyRevoked            | 401  | authentication_error  | key_revoked              |
 | ModelUnavailable      | 404  | invalid_request_error | model_not_found          |
@@ -70,6 +71,7 @@ __all__ = [
     "AccountConflict",
     "WrongLogin",
     "AccountNotSignedIn",
+    "LoginUnchecked",
     "ConversationTooLong",
     "AccountsUnreadable",
     "ConfigError",
@@ -337,6 +339,14 @@ class AccountNotSignedIn(AccountError, AuthError):
     http_status = 401
     error_type = "authentication_error"
     code = "account_not_signed_in"
+
+
+class LoginUnchecked(AccountError):
+    """Qwen did not say whose login an added account's Chrome has. Not an AuthError: the sign-in may be fine."""
+
+    http_status = 503
+    error_type = "server_error"
+    code = "account_login_unchecked"
 
 
 class ConversationTooLong(AccountError):

@@ -34,11 +34,24 @@ class Call:
     args: dict[str, Any]
 
 
+REFUSED = {"success": False, "request_id": "r-1", "data": {"code": "Unauthorized", "details": "401 Unauthorized"}}
+
+
+def auths(url: str, email: str | None) -> tuple[int, JsonDict]:
+    """How Qwen's three addresses said on 2026-12-24 whose login a good token is (``email`` None: a bad token). Only auth.qwen.ai
+    names it."""
+    if url.endswith("/api/v1/auths/"):
+        return 401, {"detail": "401 Unauthorized"}
+    if email is None or not url.startswith("https://auth.qwen.ai/"):
+        return 200, REFUSED
+    return 200, {"success": True, "request_id": "r-1", "data": {"id": f"u-{email}", "email": email, "role": "user"}}
+
+
 class FakeTransport:
     """A scripted Transport. Every call is recorded in ``calls``.
 
     * ``json_routes``: ``(method, path)`` -> dict, or a callable ``(payload, token) -> dict``.
-      Unknown routes answer ``{"success": False, "status": 404, "raw": "no route"}``.
+      Unknown routes answer ``{"success": False, "status": 404, "raw": "no route"}``, except :func:`auths`.
     * ``streams``: path -> list of text chunks (or an exception to raise before the first chunk).
     * ``refresh``: refresh token -> TokenPair; anything else raises KeyExpired.
     * ``renew``: what ``renew_login`` answers.
@@ -74,6 +87,9 @@ class FakeTransport:
         refuse_delete_all(method, path)  # as the real transports do
         self.calls.append(Call("fetch_json", {"path": path, "payload": payload, "method": method, "token": token}))
         route = self.json_routes.get((method, path))
+        if route is None and path.endswith("/auths/"):
+            status, answer = auths(path, "someone@example.com" if token else None)
+            return answer if status == 200 else {"success": False, "status": status, "raw": str(answer)}
         if route is None:
             return {"success": False, "status": 404, "raw": "no route"}
         return route(payload, token) if callable(route) else route

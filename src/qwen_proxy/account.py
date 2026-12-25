@@ -159,6 +159,7 @@ class AccountState:
     def clear(self) -> None:
         self.memory = self.custom_instruction = "unknown"
         self.logged_in: bool | None = None  # the server's own login, as last seen (None = not checked)
+        self.login_problem: str | None = None  # why the last check of whose login it is gave none (contracts.Login.problem)
         self.checked: float | None = None
         self._tools: list[tuple[str, str]] | None = None
         self._warned_tools: list[str] = []

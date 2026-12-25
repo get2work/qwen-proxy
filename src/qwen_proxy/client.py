@@ -22,6 +22,7 @@ from .account_runtime import DEFAULT_WEB, DefaultWeb, WebAccount
 from .stall import StallWatch, guarded
 
 from .contracts import (
+    AUTHS_URL,
     ChatMode,
     ChatRequest,
     ContentEvent,
@@ -43,6 +44,7 @@ from .contracts import (
     UsageEvent,
     check_chat_id,
     completion_path,
+    read_login,
 )
 from .errors import (
     AccountError,
@@ -70,7 +72,6 @@ from .sse import ChunkDecoder, SseDump, iter_sse_json, may_be_model_limit, model
 logger = logging.getLogger(__name__)
 
 MODELS_PATH = "/api/v2/models/"
-AUTHS_PATH = "/api/v1/auths/"
 TASK_STATUS_PATH = "/api/v1/tasks/status/"
 # What chat.qwen.ai's Stop button posts (FE 0.3.65 stopCompletion; the page's lines in
 # _scratch/stall_guard/stop_request_evidence.md): an aborted fetch alone leaves Qwen generating.
@@ -1187,13 +1188,14 @@ class QwenClient:
         return [str(item["id"]) for item in items if isinstance(item, dict) and item.get("id")]
 
     async def logged_in(self, token: str | None = None) -> bool:
+        """Raises when Qwen does not say: that is no reason to ask for another API key."""
         if not token:
             return await self._transport.logged_in()
-        answer = await self._transport.fetch_json(AUTHS_PATH, method="GET", token=token)
-        if answer.get("status") == 401 or answer.get("success") is False:
-            return False
-        data = answer.get("data") if isinstance(answer.get("data"), dict) else answer
-        return any(data.get(key) for key in ("id", "email", "token"))
+        answer = await self._transport.fetch_json(AUTHS_URL, method="GET", token=token)
+        login = read_login(answer, answer.get("status") if "raw" in answer else 200)
+        if login.state == "unknown":
+            raise QwenError(login.problem, status=login.status)
+        return login.state == "in"
 
     async def upload(self, source: UploadSource, *, token: str | None = None) -> UploadedFile:
         """Upload one file. While Qwen's upload limit for the account is remembered (``usage.upload_limit``) it is

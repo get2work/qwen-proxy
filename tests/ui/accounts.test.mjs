@@ -8,7 +8,7 @@ import path from "node:path";
 import { ASSETS, load } from "./assets.mjs";
 
 const { el } = await load("dom.js");
-const { createAccounts, accountState, limitText, loginText } = await load("accounts.js");
+const { createAccounts, accountState, limitText, loginText, problemText } = await load("accounts.js");
 const { clockText } = await load("limits.js");
 
 const WORK = "browser-aaaaaaaaaaaa";
@@ -282,10 +282,27 @@ test("the state that stops an account comes first, and a single model leaves it 
     [{ limits: [{ kind: "captcha", until: null }] }, "captcha waiting", "warn"],
     [{ limits: [{ kind: "model", model: "qwen4-max", until }] }, "partly limited", "warn"],
     [{ running: null, signed_in: null }, "not checked yet", "outline"],
+    [{ signed_in: null, login_problem: "x", limits: [chat] }, "sign-in not confirmed", "warn"],
+    [{ signed_in: false, login_problem: "x" }, "needs sign-in", "warn"],
+    [{ login_problem: "x" }, "ready", "ok"], // the default account's chats go on
   ];
   for (const [more, words, kind] of cases) assert.deepEqual(accountState(browser(WORK, "work", more)), [words, kind]);
   assert.deepEqual(accountState(code(CODE, "c", { logged_in: false })), ["needs sign-in", "warn"]);
   assert.deepEqual(accountState(code("default", "default", { logged_in: false, limits: [{ kind: "reserve", until: null }] })), ["not logged in", "outline"]);
+});
+
+test("a sign-in that Qwen did not confirm says why, and is not blamed when the check failed", async (t) => {
+  const body = three();
+  body.browser[0].login_problem = "Qwen says that the sign-in is no longer valid";
+  Object.assign(body.browser[1], { signed_in: null, login_problem: "Qwen did not say who is signed in (HTTP 502)" });
+  Object.assign(body.browser[2], { signed_in: false, login_problem: "nobody is signed in to chat.qwen.ai" });
+  const { panel } = await page(t, body);
+  const card = (name) => panel.querySelectorAll("article").find((node) => node.getAttribute("aria-label") === `Account ${name}`).textContent;
+  assert.match(card("default"), /ready.*Qwen says that the sign-in is no longer valid\. Its chats go on/);
+  assert.match(card("work"), /sign-in not confirmed.*\(HTTP 502\)\. Its sign-in may be fine/);
+  assert.doesNotMatch(card("work"), /accounts login/);
+  assert.match(card("home"), /needs sign-in.*Nobody is signed in to chat\.qwen\.ai\.Sign in from a terminal:/);
+  assert.equal(problemText({ ...body.browser[1], enabled: false }), null);
 });
 
 test("one sentence says whose login a Qwen Code account has, for every combination", () => {

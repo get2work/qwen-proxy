@@ -19,7 +19,7 @@ from .. import accounts, waits
 from ..account_runtime import DEFAULT_WEB, RUNTIMES
 from ..accounts import DEFAULT
 from ..breaker import BREAKER
-from ..errors import AccountError, AccountNotSignedIn, AccountsUnreadable, QwenError
+from ..errors import AccountError, AccountNotSignedIn, AccountsUnreadable, LoginUnchecked, QwenError
 from ..rotation import Member, Trouble
 
 __all__ = ["STARTS", "SCOUTS", "Starts", "Scouts", "Scout", "waiting_for_person", "once_readable", "health", "clear"]
@@ -101,7 +101,7 @@ class Starts:
         member = start.member
         try:
             await work(member)
-        except AccountNotSignedIn as exc:
+        except (AccountNotSignedIn, LoginUnchecked) as exc:
             log.warning("account %s cannot take turns over: %s", member.label, exc.message)
             raise
         except Exception as exc:

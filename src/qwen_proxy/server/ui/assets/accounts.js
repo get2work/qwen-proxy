@@ -45,6 +45,7 @@ export function accountState(account) {
   const signedIn = "logged_in" in account ? account.logged_in : account.signed_in;
   if (unusedCode(account)) return ["not logged in", "outline"];
   if (signedIn === false) return ["needs sign-in", "warn"];
+  if (signedIn !== true && account.login_problem) return ["sign-in not confirmed", "warn"];
   const limits = limitsOf(account);
   const whole = limits.filter((limit) => WHOLE.has(limit.kind));
   if (whole.length) {
@@ -62,6 +63,13 @@ export function limitText(limit, now = Date.now()) {
   const until = untilText(limit.until, now);
   if (until === null) return limit.kind === "captcha" ? what : `${what}, back time unknown`;
   return until === "now" ? `${what}, over about now` : `${what}, back at ${clockText(limit.until, now)} (${until})`;
+}
+
+/** Why Qwen's answer to who is signed in there is missing, or null. The default account's chats go on without it. */
+export function problemText(account) {
+  if (account.enabled === false || !account.login_problem) return null;
+  if (account.default) return `${account.login_problem}. Its chats go on; an added account with the same login goes unnoticed until this works.`;
+  return `${account.login_problem}.${account.signed_in === false ? "" : " Its sign-in may be fine: the next request asks again."}`;
 }
 
 /** What is known about whose Qwen login a Qwen Code account has, in one sentence. */
@@ -160,6 +168,7 @@ export function createAccounts(panel, { openSettings = null } = {}) {
     ];
     const limits = limitsOf(account);
     const steps = todo(kind, account);
+    const doubt = problemText(account);
     const error = errorFor(key);
     return el("article", { class: `server${account.enabled === false ? " is-disabled" : ""}`, tabindex: "-1", "aria-label": `Account ${name}` },
       el("div", { class: "server-head" },
@@ -171,7 +180,8 @@ export function createAccounts(panel, { openSettings = null } = {}) {
           el("button", { class: "btn btn-small", type: "button", text: "Remove", "aria-label": `Remove ${name}`, "data-key": `${key}:remove`, onclick: () => openRemove(kind, account) })),
         el("div", { class: "server-meta" }, facts.map((fact) => fact && el("span", { text: fact })),
           isDefault ? null : el("span", { class: "mono", text: account.id }))),
-      limits.length || steps || error ? el("div", { class: "server-body account-body" },
+      limits.length || doubt || steps || error ? el("div", { class: "server-body account-body" },
+        doubt && el("p", { text: doubt[0].toUpperCase() + doubt.slice(1) }),
         limits.length ? el("ul", { class: "account-limits" }, limits.map((limit) => el("li", {},
           liveText((now) => limitText(limit, now))))) : null,
         steps, error) : null);

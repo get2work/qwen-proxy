@@ -109,7 +109,7 @@ qwen-proxy accounts login spare-code      # Qwen Code's device login, approved i
 
 `ID` is the id or the label. A running server sees added, renamed, disabled and removed accounts at the next request.
 
-Each account needs a Qwen login of its own. The first login the proxy sees in an account's Chrome stays that account's. Another login there, or one that another account already has, is refused with an error.
+Each account needs a Qwen login of its own. The first login the proxy sees in an account's Chrome stays that account's. Another login there, or one that another account already has, is refused with an error. So is every request while Qwen does not say whose login it is.
 
 ## Groups
 
@@ -163,7 +163,7 @@ curl http://127.0.0.1:8090/v1/chat/completions -H "X-Qwen-Account: work" \
 
 - Only a client on this computer or a [trusted WireGuard peer](../README.md#wireguard) may send it (else 403).
 - **Two explicit choices win over the group:** `X-Qwen-Account`, and the `conversation_id` of a chat on another account. That request goes to that account, with what it sends, even when its project belongs to a group without it. Leave both out to stay in the group. With both `X-Qwen-Account` and `X-Qwen-Group`, the account must be in that group (else 409).
-- An unknown account is a 400, a disabled one a 403, a wrong login a 409, a signed-out one a 401. The default account never answers instead.
+- An unknown account is a 400, a disabled one a 403, a wrong login a 409, a signed-out one a 401, one whose login Qwen does not say a 503. The default account never answers instead.
 - A request with a Qwen API key of its own cannot name an account (409). `QWEN_API_KEY` belongs to the default account.
 - A `conversation_id` stays on the account its chat was made on, with or without the header.
 - `code/<model>` uses the Qwen Code account, or the one linked to the browser account you name.
@@ -285,7 +285,8 @@ A move is listed when the turn goes out to the other account. One that was only 
 | What you see | Fix |
 |---|---|
 | Nothing moves | Check: `QWEN_PROXY_ROTATE` is `1` and you restarted; the group has a second enabled account; the request's project is in that group (or the group is `rest`); the request is not in [What never moves](#what-never-moves); the other account is signed in; its project has the same files |
-| 401 `account_not_signed_in` | `qwen-proxy accounts login ID`, sign in, leave the window open |
+| 401 `account_not_signed_in` | Nobody is signed in there, or Qwen says that the sign-in is no longer valid. `qwen-proxy accounts login ID`, sign in, leave the window open |
+| 503 `account_login_unchecked` | Qwen could not be asked whose login it is, or gave no usable answer; the message has the HTTP status. Your sign-in may be fine: try again. If the log says the same of the default account, the check itself fails: update qwen-proxy |
 | 409 `account_wrong_login` | The Chrome or Code login is another Qwen login than the account's. Sign in with the right one, or remove the account and add it again |
 | A `--link`ed pair is refused | The two logins differ. The one seen second is refused: remove the wrong one and add it again |
 | 403 `account_disabled` | `qwen-proxy accounts enable ID` |

@@ -28,6 +28,7 @@ from account_fakes import (
     longest_stall,
 )
 from code_fakes import FakeQwenCode, json_of
+from fakes import REFUSED
 from qwen_proxy import accounts, cdp
 from qwen_proxy.account_runtime import DEFAULT_WEB, RUNTIMES
 from qwen_proxy.accounts import Group
@@ -286,6 +287,23 @@ async def test_a_refused_login_reaches_the_client_without_naming_it(world):
     world.a.tab().token = None
     refused(await ask(world.http, "work"), 401, "account_not_signed_in")
     assert sent(world) == (0, 1, 0)
+
+
+@pytest.mark.parametrize(("says", "status", "code", "signed_in", "words"), [
+    ((200, REFUSED), 401, "account_not_signed_in", False, "no longer valid"),
+    ((502, {}), 503, "account_login_unchecked", None, "(HTTP 502)")], ids=["over", "no answer"])
+async def test_why_a_login_is_not_confirmed_reaches_the_client_health_and_the_dashboard(world, says, status, code, signed_in, words):
+    world.a.tab().says = says
+    message = refused(await ask(world.http, "work"), status, code)
+    assert words in message and "@" not in message and world.a.tab().token not in message
+    row = (await world.http.get("/health")).json()["accounts"]["browser"][0]
+    shown = (await world.http.get("/ui/api/accounts")).json()["browser"][1]
+    assert row["logged_in"] is shown["signed_in"] is signed_in
+    assert row["login_problem"] == shown["login_problem"] and words in shown["login_problem"]
+    world.a.tab().says = None                                              # nothing to restart: the next request asks again
+    assert (await ask(world.http, "work")).status_code == 200 and sent(world) == (0, 1, 0)
+    shown = (await world.http.get("/ui/api/accounts")).json()["browser"][1]
+    assert (shown["signed_in"], shown["login_problem"]) == (True, None)
 
 
 async def test_without_accounts_nothing_new_shows(world):

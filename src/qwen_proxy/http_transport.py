@@ -22,6 +22,7 @@ import aiohttp
 from yarl import URL
 
 from .contracts import (
+    AUTHS_URL,
     MEMBER_HOST,
     QWEN_BASE_URL,
     ChatMode,
@@ -226,6 +227,8 @@ class HttpTransport:
         url = self._target(method, path, payload if method != "GET" else None)
         session = await self._ready()
         headers = await self._headers(token)
+        if path == AUTHS_URL:
+            headers |= {"Sec-Fetch-Site": "same-site", "x-request-origin": self.base_url}
         try:
             async with session.request(
                 method,
@@ -233,6 +236,7 @@ class HttpTransport:
                 json=payload if method != "GET" else None,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=self.json_timeout),
+                allow_redirects=path != AUTHS_URL,  # none may carry the token to another host
             ) as response:
                 status = response.status
                 content_type = response.headers.get("Content-Type", "")

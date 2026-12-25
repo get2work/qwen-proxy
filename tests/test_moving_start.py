@@ -17,7 +17,7 @@ from qwen_proxy import accounts, cdp, waits
 from qwen_proxy.account_runtime import RUNTIMES
 from qwen_proxy.accounts import DEFAULT, Group
 from qwen_proxy.breaker import BREAKER
-from qwen_proxy.errors import TransportError, iso_time
+from qwen_proxy.errors import LoginUnchecked, TransportError, iso_time
 from qwen_proxy.server import moving, shared
 from qwen_proxy.server import app as app_module
 from qwen_proxy.settings import Settings, set_settings
@@ -147,6 +147,15 @@ async def test_a_chrome_that_was_started_and_is_signed_out_gets_nothing_and_is_n
     assert said(await ask(world, *talk("2"), stream=stream)) == "c"
     assert world.b.starts == 1 and [c.name for c in world.b.calls if c.name in ("stream", "create_chat")] == []
     assert "accounts login" in caplog.text and "@" not in caplog.text
+
+
+@BOTH
+async def test_an_account_whose_login_qwen_does_not_say_is_passed_over_and_its_chrome_not_blamed(world, stream, caplog):  # noqa: F811
+    group(world, Group("office", (ID_A, ID_B, ID_C), other_projects=True))
+    world.b.up, world.b.start_error = False, LoginUnchecked("account two: Qwen did not say who is signed in (HTTP 502)")
+    world.a.replies, world.c.replies = [chat_limit()], [qwen_sse("c")]
+    assert said(await ask(world, stream=stream)) == "c" and world.b.sent == []
+    assert "cannot take turns over: account two: Qwen did not say" in caplog.text and "could not be started" not in caplog.text
 
 
 @BOTH

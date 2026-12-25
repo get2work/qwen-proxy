@@ -19,7 +19,8 @@ from qwen_proxy import captcha as captcha_mod
 from qwen_proxy import cdp as cdp_mod
 from qwen_proxy import notify, tab_state
 from qwen_proxy.browser import REFRESH_URL, BrowserTransport
-from qwen_proxy.contracts import TokenPair, Transport, completion_path, tts_path
+from qwen_proxy.client import QwenClient
+from qwen_proxy.contracts import AUTHS_URL, TokenPair, Transport, completion_path, tts_path
 from qwen_proxy.errors import (
     AuthError,
     CaptchaRequired,
@@ -446,10 +447,20 @@ async def test_fetch_json_runs_in_page_with_qwen_headers(chrome, transport):
 
 
 async def test_fetch_json_without_token_uses_page_login_and_get_has_no_body(chrome, transport):
-    chrome.routes["/api/v1/auths/"] = Resp(text='{"id": "u"}')
-    assert await transport.fetch_json("/api/v1/auths/", {"ignored": 1}, method="GET") == {"id": "u"}
+    chrome.routes["/api/v2/x"] = Resp(text='{"id": "u"}')
+    assert await transport.fetch_json("/api/v2/x", {"ignored": 1}, method="GET") == {"id": "u"}
     args = chrome.tab().started[-1]
     assert args["local_token"] is True and "Authorization" not in args["headers"] and "body" not in args
+
+
+async def test_whose_api_key_it_is_is_asked_as_the_site_does_and_no_redirect_gets_the_token(chrome, transport):
+    chrome.routes[AUTHS_URL] = Resp(text='{"success": true, "data": {"id": "u", "email": "a@b"}}')
+    assert await QwenClient(transport).logged_in("tok") is True
+    args = chrome.tab().started[-1]
+    assert args["url"] == "https://auth.qwen.ai/api/v2/auths/" and args["redirect"] == "error" and args["local_token"] is False
+    headers = args["headers"]
+    assert headers["Authorization"] == "Bearer tok" and headers["x-request-origin"] == "https://chat.qwen.ai"
+    assert headers["source"] == "web" and headers["version"] and headers["X-Request-Id"] and headers["Timezone"]
 
 
 async def test_fetch_json_non_200_is_returned_as_failure_dict(chrome, transport):

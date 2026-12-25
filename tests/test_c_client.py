@@ -6,12 +6,13 @@ import json
 
 import pytest
 
-from fakes import Call, FakeTransport, collect
+from fakes import REFUSED, Call, FakeTransport, collect
 from qwen_proxy import browser as browser_mod
 from qwen_proxy import client as client_mod
 from qwen_proxy import tools as tools_mod
 from qwen_proxy.client import QwenClient, close_backend, get_backend, make_transport
 from qwen_proxy.contracts import (
+    AUTHS_URL,
     ChatRequest,
     ContentEvent,
     DoneEvent,
@@ -22,7 +23,7 @@ from qwen_proxy.contracts import (
     ToolCallsEvent,
     UsageEvent,
 )
-from qwen_proxy.errors import AuthError, EmptyReply, ModelUnavailable, RateLimited, UpstreamRejected
+from qwen_proxy.errors import AuthError, EmptyReply, ModelUnavailable, QwenError, RateLimited, UpstreamRejected
 from qwen_proxy.http_transport import HttpTransport
 from qwen_proxy.settings import Settings, set_settings
 
@@ -277,10 +278,28 @@ async def test_fetch_models_failure_raises():
 
 
 async def test_logged_in_with_token_checks_auths():
-    ok = FakeTransport(json_routes={("GET", "/api/v1/auths/"): {"id": "u1", "email": "a@b"}})
+    ok = FakeTransport()                                      # answers as Qwen's addresses do: fakes.auths
     assert await QwenClient(ok).logged_in("tok") is True
-    guest = FakeTransport(json_routes={("GET", "/api/v1/auths/"): {"success": False, "status": 401, "raw": ""}})
-    assert await QwenClient(guest).logged_in("tok") is False
+    assert ok.called("fetch_json") == [{"path": "https://auth.qwen.ai/api/v2/auths/", "payload": None, "method": "GET", "token": "tok"}]
+
+
+@pytest.mark.parametrize(("answer", "known"), [
+    ({"id": "u1", "email": "a@b"}, True),
+    ({"success": True, "data": {"id": "u1"}}, True),
+    (REFUSED, False),
+    ({"success": False, "status": 401, "raw": '{"detail":"401 Unauthorized"}'}, False),
+    ({"success": False, "status": 502, "raw": "bad gateway"}, "HTTP 502"),
+    ({"success": False, "status": 200, "raw": "no JSON"}, "HTTP 200"),
+    ({"success": True, "data": {}}, "HTTP 200"),
+])
+async def test_an_api_key_is_called_logged_out_only_when_qwen_says_so(answer, known):
+    client = QwenClient(FakeTransport(json_routes={("GET", AUTHS_URL): answer}))
+    if isinstance(known, bool):
+        assert await client.logged_in("tok") is known
+        return
+    with pytest.raises(QwenError, match=known) as caught:
+        await client.logged_in("tok")
+    assert not isinstance(caught.value, AuthError)
 
 
 async def test_logged_in_without_token_asks_transport():

@@ -2,8 +2,8 @@
 
 Every flow runs the REAL relogin() in a headless Chrome of its own (own port and profile, never 9222) against
 tests/fixtures/login/: a fake chat.qwen.ai served on 127.0.0.1 (the logged-out chat page, /auth with the site's
-classes, the email/password form, "Continue with Google") and fake Google pages served on localhost, a different
-origin (a direct redirect back, an account chooser, a password page, a page that never finishes). Every DevTools
+classes, the email/password form, "Continue with Google") and, on localhost, a different origin, fake Google pages
+(a direct redirect back, an account chooser, a password page, a page that never finishes) and auth.qwen.ai with its CORS. Every DevTools
 command of every session is recorded, so a test can show that nothing was typed. Skipped with no Chromium.
 """
 
@@ -24,10 +24,12 @@ from urllib.parse import quote, unquote, urlsplit
 import aiohttp
 import pytest
 
+from fakes import auths
 from qwen_proxy import cdp, notify, relogin
 from qwen_proxy.cdp import CDPPage
+from qwen_proxy.contracts import Login
 from qwen_proxy.errors import TransportError
-from qwen_proxy.relogin import Outcome, ReloginState, check_method, check_setup, method_of, remember
+from qwen_proxy.relogin import Outcome, ReloginState, check_method, check_setup, method_of, remember, whose_login
 from qwen_proxy.settings import Settings, set_settings
 from test_captcha_solver import Chrome
 
@@ -114,11 +116,17 @@ def test_a_refusal_is_kept_on_disk_as_a_salted_fingerprint():
 class _Site(http.server.ThreadingHTTPServer):
     scenario: dict
     signins: list
+    asked: list                   # (host, path, headers) of every question whose login a token is
     qwen: str
     google: str
 
     def handle_error(self, request, client_address) -> None:
         pass  # Chrome drops keep-alive sockets when a page goes away
+
+
+def CORS(site: _Site) -> dict[str, str]:  # noqa: N802
+    """What auth.qwen.ai allows chat.qwen.ai's page."""
+    return {"Access-Control-Allow-Origin": site.qwen, "Access-Control-Allow-Credentials": "true"}
 
 
 class _Handler(http.server.SimpleHTTPRequestHandler):
@@ -156,13 +164,23 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
             return self._send(302, "text/plain", "", {"Location": where})
         elif path.startswith("/google/"):
             self.path = f"/{path.removeprefix('/google/')}.html"
-        elif path == "/api/v1/auths/":
-            auth = self.headers.get("Authorization", "")
-            if not auth.startswith("Bearer tok-"):
-                return self._json(401, {"success": False, "data": {"code": "Unauthorized"}})
-            email = unquote(auth.removeprefix("Bearer tok-"))
-            return self._json(200, {"success": True, "data": {"id": "u-" + email, "email": email, "role": "user"}})
+        elif path.endswith("/auths/"):
+            return self._auths(path)
         return super().do_GET()
+
+    def _auths(self, path: str) -> None:
+        site, host = self.server, self.headers["Host"].split(":")[0]
+        site.asked.append((host, path, dict(self.headers)))
+        auth = self.headers.get("Authorization", "")
+        email = unquote(auth.removeprefix("Bearer tok-")) if auth.startswith("Bearer tok-") else None
+        there = "https://auth.qwen.ai" if host == "localhost" else "https://chat.qwen.ai"
+        status, body = site.scenario.get("auths") or auths(there + path, email)
+        location = {"Location": f"{site.google}/elsewhere/auths/"} if status == 302 else {}
+        return self._send(status, "application/json", body if isinstance(body, str) else json.dumps(body), CORS(site) | location)
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self._send(200, "text/plain", "", CORS(self.server) | {
+            "Access-Control-Allow-Headers": "authorization,source,version,timezone,x-request-id,x-request-origin,content-type"})
 
     def do_POST(self) -> None:  # noqa: N802
         site, path = self.server, urlsplit(self.path).path
@@ -191,9 +209,11 @@ def server():
 
 
 @pytest.fixture
-def site(server):
+def site(server, monkeypatch):
     server.scenario = {"google": "direct", "accounts": [USER]}
-    server.signins = []
+    server.signins, server.asked = [], []
+    assert "https://auth.qwen.ai/api/v2/auths/" in relogin._AUTH_JS
+    monkeypatch.setattr(relogin, "_AUTH_JS", relogin._AUTH_JS.replace("https://auth.qwen.ai", server.google))
     return server
 
 
@@ -288,6 +308,52 @@ def methods(calls) -> list[str]:
 async def logged_in_as(page: CDPPage) -> str | None:
     token = await _look(page, "localStorage.getItem('token')")
     return unquote(token.removeprefix("tok-")) if token else None
+
+
+# -- whose login it is --------------------------------------------------------------------------------
+
+
+async def test_whose_login_it_is_is_asked_across_origins_with_the_sites_headers(open_page, site):
+    page = await open_page("/", token="tok-" + quote(USER))
+    await _look(page, "document.body.insertAdjacentHTML('beforeend', '<i title=\"/qwen-chat-fe/0.3.74/\"></i>')")
+    login = await whose_login(page)
+    assert login == Login("in", USER, 200) and USER not in repr(login)
+    [(host, path, headers)] = site.asked
+    sent = {name.lower(): value for name, value in headers.items()}
+    assert (host, path) == ("localhost", "/api/v2/auths/") and sent["x-request-origin"] == sent["origin"] == site.qwen
+    assert (sent["authorization"], sent["source"], sent["version"]) == ("Bearer tok-" + quote(USER), "web", "0.3.74")
+    assert "GMT" in sent["timezone"] and "(" not in sent["timezone"] and len(sent["x-request-id"]) == 36
+
+
+@pytest.mark.parametrize(("says", "login"), [
+    (None, Login("over", status=200)),                                    # Unauthorized, inside an HTTP 200
+    ((401, {"detail": "401 Unauthorized"}), Login("over", status=401)),
+    ((200, {"id": "u-1", "email": USER}), Login("in", USER, 200)),        # not in `data`
+    ((200, {"success": True, "data": {"id": "u-1"}}), Login("in", None, 200)),
+    ((200, {"success": True, "data": None}), Login("unknown", status=200)),
+    ((200, "<html>a challenge</html>"), Login("unknown", status=200)),
+    ((200, "null"), Login("unknown", status=200)),
+    ((502, "bad gateway"), Login("unknown", status=502)),
+    ((302, ""), Login("unknown")),                                       # not followed: the token would go along
+])
+async def test_what_qwen_answers_is_told_apart(open_page, site, says, login):
+    site.scenario["auths"] = says
+    assert await whose_login(await open_page("/", token="a-dead-token")) == login
+    assert [path for _, path, _ in site.asked] == ["/api/v2/auths/"]
+
+
+async def test_without_a_token_nobody_is_asked(open_page, site):
+    assert await whose_login(await open_page("/")) == Login("none") and site.asked == []
+
+
+async def test_a_login_that_qwen_does_not_confirm_is_not_called_logged_in(open_page, site, caplog):
+    use("google")
+    site.scenario["auths"] = (502, "bad gateway")
+    page = await open_page("/")
+    outcome = await relogin.relogin(page, base=site.qwen)
+    why = "Qwen did not say who is signed in (HTTP 502)"
+    assert outcome == Outcome("failed", "google", f"the login could not be confirmed: {why}")
+    assert f"no login to Qwen within 1 s: {why}" in caplog.text and USER not in caplog.text
 
 
 # -- google -----------------------------------------------------------------------------------------

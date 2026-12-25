@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from types import SimpleNamespace
@@ -22,7 +23,7 @@ from account_fakes import (
     logins_lock_held,
     longest_stall,
 )
-from fakes import FakeBackend, FakeTransport, collect
+from fakes import REFUSED, FakeBackend, FakeTransport, collect
 from qwen_proxy import accounts, browser, captcha, cdp, relogin, timing
 from qwen_proxy.account import AccountState
 from qwen_proxy.account_runtime import DEFAULT_WEB, RUNTIMES, WebAccount
@@ -33,7 +34,9 @@ from qwen_proxy.concurrency import ACROSS, TurnLimiter
 from qwen_proxy.contracts import completion_path
 from qwen_proxy.errors import (
     AccountNotSignedIn,
+    AuthError,
     ConnectionLost,
+    LoginUnchecked,
     ModelQuotaExhausted,
     QuotaExhausted,
     QwenBlocked,
@@ -416,6 +419,46 @@ async def test_the_login_is_checked_once_per_token_and_kept(browsers):
     assert s.chrome_a.asked() == 2
 
 
+@pytest.mark.parametrize(("says", "error", "words", "signed_in"), [
+    ((200, REFUSED), AccountNotSignedIn, "no longer valid.*sign in again", False),
+    ((401, {"detail": "401 Unauthorized"}), AccountNotSignedIn, "no longer valid", False),
+    ((502, {}), LoginUnchecked, r"\(HTTP 502\).*may be fine", None),
+    ((None, {}), LoginUnchecked, r"\(no answer\)", None),
+    ((200, {"success": True, "data": {}}), LoginUnchecked, r"\(HTTP 200\)", None),
+    ((200, {"success": True, "data": {"id": "u-1"}}), LoginUnchecked, r"\(HTTP 200, no email\)", None),
+])
+async def test_a_login_that_qwen_does_not_confirm_sends_nothing_and_says_why(browsers, says, error, words, signed_in):
+    s = browsers
+    s.chrome_a.tab().says = says
+    with pytest.raises(error, match=words) as caught:
+        await s.ta.fetch_json("/api/v2/x")
+    assert isinstance(caught.value, AuthError) is (signed_in is False)      # else a client would ask for another sign-in
+    assert s.chrome_a.requests("/api/v2/x") == [] and not accounts.known_login(ID_A)
+    assert s.a.switches.logged_in is signed_in and s.a.switches.login_problem in caught.value.message
+    s.chrome_a.tab().says = None
+    assert await s.ta.fetch_json("/api/v2/x") == {"ok": 1}
+    assert (s.a.switches.logged_in, s.a.switches.login_problem) == (True, None)
+
+
+async def test_a_check_that_fails_for_the_default_account_too_is_told_once(browsers, caplog):
+    s = browsers
+    s.main.tab().says = s.chrome_a.tab().says = (200, REFUSED)
+    for token in ("SECRET-1", "SECRET-2"):
+        s.main.tab().token = token
+        assert await s.default.fetch_json("/api/v2/x") == {"ok": 1}
+    [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "default account: Qwen says that the sign-in is no longer valid" in warning and "goes unnoticed" in warning
+    assert "@" not in caplog.text and "SECRET" not in caplog.text
+    with pytest.raises(AccountNotSignedIn, match="the same of the default account"):
+        await s.ta.fetch_json("/api/v2/x")
+    s.main.tab().says, s.main.tab().token = None, "renewed"
+    await s.default.fetch_json("/api/v2/x")
+    assert DEFAULT_WEB.switches.login_problem is None and accounts.known_login(accounts.DEFAULT)
+    with pytest.raises(AccountNotSignedIn) as caught:
+        await s.ta.fetch_json("/api/v2/x")
+    assert "default account" not in caught.value.message
+
+
 async def test_another_login_in_the_accounts_chrome_is_refused(browsers):
     s = browsers
     await s.ta.fetch_json("/api/v2/x")
@@ -457,7 +500,7 @@ async def test_a_failed_look_at_the_default_login_never_fails_its_request(browse
     async def lost(page):
         raise ConnectionLost("the tab went away")
 
-    monkeypatch.setattr(browser, "signed_in_email", lost)
+    monkeypatch.setattr(browser, "whose_login", lost)
     assert await browsers.default.logged_in() is True
     assert await browsers.default.fetch_json("/api/v2/x") == {"ok": 1}
     with pytest.raises(ConnectionLost):                                  # an added account is not used unchecked

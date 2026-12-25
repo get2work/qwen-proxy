@@ -208,7 +208,7 @@ class WebAccount(_Own):
     def health(self) -> dict[str, Any]:
         return {
             "id": self.id, "label": self.label, "enabled": self.config.enabled, "started": self.started,
-            "logged_in": self.switches.logged_in, "captcha": dict(self.captcha.snapshot()),
+            "logged_in": self.switches.logged_in, "login_problem": self.switches.login_problem, "captcha": dict(self.captcha.snapshot()),
             "login": self.relogin.snapshot(), "chat_reuse": self.cache.health(), "concurrency": self.turns.health(),
             "account": self.switches.health(), "usage": self.usage.health(),
         }

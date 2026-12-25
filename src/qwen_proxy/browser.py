@@ -24,7 +24,8 @@ A logged-out tab is logged back in by ``relogin`` (QWEN_PROXY_AUTO_LOGIN), when 
 
 An added account (``account_runtime``) has a transport of its own, with its own Chrome profile and port. Before its tab
 is used, and again whenever the tab's login changes, Qwen is asked who is signed in: requests on another login, or on
-one that another account has, are refused, and so is a tab nobody is signed in to (no request runs as a guest).
+one that another account has, are refused, and so are a tab nobody is signed in to (no request runs as a guest) and one
+whose login Qwen does not say.
 """
 
 from __future__ import annotations
@@ -51,11 +52,13 @@ from .breaker import BREAKER
 from .captcha import AGAIN, _NoCaptchaAppeared, block_error, clear_block, is_challenge, look_again, visible_captcha, wait_for_human
 from .cdp import DEFAULT_PORT, CDPPage
 from .contracts import (
+    AUTHS_URL,
     MEMBER_HOST,
     QWEN_BASE_URL,
     ChatMode,
     HttpMethod,
     JsonDict,
+    Login,
     RawResponse,
     TokenPair,
     TransportKind,
@@ -64,12 +67,14 @@ from .contracts import (
     request_url,
 )
 from .errors import (
+    AccountError,
     AccountNotSignedIn,
     AuthError,
     CaptchaRequired,
     ConnectionLost,
     InvalidRequest,
     KeyExpired,
+    LoginUnchecked,
     QwenBlocked,
     QwenError,
     RateLimited,
@@ -78,7 +83,7 @@ from .errors import (
     UpstreamTimeout,
     WafBlocked,
 )
-from .relogin import relogin, remember, signed_in_email
+from .relogin import relogin, remember, whose_login
 from .settings import Settings, get_settings
 from .sse import quota_in
 
@@ -699,6 +704,8 @@ class BrowserTransport:
         }
         if _COMPLETIONS.fullmatch(urlsplit(path).path):
             headers["X-Accel-Buffering"] = "no"
+        if path == AUTHS_URL:
+            headers["x-request-origin"] = QWEN_BASE_URL
         if token:
             headers["Authorization"] = f"Bearer {token}"
         return headers
@@ -891,7 +898,7 @@ class BrowserTransport:
             await self._compare_login(page)
 
     async def _compare_login(self, page: CDPPage) -> None:
-        account = self.account
+        account, login = self.account, Login("none")
         async with self._who_lock:
             token = str(await self._call(page, "token") or "")
             if token and self._checked == (token, accounts.logins_version()):
@@ -901,17 +908,41 @@ class BrowserTransport:
                     if account.id is None:
                         return
                     await self._check_block(page)
-                email = await signed_in_email(page)
-                self._who = (token, email) if email else None
+                login = await whose_login(page)
+                self._who = (token, login.email) if login.email else None
             if token and self._who is not None:
+                account.switches.login_problem = None
                 self._checked = (token, await account.check_login(self._who[1]))
-            elif account.id is None:
+                return
+            if account.id is None:
                 self._checked = (token, accounts.logins_version())  # not asked again for this token
-            else:
-                account.switches.logged_in = False
-                what = "Qwen did not confirm who is signed in" if token else "nobody is signed in to chat.qwen.ai"
-                raise AccountNotSignedIn(f"account {account.label}: {what} in its Chrome; "
-                                         f"`qwen-proxy accounts login {account.id}` opens it")
+                if token and account.switches.login_problem is None:
+                    log.warning("default account: %s. Its chats go on, so it may be the check that fails and not the sign-in. "
+                                "Until it works, added accounts can be refused, and one with the same login goes unnoticed",
+                                login.problem)
+                account.switches.login_problem = login.problem if token else None
+                return
+            raise self._no_login(account, login)
+
+    @staticmethod
+    def _no_login(account: WebAccount, login: Login) -> AccountError:
+        account.switches.login_problem = login.problem
+        if login.state in ("in", "unknown"):
+            account.switches.logged_in = None
+            error: AccountError = LoginUnchecked(
+                f"account {account.label}: {login.problem}, so nothing was sent; its sign-in may be fine, and the next request "
+                "asks again")
+            error.said = "could not be checked"
+            return error
+        account.switches.logged_in = False
+        text = f"account {account.label}: {login.problem} in its Chrome; `qwen-proxy accounts login {account.id}` opens it"
+        if login.state == "over":
+            text += ", sign in again there"
+            if login.problem == DEFAULT_WEB.switches.login_problem:
+                text += ". Qwen says the same of the default account, so it may be the check that fails and not the sign-in"
+        error = AccountNotSignedIn(text)
+        error.said = "is not signed in"
+        return error
 
     async def _log_back_in(self, page: CDPPage) -> bool:
         """True when the tab is logged in again (by ``relogin`` or a person it called)."""
@@ -979,6 +1010,8 @@ class BrowserTransport:
         }
         if payload is not None and method != "GET":
             args["body"] = json.dumps(payload, ensure_ascii=False)
+        if path == AUTHS_URL:
+            args["redirect"] = "error"  # none may carry the token to another host
         challenged = reloaded = False
         while True:
             if token is None:

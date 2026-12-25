@@ -871,7 +871,7 @@ def _accounts_list(known: Accounts) -> int:
         state = "on" if account.enabled else "off"
         if account.kind == accounts.BROWSER:
             try:
-                seen = "signed in before" if accounts.known_login(account.id) else "not signed in yet"
+                seen = "signed in before" if accounts.known_login(account.id) else "no sign-in confirmed by Qwen yet"
             except ConfigError as exc:
                 seen = str(exc)
             where = f"port {account.port}, profile {account.path}"

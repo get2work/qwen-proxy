@@ -9,6 +9,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from qwen_proxy import http_transport
 from qwen_proxy.contracts import Transport, TokenPair
 from qwen_proxy.errors import (
     AuthError,
@@ -224,6 +225,19 @@ async def test_send_raw_has_no_qwen_headers(upstream, transport):
 
 async def test_logged_in_is_always_false(transport):
     assert await transport.logged_in() is False
+
+
+async def test_whose_login_is_asked_as_the_site_does_and_no_redirect_gets_the_token(upstream, transport, monkeypatch):
+    async def elsewhere(_request):
+        return web.Response(status=302, headers={"Location": upstream.url() + "/elsewhere"})
+
+    url = upstream.url() + "/api/v2/auths/"
+    monkeypatch.setattr(http_transport, "AUTHS_URL", url)
+    upstream.routes[("GET", "/api/v2/auths/")] = elsewhere
+    assert (await transport.fetch_json(url, method="GET", token="tok"))["status"] == 302
+    headers = upstream.last("/api/v2/auths/")["headers"]
+    assert headers["Authorization"] == "Bearer tok" and headers["x-request-origin"] == upstream.url()
+    assert [r for r in upstream.requests if r["path"] == "/elsewhere"] == []
 
 
 async def test_refresh_uses_the_cookie(upstream, transport):
