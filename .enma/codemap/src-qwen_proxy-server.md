@@ -12,6 +12,22 @@ hash: "span2:1ae8ff3e6ec836ac"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-25"
+retired_by: "agent-20"
+retired_at: "2026-12-25"
+---
+
+---
+file: "src/qwen_proxy/server/accounts_api.py"
+symbol: "add_routes"
+ordinal: 0
+kind: "where"
+text: "The dashboard's account routes: GET/POST /ui/api/accounts, POST /accounts/{id}/login and /login/cancel, DELETE /accounts/{id} (server/removing.py), PATCH /accounts/{id} (label, enabled, take_over), PUT/DELETE /accounts/groups/{name}, GET /ui/api/usage/estimate. Files are read and changed in a thread through account_changes, so CLI and page share the rules; a sign-in is waited for by signin.SIGNINS, never by a request. Every write needs only_trusted and the page's token; an untrusted GET gets the default account only and one sentence. Tests: test_accounts_api.py, test_accounts_signin.py."
+hash: "span2:a80b0bba39f1a551"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -240,6 +256,22 @@ hash: "span2:d52ed2c2279a7db9"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-25"
+retired_by: "agent-20"
+retired_at: "2026-12-25"
+---
+
+---
+file: "src/qwen_proxy/server/app.py"
+symbol: "shutdown"
+ordinal: 0
+kind: "how"
+text: "Order at a stop: uvicorn waits for open replies (under the tray cli.STOP_REPLIES_SECONDS, else without end); lifespan writes chats.json and sends.db (write_records, RECORDS_SECONDS at most) before everything else ends; shutdown() closes all parts at the same time for SHUTDOWN_SECONDS, writes the records again (LAST_RECORDS_SECONDS), and ending.process_ends(END_SECONDS) ends an armed process that still waits for a thread. The sign-ins (SIGNINS.tasks()) are cancelled first, as they may be starting a Chrome: added_accounts and web wait for that. The Chromes being started for turns that move (shared.STARTS.tasks()) end before RUNTIMES.close(). The sum must stay under tray_process._STOP_TIMEOUT (15 s) and CodeAuth.close under SHUTDOWN_SECONDS: test_shutdown.py. A new part to close goes into the `closing` table. Never write to the disk on the event loop here, nor with asyncio.to_thread: use ending.within or ChatLog.flush_apart."
+hash: "span2:b61c9c7f7817bbb7"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -252,6 +284,22 @@ hash: "span2:4316e2c90bcc80ab"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-25"
+retired_by: "agent-20"
+retired_at: "2026-12-25"
+---
+
+---
+file: "src/qwen_proxy/server/code_moving.py"
+symbol: "CodeMoving"
+ordinal: 0
+kind: "how"
+text: "One request's Qwen Code side in a group; app._code_of_group makes it (code_rules: rotation on, trusted caller, two or more enabled Code accounts). Otherwise OneCode.of may serve the old path in _code_turn (see its entry). Per account: Turn.next (look = _look) -> confirm() + _look again (_trouble) -> CodeRoute.attempt -> a response, an Unserved (error None: nothing was sent) or a raised error (code/ id, or a non-streamed reply that broke off). confirm() must come before a verdict on the weekly %: until then route.web is NoWeb and the % looks unknown. A move is booked by _moved, called through posting= right before the POST: a refused project or a login that cannot be renewed books none, a token the gateway itself refuses (401) does. then() wraps web_turn: a web limit is told with the Code accounts' troubles. With two or more web accounts a conversation too long for the first one is a 429 or goes with a summary (moving._address). Tests: test_code_moving.py, test_code_order.py, test_rotation_together.py."
+hash: "span2:4316e2c90bcc80ab"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -266,6 +314,18 @@ quote: "quote:19ec47e2729e7223"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/code_moving.py"
+symbol: "of"
+ordinal: 0
+kind: "how"
+text: "OneCode.of: a group with browser accounts gives a OneCode only with two or more enabled ones and rotation on (`fallback` then looks at them; with one, None: it looks at the linked one as with rotation off). A group whose browser list is empty, with exactly one enabled Code account, gives one also with QWEN_PROXY_ROTATE=0, so that its limit is a 429. None for an untrusted caller. Tests: test_code_moving.py, test_rotate_default.py."
+hash: "span2:71475556c90908a0"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -320,6 +380,22 @@ hash: "span2:fea28698e2da0096"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-25"
+retired_by: "agent-20"
+retired_at: "2026-12-25"
+---
+
+---
+file: "src/qwen_proxy/server/dashboard.py"
+symbol: "install_dashboard"
+ordinal: 0
+kind: "how"
+text: "create_app installs /ui after RequestGuard so UiHeaders covers refusals. GET/HEAD under /ui/api/ refuse supplied Sec-Fetch-Site other than same-origin or none; /session checks Origin. Writes require X-QP-Token and same_origin. Status advertises tunnel URLs only to trusted peers. told_of_accounts (app._trusted_caller(reads=True), or accounts.ever() is False): else /logs and /logs/stream are a 403 (an open stream ends), the request list is stripped and usage/history keeps only the default account. captcha/focus and captcha/recheck take {account} (server/attention.py); without one, recheck uses current_backend and creates no client. `signed_in` (from app) is told when somebody signed in in an account's Chrome. Account and estimate routes: accounts_api.add_routes. GET /usage/history is SendLog.report in a thread; history.js shows it. POST /chats/prune with older_than passes `unused` to chats.delete_chats."
+hash: "span2:8794674f8d53e6d2"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -345,6 +421,22 @@ hash: "span2:13a658886fd1ba7e"
 written: "2026-12-20"
 commit: "0156b3d"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-25"
+retired_by: "agent-20"
+retired_at: "2026-12-25"
+---
+
+---
+file: "src/qwen_proxy/server/eventlog.py"
+symbol: "RequestRecorder"
+ordinal: 0
+kind: "how"
+text: "Middleware always installed for /v1/*, even without UI. It calls REQUESTS.begin(summary) at once; add() takes it out of the open ones, and REQUESTS.answering(account_id) says whether an unfinished request is on that account (server/removing.py refuses then). _CURRENT and timing.CURRENT point to one request summary and its Timing. keep runs once after the final body send, or from finally (unfinished response marked errored). RequestLog.add adds timing.tool_calls to a running total only for 2xx /v1/chat/completions with no error. Never note prompt or reply text. Tests: tests/test_tool_counts.py, tests/test_request_timing.py."
+hash: "span2:c6a189aad8f6542c"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -427,6 +519,22 @@ hash: "span2:2d589738adc6ac6f"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-25"
+retired_by: "agent-20"
+retired_at: "2026-12-25"
+---
+
+---
+file: "src/qwen_proxy/server/moving.py"
+symbol: "Moving"
+ordinal: 0
+kind: "how"
+text: "One web turn over the accounts of its group (QWEN_PROXY_ROTATE, on by default). app.web_turn makes one only when web_rules(chosen) is not None (rotation on, group with 2+ enabled accounts, trusted caller) and the request is t2t/search without files, conversation_id or parent_id; else the path without a group. begin() prepares only the turn's own account, so a refused project is a 400; another account, or a wait for the person, is left to events() (self._picked), because a client that leaves is noticed only there. The FIRST event means landed: home and what the conversation carries kept in HOMES, no move after it; an ErrorEvent as first event still moves. Each account gets a request of its own from app.prepared; _address adds what this module says about it. An account counts as asked only when SendBudget.posted rose: else it is passed over. Size: _look measures the request without a project early, _address with preface and the target project's instruction, client.create_chat once more on the prepared turn, all against model_info.prompt_cap. A scout is given back at the first event, at an error and in events' finally. Final error: Turn.final. Tests: test_moving.py, test_moving_start.py, test_moving_captcha.py, test_rotation_together.py, test_rotate_default.py."
+hash: "span2:19668f178affddf6"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -441,6 +549,24 @@ quote: "quote:388c3cd22c8469d4"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-25"
+retired_by: "agent-20"
+retired_at: "2026-12-25"
+---
+
+---
+file: "src/qwen_proxy/server/moving.py"
+symbol: "_address"
+ordinal: 0
+kind: "how"
+text: "What the prepared request gets from this module: the one SendBudget, hold, may_send, all_files, preface, carry. Three cases for the size. `moved` (another account) and `arrives` (the own account, for a turn Qwen Code could not take and whose conversation no chat there holds: from_code, no home, not _has_chat): _carry gives a summary where the whole is too long, and without one _must_fit raises before anything is sent. Else only handoff.again when handoff.enabled(moves=True). For `arrives` the instruction of the own account's project is read by _instruction, as Prepared.project has none there. from_code is set in app.web_turn BEFORE begin(). Tests: test_rotation_together.py."
+evidence: "`arrives = not moved and self.from_code and self.turn.home is None and not _has_chat(ready)`"
+hash: "span2:9b02fd97820243e1"
+quote: "quote:388c3cd22c8469d4"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -534,6 +660,18 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/server/removing.py"
+symbol: "remove"
+ordinal: 0
+kind: "how"
+text: "DELETE /ui/api/accounts/{id}. Browser account (_browser): `leaving` is set first so no request slips in, then _idle (409 while it answers), cancel its sign-in and Chrome start, close it, cdp.close_browser for a Chrome a command or earlier server started, then account_changes.removed + save. Until the save every failure sets leaving back; after it nothing raises, and what could not be deleted is said in `notice`. With the last added account the groups go too unless one still matters (account_changes._matters_alone). Tests: test_accounts_signin.py."
+hash: "span2:264935f106ea06f4"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
+---
+
+---
 file: "src/qwen_proxy/server/shared.py"
 symbol: "Scouts"
 ordinal: 0
@@ -555,4 +693,20 @@ hash: "span2:3eda3a4129b1621c"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-25"
+retired_by: "agent-20"
+retired_at: "2026-12-25"
+---
+
+---
+file: "src/qwen_proxy/server/shared.py"
+symbol: "Starts"
+ordinal: 0
+kind: "how"
+text: "The Chromes being started for turns that move: one task per account in an empty context, waited for by all turns; app.shutdown ends STARTS.tasks() before the accounts are closed, stop(id) ends one of an account that is being removed, forget(id) drops the kept failure after a sign-in. A turn waits min(START_SECONDS from the start's beginning, waits.left()). A failure is kept AGAIN_SECONDS (trouble(), read by Moving._look). AccountNotSignedIn and LoginUnchecked are logged as \"cannot take turns over\", not as a Chrome that could not be started. Shown as /health.rotation.starting. Tests: test_moving_start.py."
+hash: "span2:8a064b1a27f9ef93"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---

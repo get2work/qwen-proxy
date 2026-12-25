@@ -266,6 +266,22 @@ hash: "span2:279dbc063edb8689"
 written: "2026-12-23"
 commit: "c4b5c00"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-25"
+retired_by: "agent-20"
+retired_at: "2026-12-25"
+---
+
+---
+file: "src/qwen_proxy/code/login_flow.py"
+symbol: "LoginFlow"
+ordinal: 0
+kind: "how"
+text: "LOGIN is the default account's flow and runs CodeAuth.login(show) in a task on router.CODE.auth (read at start, so tests that replace router.CODE are honoured); an added account's (CodeRuntime.flow) gets auth= and port= (its linked browser's Chrome; 0 = the default browser, never the proxy's 9222). An added account's flow is started by the dashboard through signin.py (_code: flow.start, finished, cancel). The flow itself does NOT check whose login it was: signin._code does with CodeRuntime.confirm, the CLI in cli._accounts_code_login. finished() waits without ending the login; `failure` keeps the exception a login ended with. show() stores the Device and opens tab.open_in_chrome, then sets an Event start() waits on. Idempotent: no await between the task check and the task creation. auth.load() not None -> \"ok\" with no request. Ends: ok, expired (DeviceExpired), failed (any QwenError) with one WARNING carrying auth.hint; cancel -> idle. conftest calls LOGIN.clear(). Tests: tests/test_code_login_flow.py (Gate), tests/test_accounts_signin.py."
+hash: "span2:563d75fe9d10541f"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---

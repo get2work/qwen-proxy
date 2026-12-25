@@ -12,6 +12,22 @@ hash: "span:ad271249fca9249f"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-25"
+retired_by: "agent-20"
+retired_at: "2026-12-25"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/accounts.js"
+symbol: "createAccounts"
+ordinal: 0
+kind: "where"
+text: "Accounts tab over GET /ui/api/accounts (every 15 s, 2 s while a sign-in is waited for; rebuilt only when the JSON changed). Add, sign in, cancel, remove and take_over are done on the page (addForm, openProgress, signinPart, openRemove; words and steps in signin.js). byButton() = some account has `signin`; an older server gets the CLI commands (addSteps, openAddCommands, openRemoveCommands). The default Qwen Code login has no `signin` from the server: it is made from GET /code `login` (fromCodeLogin). canMove() is the page's own copy of rotation.moving_groups. direct() = changes on a card, saver() = changes in a dialog. unchanged()/vacant() read again before each PUT, which replaces the whole group. `error` with configured=false is the untrusted caller, not a damaged file. Tests: tests/ui/signin.test.mjs; accounts.test.mjs (rows without `signin`)."
+hash: "span:9ebc1a669c967bdd"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -26,6 +42,24 @@ quote: "quote:ee8142ae002c921a"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-25"
+retired_by: "agent-20"
+retired_at: "2026-12-25"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/accounts.js"
+symbol: "createAccounts"
+ordinal: 0
+kind: "how"
+text: "Only the newest state is drawn: load() drops an answer when a change was answered since it began (`answered`) or a later read is drawn (`shownRead`), and one that arrives while a change is under way; send() wraps every change and tells its caller to read again when another change was answered meanwhile. An open dialog stops redraws unless it is the sign-in one (`progress`). rotation.js learn() counts its lists for the same reason."
+evidence: "`const old = () => began !== answered || read < shownRead;`"
+hash: "span:9ebc1a669c967bdd"
+quote: "quote:ee8142ae002c921a"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -33,11 +67,11 @@ file: "src/qwen_proxy/server/ui/assets/app.css"
 kind: "trap"
 text: "A .visually-hidden span (position:absolute) inside a scroll box whose ancestors are all static can lengthen the document (earlier measurement: scrollHeight 2866 on a 900 px chat page). Buttons, including #verify's Jump Desktop link, and scroll boxes are positioned here; preserve that when adding a scroll container or an icon button with a hidden label. At <=450px the endpoint copy button uses absolute positioning inside a relative .endpoint."
 evidence: "`.btn, .icon-btn, .seg-btn, .chat-scroll, .log-view, .table-wrap, .dialog-body, .palette-list, .msg, .att-tray { position: relative; }`"
-hash: "content:ed4ac0116bba2902"
+hash: "content:d224f12b8c2a56a4"
 quote: "quote:541b64df3c163685"
-written: "2026-12-24"
-commit: "389bc71"
-by: "coder"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -94,6 +128,22 @@ hash: "span:c5217f00e4b89d40"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-25"
+retired_by: "agent-20"
+retired_at: "2026-12-25"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/app.js"
+symbol: "select"
+ordinal: 0
+kind: "how"
+text: "The hash is \"#tab[/rest]\" (route() splits it). \"#verify/<id>\" is the page of an added account: select sets `opened` and captchas.choose(account). \"#settings/<sub-tab or KEY>\" goes to tabs.settings.go(place); the hash written back is tabs.settings.address(). Entering #verify closes native dialogs topmost first before verifyPanel.focus(). On either boundary select calls syncDashboard() after the URL is set (history.replaceState does not emit hashchange). Usage refresh passes dashboardVisible as shouldSend to api.js send so the guard runs after awaiting session(). A new tab goes into TABS, `tabs`, index.html and tests/ui/assets.mjs loadDashboard. Tests: tests/ui/{verify_navigation,verify_account,settings_address}.test.mjs."
+hash: "span:c84e83a9551b3afd"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -136,6 +186,18 @@ by: "frontend"
 ---
 
 ---
+file: "src/qwen_proxy/server/ui/assets/chats_clean.js"
+symbol: "createCleanup"
+ordinal: 0
+kind: "how"
+text: "\"Delete chats unused for N days\" on the Qwen chats tab. The ids are fixed by the question; before each batch of 200 GET /chats?older_than= is read again and only ids still in it are sent, so a chat used meanwhile stays and none is added. Stops at a failure, \"stopped: ...\", any error or Stop. The post waits 15 min (the route waits up to 3 min for a captcha). Progress is in the page, not a dialog, or the captcha banner would be inert. Tests: tests/ui/chats_clean.test.mjs."
+hash: "span:2367bb06a358110d"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
+---
+
+---
 file: "src/qwen_proxy/server/ui/assets/code.js"
 symbol: "createCode"
 ordinal: 0
@@ -145,6 +207,22 @@ hash: "span:8492743a5ffbb266"
 written: "2026-12-20"
 commit: "29392b1"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-25"
+retired_by: "agent-20"
+retired_at: "2026-12-25"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/code.js"
+symbol: "createCode"
+ordinal: 0
+kind: "how"
+text: "Overview tab's Qwen Code card (app.js passes code.section to createStatus's `sections`). GET /ui/api/code, POST /code/login, /code/login/cancel, /code/logout. Hidden until the first GET answers; a 404 (older server) hides it for good and available() turns false, which settings.js uses to hide its link. \"When to use it\" is a select for QWEN_CODE_MODE, saved by its own button (POST /settings); it stands outside `kv`, which every poll rebuilds, and an unsaved choice survives a poll (showMode). Polls every 2 s while login.state is pending, else 60 s; watchDashboard stops it when the document is hidden or #verify is open. The login callout is rebuilt only when the login object changes (flowKey) so polling does not steal focus. The approval link is offered only for URLs starting with APPROVE_PREFIX (https://chat.qwen.ai/, also used by signin.js). Tests: tests/ui/from_the_page.test.mjs."
+hash: "span:1ea5f2ee88b6f169"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -169,6 +247,18 @@ hash: "span:d5c861b788bb0aac"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/history.js"
+symbol: "stacked"
+ordinal: 0
+kind: "how"
+text: "A .table-stack table draws its rows as grid blocks at 600 px and below, which takes a table's meaning from screen readers; stacked() adds the table roles. Use it for such a table: the usage history dialog and projects.js do."
+hash: "span:59e2c9246e7b05ae"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -216,6 +306,20 @@ quote: "quote:e704fe6bcb2c1dc6"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/logs.js"
+symbol: "createLogs"
+ordinal: 0
+kind: "trap"
+text: "Lines are drawn in requestAnimationFrame; a browser panel that nobody looks at gives few frames, so a script that drives the page must wait for .log-line. Copy and Download take the lines on the screen, not the buffer; over plain HTTP there is no navigator.clipboard (toClipboard falls back)."
+evidence: "`if (queue.length && !frame) frame = requestAnimationFrame(flush);`"
+hash: "span:1ca036eb4f4e8f35"
+quote: "quote:13a641dddd6753f7"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
 ---
 
 ---
@@ -278,6 +382,18 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/server/ui/assets/settings.js"
+symbol: "createSettings"
+ordinal: 0
+kind: "where"
+text: "Settings tab: five sub-tabs (SETTINGS_TABS lists the dashboard._GROUPS of each; a group not listed there lands in \"Other\"), one search over all of them, \"Changed only\", unsaved marks. Addresses \"#settings/<sub-tab or KEY>\" (go, address, reveal(name) for other tabs and the palette). The search never looks at a secret's value. Tests: tests/ui/settings.test.mjs, settings_address.test.mjs."
+hash: "span:5f3aade43ffe27ed"
+written: "2026-12-25"
+commit: "92656d4"
+by: "agent-20"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/settings.js"
 symbol: "inputOf"
 ordinal: 0
 kind: "how"
@@ -309,7 +425,7 @@ file: "src/qwen_proxy/server/ui/assets/themes.css"
 kind: "trap"
 text: "Generated: one block per rt_ui theme preset (Vermilion default, Basalt, Slate, Cinder, Tundra, Nebula). Edit _scratch/dashboard/frontend/gen_themes.py (ports rt_ui ui_theme_derive / ui_button_look / ui_sync_accent) and re-run it; hand edits are lost. theme-boot.js (classic script in <head>) applies data-theme + custom accent from localStorage 'qwen-proxy.theme' before first paint; theme.js is the picker."
 evidence: "`/* GENERATED by _scratch/dashboard/frontend/gen_themes.py from rt_ui/ui_style.em (UI_THEME_NAMES,`"
-see_also: "D:/code/scripts/rt_ui/ui_style.em UI_THEME_ROWS; ui_cards.em ui_theme_card"
+see_also: "rt_ui (another project): ui_style.em UI_THEME_ROWS; ui_cards.em ui_theme_card"
 hash: "content:452fe863099cc410"
 quote: "quote:a880c4e5d6e60a0f"
 written: "2026-12-17"
