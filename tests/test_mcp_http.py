@@ -6,7 +6,7 @@ import asyncio
 import socket
 import sys
 from contextlib import asynccontextmanager
-from unittest.mock import Mock
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -31,7 +31,7 @@ ACCEPT = {"Accept": "application/json, text/event-stream"}
 def qwen(monkeypatch):
     monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.setenv("no_proxy", "*")
-    monkeypatch.setattr(chat_log, "CHATS", Mock(spec=chat_log.CHATS))
+    monkeypatch.setattr(chat_log, "CHATS", MagicMock(spec=chat_log.CHATS))
     CACHE.clear()
     yield FakeQwen(qwen_sse("Pa", "ris."), json_routes=MODELS)
     CACHE.clear()

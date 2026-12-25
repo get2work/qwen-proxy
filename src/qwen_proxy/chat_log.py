@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import json
 import logging
 import os
@@ -26,7 +27,8 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
@@ -129,6 +131,7 @@ class ChatLog:
         self._dirty: set[str] = set()     # changed here since the last write
         self._removed: set[str] = set()
         self._warned: set[str] = set()
+        self._running: Counter[str] = Counter()  # turns that run in a chat now
         self._last_write = 0.0
         self._timer: asyncio.TimerHandle | None = None
         self._apart = False  # the server is stopping: nothing is written on its event loop any more
@@ -203,6 +206,23 @@ class ChatLog:
     def in_project(self, name: str) -> list[ChatRecord]:
         """The chats recorded in the project ``name`` (any case), as last read."""
         return [r for r in self._ensure().values() if (r.project or "").casefold() == name.casefold()]
+
+    @contextlib.contextmanager
+    def running(self, chat_id: str | None) -> Iterator[None]:
+        """A turn runs in ``chat_id`` (None: in a new one): :meth:`touch` says so only at its end."""
+        if chat_id is None:
+            yield
+            return
+        self._running[chat_id] += 1
+        try:
+            yield
+        finally:
+            self._running[chat_id] -= 1
+            if not self._running[chat_id]:
+                del self._running[chat_id]
+
+    def is_running(self, chat_id: str) -> bool:
+        return chat_id in self._running
 
     # -- changes -----------------------------------------------------------------
 

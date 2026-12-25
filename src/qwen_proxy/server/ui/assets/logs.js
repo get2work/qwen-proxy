@@ -43,6 +43,9 @@ export function createLogs(panel) {
     wrapButton.setAttribute("aria-pressed", String(on));
     view.classList.toggle("is-nowrap", !on);
   } }, icon("wrap", { size: 15 }), "Wrap");
+  const copy = el("button", { class: "btn", type: "button", title: "Copy the lines shown", disabled: true, onclick: copyShown }, icon("copy", { size: 15 }), "Copy");
+  const download = el("button", { class: "btn", type: "button", title: "Save the lines shown as a text file", disabled: true, onclick: downloadShown }, icon("download", { size: 15 }), "Download");
+  const taken = el("span", { role: "status" });
   const live = el("span", { class: "live-dot", "aria-hidden": "true" });
   const mode = el("span", { "aria-live": "polite" });
   const counts = el("span", { class: "num" });
@@ -53,13 +56,13 @@ export function createLogs(panel) {
 
   panel.append(
     el("div", { class: "panel-head" },
-      el("div", { class: "panel-title" }, el("h2", { text: "Logs" }), el("p", { class: "panel-sub", text: "The proxy's own log, live. Secrets are hidden before a line is kept." })),
+      el("div", { class: "panel-title" }, el("h2", { text: "Logs" }), el("p", { class: "panel-sub", text: "The proxy's own log, live. Secrets are hidden before a line is kept; names of projects, accounts and folders are not." })),
       el("span", { class: "spacer" }), el("span", { class: "log-mode" }, live, mode)),
     el("div", { class: "toolbar toolbar-panel" }, el("div", { class: "search-box" }, icon("search", { size: 16 }), filter), levels,
-      el("span", { class: "spacer" }), wrapButton, pause),
+      el("span", { class: "spacer" }), el("div", { class: "toolbar log-tools" }, wrapButton, pause, copy, download)),
     state.node,
     el("div", { class: "log-wrap" }, view, jump),
-    el("div", { class: "log-status" }, counts, dropped),
+    el("div", { class: "log-status" }, counts, dropped, taken),
   );
 
   let buffer = [];
@@ -141,6 +144,7 @@ export function createLogs(panel) {
     setText(counts, `Showing ${fmtInt(shown)} of ${plural(buffer.length, "line")}${shown >= MAX_DOM ? " (newest 1,000 that match)" : ""}`);
     if (paused) setText(mode, pending ? `Paused, ${plural(pending, "new line")}` : "Paused");
     view.hidden = !loaded;
+    copy.disabled = download.disabled = !shown;
   }
 
   function flush() {
@@ -207,6 +211,32 @@ export function createLogs(panel) {
       rebuild();
       setModeText();
     }
+  }
+
+  // ---- the lines on the screen as text ----
+
+  /** Read off the page itself, so Copy and Download are what is shown and nothing else. */
+  function shownText() {
+    return [...view.children].map((line) => `${[...line.children].map((part) => part.textContent).join(" ")}\n`).join("");
+  }
+
+  const shownLines = () => plural(view.childElementCount, "line");
+
+  async function copyShown() {
+    const lines = shownLines();
+    setText(taken, await toClipboard(shownText()) ? `Copied ${lines}.` : "Could not copy. Use Download.");
+  }
+
+  function downloadShown() {
+    const now = new Date();
+    const stamp = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 16).replace(/[T:]/g, "-");
+    const url = URL.createObjectURL(new Blob([shownText()], { type: "text/plain;charset=utf-8" }));
+    const link = el("a", { href: url, download: `qwen-proxy-log-${stamp}.txt`, hidden: true });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    setText(taken, `Saved ${shownLines()} as ${link.getAttribute("download")}.`);
   }
 
   function jumpToNewest() {
@@ -336,6 +366,28 @@ export function createLogs(panel) {
   }
 
   return { show, hide };
+}
+
+/** Over WireGuard the page is plain HTTP, where the browser has no navigator.clipboard: then the older way. */
+async function toClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const back = document.activeElement;
+    const field = el("textarea", { class: "visually-hidden", readonly: true, "aria-hidden": "true", value: text });
+    document.body.append(field);
+    field.select();
+    let done = false;
+    try {
+      done = document.execCommand("copy");
+    } catch {
+      // refused as well
+    }
+    field.remove();
+    back?.focus?.();
+    return done;
+  }
 }
 
 function debounce(fn, ms) {

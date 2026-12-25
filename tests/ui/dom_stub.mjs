@@ -311,6 +311,11 @@ class ElementNode extends NodeBase {
     return this.childNodes.filter((child) => child instanceof ElementNode);
   }
 
+  // Of a <select>.
+  get options() {
+    return this.querySelectorAll("option");
+  }
+
   get childElementCount() {
     return this.children.length;
   }

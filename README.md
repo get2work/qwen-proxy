@@ -78,18 +78,19 @@ flowchart LR
 | I want to... | Do this | Read more |
 |---|---|---|
 | Use it from Enma Studio | Base URL `http://127.0.0.1:8090/v1`, model `qwen4-max` | [Use with Enma Studio](#use-with-enma-studio) |
-| Log in to Qwen Code | `qwen-proxy code login` | [Qwen Code route](#qwen-code-route) |
-| Send agent turns to Qwen Code first | `qwen-proxy config set QWEN_CODE_MODE prefer` | [Qwen Code route](#qwen-code-route) |
+| Log in to Qwen Code | **Log in to Qwen Code** on the dashboard's Overview, or `qwen-proxy code login` | [Qwen Code route](#qwen-code-route) |
+| Send agent turns to Qwen Code first | *When to use it* in the dashboard's Qwen Code card, or `qwen-proxy config set QWEN_CODE_MODE prefer` | [Qwen Code route](#qwen-code-route) |
 | Run it unattended | Set `QWEN_PROXY_AUTO_LOGIN`, keep the Qwen tab in its own window | [Running unattended](#running-unattended), [Logging back in](#logging-back-in) |
 | Deal with a captcha | Solve it in the Chrome window that came forward | [Captchas](#captchas) |
 | Check my Qwen account setup | `qwen-proxy doctor` | [Recommended Qwen account settings](#recommended-qwen-account-settings) |
 | Use several Qwen accounts | `qwen-proxy accounts add browser LABEL`, then make a group | [Several Qwen accounts](docs/ACCOUNTS.md) |
-| See my plan, weekly limit and credits | `qwen-proxy usage`, or the dashboard | [Usage and limits](#usage-and-limits) |
+| See my plan, weekly limit and credits | The dashboard's top bar, or `qwen-proxy usage` | [Usage and limits](#usage-and-limits) |
+| See what was sent and which limits were met | **History** on the dashboard's Overview, or `qwen-proxy usage history` | [What qwen-proxy sent](#what-qwen-proxy-sent) |
 | Try a model myself, with files | The dashboard's Chat tab, `http://127.0.0.1:8090/ui#chat` | [The Chat tab](#the-chat-tab) |
 | Send a PDF or other file with a request | A `file` content part | [File attachments](#file-attachments) |
-| Change a setting | `qwen-proxy config set KEY VALUE`, or the dashboard's Settings tab | [Configuration](#configuration) |
+| Change a setting | The dashboard's Settings tab, or `qwen-proxy config set KEY VALUE` | [Configuration](#configuration) |
 | Update qwen-proxy | **Check for Updates** in the control window, or run the line that `qwen-proxy update` prints | [Updates](#updates) |
-| Delete old chats it created | `qwen-proxy chats prune` | [Chat titles and cleanup](#chat-titles-and-cleanup) |
+| Delete old chats it created | **Delete chats unused for 7 days** on the dashboard's Qwen chats tab, or `qwen-proxy chats prune` | [Chat titles and cleanup](#chat-titles-and-cleanup) |
 | Let Claude Code or another local agent ask Qwen | Choose Streamable HTTP and paste the **MCP (HTTP)** URL printed by `qwen-proxy` | [Use Qwen from other agents](#use-qwen-from-other-agents) |
 | Understand an error | Look up its `code` | [Errors](#errors), [Troubleshooting](#troubleshooting) |
 
@@ -317,7 +318,7 @@ qwen-proxy update
 
 - **If it prints `to update` in front of `python -m pip`,** your version is older than this. The command begins at `python` and works only in the activated virtual environment; [here is how to do it without one](docs/LIVE_TEST.md#if-it-prints-to-update-and-python--m-pip).
 - **If a package is missing after an update,** run the line again without `--no-deps`. For the app, repeat its [install steps](#menu-bar-and-notification-area).
-- The dashboard and `/health` show the command with plain `python`, because they never show a path of your computer's Python.
+- The dashboard shows the steps in the app, and folded under them the command. There and in `/health` it has plain `python`, because they never show a path of your computer's Python.
 
 <details>
 <summary><b>Details:</b> how the update check works, and how to turn it off</summary>
@@ -343,10 +344,10 @@ A rail on the left groups the tabs:
 | **Overview** | The API and MCP addresses, local assistance, your limits, the latest chat requests (typical total and first-byte time, errors), the account checks with *Re-read the account*, health tiles, the [Qwen Code](#qwen-code-route) card with its login, the update notice, reset cards and credits |
 | **Chat** | A chat with the proxy's own models, with file and image attachments ([below](#the-chat-tab)) |
 | **Requests** | The last 200 requests: model, project, chat, route, status and a timing bar split into its phases; filters for errors, running, web chat and Qwen Code; click a row for the details |
-| **Logs** | The last 2000 log lines, live, with keys and tokens masked |
+| **Logs** | The last 2000 log lines, live, with keys and tokens masked; *Copy* or *Download* what is shown |
 | **Accounts** | Your [Qwen accounts](docs/ACCOUNTS.md), their limits, and the groups in which they stand in for each other |
-| **Projects** | The [Qwen Projects](#qwen-projects) qwen-proxy may use, their folders and the default |
-| **Qwen chats** | The chats qwen-proxy created, to prune or forget |
+| **Projects** | The [Qwen Projects](#qwen-projects) qwen-proxy may use, their folders, the default, and the switches that let a request choose one |
+| **Qwen chats** | The chats qwen-proxy created: delete all old ones with one button, or choose some to delete or forget |
 | **MCP** | The address [other agents](#use-qwen-from-other-agents) connect to, and your [MCP servers](#let-qwen-use-tools) with their tools |
 | **Models** | The models and their context windows, and the backup-model rules |
 | **Settings** | Every [setting](#configuration), grouped on five sub-tabs with one search over all of them, with drop-downs, switches and number fields |
@@ -388,10 +389,10 @@ timing qwen4-max@my-app: total 35.2s = wait 0.0 + first byte 0.8 + waiting 3.3 +
 
 - Settings, sorted into sub-tabs with one search over all of them, saved to `~/.qwen-proxy/config.env` with the same checks as `config set`. Most apply at once; the page says when one needs a restart or is overridden by the environment, a `.env` file or a flag. Settings that decide who can reach the server or which program, profile, folder or config it uses are shown read-only ("change this with `qwen-proxy config set`"): `QWEN_HOST`, `QWEN_PROXY_WIREGUARD`, `QWEN_PUBLIC_URL`, `QWEN_PROXY_ALLOWED_HOSTS`, `QWEN_PROXY_ALLOWED_ORIGINS`, `QWEN_PROXY_UI`, `QWEN_PROXY_BROWSER_PATH`, `QWEN_CHROME`, `QWEN_BROWSER_PROFILE`, `QWEN_PROXY_MCP_CONFIG`, `QWEN_PROXY_URL`, `QWEN_PROXY_DUMP_SSE`, `QWEN_PROXY_ALLOW_API_RESET` and `QWEN_PROXY_UPDATE_REPO`. Set the [ntfy topic and tap action](#mobile-alerts-with-ntfy) from the CLI. For [local assistance](#local-assistance), the mode, port, URL, custom model ID, automatic updates and answer review are also read-only here.
 - Reset cards: "Use reset card" in the usage details, after you type `USE <id>`. It restores the weekly Agent limit only.
-- Projects: add a name (with an optional folder for `QWEN_PROJECT_MAP` and "make default"), or remove one. This only edits `QWEN_PROJECTS_ALLOWED`, `QWEN_PROJECT_MAP` and `QWEN_PROJECT`; the Qwen project is created on first use and is never deleted from here. With `QWEN_PROJECT_HEADER=1` the page lists the `model@project` ids to paste into a client.
+- Projects: add a name (with an optional folder for `QWEN_PROJECT_MAP` and "make default"), or remove one; per row *Make default* and *Folder*; and the two switches `QWEN_PROJECT_HEADER` and `QWEN_PROJECT_FROM_PROMPT`, which apply at once. The names and folders only edit `QWEN_PROJECTS_ALLOWED`, `QWEN_PROJECT_MAP` and `QWEN_PROJECT`; the Qwen project is created on first use and is never deleted from here. With `QWEN_PROJECT_HEADER=1` the page lists the `model@project` ids to paste into a client.
 - MCP servers: add, edit and delete them (delete asks you to type the name), import them from Claude Code, switch them or their tools on and off, and auto-approve tools. New and imported servers start with no auto-approved tools. The dashboard refuses entries that point back to the proxy's own `/mcp` URL or launch a legacy Qwen MCP command. Values of `env` and `headers` are never shown again; leave them as `***` to keep them. Secret-looking arguments and URL parts (query values, token-like path segments, the fragment, a password) are shown masked, as `***` plus at most their last 4 characters. A masked value you leave in the form keeps the stored secret, also when you add or move lines around it. A masked value that matches no stored secret is refused ("re-enter the secret value"), so a mask is never saved in place of a secret.
-- Chats qwen-proxy created: prune (you type `DELETE <n>`) or forget them.
-- The Qwen Code login: the **Log in to Qwen Code** button (see [Qwen Code route](#qwen-code-route)).
+- Chats qwen-proxy created: delete them at Qwen (you type `DELETE <n>` once, also for the button that takes all old ones) or forget them.
+- The Qwen Code login, and in the same card when to use it: the **Log in to Qwen Code** button (see [Qwen Code route](#qwen-code-route)).
 
 **What it cannot do:** show a key, token or any other secret; change your Qwen account or its settings; stop or restart the server; run a command. Its Chat tab sends chats through the same `/v1` API as any client, not through the dashboard's own routes.
 
@@ -402,6 +403,8 @@ timing qwen4-max@my-app: total 35.2s = wait 0.0 + first byte 0.8 + waiting 3.3 +
 ## Qwen Code route
 
 A Plus or Pro plan includes Qwen Code, whose OpenAI-compatible API (`https://api.qwen.ai/compatible-mode/v1`) draws on the **weekly Agent limit** instead of the chat limit. With this route on, qwen-proxy sends agent turns there first and keeps the web route for the rest. You get native tool calls and thinking, and no browser or captcha is involved.
+
+On the [dashboard](#dashboard)'s Overview, in the Qwen Code card: **Log in to Qwen Code**, approve it on the page that opens (Plus or Pro), then choose under *When to use it* and **Save**. It applies from the next turn on. Or in a terminal:
 
 ```powershell
 qwen-proxy code login                          # approve the login on chat.qwen.ai (Plus or Pro)
@@ -498,7 +501,7 @@ Every use is logged at WARNING.
 
 ### What qwen-proxy sent
 
-Qwen has no usage meter for ordinary chat, so qwen-proxy keeps its own record in `~/.qwen-proxy/sends.db` (next to `config.env`). `qwen-proxy usage history` prints it per account and model: how much was sent, and how much went out between one limit and the next. It asks Qwen nothing, and it knows only what went through this proxy: chats in Qwen's own page or app count toward the same limits and are not in it. It says `not enough data yet` where a percentage of the chat limit would be, because Qwen does not publish that limit.
+Qwen has no usage meter for ordinary chat, so qwen-proxy keeps its own record in `~/.qwen-proxy/sends.db` (next to `config.env`). **History** on the dashboard's Overview shows it per account and model, for up to the last 180 days, and `qwen-proxy usage history` prints it: how much was sent, and how much went out between one limit and the next. It asks Qwen nothing, and it knows only what went through this proxy: chats in Qwen's own page or app count toward the same limits and are not in it. It says `not enough data yet` where a percentage of the chat limit would be, because Qwen does not publish that limit.
 
 For each web chat model it also estimates how much of the limit is used: `about 41-73 % (low confidence)`. Qwen has no meter for this, so it is learned from your own limits: what was sent between the end of one and the start of the next. It stays "not enough data yet" until three such periods are recorded that are within a factor of two of each other. The confidence is never above low.
 
@@ -771,6 +774,8 @@ By default every request opens a chat in your chat.qwen.ai chat list. qwen-proxy
 | [Model suffix](#per-request-projects) `qwen4-max@<name>` | `QWEN_PROJECT_HEADER=1` | Same as the header |
 | [System prompt folder](#project-from-the-system-prompt) | `QWEN_PROJECT_FROM_PROMPT=1` | Created if mapped or allowed; never fails the request |
 
+All of this is on the dashboard's **Projects** tab: *Make default*, *Folder*, and under *Routing* the switches *By model id* (`QWEN_PROJECT_HEADER`) and *By the agent's folder* (`QWEN_PROJECT_FROM_PROMPT`).
+
 **Keep the project's instruction and files empty.** Qwen applies them to every chat in the project, so replies change. If the project has either, qwen-proxy logs a warning and shows it as `project.warning` in `/health`.
 
 ### Default project
@@ -831,6 +836,8 @@ Every chat response also carries two extra fields, `conversation_id` and `parent
 ## Chat titles and cleanup
 
 Every request that starts a Qwen chat leaves it in your chat.qwen.ai history. qwen-proxy names each chat it creates after what you asked (for example `my-app: Fix the failing build`), records it, and lets you delete old ones. It never deletes anything automatically, and it never touches chats you started in the web app.
+
+**On the [dashboard](#dashboard)**, tab **Qwen chats**: **Delete chats unused for 7 days** says how many there are, asks once and shows how far it is. You can change the days. In a terminal:
 
 ```powershell
 qwen-proxy chats list                       # recorded chats of the current login, least recently used first

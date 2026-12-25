@@ -10,11 +10,14 @@ const PENDING_MS = 2000;
 const POLL_MS = 60000;
 // Only Qwen's own page becomes a link: the address comes from the server, which read it from auth.qwen.ai.
 const APPROVE_PREFIX = "https://chat.qwen.ai/";
+// QWEN_CODE_MODE's choices, named as on the Settings tab.
+const MODE = "QWEN_CODE_MODE";
 const MODES = {
-  off: ["Off", "every turn uses the web chat"],
-  explicit: ["Only code/<model>", "only requests for code/<model> ids use it"],
-  prefer: ["First", "every turn tries it first, down to the reserve"],
-  fallback: ["As a fallback", "only while the web route has a captcha or a block"],
+  __proto__: null,
+  off: ["Off", "Every turn uses the web chat."],
+  explicit: ["Only code/… models", "Only requests for a code/<model> id use it."],
+  prefer: ["Qwen Code first", "Every turn tries it first, until the weekly Agent limit is down to the reserve."],
+  fallback: ["Only when the web chat is blocked", "Only while the web chat has a captcha or a block."],
 };
 
 function approvalUrl(login) {
@@ -50,11 +53,23 @@ export function createCode({ openSettings = null } = {}) {
   const logoutButton = el("button", { class: "btn btn-small btn-danger", type: "button", text: "Log out", onclick: confirmLogout });
   const flow = el("div", { class: "code-login", hidden: true, role: "region", "aria-label": "Qwen Code login" });
   const kv = el("dl", { class: "kv" });
-  const about = el("p", { class: "inline-note", text: "Turns for code/<model> ids, and others when the route is set to First or As a fallback, go through api.qwen.ai and count against the weekly Agent limit instead of the chat limit. Change the route in Settings, Qwen Code." });
+  const about = el("p", { class: "inline-note" }, "Turns that go to Qwen Code count against the weekly Agent limit instead of the chat limit.",
+    openSettings ? [" ", el("button", { class: "btn-link", type: "button", text: "Reserve, models and more in Settings", onclick: () => openSettings("Qwen Code") })] : null);
+
+  // Outside `kv`, which every poll builds anew. Saved by the button: arrow keys on a closed list already change it.
+  const mode = el("select", { class: "select", id: "code-mode", "aria-describedby": "code-mode-hint", onchange: () => { setText(modeNote, ""); syncMode(); } },
+    Object.entries(MODES).map(([value, [text]]) => el("option", { value, text })));
+  const modeSave = el("button", { class: "btn btn-small", type: "button", text: "Save", disabled: true, onclick: saveMode });
+  const modeHint = el("div", { class: "setting-hint", id: "code-mode-hint" });
+  const modeNote = el("div", { class: "setting-msg", role: "status" });
+  const modeRow = el("div", { class: "field code-mode" }, el("label", { for: mode.id, text: "When to use it" }),
+    el("div", { class: "setting-row" }, mode, modeSave), modeHint, modeNote);
+  let modeShown = null; // what the server uses; the list shows something else only while a choice is not saved
+  let modeSaving = false;
 
   const section = el("div", { class: "section code-card", id: "qwen-code", hidden: true, "aria-labelledby": heading.id },
     el("div", { class: "panel-head" }, heading, stateBadge, el("span", { class: "spacer" }), note, loginButton, logoutButton),
-    flow, kv, about);
+    flow, modeRow, kv, about);
 
   const pending = () => data?.login?.state === "pending";
 
@@ -107,6 +122,49 @@ export function createCode({ openSettings = null } = {}) {
     return loginState;
   }
 
+  // ---- when to use it ----
+
+  function syncMode() {
+    setText(modeHint, MODES[mode.value]?.[1] ?? "");
+    mode.disabled = modeSaving;
+    modeSave.disabled = modeSaving || mode.value === modeShown;
+  }
+
+  function showMode(value) {
+    const edited = modeShown !== null && mode.value !== modeShown;
+    modeShown = value;
+    if (!edited) {
+      if (!MODES[value] && !mode.querySelector("[data-unknown]")) mode.append(el("option", { value, text: value, "data-unknown": true }));
+      mode.value = value;
+    }
+    syncMode();
+  }
+
+  async function saveMode() {
+    modeSaving = true;
+    syncMode();
+    modeNote.className = "setting-msg inline-note";
+    setText(modeNote, "Saving");
+    const value = mode.value;
+    try {
+      const result = await post("/settings", { key: MODE, value });
+      const live = result.applied !== false;
+      modeNote.className = `setting-msg ${live ? "inline-ok" : "inline-note"}`;
+      setText(modeNote, !live ? `Saved, but not in use: ${String(result.note ?? "another source of this setting wins").replace(/^note: /, "")}.`
+        : `Saved. It applies from the next turn on.${value !== "off" && !data?.logged_in ? " Log in to Qwen Code too: until then turns stay on the web chat." : ""}`);
+      if (live) modeShown = value;
+      else mode.value = modeShown;
+      await load();
+    } catch (error) {
+      modeNote.className = "setting-msg inline-error";
+      setText(modeNote, `Not saved: ${error.message.replace(`${MODE}: `, "")}`);
+    } finally {
+      modeSaving = false;
+      syncMode();
+      if (document.activeElement === document.body) mode.focus({ preventScroll: true });
+    }
+  }
+
   // ---- the card ----
 
   function render() {
@@ -124,7 +182,7 @@ export function createCode({ openSettings = null } = {}) {
     loginButton.hidden = loggedIn || flowShown;
     logoutButton.hidden = !loggedIn;
 
-    const [modeLabel, modeText] = MODES[data.mode] ?? [data.mode ?? "unknown", null];
+    showMode(String(data.mode ?? "off"));
     const pct = typeof data.remaining_pct === "number" ? Math.round(data.remaining_pct * 10) / 10 : null;
     const reserve = typeof data.reserve === "number" ? data.reserve : null;
     const exhausted = data.exhausted_until ? fmtFull(data.exhausted_until) : null;
@@ -137,8 +195,7 @@ export function createCode({ openSettings = null } = {}) {
     fill(kv,
       el("dt", { text: "Login" }), el("dd", {}, loggedIn
         ? [`Logged in${data.plan ? `, ${data.plan} plan` : ""}`]
-        : ["Not logged in", el("span", { class: "muted", text: ", or run qwen-proxy code login in a terminal" })]),
-      el("dt", { text: "Route" }), el("dd", {}, modeLabel, modeText ? el("span", { class: "muted", text: `: ${modeText}` }) : null),
+        : "Not logged in"),
       el("dt", { text: "Weekly Agent limit" }), el("dd", { class: "usage-agent" }, pct === null
         ? none("not read yet")
         : [meter(pct), ` ${pct}% left`,

@@ -82,9 +82,12 @@ class FakeTransport:
         self.started = True
 
     async def fetch_json(
-        self, path: str, payload: JsonDict | None = None, *, method: HttpMethod = "POST", token: str | None = None
+        self, path: str, payload: JsonDict | None = None, *, method: HttpMethod = "POST", token: str | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> JsonDict:
         refuse_delete_all(method, path)  # as the real transports do
+        if before_send is not None:
+            before_send()
         self.calls.append(Call("fetch_json", {"path": path, "payload": payload, "method": method, "token": token}))
         route = self.json_routes.get((method, path))
         if route is None and path.endswith("/auths/"):

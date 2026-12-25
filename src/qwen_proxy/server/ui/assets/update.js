@@ -1,9 +1,10 @@
-// The update notice in the top bar and the Status tab's section. qwen-proxy never updates itself: this shows the
-// pip command. GET /update is the last check; POST /update/check asks GitHub (at most every 30 s).
+// The update notice in the top bar and the Status tab's section. qwen-proxy never updates itself: this says how to do it
+// in the app, with the pip command folded away. GET /update is the last check; POST /update/check asks GitHub (at most every 30 s).
 
 import { get, post } from "./api.js";
 import { el, fill, setText, none, fmtFull, plural, copyText, dashboardVisible, watchDashboard } from "./dom.js";
 import { openDialog } from "./dialog.js";
+import { ICON, onThisComputer } from "./offline.js";
 
 const POLL_MS = 300000;
 
@@ -52,10 +53,20 @@ export function createUpdate(slot) {
         checkButton.disabled = false;
       }
     });
-    const node = el("div", { class: "update-details" }, kv,
-      el("div", { class: "update-command-row" }, command, copyButton, copyNote),
+    const how = el("div", { class: "update-how" },
+      el("div", { class: "subhead", text: "How to update" }),
+      onThisComputer() ? null : el("p", { class: "muted", text: "It is installed on the computer that qwen-proxy runs on, not from here. Through Jump Desktop you can do it from this device." }),
+      el("ol", {},
+        el("li", {}, `Click ${ICON} and choose `, el("strong", { text: "Check for Updates" }), "."),
+        el("li", {}, "In the same menu choose ", el("strong", { text: "Show Window" }), ", there ", el("strong", { text: "Install Update…" }), ", and confirm."),
+        el("li", { text: "The app installs it and starts qwen-proxy again. This page comes back by itself." })),
+      el("details", { class: "fold" }, el("summary", { text: "No app, or Install Update… is grey?" }),
+        el("p", {}, "Then it takes a terminal: stop qwen-proxy, run this with the Python it is installed in, and start it again. ",
+          el("code", { class: "mono", text: "qwen-proxy update" }), " prints the line with the full path of that Python."),
+        el("div", { class: "update-command-row" }, command, copyButton, copyNote)));
+    const node = el("div", { class: "update-details" }, kv, how,
       el("div", { class: "toolbar" }, checkButton, checkNote),
-      el("p", { class: "inline-note", text: "qwen-proxy never updates itself. Run the command with the Python that qwen-proxy is installed in, then restart qwen-proxy. In a terminal, `qwen-proxy update` prints it with the full path of that Python." }));
+      el("p", { class: "inline-note", text: "qwen-proxy only looks for updates. It never installs one by itself." }));
 
     function render() {
       const mine = data?.installed;
@@ -68,6 +79,7 @@ export function createUpdate(slot) {
         el("dt", { text: "Checked" }), el("dd", {}, data?.checked_at ? fmtFull(data.checked_at) : none("never")),
       );
       setText(command, data?.command ?? "");
+      how.hidden = !data?.latest || data.behind === 0;
     }
     render();
     listeners.add(render);

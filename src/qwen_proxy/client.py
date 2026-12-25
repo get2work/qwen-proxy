@@ -287,6 +287,18 @@ class QwenClient:
         return "normal" if await self._transport.logged_in(relogin=True) else "guest"
 
     async def create_chat(self, request: ChatRequest) -> AsyncIterator[StreamEvent]:
+        """Run one turn (:meth:`_send_turn`); the chat it continues counts as in use from its start on."""
+        from .chat_log import CHATS
+
+        events = self._send_turn(request)
+        with CHATS.running(request.conversation_id):
+            try:
+                async for event in events:
+                    yield event
+            finally:
+                await events.aclose()
+
+    async def _send_turn(self, request: ChatRequest) -> AsyncIterator[StreamEvent]:
         """Run one turn: THE attempt loop (spec §2.6; README "Backup models and refusals").
 
         Errors before any output are raised. Until content, tool calls or media reach the caller, a

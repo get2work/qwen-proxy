@@ -1011,11 +1011,22 @@ def install_dashboard(
     @router.post("/ui/api/chats/prune", dependencies=writes)
     async def chats_prune(request: Request) -> dict[str, Any]:
         from ..apikey import KEYS, default_login
-        from ..chat_log import CHATS, select
+        from ..chat_log import CHATS, parse_age, select
         from ..chats import delete_chats
 
         body = await _body(request)
         ids = _id_list(body)
+        older, unused = body.get("older_than"), None
+        if older is not None:
+            try:
+                seconds = parse_age(older if isinstance(older, str) else "")
+            except ValueError as exc:
+                raise InvalidRequest(f"older_than: {exc}") from None
+
+            def unused(wanted: list[str]) -> list[str]:
+                old = {r.id for r in select(CHATS.records(), account=account, older_than=seconds)}
+                return [i for i in wanted if i in old and not CHATS.is_running(i)]
+
         settings = get_settings()
         account, key = default_login(settings)
         mine = {r.id for r in select(CHATS.records(), account=account)}
@@ -1029,15 +1040,16 @@ def install_dashboard(
             raise InvalidRequest("QWEN_BROWSER=0 needs QWEN_API_KEY to delete chats")
         transport = (await get_backend()).transport
         login_token = (await KEYS.access_token(key, transport)).access if key else None
-        report = await delete_chats(transport, ids, token=login_token)
+        report = await delete_chats(transport, ids, token=login_token, unused=unused)
         CHATS.remove(report.removed)
-        log.info("dashboard: deleted %d chat(s), already gone %d, failed %d%s", len(report.deleted),
-                 len(report.gone), len(report.failed), f"; stopped: {report.stopped}" if report.stopped else "")
+        log.info("dashboard: deleted %d chat(s), already gone %d, failed %d%s%s", len(report.deleted),
+                 len(report.gone), len(report.failed), f", used since and kept {len(report.kept)}" if report.kept else "",
+                 f"; stopped: {report.stopped}" if report.stopped else "")
         errors = [f"{chat_id}: {why}" for chat_id, why in report.failed.items()]
         if report.stopped:
             errors.append(f"stopped: {report.stopped}")
         return {"deleted": len(report.deleted), "gone": len(report.gone), "failed": len(report.failed),
-                "errors": errors}
+                **({} if older is None else {"kept": len(report.kept)}), "errors": errors}
 
     @router.post("/ui/api/chats/forget", dependencies=writes)
     async def chats_forget(request: Request) -> dict[str, Any]:

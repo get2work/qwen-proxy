@@ -166,7 +166,8 @@ export function createStatus(panel, { refresh, onChecks, openSettings, hero = nu
     setText(node.detail, check.detail ?? "");
     const showFix = kind !== "ok" && Boolean(check.fix);
     node.fix.hidden = !showFix;
-    setText(node.fix, showFix ? `Fix: ${check.fix}` : "");
+    // The server names the pip command here; the app does it without a terminal.
+    setText(node.fix, !showFix ? "" : id === "update" ? "Fix: in the app's menu, Check for Updates. The steps are under Update below." : `Fix: ${check.fix}`);
     checks.append(node.li);
   }
 

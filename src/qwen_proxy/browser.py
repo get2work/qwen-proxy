@@ -745,10 +745,11 @@ class BrowserTransport:
 
     async def _run_request(
         self, page: CDPPage, args: dict[str, Any], *, timeout: float, captcha: bool = True, rid: str | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Start an in-page fetch and poll until it completes; the page entry is always removed."""
         rid = rid or self._new_id()
-        await self._start(page, {**args, "id": rid})
+        await self._start(page, {**args, "id": rid}, before_send)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         solves = ticks = 0
@@ -769,7 +770,14 @@ class BrowserTransport:
                     solves += 1
                     if solves > self._MAX_SOLVES:
                         raise WafBlocked("the WAF keeps re-challenging after captcha solves")
-                    await self._human(page, seen=True)
+                    if before_send is None:
+                        await self._human(page, seen=True)
+                    else:
+                        # The page sends a parked request by itself once the captcha is solved: take it back first.
+                        await self._call(page, "abort", {"id": rid}, timeout=5)
+                        await self._human(page, seen=True)
+                        rid = self._new_id()
+                        await self._start(page, {**args, "id": rid}, before_send)
                     deadline = loop.time() + timeout
                     continue
                 if loop.time() >= deadline:
@@ -779,7 +787,7 @@ class BrowserTransport:
             with contextlib.suppress(Exception):
                 await self._call(page, "drop" if done else "abort", {"id": rid}, timeout=5)
 
-    async def _start(self, page: CDPPage, args: dict[str, Any]) -> None:
+    async def _start(self, page: CDPPage, args: dict[str, Any], before_send: Callable[[], None] | None = None) -> None:
         # Every in-page request starts here, so the destructive-call guard cannot be bypassed.
         body = base64.b64decode(args["body_b64"]) if "body_b64" in args else args.get("body")
         url = str(request_url(args["method"], args["url"], body=body))
@@ -791,6 +799,8 @@ class BrowserTransport:
             self._note_tab(url)
             await self._pace()
             await look_again(page)
+        if before_send is not None:
+            before_send()
         await self._call(page, "start", args)
 
     async def _check_block(self, page: CDPPage) -> None:
@@ -998,12 +1008,14 @@ class BrowserTransport:
 
     async def fetch_json(
         self, path: str, payload: JsonDict | None = None, *, method: HttpMethod = "POST", token: str | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> JsonDict:
         refuse_destructive(method, path, payload if method != "GET" else None)
-        op = lambda: self._fetch_json(path, payload, method, token)  # noqa: E731
+        op = lambda: self._fetch_json(path, payload, method, token, before_send)  # noqa: E731
         return await (self._retry_once(op) if method == "GET" else op())
 
-    async def _fetch_json(self, path: str, payload: JsonDict | None, method: HttpMethod, token: str | None) -> JsonDict:
+    async def _fetch_json(self, path: str, payload: JsonDict | None, method: HttpMethod, token: str | None,
+                          before_send: Callable[[], None] | None = None) -> JsonDict:
         page = await self._ensure()
         args: dict[str, Any] = {
             "url": self._url(path), "method": method, "mode": "json", "local_token": token is None,
@@ -1018,7 +1030,7 @@ class BrowserTransport:
                 await self._check_login(page)
             args["headers"] = self._headers(token, path)
             try:
-                state = await self._run_request(page, args, timeout=self._JSON_TIMEOUT)
+                state = await self._run_request(page, args, timeout=self._JSON_TIMEOUT, before_send=before_send)
             except _PageLost as lost:
                 if not _resendable(method, path):
                     await self._recover(page, lost, path, error=ConnectionLost,

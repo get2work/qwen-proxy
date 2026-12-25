@@ -22,6 +22,8 @@ import { createUsage } from "./usage.js";
 import { watchWebCooldown, WEB_CHECK, WEB_VERIFY } from "./limits.js";
 import { createUpdate } from "./update.js";
 import { createCode } from "./code.js";
+import { offlineHelp } from "./offline.js";
+import { openHistory } from "./history.js";
 
 const TABS = ["status", "chat", "requests", "logs", "accounts", "projects", "chats", "mcp", "models", "settings"];
 
@@ -81,7 +83,7 @@ const verify = createVerify(verifyPanel, { focusButton, recheckButton, note: cap
 const offlineSince = el("span", { class: "banner-sub" });
 const offlineBanner = el("div", { class: "banner banner-bad" },
   el("span", { class: "banner-icon" }, icon("bolt", { size: 18 })),
-  el("div", { class: "banner-text" }, el("strong", { text: "qwen-proxy is not responding." }), " ", offlineSince));
+  el("div", { class: "banner-text" }, el("strong", { text: "qwen-proxy is not responding." }), " ", offlineSince, offlineHelp()));
 
 const whose = () => (captchaOf.id ? { account: captchaOf.id } : {});
 const headline = (text) => setText(captchaHeadline, captchaOf.label ? `Account ${captchaOf.label}: ${text}` : text);
@@ -394,6 +396,7 @@ register({ id: "system", group: "Appearance", label: "Follow the system's light 
 register({ id: "appearance", group: "Appearance", label: "Appearance and accent colour", iconName: "palette", keywords: "theme accent colour color", run: openAppearance });
 register({ id: "usage", group: "Usage", label: "Usage and limits", iconName: "overview", keywords: "agent limit reset card credits plan quota", run: () => usage.open() });
 register({ id: "usage-read", group: "Usage", label: "Read the usage from Qwen again", iconName: "refresh", keywords: "refresh limit", run: () => usage.reload() });
+register({ id: "usage-history", group: "Usage", label: "Usage history", iconName: "requests", keywords: "sent tokens limits met record days", run: openHistory });
 register({ id: "chat-new", group: "Chat", label: "New chat", iconName: "plus", keywords: "conversation clear", run: () => { select("chat"); chat.reset(); } });
 register({ id: "chat-attach", group: "Chat", label: "Attach files to a chat message", iconName: "attach", keywords: "upload image file picture document", run: () => { select("chat"); chat.attach(); } });
 initPalette();

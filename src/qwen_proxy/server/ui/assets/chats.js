@@ -1,15 +1,17 @@
-// Chats tab: the chats qwen-proxy created; select, prune (typed confirmation) or forget.
+// Chats tab: the chats qwen-proxy created; select, prune (typed confirmation) or forget. chats_clean.js deletes all old ones.
 
 import { get, post, query } from "./api.js";
 import { el, setText, stateBox, trunc, none, badge, fmtAge, fmtTime, fmtFull, fmtInt, plural, fill } from "./dom.js";
 import { openDialog } from "./dialog.js";
+import { createCleanup, BATCH_TIMEOUT_MS } from "./chats_clean.js";
 
 const PRUNE_LIMIT = 200;
 
 export function createChats(panel) {
   const days = el("input", { class: "input input-narrow", type: "number", min: "0", step: "1", inputmode: "numeric", placeholder: "any", "aria-label": "Older than this many days", onchange: () => load() });
-  const project = el("select", { class: "select", "aria-label": "Project", onchange: () => load() }, el("option", { value: "", text: "All projects" }));
-  const refresh = el("button", { class: "btn", type: "button", text: "Refresh", onclick: () => load() });
+  const project = el("select", { class: "select", "aria-label": "Project", onchange: () => { load(); cleanup.count(); } }, el("option", { value: "", text: "All projects" }));
+  const refresh = el("button", { class: "btn", type: "button", text: "Refresh", onclick: show });
+  const cleanup = createCleanup({ project: () => project.value, onChange: () => load(), onBusy: () => updateSelection() });
   const selectShown = el("button", { class: "btn", type: "button", text: "Select all shown", onclick: () => selectAll(true) });
   const selectionText = el("span", { class: "muted small", "aria-live": "polite" });
   const pruneButton = el("button", { class: "btn btn-danger", type: "button", text: "Delete at Qwen", disabled: true, onclick: openPrune });
@@ -38,6 +40,7 @@ export function createChats(panel) {
         el("label", { class: "check" }, "Older than", days, "days"),
         project, refresh)),
     el("p", { class: "lead", text: "Only chats qwen-proxy created for the current login are listed. Deleting removes them from your Qwen account; forgetting only drops them from the proxy's record." }),
+    cleanup.node,
     el("div", { class: "toolbar toolbar-gap" }, selectShown, pruneButton, forgetButton, clearButton, selectionText),
     message, state.node, wrap, foot,
   );
@@ -48,6 +51,7 @@ export function createChats(panel) {
   const projectsSeen = new Set();
   let hasData = false;
   let loading = false;
+  let again = false;
 
   function updateSelection() {
     for (const id of [...selected]) if (!rowById.has(id)) selected.delete(id);
@@ -55,8 +59,8 @@ export function createChats(panel) {
     setText(selectionText, selected.size
       ? `${plural(selected.size, "chat")} selected${prunable !== selected.size ? `, ${fmtInt(prunable)} can be deleted` : ""}`
       : "Nothing selected");
-    pruneButton.disabled = prunable === 0;
-    forgetButton.disabled = selected.size === 0;
+    pruneButton.disabled = prunable === 0 || cleanup.busy();
+    forgetButton.disabled = selected.size === 0 || cleanup.busy();
     clearButton.disabled = selected.size === 0;
     selectShown.disabled = !chats.length;
     headCheck.checked = chats.length > 0 && selected.size === chats.length;
@@ -125,7 +129,10 @@ export function createChats(panel) {
   }
 
   async function load() {
-    if (loading) return;
+    if (loading) {
+      again = true; // what is being read may be older than what was just deleted
+      return;
+    }
     loading = true;
     refresh.disabled = true;
     if (!hasData) state.loading("Loading chats");
@@ -141,6 +148,15 @@ export function createChats(panel) {
       loading = false;
       refresh.disabled = false;
     }
+    if (again) {
+      again = false;
+      await load();
+    }
+  }
+
+  function show() {
+    load();
+    cleanup.count();
   }
 
   function titles(list) {
@@ -183,7 +199,7 @@ export function createChats(panel) {
         setText(error, "");
         setText(confirm, "Deleting");
         try {
-          const result = await post("/chats/prune", { ids: targets.map((chat) => chat.id), confirm: phrase });
+          const result = await post("/chats/prune", { ids: targets.map((chat) => chat.id), confirm: phrase }, { timeout: BATCH_TIMEOUT_MS });
           for (const chat of targets) selected.delete(chat.id);
           const close = el("button", { class: "btn btn-primary", type: "button", text: "Close", onclick: () => dlg.close() });
           fill(body, 
@@ -193,7 +209,7 @@ export function createChats(panel) {
           confirm.remove();
           close.focus();
           setText(message, `Deleted ${plural(result.deleted ?? 0, "chat")}${result.failed ? `, ${fmtInt(result.failed)} failed` : ""}.`);
-          load();
+          show();
         } catch (failure) {
           setText(error, failure.message);
           setText(confirm, `Delete ${plural(n, "chat")}`);
@@ -227,7 +243,7 @@ export function createChats(panel) {
           setText(message, `Forgot ${plural(result.forgotten ?? 0, "chat")}.`);
           dlg.setBusy(false);
           dlg.close();
-          load();
+          show();
         } catch (failure) {
           setText(error, failure.message);
           confirm.disabled = cancel.disabled = false;
@@ -238,5 +254,5 @@ export function createChats(panel) {
     });
   }
 
-  return { show: load, hide() {} };
+  return { show, hide() {} };
 }

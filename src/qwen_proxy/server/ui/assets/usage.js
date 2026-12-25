@@ -7,6 +7,7 @@ import { openDialog } from "./dialog.js";
 import { ring } from "./charts.js";
 import { icon } from "./icons.js";
 import { createEstimate } from "./estimate.js";
+import { openHistory } from "./history.js";
 import { modelLimits, limitName, limitSummary, backText, anyDue, everySecond, liveText } from "./limits.js";
 
 const POLL_MS = 60000;
@@ -328,8 +329,9 @@ export function createUsage(slot) {
         refresh.disabled = false;
       });
       const close = el("button", { class: "btn btn-primary", type: "button", text: "Close", onclick: () => dlg.close() });
+      const history = el("button", { class: "btn", type: "button", text: "History", "aria-haspopup": "dialog", onclick: () => { dlg.close(); openHistory(); } });
       dlg.dialog.addEventListener("close", view.stop);
-      return { body: [view.node], actions: [note, refresh, close], focus: close };
+      return { body: [view.node], actions: [note, history, refresh, close], focus: close };
     }, { wide: true });
   }
 
@@ -432,6 +434,7 @@ export function createUsage(slot) {
       el("p", { class: "hero-note", text: "Shared by Qwen Code, Agent, Coder and Deep Research. Ordinary chat has its own limit." }),
       el("div", { class: "hero-actions" }, heroRefresh,
         el("button", { class: "btn btn-sm", type: "button", text: "Details", "aria-haspopup": "dialog", onclick: openPanel }),
+        el("button", { class: "btn btn-sm", type: "button", text: "History", "aria-haspopup": "dialog", onclick: openHistory }),
         heroRead)),
     el("div", { class: "hero-stats" }, heroChat.node, heroPlan.node, heroCredits.node, heroCards.node),
     heroModels);

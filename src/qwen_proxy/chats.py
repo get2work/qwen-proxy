@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -112,6 +113,7 @@ class DeleteReport:
     gone: list[str] = field(default_factory=list)       # Qwen no longer had them (Not_Found)
     failed: dict[str, str] = field(default_factory=dict)
     stopped: str | None = None                           # why the rest was not tried (login, captcha, WAF)
+    kept: list[str] = field(default_factory=list)       # used since, so not deleted
 
     @property
     def removed(self) -> list[str]:
@@ -119,9 +121,37 @@ class DeleteReport:
         return [*self.deleted, *self.gone]
 
 
-async def _delete_one(transport: Transport, chat_id: str, token: str | None, report: DeleteReport) -> None:
+class _Used(Exception):
+    """``ids`` were used since they were chosen: the request that would have deleted them was not sent."""
+
+    def __init__(self, ids: list[str]) -> None:
+        super().__init__(ids)
+        self.ids = ids
+
+
+# Which of these chats may still be deleted; None: all that were asked for.
+Unused = Callable[[list[str]], list[str]] | None
+
+
+def _look(ids: list[str], unused: Unused) -> dict[str, Any]:
+    """``before_send`` for a request that deletes ``ids``."""
+    if unused is None:
+        return {}
+
+    def look() -> None:
+        left = set(unused(ids))
+        if used := [chat_id for chat_id in ids if chat_id not in left]:
+            raise _Used(used)
+
+    return {"before_send": look}
+
+
+async def _delete_one(transport: Transport, chat_id: str, token: str | None, report: DeleteReport, unused: Unused) -> None:
     try:
-        answer = await transport.fetch_json(chat_path(chat_id), method="DELETE", token=token)
+        answer = await transport.fetch_json(chat_path(chat_id), method="DELETE", token=token, **_look([chat_id], unused))
+    except _Used:
+        report.kept.append(chat_id)
+        return
     except _FATAL:
         raise
     except QwenError as exc:
@@ -136,19 +166,22 @@ async def _delete_one(transport: Transport, chat_id: str, token: str | None, rep
         report.failed[chat_id] = _why(answer)
 
 
-async def delete_chats(transport: Transport, chat_ids: list[str], *, token: str | None) -> DeleteReport:
+async def delete_chats(transport: Transport, chat_ids: list[str], *, token: str | None, unused: Unused = None) -> DeleteReport:
     """Delete ``chat_ids`` with ``batch_delete`` in chunks of :data:`BATCH_LIMIT`.
 
     A batch that fails with Not_Found is sent once more without the chats that are
     gone (see :func:`_skip_gone`). A chunk whose batch still fails is deleted one
     chat at a time, :data:`PAUSE` seconds apart. A refused login, a captcha or
     a WAF block stops the run (``report.stopped``); what was done until then is kept.
+
+    All this can take minutes. ``unused`` is asked right before each request that deletes, also when it goes out
+    again after a captcha; the chats it leaves out stay (``report.kept``).
     """
     report = DeleteReport()
     for chat_id in chat_ids:
         chat_path(chat_id)  # refuse a bad id before anything is sent
     try:
-        await _delete_all(transport, chat_ids, token, report)
+        await _delete_all(transport, chat_ids, token, report, unused)
     except _FATAL as exc:
         report.stopped = exc.message
     return report
@@ -159,17 +192,26 @@ async def _pause(n: int) -> None:
         await asyncio.sleep(PAUSE)
 
 
-async def _batch(transport: Transport, ids: list[str], token: str | None) -> tuple[JsonDict | None, Any]:
-    """One ``batch_delete``: (answer, why); the answer is None when the call itself failed."""
-    try:
-        answer = await transport.fetch_json(BATCH_DELETE_PATH, {"ids": ids}, method="POST", token=token)
-    except _FATAL:
-        raise
-    except QwenError as exc:
-        return None, exc.message
-    if not _ok(answer):
-        _raise_fatal(answer, "deleting chats")
-    return answer, _why(answer)
+async def _batch(transport: Transport, ids: list[str], token: str | None, report: DeleteReport, unused: Unused,
+                 ) -> tuple[list[str], JsonDict | None, Any]:
+    """One ``batch_delete``: (the ids it was sent with, answer, why); the answer is None when the call itself failed.
+    Without the chats used since; when that leaves none, nothing is sent and the ids are empty."""
+    while ids:
+        try:
+            answer = await transport.fetch_json(BATCH_DELETE_PATH, {"ids": ids}, method="POST", token=token,
+                                                **_look(ids, unused))
+        except _Used as exc:
+            report.kept.extend(exc.ids)
+            ids = [chat_id for chat_id in ids if chat_id not in exc.ids]
+            continue
+        except _FATAL:
+            raise
+        except QwenError as exc:
+            return ids, None, exc.message
+        if not _ok(answer):
+            _raise_fatal(answer, "deleting chats")
+        return ids, answer, _why(answer)
+    return [], None, ""
 
 
 async def _skip_gone(transport: Transport, ids: list[str], token: str | None, report: DeleteReport) -> list[str]:
@@ -194,19 +236,19 @@ async def _skip_gone(transport: Transport, ids: list[str], token: str | None, re
     return []
 
 
-async def _delete_all(transport: Transport, chat_ids: list[str], token: str | None, report: DeleteReport) -> None:
+async def _delete_all(transport: Transport, chat_ids: list[str], token: str | None, report: DeleteReport,
+                      unused: Unused) -> None:
     for start in range(0, len(chat_ids), BATCH_LIMIT):
-        chunk = chat_ids[start:start + BATCH_LIMIT]
-        answer, why = await _batch(transport, chunk, token)
+        chunk, answer, why = await _batch(transport, chat_ids[start:start + BATCH_LIMIT], token, report, unused)
         if answer is not None and not _ok(answer) and _gone(answer):
             chunk = await _skip_gone(transport, chunk, token, report)
-            if not chunk:
-                continue
-            answer, why = await _batch(transport, chunk, token)  # once only; then one by one
+            chunk, answer, why = await _batch(transport, chunk, token, report, unused)  # once only; then one by one
+        if not chunk:
+            continue
         if answer is not None and _ok(answer):
             report.deleted.extend(chunk)
             continue
         log.warning("batch delete of %d chat(s) failed (%s); deleting them one by one", len(chunk), why)
         for n, chat_id in enumerate(chunk):
             await _pause(n)
-            await _delete_one(transport, chat_id, token, report)
+            await _delete_one(transport, chat_id, token, report, unused)

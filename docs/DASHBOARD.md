@@ -35,6 +35,25 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   always a range ("Estimate: 41% to 73% of the limit used"), drawn solid up to its lower end and hatched up to its upper one, with
   its confidence and what it rests on; or "at least 36%", with the server's reason, when only the lower end is known. Before that it says
   what is missing. The percentage of the *Agent limit* above it is Qwen's own.
+- **Usage history.** *History* beside *Details* on the Overview (also in the Usage dialog and in the command palette) shows what qwen-proxy
+  itself sent, per account and model, for the last 1, 7, 30, 90 or 180 days, and every limit it met: how often, when last, and when it was
+  over (seen by a message that got through, else as Qwen had said). *How much went out before each limit* unfolds the amounts between
+  one limit and the next. On a phone each row becomes a block, so nothing scrolls sideways (`history.js`, class `table-stack`). In a
+  terminal: `qwen-proxy usage history`.
+- **Qwen chats.** *Delete chats unused for 7 days* (the days can be changed; the project chosen above narrows it) says how many there are,
+  names the account and lists them, and asks once: you type `DELETE <n>`. It then sends exactly these ids in batches of 200 and shows how
+  far it is in the page itself, not in a dialog, so a captcha banner can be used meanwhile. Before each batch it reads the list again: a chat that
+  was used or removed since stays out, and none is added; the server looks once more right before it asks Qwen (`older_than`, below). It stops at the first error, captcha, lost answer or after *Stop*, says how
+  many are left, and the button goes on with those (`chats_clean.js`). In a terminal: `qwen-proxy chats prune`.
+- **Projects.** *Routing* has the two switches that let a request choose its project (`QWEN_PROJECT_HEADER` as *By model id*,
+  `QWEN_PROJECT_FROM_PROMPT` as *By the agent's folder*); they apply at once. Each row has *Make default*, and *Folder* to add a folder, which
+  also turns the folder switch on unless you untick that. Taking a folder away is a change of `QWEN_PROJECT_MAP` in Settings.
+- **Logs.** *Copy* and *Download* take the lines on the screen, with the filter and level chosen, as the same text: time, level, logger and
+  message as shown. The server masked secrets before it kept a line; names of projects, accounts and folders are in it. Over plain HTTP
+  (WireGuard) browsers offer no clipboard API, so *Copy* falls back to the older `execCommand`.
+- **Not responding, and updates.** The banner says what to do: the Qwen Proxy icon, *Start*; on a page that was not opened on the
+  computer itself (its address is not loopback) first whether WireGuard is on there (`offline.js`). The update notice and card give the steps in the app;
+  the pip command is folded under *No app, or Install Update… is grey?*, and there are no steps while nothing is to be updated.
 - **With several accounts** the usage strip, the Overview's *Weekly Agent limit* and the Usage dialog say that they are about the default account.
 - **Settings.** The groups of `GET /ui/api/settings` are cards on five sub-tabs (`settings.js` `SETTINGS_TABS`), one open at a time:
 
@@ -67,7 +86,7 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   `@project` ids, not `code/` ones (Qwen Code has its own limit).
 - **Overview.** The limits hero (with a *Model limits* row across it only while some model is limited), the recent
   chat requests (median total and first byte, errors, a sparkline of the last turns from `/ui/api/requests`), the doctor checks with *Re-read the account*, twelve health tiles (the last,
-  *Typical chat turn*, reads `/health.timing`), the Qwen Code card, the update card, reset cards and credits, and the
+  *Typical chat turn*, reads `/health.timing`), the Qwen Code card (login, and *When to use it*, which saves `QWEN_CODE_MODE` and applies from the next turn on), the update card, reset cards and credits, and the
   server's version, base URL and start time. The status is polled every 5 s on this tab and while a chat reply
   streams, else every 10 s, and never while the page is hidden.
 - **Requests.** The ring buffer as a sortable table with *All / Errors / Running / Web chat / Qwen Code* filters (and
@@ -381,7 +400,7 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   `error`. `GET /ui/api/logs` and `/ui/api/logs/stream` are a 403 for them once there is an `accounts.json`, or was one since the server started; a stream that
   is open then ends.
 - `GET /ui/api/usage/history?days=30` (1-180) → what `qwen-proxy usage history --json` prints **(addition)**, read from
-  `sends.db`; no page shows it yet. `{"since","days","path","recording","accounts": [{"account","label","models","limits",
+  `sends.db`; the *Usage history* dialog shows it. `{"since","days","path","recording","accounts": [{"account","label","models","limits",
   "uploads"}]}`. A model has `route`, `model`, `sends`, `refused`, `unsure`, the token sums (null when Qwen reported none),
   `tokens_unknown`, `tokens_complete`, `chars`, `first` and `last`; a limit has `route`, `kind`, `model`, `times`,
   `last_met`, `recovers_at` and `ended`, and for the chat, model and weekly limits `periods` and `since_then`. A web model also has `estimate`, the fields of a row of
@@ -419,8 +438,14 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   `applied` is true only when the running server now uses the value. When a flag, the environment or a `.env`
   file wins, the answer is `applied: false, restart: false` with a `note` saying which source wins
   **(deviation: a restart would not help)**; settings read only at start give `restart: true`.
-- `POST /ui/api/chats/prune` `{"ids","confirm": "DELETE <n>"}` → `{"deleted","gone","failed","errors"}`;
-  ids must be UUIDs in this login's record, at most 200, no repeats; deletion goes through `chats.delete_chats`.
+- `POST /ui/api/chats/prune` `{"ids","confirm": "DELETE <n>","older_than"?}` → `{"deleted","gone","failed","errors"}`;
+  ids must be UUIDs in this login's record, at most 200, no repeats; deletion goes through `chats.delete_chats`. A login that was refused, a captcha or
+  a WAF block ends it early, with `"stopped: WHY"` last in `errors`. It can take minutes (a captcha waits up to 3; one by one, a second apart, after
+  a refused batch), so the page waits up to 15 minutes for the answer.
+  With `older_than` (as for `GET /ui/api/chats`, e.g. `7d`; 400 when it cannot be read) a chat is deleted only if it is still unused for that
+  long at the moment the request to Qwen leaves: looked at before a batch, again after a captcha or another wait, and before each single one.
+  A chat used since, one with a turn running in it now and one no longer in the record stay, and are counted in `"kept"`. Without the
+  field nothing is looked at again and there is no `kept`.
 - `POST /ui/api/chats/forget` `{"ids"}` → `{"forgotten"}`.
 - `POST /ui/api/mcp/{name}` `{"disabled"?, "auto_approve"?: {tool: bool}, "allowed"?: {tool: bool}}` → the server object.
   Blocking a tool of a server with no `allowedTools` lists its tools once (starts it).
