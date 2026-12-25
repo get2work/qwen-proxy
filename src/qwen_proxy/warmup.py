@@ -1,6 +1,6 @@
 """Qwen-proxy warmup: open Chrome for login/captcha.
 
-Public API: warmup, wait_for_login, LOGIN_WAIT.
+Public API: warmup, wait_for_login, LOGIN_WAIT (the server's own sign-ins: signin.py).
 
 Starts Chrome with the configured profile or attaches to an existing browser.
 Makes sure a chat.qwen.ai tab is open so the user can log in or finish a
@@ -25,6 +25,7 @@ from .settings import Settings
 
 if TYPE_CHECKING:
     from .accounts import BrowserAccount
+    from .browser import BrowserTransport
 
 _LAUNCH_WAIT = 20.0
 LOGIN_WAIT = 600.0
@@ -86,21 +87,24 @@ async def warmup(settings: Settings, account: BrowserAccount | None = None) -> i
     return 0
 
 
-async def _qwen_tab(port: int) -> dict | None:
-    """An open chat.qwen.ai tab. Never a new one: during a sign-in the only tab can be at Google."""
+async def _tabs(port: int) -> list[dict]:
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
             async with session.get(f"http://127.0.0.1:{port}/json/list") as resp:
                 targets = await resp.json(content_type=None)
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-        return None
-    return next((t for t in (targets if isinstance(targets, list) else []) if t.get("type") == "page" and t.get("webSocketDebuggerUrl")
-                 and urlsplit(t.get("url", "")).hostname == urlsplit(QWEN_BASE_URL).hostname), None)
+        return []
+    return [t for t in (targets if isinstance(targets, list) else []) if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
 
 
-async def wait_for_login(account: BrowserAccount) -> Login:
-    """The login in ``account``'s Chrome once Qwen names it; else the last answer, after :data:`LOGIN_WAIT` s or when that
-    Chrome was closed."""
+async def _qwen_tab(port: int) -> dict | None:
+    """An open chat.qwen.ai tab. Never a new one: during a sign-in the only tab can be at Google."""
+    return next((t for t in await _tabs(port) if urlsplit(t.get("url", "")).hostname == urlsplit(QWEN_BASE_URL).hostname), None)
+
+
+async def wait_for_login(account: BrowserAccount | BrowserTransport) -> Login:
+    """The login in the Chrome on ``account.port`` once Qwen names it; else the last answer, after :data:`LOGIN_WAIT` s or when
+    that Chrome was closed."""
     from .cdp import CDPPage, probe
     from .relogin import whose_login
 

@@ -1,6 +1,7 @@
 """Minimal Chrome DevTools Protocol client and Chrome launch (spec §2.7).
 
-Public API: probe, chrome_candidates, find_browser, profile_path, launch_chrome, CDPPage (also DEFAULT_PORT, BROWSER_NAMES).
+Public API: probe, has_window, chrome_candidates, find_browser, profile_path, launch_chrome, close_browser, BrowserMissing,
+BrowserExited, CDPPage (also DEFAULT_PORT, BROWSER_NAMES).
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,8 +27,8 @@ from .errors import ConnectionLost, TransportError, UpstreamTimeout
 from .settings import config_dir
 
 __all__ = [
-    "DEFAULT_PORT", "BROWSER_NAMES", "probe", "chrome_candidates", "find_browser", "profile_path",
-    "launch_chrome", "CDPPage",
+    "DEFAULT_PORT", "BROWSER_NAMES", "probe", "has_window", "chrome_candidates", "find_browser", "profile_path",
+    "launch_chrome", "close_browser", "BrowserMissing", "BrowserExited", "CDPPage",
 ]
 
 log = logging.getLogger(__name__)
@@ -37,6 +39,7 @@ _LAUNCH_WAIT = 20.0
 _HTTP_TIMEOUT = aiohttp.ClientTimeout(total=5)
 _SAVE_WAIT = 5.0  # for Chrome to save its profile and go; with _KILL_WAIT under app.SHUTDOWN_SECONDS
 _KILL_WAIT = 0.5
+_CLOSE_WAIT = 10.0  # for a browser that was asked to quit
 
 BROWSER_NAMES = ("chrome", "chromium", "edge", "brave")
 """Short names for QWEN_PROXY_BROWSER_PATH, in auto-detection order."""
@@ -55,6 +58,14 @@ _LOCATIONS: dict[str, tuple[str, str, tuple[str, ...]]] = {
 _NOT_CHROMIUM = ("firefox", "safari", "librewolf", "waterfox", "iexplore")
 
 
+class BrowserMissing(TransportError):
+    """There is no Chromium-based browser, or the chosen one cannot be used."""
+
+
+class BrowserExited(TransportError):
+    """The browser ended at once, mostly because another one has its profile open."""
+
+
 def _base(port: int) -> str:
     return f"http://{_HOST}:{port}"
 
@@ -70,6 +81,11 @@ async def probe(port: int = DEFAULT_PORT) -> dict | None:
                 return data if isinstance(data, dict) else None
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):
         return None
+
+
+def has_window(info: Mapping[str, Any]) -> bool:
+    """Whether the browser of a :func:`probe` answer can show a person anything."""
+    return "headless" not in f"{info.get('Browser', '')} {info.get('User-Agent', '')}".lower()
 
 
 def _is_file(path: Path) -> bool:
@@ -118,13 +134,13 @@ def find_browser(choice: str | os.PathLike[str] | None) -> Path:
     if not text:
         candidates = chrome_candidates()
         if not candidates:
-            raise TransportError(
+            raise BrowserMissing(
                 "no Chrome, Chromium, Edge or Brave found; set QWEN_PROXY_BROWSER_PATH to a Chromium-based browser"
             )
         return candidates[0]
     stem = PurePath(text.replace("\\", "/")).name.lower()
     if any(bad in stem for bad in _NOT_CHROMIUM):
-        raise TransportError(
+        raise BrowserMissing(
             f"QWEN_PROXY_BROWSER_PATH={text}: not a Chromium-based browser; qwen-proxy drives the browser over "
             f"the Chrome DevTools Protocol, which Firefox and Safari do not offer. Use one of {', '.join(BROWSER_NAMES)}"
             " or a path to a Chromium-based executable"
@@ -133,14 +149,14 @@ def find_browser(choice: str | os.PathLike[str] | None) -> Path:
         found = chrome_candidates(text.lower())
         if found:
             return found[0]
-        raise TransportError(f"QWEN_PROXY_BROWSER_PATH={text}: {text} was not found; detected: {_detected()}")
+        raise BrowserMissing(f"QWEN_PROXY_BROWSER_PATH={text}: {text} was not found; detected: {_detected()}")
     path = Path(os.path.expanduser(text))
     if _is_file(path):
         return path
     hit = _which(text) if os.sep not in text and "/" not in text else None
     if hit:
         return Path(hit)
-    raise TransportError(f"QWEN_PROXY_BROWSER_PATH={text}: no such executable; detected: {_detected()}")
+    raise BrowserMissing(f"QWEN_PROXY_BROWSER_PATH={text}: no such executable; detected: {_detected()}")
 
 
 def _chrome_args(executable: Path, port: int, profile: Path, headless: bool) -> list[str]:
@@ -224,7 +240,7 @@ async def launch_chrome(
     else:
         code = proc.poll()  # it may have exited during the last sleep
     if code is not None:
-        raise TransportError(
+        raise BrowserExited(
             f"Chrome exited with code {code} before DevTools opened on port {port}. "
             f"Another process may be using the dedicated profile {profile}. "
             "If so, close that process and try again."
@@ -244,6 +260,38 @@ def _terminate(proc: subprocess.Popen) -> None:
             log.warning("the browser the proxy started did not close within %g s; ending it", _SAVE_WAIT)
             proc.kill()
             proc.wait(timeout=_KILL_WAIT)
+
+
+async def close_browser(port: int, profile: Path) -> bool:
+    """End the browser that has ``profile`` open on ``port``, whoever started it, as its own Quit does. True when none answers
+    there afterwards. One with another profile, or that does not say which it has, is left alone."""
+    info = await probe(port)
+    if info is None:
+        return True
+    try:
+        browser = await CDPPage.connect(str(info["webSocketDebuggerUrl"]))
+        try:
+            running = str((await browser.send("SystemInfo.getInfo", timeout=5)).get("commandLine") or "")
+            if not _has_profile(running, profile):
+                return False
+            with contextlib.suppress(ConnectionLost, UpstreamTimeout):  # it can be gone before it answers
+                await browser.send("Browser.close", timeout=5)
+        finally:
+            await browser.close()
+    except (KeyError, TransportError, UpstreamTimeout):
+        return False
+    deadline = time.monotonic() + _CLOSE_WAIT
+    while await probe(port) is not None:
+        if time.monotonic() > deadline:
+            return False
+        await asyncio.sleep(0.2)
+    return True
+
+
+def _has_profile(command_line: str, profile: Path) -> bool:
+    """Chrome on Windows says ``--user-data-dir="C:\\with space"``, elsewhere it quotes nothing: a longer path must not match."""
+    path = re.escape(str(profile))
+    return re.search(rf'--user-data-dir=(?:"{path}"|{path}(?="|\s+--|\s*$))', command_line, re.IGNORECASE) is not None
 
 
 class CDPPage:

@@ -83,7 +83,7 @@ flowchart LR
 | Run it unattended | Set `QWEN_PROXY_AUTO_LOGIN`, keep the Qwen tab in its own window | [Running unattended](#running-unattended), [Logging back in](#logging-back-in) |
 | Deal with a captcha | Solve it in the Chrome window that came forward | [Captchas](#captchas) |
 | Check my Qwen account setup | `qwen-proxy doctor` | [Recommended Qwen account settings](#recommended-qwen-account-settings) |
-| Use several Qwen accounts | `qwen-proxy accounts add browser LABEL`, then make a group | [Several Qwen accounts](docs/ACCOUNTS.md) |
+| Use several Qwen accounts | **Add account** on the dashboard's Accounts page | [Several Qwen accounts](docs/ACCOUNTS.md) |
 | See my plan, weekly limit and credits | The dashboard's top bar, or `qwen-proxy usage` | [Usage and limits](#usage-and-limits) |
 | See what was sent and which limits were met | **History** on the dashboard's Overview, or `qwen-proxy usage history` | [What qwen-proxy sent](#what-qwen-proxy-sent) |
 | Try a model myself, with files | The dashboard's Chat tab, `http://127.0.0.1:8090/ui#chat` | [The Chat tab](#the-chat-tab) |
@@ -345,7 +345,7 @@ A rail on the left groups the tabs:
 | **Chat** | A chat with the proxy's own models, with file and image attachments ([below](#the-chat-tab)) |
 | **Requests** | The last 200 requests: model, project, chat, route, status and a timing bar split into its phases; filters for errors, running, web chat and Qwen Code; click a row for the details |
 | **Logs** | The last 2000 log lines, live, with keys and tokens masked; *Copy* or *Download* what is shown |
-| **Accounts** | Your [Qwen accounts](docs/ACCOUNTS.md), their limits, and the groups in which they stand in for each other |
+| **Accounts** | Your [Qwen accounts](docs/ACCOUNTS.md): add, sign in and remove them, their limits, and the groups in which they stand in for each other |
 | **Projects** | The [Qwen Projects](#qwen-projects) qwen-proxy may use, their folders, the default, and the switches that let a request choose one |
 | **Qwen chats** | The chats qwen-proxy created: delete all old ones with one button, or choose some to delete or forget |
 | **MCP** | The address [other agents](#use-qwen-from-other-agents) connect to, and your [MCP servers](#let-qwen-use-tools) with their tools |
@@ -361,6 +361,8 @@ The usage strip at the top shows on every tab. The open tab is in the address (`
 ![The dashboard's Requests tab in dark mode: the filters, a summary of the typical turn, and one row per request with its model, project, chat, route (code or web), status, duration and tokens; one row is open and shows the route that answered and its time split into setup, first byte, model silent, thinking and answer](.github/readme/dashboard-requests.png)
 
 `QWEN_PROXY_UI=0` or `qwen-proxy --no-ui` turns it off: everything under `/ui` is then 404. The API the page uses is described in [docs/DASHBOARD.md](docs/DASHBOARD.md).
+
+![The dashboard's Accounts tab in dark mode: the Add account button; moving at a limit is on; the browser accounts "default", limited until its chat limit is back, and "work", ready, with a switch, Rename and Remove; the group "main" with both in order of use and the project my-app; and a recent move of my-app from default to work at the chat limit](.github/readme/dashboard-accounts.png)
 
 ### The Chat tab
 

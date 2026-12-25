@@ -17,8 +17,8 @@ import pytest
 from account_fakes import CODE_A, CODE_B, HANGS, ID_A, ID_B, LoginChrome, browser_account, code_account, configure, link
 from code_fakes import FakeQwenCode
 from fakes import REFUSED
-from qwen_proxy import accounts, cdp, cli, relogin, warmup
-from qwen_proxy.accounts import BrowserAccount, CodeAccount, Group
+from qwen_proxy import account_changes, accounts, cdp, cli, relogin, warmup
+from qwen_proxy.accounts import DEFAULT, BrowserAccount, CodeAccount, Group
 from qwen_proxy.chat_log import CHATS, ChatRecord
 from qwen_proxy.code import tab
 from qwen_proxy.code.auth import AuthUnavailable, CodeAuth
@@ -51,7 +51,7 @@ def chrome(monkeypatch):
     monkeypatch.setattr(cdp, "probe", probe)
     monkeypatch.setattr(cdp, "launch_chrome", launch)
     monkeypatch.setattr(warmup, "_open_qwen_tab", open_tab)
-    monkeypatch.setattr(cli, "_port_free", lambda host, port: port not in fake.busy)
+    monkeypatch.setattr(account_changes, "port_free", lambda host, port: port not in fake.busy)
     return fake
 
 
@@ -454,13 +454,37 @@ def test_a_removed_account_leaves_its_group(used, capsys):
     assert accounts.load().groups[0] == Group("office", (ID_B,), (CODE_A,))
 
 
+def test_the_last_account_takes_the_groups_along(used, capsys):
+    accounts.save(replace(accounts.load(), groups=(Group("main", (DEFAULT, ID_A, ID_B), (DEFAULT, CODE_A), other_projects=True),)))
+    assert run("remove", "work") == run("remove", "home") == 0 and "gone too" not in capsys.readouterr().out
+    assert run("remove", "code") == 0
+    out = capsys.readouterr().out
+    assert "group main is gone too, as only the default account is left" in out and "now:" not in out
+    assert accounts.load() == accounts.Accounts()
+
+
+def test_remove_says_what_it_could_not_delete(used, monkeypatch, capsys):
+    note = accounts.account_dir(ID_A) / "login.json"
+    note.unlink(missing_ok=True)
+    note.mkdir()
+
+    def locked(target, records):
+        raise PermissionError(13, "in use")
+
+    monkeypatch.setattr(CHATS, "_write", locked)
+    assert run("remove", "work", "--forget-chats") == 1
+    told = capsys.readouterr()
+    assert "could not be deleted" in told.out and "the account is removed, but its 1 chat(s) are still in" in told.err
+    assert not accounts.load().find("work")
+
+
 # -- two commands at once ----------------------------------------------------------------------------
 
 # A second `qwen-proxy accounts` process; its save is slow, so that two of them overlap.
 _PROCESS = """
 import sys, time
-from qwen_proxy import accounts, cli
-cli._port_free = lambda host, port: True
+from qwen_proxy import account_changes, accounts, cli
+account_changes.port_free = lambda host, port: True
 save = accounts.save
 def slow(known):
     time.sleep(0.5)

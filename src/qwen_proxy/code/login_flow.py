@@ -47,6 +47,7 @@ class LoginFlow:
         self._opened: str | None = None
         self._plan: str | None = None
         self._error: str | None = None
+        self.failure: BaseException | None = None  # what the last login ended with, if not in a login
 
     def _login(self) -> CodeAuth:
         if self._auth is not None:
@@ -88,6 +89,12 @@ class LoginFlow:
                 waiting.cancel()
         return self.snapshot()
 
+    async def finished(self) -> dict[str, Any]:
+        """The snapshot once no login is pending. Whoever leaves this wait does not end the login."""
+        if self._task is not None:
+            await asyncio.wait({self._task})
+        return self.snapshot()
+
     async def cancel(self) -> dict[str, Any]:
         task = self._task
         if task is not None and not task.done():
@@ -125,22 +132,22 @@ class LoginFlow:
             self._state, self._device = "idle", None
             raise
         except DeviceExpired as exc:
-            self._end("expired", exc.message)
+            self._end("expired", exc.message, exc)
             log.warning("Qwen Code login: %s", exc.message)
         except QwenError as exc:
-            self._end("failed", exc.message)
+            self._end("failed", exc.message, exc)
             log.warning("Qwen Code login failed: %s; to try again, %s", exc.message, auth.hint)
         except Exception as exc:
             message = classify(exc).message
-            self._end("failed", message)
+            self._end("failed", message, exc)
             log.warning("Qwen Code login failed: %s; to try again, %s", message, auth.hint)
         else:
             self._state, self._plan, self._device = "ok", plan, None
         finally:
             shown.set()
 
-    def _end(self, state: str, error: str) -> None:
-        self._state, self._error, self._device = state, error, None
+    def _end(self, state: str, error: str, failure: BaseException) -> None:
+        self._state, self._error, self._device, self.failure = state, error, None, failure
 
 
 LOGIN = LoginFlow()

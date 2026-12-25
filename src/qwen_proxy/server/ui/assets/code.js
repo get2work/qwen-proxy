@@ -9,7 +9,7 @@ import { openDialog } from "./dialog.js";
 const PENDING_MS = 2000;
 const POLL_MS = 60000;
 // Only Qwen's own page becomes a link: the address comes from the server, which read it from auth.qwen.ai.
-const APPROVE_PREFIX = "https://chat.qwen.ai/";
+export const APPROVE_PREFIX = "https://chat.qwen.ai/";
 // QWEN_CODE_MODE's choices, named as on the Settings tab.
 const MODE = "QWEN_CODE_MODE";
 const MODES = {

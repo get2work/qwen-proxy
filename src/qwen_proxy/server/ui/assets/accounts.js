@@ -1,14 +1,18 @@
-// Accounts tab: the Qwen accounts with their state and limits, the groups that let them stand in for each other, and the
-// recent moves. Adding, signing in and removing need a terminal (they open Chrome): the page gives the exact command.
+// Accounts tab: the Qwen accounts with their state and limits, adding, signing in and removing them, the groups that let
+// them stand in for each other, and the recent moves. An older server cannot add or sign in (its accounts have no
+// `signin`): the page then gives the exact command.
 
-import { get, put, patch, del, seg } from "./api.js";
-import { el, setText, stateBox, badge, none, toggle, copyButton, poller, fmtTime, fmtFull, fill } from "./dom.js";
+import { get, post, put, patch, del, seg } from "./api.js";
+import { el, setText, stateBox, badge, none, toggle, copyButton, poller, fmtTime, fmtFull, fill, plural } from "./dom.js";
 import { openDialog, field } from "./dialog.js";
 import { icon } from "./icons.js";
 import { clockText, untilText, liveText, pauseLive, resumeLive } from "./limits.js";
 import { DEFAULT, ROTATE, eventText, learn, nameOf, noteText } from "./rotation.js";
+import { atServer, failureText, fromCodeLogin, isWaiting, signinSteps, stateText, where } from "./signin.js";
 
 const POLL_MS = 15000;
+const WAITING_MS = 2000;
+const REMOVE_MS = 60000; // it ends the account's turns and closes its Chrome first
 const MOVE_KEPT_MS = 600000; // a request that ended this long ago and is not in the log will not turn up there
 // accounts._LABEL, for accounts and groups.
 const LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,38}[A-Za-z0-9._-])?$/;
@@ -38,14 +42,29 @@ const limitsOf = (account) => (unusedCode(account) ? [] : rowsOf(account.limits)
 const groupBody = (group) => ({ browser: listOf(group.browser), code: listOf(group.code), projects: listOf(group.projects), other_projects: Boolean(group.other_projects) });
 const quoted = (name) => (/\s/.test(name) ? `"${name}"` : name);
 
+/** `base`, or "base 2" and so on when that name is taken. */
+function freeName(base, taken) {
+  const used = new Set(taken.map((name) => String(name).toLowerCase()));
+  for (let n = 1; ; n++) {
+    const name = n === 1 ? base : `${base} ${n}`;
+    if (!used.has(name.toLowerCase())) return name;
+  }
+}
+
+/** The group a new account joins: that of the default account, else the one for all other projects. */
+const homeGroup = (groups) => groups.find((group) => KINDS.some((kind) => listOf(group[kind]).includes(DEFAULT))) ?? groups.find((group) => group.other_projects) ?? null;
+
 /** [words, badge kind] for an account, the state that stops it first. */
 export function accountState(account) {
   if (account.enabled === false) return ["off", "outline"];
+  if (isWaiting(account)) return ["waiting for your sign-in", "warn"];
   if (account.running === false) return ["Chrome not running", "outline"];
-  const signedIn = "logged_in" in account ? account.logged_in : account.signed_in;
+  // Until its first request nothing else says that a new account is signed in.
+  const signedIn = ("logged_in" in account ? account.logged_in : account.signed_in) ?? (account.signin?.state === "confirmed" ? true : null);
   if (unusedCode(account)) return ["not logged in", "outline"];
   if (signedIn === false) return ["needs sign-in", "warn"];
-  if (signedIn !== true && account.login_problem) return ["sign-in not confirmed", "warn"];
+  if (signedIn !== true && (account.login_problem || account.signin?.reason === "no_answer")) return ["sign-in not confirmed", "warn"];
+  if (signedIn !== true && account.signin?.state === "failed") return ["needs sign-in", "warn"];
   const limits = limitsOf(account);
   const whole = limits.filter((limit) => WHOLE.has(limit.kind));
   if (whole.length) {
@@ -114,7 +133,7 @@ export function createAccounts(panel, { openSettings = null } = {}) {
   const refresh = el("button", { class: "btn", type: "button", text: "Refresh", onclick: () => load({ asked: true }) });
   const add = el("button", { class: "btn", type: "button", text: "Add account", hidden: true, "data-key": "add", "aria-haspopup": "dialog", onclick: openAdd });
   const message = el("div", { class: "inline-note toolbar-gap", role: "status" });
-  const notice = el("div", { class: "callout", role: "status", hidden: true });
+  const notice = el("div", { class: "callout", role: "status", tabindex: "-1", hidden: true });
   const state = stateBox();
   const content = el("div", { hidden: true });
   panel.append(
@@ -131,20 +150,88 @@ export function createAccounts(panel, { openSettings = null } = {}) {
   let reads = 0;
   let shownRead = 0; // the latest read that is drawn
   let problem = null; // { key, text }: a refused change, shown where it was made
+  let codeLogin = null; // GET /code `login`: the default Qwen Code login under way
+  let progress = null; // the open dialog that follows a new account: { draw, focusOn }
+  let waits = false; // whether the last answer, drawn or not, has a sign-in under way
+  const wantsCode = new Set(); // new browser accounts that get Qwen Code once they are signed in
   const projects = new Map(); // request id -> its project, for the moves
 
   // ---- pieces ----
 
   const all = (kind) => rowsOf(data[kind]).filter((account) => account.id);
   const groups = () => rowsOf(data.groups).filter((group) => group.name);
+  const everyone = () => KINDS.flatMap(all);
+  // Whether this server can add, sign in and remove, and whether it lets this device do so.
+  const byButton = () => everyone().some((account) => "signin" in account);
+  const untrusted = () => Boolean(data.error) && !data.configured;
+  // The server keeps how a sign-in ended for 10 minutes only.
+  const signedIn = (account) => account.signin?.state === "confirmed" || (account.signed_in === true && !isWaiting(account));
+  const twinOf = (account) => all("code").find((code) => code.linked_browser === account.id);
   const alone = () => !groups().length && !KINDS.some((kind) => all(kind).some((account) => !account.default));
   const accountOf = (kind, id) => all(kind).find((account) => account.id === id);
   // Whether a group has a second account that is on, as rotation.moving_groups says it.
   const canMove = () => groups().some((group) => KINDS.some((kind) => listOf(group[kind]).filter((id) => accountOf(kind, id)?.enabled).length > 1));
   const errorFor = (key) => (problem?.key === key ? el("div", { class: "inline-error", role: "alert", text: problem.text }) : null);
 
+  const act = (text, key, onclick, { primary = false, label = null } = {}) => el("button", { class: `btn btn-small${primary ? " btn-primary" : ""}`, type: "button", text,
+    "aria-label": label, "data-key": key, disabled: saving > 0, onclick });
+
+  /** The sign-in of an account: its steps, why it failed, or the button that starts it. The same on its card and in the dialog. */
+  function signinPart(kind, account) {
+    const key = `${kind}:${account.id}`;
+    const name = account.label ?? account.id;
+    const start = (text, more) => act(text, `${key}:start`, () => signIn(kind, account), { label: `${text}: ${name}`, ...more });
+    const twin = kind === "code" && account.linked_browser && !account.default ? nameOf(account.linked_browser) : null;
+    if (isWaiting(account)) {
+      return el("div", { class: "code-login" }, signinSteps(kind, account, twin),
+        el("div", { class: "toolbar" },
+          account.signin.state === "waiting" && (kind === "browser" || twin) ? start(kind === "browser" ? "Show that window" : "Show the page again") : null,
+          act("Cancel", `${key}:cancel`, () => stopSignIn(kind, account), { label: `Cancel the sign-in to ${name}` })));
+    }
+    if (account.enabled === false) return null;
+    const [words] = accountState(account);
+    if (account.signin?.state === "failed" && words !== "ready") {
+      const [what, next] = failureText(kind, account);
+      return el("div", { class: "code-login is-bad" }, el("strong", { text: what }), el("p", { text: next }),
+        el("div", { class: "toolbar" }, start("Try again", { primary: true })));
+    }
+    const ask = (text, button) => [el("p", { text }), el("div", { class: "toolbar" }, button)];
+    if (words === "needs sign-in") {
+      return ask(kind === "code" ? "It is not logged in to Qwen Code." : "It is used again once you are signed in to Qwen in its Chrome.", start("Sign in", { primary: true }));
+    }
+    if (words === "not logged in") return ask("Only needed to use Qwen Code through qwen-proxy.", start("Log in to Qwen Code"));
+    if (words === "sign-in not confirmed") return ask("You can also check it now.", start("Open its Chrome and check"));
+    if (words === "Chrome not running") return ask("It opens by itself when a request needs it.", start("Open Chrome"));
+    if (account.signin?.state === "confirmed") {
+      return [el("p", { class: "signin-ok" }, icon("check", { size: 16 }), kind === "code" ? "Logged in to Qwen Code." : "Signed in. Leave its Chrome window open: qwen-proxy works through it."),
+        account.signin.message ? el("p", { text: account.signin.message }) : null];
+    }
+    return null;
+  }
+
+  /** Whom the accounts of a group stand in for, seen from a further one. */
+  function others(group, id = null) {
+    const rest = listOf(group?.browser).filter((other) => other !== id);
+    return !group ? DEFAULT : rest.length === 1 ? nameOf(rest[0]) : `another account of group ${group.name}`;
+  }
+
+  /** For a browser account that no group uses yet: the one step that is left. */
+  function joinPart(account) {
+    if (account.default || account.group || account.enabled === false || accountState(account)[0] === "needs sign-in") return null;
+    const key = `browser:${account.id}`;
+    return el("div", { class: "account-join" },
+      el("p", { text: `Let it take over when ${others(homeGroup(groups()))} meets a limit? Until then only requests that name it use it. ${TERMS}` }),
+      el("div", { class: "toolbar" }, act("Let it take over", `${key}:join`, () => direct(key, `${key}:join`, () => takeOver(account),
+        () => `${nameOf(account.id)} is in group ${accountOf("browser", account.id)?.group}.`), { label: `Let ${nameOf(account.id)} take over at a limit` })));
+  }
+
   function todo(kind, account) {
     const [words] = accountState(account);
+    if (untrusted()) return words === "needs sign-in" ? [el("p", { text: "Sign in from the computer where qwen-proxy runs." })] : null;
+    if (byButton()) {
+      const parts = [signinPart(kind, account), kind === "browser" && !isWaiting(account) ? joinPart(account) : null].filter(Boolean);
+      return parts.length ? parts : null;
+    }
     if (words === "needs sign-in") {
       return [el("p", { text: "Sign in from a terminal:" }),
         command(account.default ? "qwen-proxy warmup" : `qwen-proxy accounts login ${account.id}`)];
@@ -172,26 +259,37 @@ export function createAccounts(panel, { openSettings = null } = {}) {
     const steps = todo(kind, account);
     const doubt = problemText(account);
     const error = errorFor(key);
-    return el("article", { class: `server${account.enabled === false ? " is-disabled" : ""}`, tabindex: "-1", "aria-label": `Account ${name}` },
+    return el("article", { class: `server${account.enabled === false ? " is-disabled" : ""}`, tabindex: "-1", "aria-label": `Account ${name}`, "data-card": key },
       el("div", { class: "server-head" },
         el("div", { class: "server-title" }, el("h4", { class: "server-name", text: name }), badge(...accountState(account))),
         isDefault ? null : el("div", { class: "server-side" },
           el("label", { class: "check" }, enabled, el("span", { class: "small", text: account.enabled === false ? "Off" : "On" })),
-          accountState(account)[0] === "not checked yet" ? el("button", { class: "btn btn-small", type: "button", text: "Sign in", "aria-label": `Sign in to ${name}`, "data-key": `${key}:login`, onclick: () => openLogin(account) }) : null,
+          accountState(account)[0] === "not checked yet" ? el("button", { class: "btn btn-small", type: "button", text: "Sign in", "aria-label": `Sign in to ${name}`, "data-key": `${key}:start`, disabled: saving > 0,
+            onclick: () => (byButton() ? signIn(kind, account) : openLogin(account)) }) : null,
           el("button", { class: "btn btn-small", type: "button", text: "Rename", "aria-label": `Rename ${name}`, "data-key": `${key}:rename`, onclick: () => openRename(kind, account) }),
-          el("button", { class: "btn btn-small", type: "button", text: "Remove", "aria-label": `Remove ${name}`, "data-key": `${key}:remove`, onclick: () => openRemove(kind, account) })),
+          el("button", { class: "btn btn-small", type: "button", text: "Remove", "aria-label": `Remove ${name}`, "data-key": `${key}:remove`, onclick: () => (byButton() ? openRemove : openRemoveCommands)(kind, account) })),
         el("div", { class: "server-meta" }, facts.map((fact) => fact && el("span", { text: fact })),
           isDefault ? null : el("span", { class: "mono", text: account.id }))),
       limits.length || doubt || steps || error ? el("div", { class: "server-body account-body" },
         doubt && el("p", { text: doubt[0].toUpperCase() + doubt.slice(1) }),
-        limits.length ? el("ul", { class: "account-limits" }, limits.map((limit) => el("li", {},
-          liveText((now) => limitText(limit, now))))) : null,
-        steps, error) : null);
+        limitList(account), steps, error) : null);
+  }
+
+  function limitList(account) {
+    const limits = limitsOf(account);
+    return limits.length ? el("ul", { class: "account-limits" }, limits.map((limit) => el("li", {}, liveText((now) => limitText(limit, now))))) : null;
   }
 
   function accountColumn(kind, title, list) {
     return el("section", { "aria-label": title }, el("h3", { class: "account-heading", text: title }),
-      list.length ? el("div", { class: "servers" }, list.map((account) => accountCard(kind, account))) : el("p", { class: "muted small", text: "None reported." }));
+      list.length ? el("div", { class: "servers" }, list.map((account) => accountCard(kind, account))) : el("p", { class: "muted small", text: "None reported." }),
+      kind === "code" && byButton() && !data.error ? codeOffers() : null);
+  }
+
+  /** Qwen Code for the browser accounts that have none yet. */
+  function codeOffers() {
+    const free = all("browser").filter((account) => !account.default && account.enabled !== false && !isWaiting(account) && accountState(account)[0] !== "needs sign-in" && !twinOf(account));
+    return free.length ? el("div", { class: "toolbar account-after" }, free.map((account) => act(`Use Qwen Code with ${nameOf(account.id)}`, `browser:${account.id}:code`, () => addCode(account, `browser:${account.id}:code`)))) : null;
   }
 
   function orderList(group, kind) {
@@ -211,7 +309,7 @@ export function createAccounts(panel, { openSettings = null } = {}) {
   function groupCard(group) {
     const key = `group:${group.name}`;
     const names = listOf(group.projects);
-    return el("article", { class: "server", tabindex: "-1", "aria-label": `Group ${group.name}` },
+    return el("article", { class: "server", tabindex: "-1", "aria-label": `Group ${group.name}`, "data-card": key },
       el("div", { class: "server-head" },
         el("div", { class: "server-title" }, el("h4", { class: "server-name", text: group.name })),
         el("div", { class: "server-side" },
@@ -238,12 +336,21 @@ export function createAccounts(panel, { openSettings = null } = {}) {
         rules.return ? "A conversation goes back to the group's first account once that works again." : null,
         "Using several accounts to get past limits may break Qwen's terms."].filter(Boolean).join(" ");
     return el("div", { class: "rotation-line card" },
-      el("div", { class: "rotation-head" }, el("strong", { text: "Moving at a limit" }), rules.on ? badge("on", "ok") : badge("off", "outline")),
+      el("label", { class: "check rotation-head" }, toggle("Moving at a limit", Boolean(rules.on), (event) => setMoving(event.target.checked), { "data-key": "rotate", disabled: saving > 0 }),
+        el("strong", { text: "Moving at a limit" }), rules.on ? badge("on", "ok") : badge("off", "outline")),
       el("p", { text: words }),
-      openSettings ? el("button", { class: "btn-link", type: "button", text: rules.on ? "Change it or switch it off in Settings" : "Change it in Settings", "data-key": "settings", onclick: () => openSettings(ROTATE) }) : null);
+      openSettings ? el("button", { class: "btn-link", type: "button", text: "When it moves", "data-key": "settings", onclick: () => openSettings(ROTATE) }) : null,
+      errorFor("rotate"));
   }
 
   function solo() {
+    if (byButton()) {
+      inline ??= addForm({ dialog: panel, setBusy() {}, close() {} });
+      return el("section", { class: "card section", "aria-labelledby": "second-account" },
+        el("h3", { id: "second-account", text: "Add a second account" }),
+        el("p", { class: "lead", text: "One account is all you need. With a second one you can keep projects apart, or let it take over when the other meets a limit." }),
+        el("div", { class: "account-add" }, inline.node, el("div", { class: "toolbar" }, inline.save)));
+    }
     return el("section", { class: "card section", "aria-labelledby": "second-account" },
       el("h3", { id: "second-account", text: "One account is all you need" }),
       el("p", { class: "lead", text: "Everything runs on it, and nothing here needs setting up. With a second Qwen account you can keep projects apart, or let one account take over when the other meets a limit." }),
@@ -253,6 +360,7 @@ export function createAccounts(panel, { openSettings = null } = {}) {
       el("p", { class: "muted small account-after", text: "It then shows up here, and you can put both accounts in a group." }));
   }
   const steps = addSteps(); // once: a poll must not clear what is typed
+  let inline = null; // the same for the form
 
   function moveItem(entry) {
     const what = entry.project ?? projects.get(entry.request_id) ?? entry.model ?? "A turn";
@@ -276,10 +384,11 @@ export function createAccounts(panel, { openSettings = null } = {}) {
     }
     const moves = rowsOf(data.moves);
     add.hidden = alone();
+    const terminal = byButton() ? el("p", { class: "muted small section" }, "If you prefer a terminal, ", el("code", { text: "qwen-proxy accounts --help" }), " lists the same as commands.") : null;
     const recent = moves.length || !alone() ? el("section", { class: "section", "aria-labelledby": "account-moves" },
       el("h3", { id: "account-moves", text: "Recent moves" }),
       moves.length ? el("ul", { class: "move-list card" }, moves.map(moveItem)) : el("p", { class: "muted small", text: "None since qwen-proxy started." })) : null;
-    if (alone()) return [columns(), solo(), recent];
+    if (alone()) return [columns(), solo(), recent, terminal];
     return [rotationLine(), columns(),
       el("section", { class: "section", "aria-labelledby": "account-groups" },
         el("div", { class: "section-head" }, el("h3", { id: "account-groups", text: "Groups" }), el("span", { class: "spacer" }),
@@ -288,7 +397,7 @@ export function createAccounts(panel, { openSettings = null } = {}) {
         groups().length ? el("div", { class: "servers" }, groups().map(groupCard))
           : el("div", { class: "state" }, el("div", { class: "state-title", text: "No groups yet" }),
             el("div", { class: "state-text", text: "Until you make one, an added account answers only requests that name it (X-Qwen-Account), and nothing moves to it." }))),
-      recent];
+      recent, terminal];
   }
 
   function columns() {
@@ -313,8 +422,10 @@ export function createAccounts(panel, { openSettings = null } = {}) {
   }
 
   function focusOn(key) {
+    if (progress) return progress.focusOn(key);
     const node = [...content.querySelectorAll("[data-key]")].find((item) => item.dataset.key === key);
-    if (!node) return;
+    // Gone, like Cancel once the sign-in is confirmed: its card keeps the place.
+    if (!node) return [...content.querySelectorAll("[data-card]")].find((item) => key.startsWith(`${item.dataset.card}:`))?.focus({ preventScroll: true });
     if (!node.disabled) return node.focus();
     // At the end of the order one of the two buttons is off: the other one keeps the place. While a change is saved
     // every control is: then their card does.
@@ -323,11 +434,23 @@ export function createAccounts(panel, { openSettings = null } = {}) {
   }
 
   function show(next) {
+    const before = new Map(data ? KINDS.flatMap((kind) => all(kind).map((account) => [`${kind}:${account.id}`, account.signin?.state])) : []);
     data = next;
+    const own = all("code").find((account) => account.default);
+    if (own && "signin" in own) own.signin ??= fromCodeLogin(codeLogin);
+    waits = everyone().some(isWaiting);
     render();
+    progress?.draw();
     state.hide();
     content.hidden = false;
     setText(updated, `Updated ${fmtTime(new Date())}`);
+    for (const kind of KINDS) {
+      for (const account of all(kind)) {
+        const at = account.signin?.state;
+        if (["confirmed", "failed"].includes(at) && before.has(`${kind}:${account.id}`) && before.get(`${kind}:${account.id}`) !== at) setText(message, stateText(kind, account));
+      }
+    }
+    continueWithCode();
   }
 
   /** Reads which projects the moves were about; the page does not wait for it. */
@@ -352,13 +475,19 @@ export function createAccounts(panel, { openSettings = null } = {}) {
     const began = answered;
     // Only the newest state is drawn: neither one from before a change nor one a later read has overtaken.
     const old = () => began !== answered || read < shownRead;
-    refresh.disabled = true;
+    if (asked || !data) refresh.disabled = true; // not for a poll: it would take the focus off the button
     if (!data) state.loading("Loading the accounts");
     try {
       const next = await get("/accounts");
+      // The default Qwen Code login has its own route; asked only while the page offers to log in.
+      const own = rowsOf(next.code).find((account) => account.default && "signin" in account && account.logged_in === false);
+      const login = own ? (await get("/code").catch(() => null))?.login ?? null : null;
       // A change that is on its way, or a dialog over these rows, brings its own answer.
-      if (old() || saving || document.querySelector("dialog[open]")) return;
+      if (old() || saving) return;
+      waits = KINDS.some((kind) => rowsOf(next[kind]).some(isWaiting)) || isWaiting({ signin: fromCodeLogin(login) });
+      if (document.querySelector("dialog[open]") && !progress) return;
       shownRead = read;
+      codeLogin = login;
       if (asked) problem = null;
       show(next);
       findProjects(rowsOf(next.moves));
@@ -388,30 +517,37 @@ export function createAccounts(panel, { openSettings = null } = {}) {
     }
   }
 
+  function tell(text) {
+    notice.hidden = !text;
+    setText(notice, text ?? "");
+  }
+
   async function changed({ result, newest }, text) {
     problem = null;
-    notice.hidden = !result.notice;
-    setText(notice, result.notice ?? "");
+    tell(result.notice);
     if (newest) show(result);
     else await load();
-    setText(message, text);
+    setText(message, typeof text === "function" ? text() : text);
+    if (waits) polling.now();
   }
 
   /** A change made on a card itself: `work` gives the new body; a refusal is shown on the card `key`. */
-  async function direct(key, focusKey, work, text) {
+  async function direct(key, focusKey, work, text, failed = "Not saved") {
     if (saving) return;
     problem = null;
     setText(message, "Saving");
     const sent = send(work);
     render();
+    progress?.draw();
     try {
       await changed(await sent, text);
     } catch (error) {
-      problem = { key, text: `Not saved: ${error.message}` };
+      problem = { key, text: `${failed}: ${error.message}` };
       setText(message, "");
       render();
+      progress?.draw();
     }
-    focusOn(focusKey);
+    if (focusKey) focusOn(focusKey);
   }
 
   /** The group as the server has it now. A PUT replaces the whole group, so one changed elsewhere is not overwritten. */
@@ -438,9 +574,78 @@ export function createAccounts(panel, { openSettings = null } = {}) {
     }, `${nameOf(id)} is now number ${index + step + 1} of ${group[kind].length} in ${group.name}.`);
   }
 
+  function setMoving(on) {
+    direct("rotate", "rotate", async () => {
+      const saved = await post("/settings", { key: ROTATE, value: on ? "true" : "false" });
+      if (saved.applied === false) throw new Error(saved.note ?? "the running qwen-proxy did not take it.");
+      return get("/accounts");
+    }, on ? "A turn now moves at a limit." : "Nothing moves at a limit any more.");
+  }
+
+  // ---- signing in ----
+
+  /** Opens the account's Chrome, or its approval page, and has the server wait; pressed again it brings that window back. */
+  function signIn(kind, account) {
+    const key = `${kind}:${account.id}`;
+    const work = kind === "code" && account.default ? () => codeFlow("/code/login") : () => post(`/accounts/${seg(account.id)}/login`);
+    direct(key, `${key}:cancel`, work, () => stateText(kind, accountOf(kind, account.id) ?? account), "Not started");
+  }
+
+  function stopSignIn(kind, account) {
+    const key = `${kind}:${account.id}`;
+    const work = kind === "code" && account.default ? () => codeFlow("/code/login/cancel") : () => post(`/accounts/${seg(account.id)}/login/cancel`);
+    direct(key, `${key}:start`, work, () => stateText(kind, accountOf(kind, account.id) ?? account), "Not cancelled");
+  }
+
+  async function codeFlow(path) {
+    codeLogin = await post(path);
+    return get("/accounts");
+  }
+
+  /** Puts a browser account, and its Qwen Code account, last in homeGroup; the server makes one if there is none. */
+  async function takeOver(account) {
+    const body = await patch(`/accounts/${seg(account.id)}`, { take_over: true });
+    const code = twinOf(account);
+    return code && !code.group ? patch(`/accounts/${seg(code.id)}`, { take_over: true }) : body;
+  }
+
+  /** Adds an account and puts it in its group (`group`: a name, "" for homeGroup, null for none). That is safe before
+   *  the sign-in: until Qwen confirmed it, nothing is sent there. So a page closed meanwhile leaves nothing undone. */
+  async function create(fields, group) {
+    const made = await post("/accounts", { ...fields, take_over: group === "" });
+    if (!group) return made;
+    try {
+      const own = rowsOf(made.groups).find((item) => item.name === group);
+      if (!own) throw new Error(`there is no group ${group} any more.`);
+      const body = groupBody(own);
+      body[fields.kind].push(made.added);
+      return { ...await put(`/accounts/groups/${seg(group)}`, body), added: made.added };
+    } catch (error) {
+      return { ...made, notice: `${fields.label} is added, but is in no group yet: ${error.message}` };
+    }
+  }
+
+  function addCode(account, focusKey = null) {
+    const key = `browser:${account.id}`;
+    const label = freeName(`${nameOf(account.id).slice(0, 32)}-code`, everyone().map((other) => other.label));
+    direct(key, focusKey, () => create({ kind: "code", label, browser: account.id }, account.group ? "" : null),
+      () => stateText("code", twinOf(account) ?? account), "Qwen Code was not added");
+  }
+
+  /** Qwen Code was chosen with a new account: it can only follow once somebody is signed in to approve it. */
+  function continueWithCode() {
+    for (const id of wantsCode) {
+      const account = accountOf("browser", id);
+      if (account && !twinOf(account) && !signedIn(account)) continue;
+      if (saving) return;
+      wantsCode.delete(id);
+      if (account && !twinOf(account)) addCode(account);
+    }
+  }
+
   /** The buttons of a dialog that saves: `work` gives the new body, `refused(error)` shows why not and returns the node
-   *  that then gets the focus. */
-  function saver(dlg, label, { work, refused, text, danger = false }) {
+   *  that then gets the focus. `busy`: the button's words meanwhile. `after(body)`: once it is shown. */
+  function saver(dlg, label, { work, refused, text, danger = false, busy = label, after = null }) {
     const cancel = el("button", { class: "btn", type: "button", text: "Cancel", onclick: () => dlg.close() });
     const save = el("button", { class: `btn btn-primary${danger ? " btn-danger" : ""}`, type: "button", text: label, onclick: submit });
     async function submit() {
@@ -449,15 +654,19 @@ export function createAccounts(panel, { openSettings = null } = {}) {
       if (!request) return;
       save.disabled = cancel.disabled = true;
       dlg.setBusy(true);
+      setText(save, busy);
       dlg.dialog.focus(); // the button that had it is off now
       try {
         const sent = await send(request);
         dlg.setBusy(false);
         dlg.close();
         await changed(sent, text());
-        if (document.activeElement === document.body) focusOn("new-group"); // the button that opened it is gone
+        if (after) after(sent.result);
+        else if (document.activeElement === document.body) focusOn("new-group"); // the button that opened it is gone
+        if (document.activeElement === document.body) (add.hidden ? refresh : add).focus(); // and that one too
       } catch (error) {
         save.disabled = cancel.disabled = false;
+        setText(save, label);
         dlg.setBusy(false);
         refused(error).focus();
       }
@@ -484,7 +693,124 @@ export function createAccounts(panel, { openSettings = null } = {}) {
 
   // ---- dialogs ----
 
+  /** The form for a new account; `dlg`: the dialog around it, or what stands for one when it is on the page itself. */
+  function addForm(dlg) {
+    const name = el("input", { class: "input", autocomplete: "off", spellcheck: "false", value: freeName("spare", everyone().map((account) => account.label)), "data-key": "new-name" });
+    const fName = field("Name", name, "Only for you, to tell your accounts apart.");
+    const option = (box, title, hint) => el("div", { class: "field" }, el("label", { class: "check account-check" }, box, el("span", {}, title, el("span", { class: "setting-hint", text: hint }))));
+    const several = groups().length > 1;
+    const home = homeGroup(groups());
+    const takesOver = el("input", { type: "checkbox", checked: true, "data-key": "new-over" });
+    // Groups keep projects apart: with several, the person says which one sees this account.
+    const pick = el("select", { class: "select", "data-key": "new-group-of" }, groups().map((group) => el("option", { value: group.name, text: `Group ${group.name}` })), el("option", { value: "", text: "No group for now" }));
+    if (several) pick.value = home?.name ?? "";
+    const wants = el("input", { type: "checkbox", "data-key": "new-code" });
+    const error = alertLine();
+    const refuse = (text) => {
+      fName.set(text);
+      return name;
+    };
+    const chosen = () => {
+      if (!several) return takesOver.checked ? "" : null;
+      return pick.value === home?.name ? "" : pick.value || null;
+    };
+    const { cancel, save, submit } = saver(dlg, "Add and open Chrome", {
+      busy: "Opening Chrome",
+      work() {
+        const label = name.value.trim();
+        fName.set("");
+        error.say("");
+        if (label.toLowerCase() === DEFAULT) return void refuse("default is the name of the account you already have.").focus();
+        if (!LABEL.test(label)) return void refuse(`A name has ${LABEL_RULE}`).focus();
+        if (everyone().some((other) => String(other.label).toLowerCase() === label.toLowerCase())) return void refuse("Another account already has this name.").focus();
+        return () => create({ kind: "browser", label }, chosen());
+      },
+      refused: (failure) => (failure.fields?.label ? refuse(failure.fields.label) : error.say(failure.message)),
+      text: () => `Added ${name.value.trim()}.`,
+      after(body) {
+        inline = null; // the next one gets a name of its own
+        if (wants.checked) wantsCode.add(body.added);
+        openProgress(body.added);
+      },
+    });
+    onEnter(name, submit);
+    const node = el("div", {},
+      el("p", { text: `You need a second Qwen login. A Chrome window of its own opens${where()}: sign in there, and that is all.` }),
+      fName.node,
+      several ? field("Stands in for the accounts of", pick, "The projects of that group may then use this account too, after the ones that are in it.").node
+        : option(takesOver, `Let it take over when ${others(home)} meets a limit`, "Work goes on with this account until the other one is free again."),
+      option(wants, "Also use Qwen Code with it", "Only if you use Qwen Code through qwen-proxy. It asks for one more approval after the sign-in."),
+      el("p", { class: "callout", role: "note", text: TERMS }), error.node);
+    return { node, name, cancel, save };
+  }
+
   function openAdd() {
+    if (byButton()) {
+      openDialog("Add an account", (dlg) => {
+        const form = addForm(dlg);
+        return { body: form.node, actions: [form.cancel, form.save], focus: form.name };
+      });
+    } else openAddCommands();
+  }
+
+  /** What is under way with a new account, until it works. The polls go on behind it, and closing it ends nothing. */
+  function openProgress(id) {
+    if (!accountOf("browser", id)) return;
+    openDialog(`Sign in to ${nameOf(id)}`, (dlg) => {
+      const node = el("div", { class: "account-body" });
+      const said = el("p", { class: "visually-hidden", role: "status" });
+      const close = el("button", { class: "btn", type: "button", text: "Close", onclick: () => dlg.close() });
+      let shape = "";
+
+      function draw() {
+        const account = accountOf("browser", id);
+        if (!account) return dlg.close();
+        const code = twinOf(account);
+        const next = JSON.stringify([account, code, problem, saving > 0, wantsCode.has(id), data.rotation]);
+        if (next === shape) return;
+        shape = next;
+        const key = node.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+        const ready = signedIn(account);
+        const done = ready && !wantsCode.has(id) && !(code && isWaiting(code));
+        fill(node, signinPart("browser", account), limitList(account),
+          wantsCode.has(id) && !ready ? el("p", { text: "Qwen Code follows after this while this page is open: one approval in the same window." }) : null,
+          code ? [signinPart("code", code), errorFor(`code:${code.id}`)] : null,
+          ready ? standPart(account) : null, errorFor(`browser:${id}`));
+        setText(said, stateText(...(code?.signin ? ["code", code] : ["browser", account])));
+        setText(close, done ? "Done" : "Close");
+        close.classList.toggle("btn-primary", done);
+        if (key) focusOn(key);
+      }
+
+      progress = {
+        draw,
+        focusOn(key) {
+          const found = [...node.querySelectorAll("[data-key]")].find((item) => item.dataset.key === key);
+          (!found || found.disabled ? close : found).focus();
+        },
+      };
+      dlg.dialog.addEventListener("close", () => {
+        progress = null;
+        [...content.querySelectorAll("[data-card]")].find((item) => item.dataset.card === `browser:${id}`)?.focus();
+      });
+      draw();
+      return { body: [node, said], actions: [close], focus: close };
+    });
+  }
+
+  /** Whether a new account that is signed in will take over, or what is missing for that. */
+  function standPart(account) {
+    const group = groups().find((item) => item.name === account.group);
+    if (!group) return joinPart(account);
+    if (!data.rotation?.on) {
+      return el("div", { class: "account-join" }, el("p", { text: "Moving at a limit is switched off, so it does not take over yet." }),
+        el("div", { class: "toolbar" }, act("Switch it on", "rotate-on", () => setMoving(true)), errorFor("rotate")));
+    }
+    return listOf(group.browser).indexOf(account.id) > 0 ? el("p", { text: `It takes over when ${others(group, account.id)} meets a limit. There is nothing else to do.` }) : null;
+  }
+
+  /** An older server: the commands. */
+  function openAddCommands() {
     openDialog("Add an account", (dlg) => {
       const form = addSteps();
       return {
@@ -510,7 +836,72 @@ export function createAccounts(panel, { openSettings = null } = {}) {
     });
   }
 
+  /** Whether the account's Chrome is open, as far as anybody knows: `running` is null until a request used it. */
+  function chromeOpen({ running, signin }) {
+    if (typeof running === "boolean") return running;
+    return Boolean(signin) && !["closed", "no_chrome", "refused"].includes(signin.reason);
+  }
+
   function openRemove(kind, account) {
+    const name = account.label ?? account.id;
+    openDialog(`Remove ${name}`, (dlg) => {
+      const input = el("input", { class: "input mono", id: "account-remove-confirm", autocomplete: "off", spellcheck: "false" });
+      const error = alertLine();
+      // `deletable` false: the person chose that folder or file, and it is never deleted for them.
+      const choices = (kind === "code" ? [["delete_credentials", "Its Qwen Code login", account.deletable !== false]]
+        : [["delete_profile", "Its Chrome profile, which is signed in to Qwen", account.deletable !== false],
+          ["forget_chats", `qwen-proxy's list of its ${account.chats > 0 ? plural(account.chats, "chat") : "chats"}`, account.chats !== 0]]).filter(([, , offered]) => offered);
+      const boxes = choices.map(([key]) => [key, el("input", { type: "checkbox", checked: true })]);
+      const code = kind === "browser" ? twinOf(account) : null;
+      const group = groups().find((item) => item.name === account.group);
+      const both = code ? el("input", { type: "checkbox", checked: true }) : null;
+      const does = ["forgets this account", kind === "browser" && chromeOpen(account) ? "closes its Chrome window" : null, group ? `takes it out of group ${group.name}` : null].filter(Boolean);
+      const codeName = code ? nameOf(code.id) : null;
+      let codeGone = false; // when the second removal is refused and tried again
+      let codeSaid = null; // what the server says about the first one
+      let gone = false;
+      const { cancel, save, submit } = saver(dlg, "Remove account", {
+        danger: true,
+        busy: "Removing",
+        work: () => async () => {
+          if (both?.checked && !codeGone) {
+            const first = await del(`/accounts/${seg(code.id)}`, { delete_credentials: code.deletable !== false }, { timeout: REMOVE_MS });
+            codeGone = true;
+            codeSaid = first.notice ? `${codeName}: ${first.notice}` : null;
+          }
+          const body = await del(`/accounts/${seg(account.id)}`, Object.fromEntries(boxes.map(([key, box]) => [key, box.checked])), { timeout: REMOVE_MS });
+          gone = true;
+          return { ...body, notice: [codeSaid, body.notice].filter(Boolean).join(" ") };
+        },
+        refused: (failure) => error.say(codeGone ? `${failure.message.replace(/[.\s]*$/, ".")} ${codeName} is removed already.` : failure.message),
+        text: () => `Removed ${name}.`,
+        // The card is gone and the page may be scrolled far below: the focus brings the server's words into view.
+        after: () => (notice.hidden ? focusOn("new-group") : notice.focus()),
+      });
+      dlg.dialog.addEventListener("close", () => {
+        if (gone || !codeGone) return;
+        tell(codeSaid);
+        load();
+      });
+      save.disabled = true;
+      input.addEventListener("input", () => { save.disabled = input.value.trim() !== name; });
+      onEnter(input, submit);
+      return {
+        body: el("div", { class: "account-remove" },
+          el("p", { text: `qwen-proxy ${does.length > 1 ? `${does.slice(0, -1).join(", ")} and ${does.at(-1)}` : does[0]}. At Qwen nothing is deleted: the login, its chats and its projects stay on chat.qwen.ai.` }),
+          group && listOf(group[kind]).length === 2 ? el("p", { text: `Group ${group.name} then has one ${kind === "code" ? "Qwen Code" : "browser"} account left, so nothing takes over at its limits.` }) : null,
+          boxes.length || code ? el("div", { class: "field", role: "group", "aria-label": "Also delete on the computer" }, el("span", { class: "field-label", text: "Also delete on the computer" }),
+            boxes.map(([, box], index) => el("label", { class: "check account-check" }, box, choices[index][1])),
+            code ? el("label", { class: "check account-check" }, both, `Its Qwen Code account ${nameOf(code.id)}, with its login`) : null) : null,
+          account.deletable === false ? el("p", { text: `Its ${kind === "code" ? "login file" : "Chrome profile folder"} is one you chose yourself, so it stays.` }) : null,
+          el("div", { class: "field" }, el("label", { for: "account-remove-confirm" }, "Type ", el("strong", { class: "mono", text: name }), " to confirm"), input), error.node),
+        actions: [cancel, save],
+        focus: input,
+      };
+    });
+  }
+
+  function openRemoveCommands(kind, account) {
     const name = account.label ?? account.id;
     openDialog(`Remove ${name}`, (dlg) => {
       const close = el("button", { class: "btn btn-primary", type: "button", text: "Close", onclick: () => dlg.close() });
@@ -660,7 +1051,7 @@ export function createAccounts(panel, { openSettings = null } = {}) {
     return groupBody({});
   }
 
-  const polling = poller(load, POLL_MS);
+  const polling = poller(load, () => (waits ? WAITING_MS : POLL_MS));
   return {
     show() {
       resumeLive(panel);

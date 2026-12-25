@@ -26,9 +26,19 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
 - **Accounts.** The browser and [Qwen Code accounts](ACCOUNTS.md) with their state, group and current limits; the groups with their
   accounts in order of use and their projects; what moves a turn at a limit, or that no group has a second account that is on; and the
   latest moves. *New group*, *Edit* and *Delete* change the groups, the
-  arrow buttons the order, *Rename* and the switch an added account. Adding, signing in and removing open a Chrome or a login,
-  so they stay in the terminal: the page gives the exact command with a copy button. It reads `GET /ui/api/accounts` every 15 s
-  while it is open. A save first reads the group again and is refused when it was changed somewhere else, because it replaces the
+  arrow buttons the order, *Rename* and the switch an added account. The switch *Moving at a limit* is `QWEN_PROXY_ROTATE`, and works at once.
+  - *Add account* (with one account the form is on the page itself) has a name filled in and *Let it take over when ... meets a limit* ticked;
+    with several groups it asks which one instead. It adds the account, puts it in the group and opens its Chrome. The steps that follow (Chrome opens, sign in
+    there, Qwen confirms it) come from `signin`, so they are the same in the dialog, on the account's card, after a reload and on another device.
+    Closing the dialog or the page ends nothing, *Cancel* does. *Also use Qwen Code with it* starts that login by itself once somebody
+    is signed in, also after a *Try again*, as long as the page is open; *Use Qwen Code with ...* does it later.
+  - *Sign in*, *Open Chrome* and *Try again* are on each card that needs them, the default accounts' too. Each `reason` of a failed sign-in has its
+    words in `signin.js`; the server's `message` is shown where it knows more.
+  - *Remove* says what stays at Qwen and whether a Chrome window closes, deletes the Chrome profile, the list of its chats and its Qwen Code account unless that is unticked, and
+    wants the name typed. The server's `notice`, for example what could not be deleted, shows at the top of the page and gets the focus.
+
+  A server without these routes (its accounts have no `signin`) gets the commands instead. The page reads `GET /ui/api/accounts` every 15 s
+  while it is open, every 2 s while a sign-in is waited for. A save first reads the group again and is refused when it was changed somewhere else, because it replaces the
   whole group. The default accounts have no switch. With a damaged `accounts.json` the page shows what is wrong and changes nothing.
 - **Estimated chat usage.** The Usage dialog has a block *Chat usage, estimated*: for each model the messages and tokens
   qwen-proxy sent since the last limit and, once enough full periods are recorded, how much of the limit that is. This is
@@ -384,8 +394,14 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
 - `GET /ui/api/accounts` **(addition)** → `{"configured", "error", "rotation": {"on","captcha","order","return","events"}, "browser": [...],
   "code": [...], "groups": [{"name","browser","code","projects","other_projects"}], "moves": [...]}`, times ISO in UTC, unknown values null.
   A browser row: `{"id","label","default","enabled","running","signed_in","login_problem","group","limits": [{"kind","model","since","until"}]}`; a Qwen Code
-  row has `logged_in`, `verified`, `linked_browser` and `weekly_left_pct` in place of `running`, `signed_in` and `login_problem`. Limit kinds: chat, model, upload,
-  captcha, block, code_quota, code_rate, reserve. It starts no Chrome and asks Qwen nothing: `running` is true while a tab is attached, false for a
+  row has `logged_in`, `verified`, `linked_browser` and `weekly_left_pct` in place of `running`, `signed_in` and `login_problem`. An added account also has
+  `deletable` (false: its profile folder or login file is the person's own and is never deleted) and, a browser one, `chats` (how many are recorded). Every row has
+  `signin`, null or `{"state": "opening"|"waiting"|"confirmed"|"failed", "reason": null|"timeout"|"cancelled"|"closed"|"wrong_login"|"same_login"|"no_answer"|
+  "no_chrome"|"refused", "message", "since", "until", "url", "code"}`: the [sign-in](#routes-that-start-something-and-write-routes) that is waited for, or how the
+  last one ended, for 10 minutes. `message` is one sentence for the person, or null; `until` is null while a Qwen Code login is opening and once it is over; `url`
+  and `code` are what a Qwen Code login is approved with while it waits. It is always null on the default Qwen Code row, and on every row for a viewer that may not use the
+  accounts. Limit kinds: chat, model, upload,
+  captcha, block, code_quota, code_rate, reserve. It starts no Chrome and asks Qwen nothing: `running` is true while a tab is attached or a Chrome that the server started runs, false for a
   minute after a Chrome could not be started, else null; `signed_in` is what the last check said, and
   `login_problem` one sentence on why it did not confirm the login (null when it did): `signed_in` is then false when nobody is signed in or Qwen
   refuses the sign-in, and null when Qwen did not say. For the default account, whose chats go on, it is only told; `weekly_left_pct` is null when older than 30
@@ -412,8 +428,23 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
 
 ## Routes that start something, and write routes
 
+- `POST /ui/api/accounts` `{"kind": "browser", "label", "take_over"?}` or `{"kind": "code", "label", "browser": id|null, "take_over"?}` **(addition)** → the new
+  `GET /ui/api/accounts` object with `"added": id`. Adds the account and starts its sign-in, as the next route does. `take_over` (default false): it joins, as the last
+  one, the group of the account with the same Qwen login, else the default account's, else the one for other projects; without any, a group `main` is made, the default
+  account first, for every project that is in none. 400 with `error.fields` (`label`, `browser`, ...).
+- `POST /ui/api/accounts/{id}/login` `{}` → the object. It returns at once; the server waits (`signin.py`), and closing the page changes nothing. A browser account
+  (`default` too): its Chrome opens with a window on the computer the server runs on, for at most 10 minutes, until Qwen names the login; while that goes on, a second
+  call only brings the window forward. The default account has none with `QWEN_BROWSER=0` (409). A Qwen Code account: the login it has is checked first; when Qwen does not
+  confirm it, a device login starts, with its approval page in the Chrome of the linked browser account. A login that is another account's is not kept.
+- `POST /ui/api/accounts/{id}/login/cancel` `{}` → the object. Ends the waiting; the account stays, and a Chrome that is open too.
+- `DELETE /ui/api/accounts/{id}` `{"delete_profile"?, "forget_chats"?}` for a browser account, `{"delete_credentials"?}` for a Qwen Code one (each default false) → the
+  object with `"notice"`: what stays and what is gone. It ends the sign-in that is waited for and the account's Chrome, also one that a command started, when it has that
+  account's profile. 409, and the account stays: it answers a request, or one waits at its captcha; the files to delete are the person's own; with `delete_profile`, its
+  Chrome could not be closed. Nothing is deleted at Qwen; `delete_credentials` revokes the login there. Once
+  the account is out of accounts.json the answer is a 200 whatever happens, and `notice` names what could not be deleted. With the last added account the groups go too, unless one still
+  matters ([ACCOUNTS.md](ACCOUNTS.md#undoing-it)).
 - `PUT /ui/api/accounts/groups/{name}` `{"browser": [ids], "code": [ids], "projects": [names], "other_projects": bool}` (all four), `DELETE` of the same path, and
-  `PATCH /ui/api/accounts/{id}` `{"label"?, "enabled"?}` **(addition)** → the new `GET /ui/api/accounts` object, with `"notice"`: a sentence about chats that stay
+  `PATCH /ui/api/accounts/{id}` `{"label"?, "enabled"?, "take_over"?}` (`take_over`: true as above, false takes it out of its group) **(addition)** → the new `GET /ui/api/accounts` object, with `"notice"`: a sentence about chats that stay
   behind or a Chrome that stays open. 400: the body or a rule; 409: the account or group is gone, another command holds the file for 10 s, or accounts.json cannot be
   used; 403 `account_forbidden` for callers that may not use the accounts.
 

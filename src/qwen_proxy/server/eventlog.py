@@ -337,6 +337,7 @@ class RequestLog:
 
     def __init__(self, size: int = MAX_REQUESTS) -> None:
         self._items: deque[RequestSummary] = deque(maxlen=size)
+        self._open: dict[str, RequestSummary] = {}
         self._lock = threading.Lock()
         self._tool_calls = 0
 
@@ -345,8 +346,18 @@ class RequestLog:
         with self._lock:
             return self._tool_calls
 
+    def begin(self, summary: RequestSummary) -> None:
+        with self._lock:
+            self._open[summary.id] = summary
+
+    def answering(self, account_id: str) -> bool:
+        """Whether a request that is not over yet is on this account."""
+        with self._lock:
+            return any(summary.account == account_id for summary in self._open.values())
+
     def add(self, summary: RequestSummary) -> None:
         with self._lock:
+            self._open.pop(summary.id, None)
             self._items.append(summary)
             if summary.endpoint == "/v1/chat/completions" and 200 <= summary.status < 300 and summary.error is None:
                 self._tool_calls += summary.timing.tool_calls
@@ -467,6 +478,7 @@ class RequestRecorder:
             return
         summary = RequestSummary(uuid.uuid4().hex[:12], _iso(time.time()), scope["path"])
         kept = False
+        REQUESTS.begin(summary)
 
         def keep(*, complete: bool) -> None:
             nonlocal kept

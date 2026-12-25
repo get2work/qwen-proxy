@@ -5,7 +5,7 @@ qwen-proxy can use more than one Qwen account. Then you can:
 - send one project's work to one account and another project's work to another;
 - choose the account for a single request;
 - go on when one account is at a limit: another account of the same group takes the turn. That is [on by default](#moving-at-a-limit) and does nothing until a group has a second account;
-- see each account's limits, and make the groups, on the dashboard's Accounts page.
+- do all of it on the dashboard's **Accounts** page: add accounts, sign in, make groups, see limits, remove. Nothing needs a terminal or a restart. The commands stay as the second way.
 
 Without added accounts nothing changes.
 
@@ -13,13 +13,26 @@ Without added accounts nothing changes.
 
 > **Not seen for real yet: a move at a limit, a move at a captcha, and Qwen Code with two logins.** On 24 December 2026 two real accounts were tried on a Mac. Both answered, also at the same time, and nothing was shared. A conversation moved from one account to the other with its file, picture, project instruction and history; its reason was `return` (going back to the first account), not a limit. The second account's closed Chrome was opened and was still signed in. Everything else is only tested against simulated accounts. Nobody has checked that two real accounts have separate limits, that a captcha or block on one leaves the other alone, or how Qwen reacts to the moves. [Live test with two real accounts](LIVE_TEST.md) leads you through trying it, step by step.
 
-Words used here: the **default account** is the login qwen-proxy always had: the Chrome of [`warmup`](../README.md#chrome-login-default) (or an API key) and, if you use it, one Qwen Code login. A **browser account** is a chat.qwen.ai login with its own Chrome. A **Qwen Code account** is a Qwen Code login. A **group** is a list of accounts that may stand in for each other.
+Words used here: the **default account** is the login qwen-proxy always had: the [Chrome it opens at its first start](../README.md#chrome-login-default) (or an API key) and, if you use it, one Qwen Code login. A **browser account** is a chat.qwen.ai login with its own Chrome. A **Qwen Code account** is a Qwen Code login. A **group** is a list of accounts that may stand in for each other.
 
 ## Set-up
 
-You need Python 3.10 or newer, Chrome (or Chromium, Edge, Brave) and one Qwen login per account.
+You need qwen-proxy ([how to install it](#installing-and-the-same-in-a-terminal)), Chrome (or Chromium, Edge, Brave) and one Qwen login per account.
 
-### Mac
+### On the dashboard
+
+1. Open the dashboard (*Open dashboard* in the menu bar app, or <http://127.0.0.1:8090/ui>) and its **Accounts** page. If the default account is not signed in, click **Sign in** there first: its Chrome opens.
+2. Click **Add account** and give it a name, for example `spare`. A new Chrome window opens, always on the computer that qwen-proxy runs on, also when you use the page from your phone.
+3. Sign in there with the **other** Qwen login. The page says when Qwen confirmed it. Leave that window open, like the first one.
+4. Let the account take over when the other one meets a limit. That puts both into one [group](#groups), the default account first, for every project that is in no group. If you do not want turns to move, [switch it off](#moving-at-a-limit) or make groups without it.
+
+That is all: the next request can use it. Nothing is lost when you close the page while it waits. It waits for 10 minutes; after that, or after **Cancel**, the account stays added and is not used until somebody signs in: click **Sign in** on it. When you quit qwen-proxy it closes the Chromes that it opened. The sign-ins stay in them, and it opens a Chrome again when a request needs it.
+
+If the page says that it is the same login as another account, you signed in with the wrong one: sign out in that window, sign in with the other login, and click **Sign in** again.
+
+### Installing, and the same in a terminal
+
+#### Mac
 
 1. Install qwen-proxy, in a virtual environment you keep:
 
@@ -62,7 +75,7 @@ If you use the menu bar app, install it from the same environment ([how](../READ
 
 In a new Terminal window, type the `source` line again first, or `qwen-proxy` is not found. To update later, see [Updates](../README.md#updates).
 
-### Windows
+#### Windows
 
 The same steps, in PowerShell:
 
@@ -90,35 +103,45 @@ In a new PowerShell window, type the `Activate.ps1` line again first.
 
 ### Qwen Code accounts
 
-Only if you use the [Qwen Code route](../README.md#qwen-code-route):
+Only if you use the [Qwen Code route](../README.md#qwen-code-route). On the page: **Add account**, *Also use Qwen Code with it*, or **Sign in** on a Qwen Code account. The approval page opens in the Chrome of the browser account it belongs to, and the page shows the link and the code as well. The login needs a Plus or Pro plan.
+
+In a terminal:
 
 ```sh
 qwen-proxy accounts add code spare-code --link spare
 qwen-proxy accounts login spare-code      # Qwen Code's device login, approved in the Chrome of "spare"
 ```
 
-`--link` names the browser account that has the same Qwen login. Its weekly limit and projects are then used for both. Then list the Qwen Code accounts in the group too: `qwen-proxy accounts group use main default spare spare-code`.
+The linked browser account (`--link`) has the same Qwen login. Its weekly limit and projects are then used for both. The Qwen Code account belongs into the same group; in a terminal: `qwen-proxy accounts group use main default spare spare-code`.
 
-### Commands
+### What the page does, and the commands
 
-| Command | What it does |
-|---|---|
-| `accounts list` | Every account, its id, and where its login is kept |
-| `accounts add browser LABEL` | A free DevTools port and a new profile folder, then Chrome to sign in. In a terminal it waits, at most 10 minutes, until Qwen confirms the sign-in; Ctrl+C stops the waiting and keeps the account. `--profile PATH`, `--port N`, `--no-open` |
-| `accounts add code LABEL` | A Qwen Code account. `--link ACCOUNT`, `--credentials PATH` |
-| `accounts login ID` | Opens the account's Chrome and waits in the same way, or runs the device login. `--no-browser` only prints the link |
-| `accounts rename ID LABEL` | The id stays the same |
-| `accounts enable ID`, `accounts disable ID` | A disabled account refuses requests |
-| `accounts group ...` | Which accounts a project uses: see [Groups](#groups) |
-| `accounts remove ID` | See [Undoing it](#undoing-it) |
+| On the Accounts page | Command | What it does |
+|---|---|---|
+| The cards | `accounts list` | Every account with its state. The command also says where its login is kept |
+| **Add account** | `accounts add browser LABEL` | A free DevTools port and a new profile folder, then Chrome to sign in. In a terminal it waits, at most 10 minutes, until Qwen confirms the sign-in; Ctrl+C stops the waiting and keeps the account. `--profile PATH`, `--port N`, `--no-open` |
+| **Add account**, with Qwen Code | `accounts add code LABEL` | A Qwen Code account. `--link ACCOUNT`, `--credentials PATH` |
+| **Sign in** | `accounts login ID` | Opens the account's Chrome and waits in the same way, or runs the device login. `--no-browser` only prints the link |
+| **Rename** | `accounts rename ID LABEL` | The id stays the same |
+| The switch | `accounts enable ID`, `accounts disable ID` | A disabled account refuses requests |
+| **New group**, **Edit**, the arrows | `accounts group ...` | Which accounts a project uses: see [Groups](#groups) |
+| **Remove** | `accounts remove ID` | See [Undoing it](#undoing-it) |
 
-`ID` is the id or the label. A running server sees added, renamed, disabled and removed accounts at the next request.
+`ID` is the id or the label. Both ways follow the same rules, and a running server uses every change at the next request.
+
+Only the commands have `--profile`, `--port` and `--credentials`. Without a wish of your own you never need them: a new folder and a free port are always right, Chrome does not let another program drive the profile you use every day, and a folder of your own is never deleted by qwen-proxy.
+
+While somebody signs in in an account's Chrome, requests for that account get a 401 that says so, and nothing is sent. The default account goes on, as it always does.
 
 Each account needs a Qwen login of its own. The first login the proxy sees in an account's Chrome stays that account's. Another login there, or one that another account already has, is refused with an error. So is every request while Qwen does not say whose login it is.
 
 ## Groups
 
 A group is a list of accounts, and the projects that use them. What a project sends goes only to accounts of its group, except when you [name an account yourself](#choosing-an-account).
+
+On the Accounts page, **New group** and **Edit** set the accounts, their order and the projects. Letting an account take over puts it at the end of the default account's group, and makes that group when there is none.
+
+In a terminal:
 
 ```sh
 qwen-proxy accounts group add office
@@ -144,7 +167,7 @@ Rules:
 - A browser account and its linked Qwen Code account are in the same group. So are the two default logins.
 - A running server uses a change at the next request.
 
-The dashboard's **Accounts** page changes groups, labels and on/off too, by the same rules. Adding, removing and signing in accounts is for the terminal; the page gives you the exact command. The Chrome of an account you switch off stays open until qwen-proxy stops.
+The Chrome of an account you switch off stays open until qwen-proxy stops.
 
 **Which account answers.** The request's project is found as [always](../README.md#qwen-projects) (`X-Qwen-Project`, `model@project`, the prompt, `QWEN_PROJECT`). The first enabled account of its group answers, on every endpoint: web requests by the first browser account, `code/<model>` and Qwen Code turns by the first Qwen Code account.
 
@@ -177,7 +200,7 @@ curl http://127.0.0.1:8090/v1/chat/completions -H "X-Qwen-Account: work" \
 
 **On by default** for a group with a second enabled account. The next account takes the turn with the same model and the whole history your client sent. Without such a group nothing changes.
 
-**To switch it off:** `qwen-proxy config set QWEN_PROXY_ROTATE 0`, then restart, or switch off *Move at a limit* in the dashboard's Settings. `qwen-proxy config unset QWEN_PROXY_ROTATE` brings the default back.
+**To switch it off:** *Move at a limit* in the dashboard's Settings, or `qwen-proxy config set QWEN_PROXY_ROTATE 0`, then a restart. `qwen-proxy config unset QWEN_PROXY_ROTATE` brings the default back.
 
 | Event | What the proxy does, with moving on | Setting | Default |
 |---|---|---|---|
@@ -194,7 +217,7 @@ curl http://127.0.0.1:8090/v1/chat/completions -H "X-Qwen-Account: work" \
 | Plain rate limit, stall, other Qwen error | No move. Retries and backup models work as without a group | | |
 
 - **The next account's Chrome is started when it does not run**, once for all turns that need it, and never for a turn that could not go there anyway (limited, disabled, too long, a project it cannot carry) or for an account that is known to be signed out. A turn waits for it 60 seconds at most. A slower start goes on, and a later turn uses it. A start that failed is tried again after a minute.
-- **Nobody is signed in there:** the turn does not go there, not even as a guest. `qwen-proxy accounts login ID` opens its Chrome: sign in and leave it open. With `QWEN_PROXY_AUTO_LOGIN=google` the proxy tries that first.
+- **Nobody is signed in there:** the turn does not go there, not even as a guest. **Sign in** on the Accounts page (or `qwen-proxy accounts login ID`) opens its Chrome: sign in and leave it open. With `QWEN_PROXY_AUTO_LOGIN=google` the proxy tries that first.
 - **Many turns at once:** one of them goes to the next account first. The others wait for its first word (60 seconds at most), so an account that is limited too costs one message, not ten.
 - **All waits of a request share one limit:** 240 seconds for an answer in one piece, 420 for a stream, of which at most 180 for you at a captcha; 60 are always kept for the move that may follow. The time Qwen takes to answer is not counted. When it is over, only an account that needs no waiting can still take the request; else it ends with the limit it met, and the message says for each account what kept it.
 - **Only before anything of the reply reached your client**, reasoning and tool calls included. A limit in the middle of a reply is an error as before, and the next turn moves. A stream that so far sent only `: keep-alive` can still move, so its first chunk (the role) comes together with the reply.
@@ -292,25 +315,36 @@ A move is listed when the turn goes out to the other account. One that was only 
 | What you see | Fix |
 |---|---|
 | Nothing moves | Check: `QWEN_PROXY_ROTATE` is not `0` (`qwen-proxy config list`). If you did not set that yourself, the first version of the [live test](LIVE_TEST.md) left it so: `qwen-proxy config unset QWEN_PROXY_ROTATE`, then restart. The group has a second enabled account; the request's project is in that group (or the group is `rest`); the request is not in [What never moves](#what-never-moves); the other account is signed in; its project has the same files |
-| 401 `account_not_signed_in` | Nobody is signed in there, or Qwen says that the sign-in is no longer valid. `qwen-proxy accounts login ID`, sign in, leave the window open |
+| 401 `account_not_signed_in` | Nobody is signed in there, or Qwen says that the sign-in is no longer valid. **Sign in** on the Accounts page, or `qwen-proxy accounts login ID`; leave the window open. It also says so while somebody is signing in there |
 | 503 `account_login_unchecked` | Qwen could not be asked whose login it is, or gave no usable answer; the message has the HTTP status. Your sign-in may be fine: try again. If the log says the same of the default account, the check itself fails: update qwen-proxy |
 | 409 `account_wrong_login` | The Chrome or Code login is another Qwen login than the account's. Sign in with the right one, or remove the account and add it again |
 | A `--link`ed pair is refused | The two logins differ. The one seen second is refused: remove the wrong one and add it again |
-| 403 `account_disabled` | `qwen-proxy accounts enable ID` |
-| 400 `unknown_account`, `unknown_group` | Check `accounts list` and `accounts group list` |
+| 403 `account_disabled` | Switch it on on the Accounts page, or `qwen-proxy accounts enable ID` |
+| 400 `unknown_account`, `unknown_group` | Look at the names on the Accounts page, or `accounts list` and `accounts group list` |
 | 400 `account_error` | The message says what does not fit, for example a conversation that is too long for every account |
 | 409 `account_conflict` | The request mixes things of two accounts or groups (a chat, project, API key). Drop one |
 | 403 `account_forbidden` | Only this computer and trusted WireGuard peers may choose an account or group |
 | 503 `accounts_unreadable` | See [If `accounts.json` is damaged](#if-accountsjson-is-damaged) |
-| Qwen Code account is "unverified" | `qwen-proxy accounts login ID`. Until Qwen says whose login it is, `code/<model>` works, but the linked account's weekly limit and project instructions are not used, and turns that can move pass the account over |
+| Qwen Code account is "unverified" | **Sign in** on it, or `qwen-proxy accounts login ID`. Until Qwen says whose login it is, `code/<model>` works, but the linked account's weekly limit and project instructions are not used, and turns that can move pass the account over |
 | "project ... lacks its files on account ..." in the log | Add the same files to that project on the other account |
-| A removed or disabled account's Chrome is still open | It gets no more requests. Close the window yourself |
+| A disabled account's Chrome is still open, or that of one removed with the command | It gets no more requests. Quit that Chrome yourself. **Remove** on the page closes it |
+| "Another program uses port ..." when you sign in | Something else on that computer took the account's port. Close it, or remove the account and add it again: it gets a free port |
+| "Chrome closed again at once" when you sign in | Another Chrome has the account's profile open, without the door that qwen-proxy uses. Quit it and click **Sign in** again |
+| Chrome opened behind other windows | Click **Sign in** again: it only brings the window to the front |
 
 ## Undoing it
 
-1. Stop moving: `qwen-proxy config set QWEN_PROXY_ROTATE 0`, then restart. Groups still decide which account answers.
-2. Drop the groups: `qwen-proxy accounts group remove NAME` for each.
-3. Remove an added account:
+On the dashboard:
+
+1. Stop moving: switch off *Move at a limit* in Settings. Groups still decide which account answers.
+2. Drop the groups: **Delete** on each, on the Accounts page.
+3. Remove an added account: **Remove** on it. You choose whether its Chrome profile (or its Qwen Code login, which is then also ended at Qwen) is deleted and its chats leave the list here. Its Chrome is closed first. With the last added account its groups go too, except when one of them still does something: a group without the default account keeps its projects off it, and a group without a project is there for requests that name it. While the account answers a request it is not removed: wait, or stop the program that asks.
+
+In a terminal:
+
+1. `qwen-proxy config set QWEN_PROXY_ROTATE 0`, then restart.
+2. `qwen-proxy accounts group remove NAME` for each group.
+3. Close the account's Chrome, then:
 
    ```sh
    qwen-proxy accounts remove spare --delete-profile --forget-chats
@@ -325,7 +359,7 @@ Removing does not delete anything at Qwen. Chats, and projects that a move creat
 
 ### Per account
 
-Each account has its own Chrome (started at its first request, closed by the proxy only if the proxy started it), limits, captchas and blocks, automatic log-in, model list, projects, chat reuse, sending pace, and its own record of refused Qwen Code cache markers. A captcha or limit on one does not stop another.
+Each account has its own Chrome (started at its sign-in or first request; when the proxy ends, it closes the ones it started), limits, captchas and blocks, automatic log-in, model list, projects, chat reuse, sending pace, and its own record of refused Qwen Code cache markers. A captcha or limit on one does not stop another.
 
 `QWEN_PROXY_MAX_CONCURRENT`, `QWEN_PROXY_MIN_INTERVAL`, `QWEN_PROXY_NEWCHAT_JITTER` and `QWEN_PROXY_MAX_PER_MINUTE` count per account. `QWEN_PROXY_ACCOUNT_GAP` (0.5 s) is the least time between web chats of two different accounts.
 
@@ -350,8 +384,9 @@ Each account has its own Chrome (started at its first request, closed by the pro
 
 - A changed port or profile needs a restart (these can only be changed by editing the file), as does a changed credentials path.
 - `accounts login` makes no new credentials file at a relative path other than the account's own. Use `--credentials PATH` for one of your own.
-- Two `accounts` commands at once wait for each other, up to 10 seconds.
-- A Qwen Code login is checked by the login command, and again at the server's first use.
+- Two changes at once, by commands or the page, wait for each other, up to 10 seconds.
+- A Qwen Code login is checked at the login, and again at the server's first use.
+- `QWEN_BROWSER_HEADLESS=1`: a sign-in needs a window, so the Chrome is opened with one, or closed and opened again when it runs without. It keeps the window until the next restart.
 - An older qwen-proxy refuses an `accounts.json` with groups and turns the added accounts off.
 
 ### Where things are

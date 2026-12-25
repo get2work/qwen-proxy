@@ -40,7 +40,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import UploadFile
 
 from .. import accounts, ending, phone_alert, waits
-from ..account_runtime import DEFAULT_WEB, RUNTIMES, Chosen, CodeRuntime, WebAccount, not_for_this_caller, web_of
+from ..account_runtime import DEFAULT_WEB, RUNTIMES, Chosen, CodeRuntime, DefaultWeb, WebAccount, not_for_this_caller, web_of
 from ..attachments import check_messages
 from ..contracts import (
     ASPECT_RATIOS,
@@ -86,6 +86,7 @@ from ..models import DEFAULT_MODEL, FALLBACK_MODELS, ModelRef, expand_variants, 
 from ..projects import ProjectDetails, ProjectRef
 from ..rotation import Ask, Member, moving_groups
 from ..settings import check_settings, display_url, get_settings
+from ..signin import SIGNINS
 from . import code_moving, eventlog, moving, shared
 from .dashboard import install_dashboard
 from .errors import install_handlers, sse_error_frame
@@ -1319,11 +1320,15 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
                     task.cancel()
             await asyncio.gather(*(t for t in running if t is not None), return_exceptions=True)
 
+        signins = asyncio.ensure_future(ended(*SIGNINS.tasks()))
+
         async def added_accounts() -> None:
+            await asyncio.wait({signins})  # they may be starting a Chrome
             await ended(*first_uses, *shared.STARTS.tasks())
             await RUNTIMES.close()
 
         async def web() -> None:
+            await asyncio.wait({signins})
             await ended(*tasks)  # one of them may be starting the browser, another a login
             if backend_factory is None:
                 from ..client import close_backend
@@ -1379,11 +1384,22 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         first = not account.started or account.unread
         backend, account.unread = account.client(), False
         if first:
-            # An empty context: these reads are not the request's.
-            reading = contextvars.Context().run(asyncio.ensure_future, _first_use(backend))
-            first_uses.add(reading)
-            reading.add_done_callback(first_uses.discard)
+            read_first(backend)
         return backend
+
+    def read_first(backend: ChatBackend) -> None:
+        # An empty context: these reads are not the request's.
+        reading = contextvars.Context().run(asyncio.ensure_future, _first_use(backend))
+        first_uses.add(reading)
+        reading.add_done_callback(first_uses.discard)
+
+    def signed_in(account: DefaultWeb | WebAccount, backend: ChatBackend) -> None:
+        """Somebody just signed in there: turns may go to it at once, and what a first use reads is read."""
+        shared.STARTS.forget(account.id or accounts.DEFAULT)
+        if account is DEFAULT_WEB:
+            read_first(backend)
+        else:
+            backend_in_use(account)
 
     async def opened(member: Member) -> None:
         """``moving.usable``: the Chrome of an account to move to is started for whoever needs it."""
@@ -1413,7 +1429,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
         return existing_backend()
 
-    install_dashboard(app, get_backend, current_backend)  # after the guard: cover its refusals too
+    install_dashboard(app, get_backend, current_backend, signed_in)  # after the guard: cover its refusals too
 
     @app.api_route("/health", methods=["GET", "HEAD"])
     async def health(request: Request) -> dict[str, Any]:

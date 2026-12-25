@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from .. import accounts
+from ..cdp import has_window
 from .auth import WEB_ORIGIN
 
 __all__ = ["open_in_chrome", "devtools_port"]
@@ -85,7 +86,7 @@ async def _new_window(url: str, port: int) -> bool:
         return False
     if not isinstance(info, dict) or not isinstance(info.get("webSocketDebuggerUrl"), str):
         return False
-    if "headless" in f"{info.get('Browser', '')} {info.get('User-Agent', '')}".lower():
+    if not has_window(info):
         return False
     return await asyncio.wait_for(_create_target(info["webSocketDebuggerUrl"], url), _CREATE_TIMEOUT)
 

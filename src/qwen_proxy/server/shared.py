@@ -69,6 +69,17 @@ class Starts:
         until, error = self._failed.get(member.id, (0.0, None))
         return Trouble("not_running", error) if error is not None and time.monotonic() < until else None
 
+    def forget(self, account_id: str) -> None:
+        """The account can be tried again now: somebody just signed in there."""
+        self._failed.pop(account_id, None)
+
+    async def stop(self, account_id: str) -> None:
+        """End a start of an account that is being removed."""
+        start = self._running.get(account_id)
+        if start is not None:
+            start.task.cancel()
+            await asyncio.wait({start.task})
+
     def failed(self, account_id: str) -> bool:
         return time.monotonic() < self._failed.get(account_id, (0.0, None))[0]
 

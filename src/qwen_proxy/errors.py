@@ -70,6 +70,7 @@ __all__ = [
     "AccountForbidden",
     "AccountConflict",
     "WrongLogin",
+    "SameLogin",
     "AccountNotSignedIn",
     "LoginUnchecked",
     "ConversationTooLong",
@@ -329,10 +330,19 @@ class AccountConflict(AccountError):
 
 
 class WrongLogin(AccountError):
-    """The account's Chrome (or Qwen Code login) is signed in with another Qwen login than the account's."""
+    """The account's Chrome (or Qwen Code login) is signed in with another Qwen login than the account's. ``other``: the label
+    of the account it was compared with, when that is not what it had itself before."""
 
     http_status = 409
     code = "account_wrong_login"
+
+    def __init__(self, message: str = "", *, other: str | None = None) -> None:
+        super().__init__(message)
+        self.other = other
+
+
+class SameLogin(WrongLogin):
+    """...and it is the login of ``other``."""
 
 
 class AccountNotSignedIn(AccountError, AuthError):

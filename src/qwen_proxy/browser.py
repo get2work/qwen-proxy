@@ -219,6 +219,10 @@ def _posting_again(why: Exception) -> None:
         send.begin()
 
 
+class WindowMissing(TransportError):
+    """The Chrome that runs cannot show a person anything."""
+
+
 class _PageLost(ConnectionLost):
     """The tab navigated or reloaded under a running request; ``answered``: a response had started."""
 
@@ -394,7 +398,25 @@ class BrowserTransport:
         page = self._page
         return (page is not None and not page.closed) or await cdp.probe(self.port) is not None
 
+    async def open_window(self) -> None:
+        """Make sure that the account's Chrome runs with a window, whatever QWEN_BROWSER_HEADLESS says: somebody is to sign in
+        there. One without a window is started anew when it is the proxy's own and does nothing now."""
+        async with self._lock:
+            info = await cdp.probe(self.port)
+            if info is not None and cdp.has_window(info):
+                return
+            if self._closed:
+                raise TransportError("the proxy's browser connection is closed")
+            if info is not None and (self._proc is None or self._busy):
+                raise WindowMissing("a Chrome without a window runs on the account's port")
+            await self._drop_page()
+            await asyncio.to_thread(self._stop_process)
+            cfg = self._cfg()
+            self._proc = await cdp.launch_chrome(port=self.port, profile=self.account.profile or cfg.browser_profile, headless=False,
+                                                 executable=cfg.browser_choice)
+
     async def _ensure(self) -> CDPPage:
+        self.account.check_usable()
         page = self._page
         if page is not None and not page.closed:
             return page
@@ -607,7 +629,7 @@ class BrowserTransport:
         # A stray mouse move during the auto-solver's drag (or a person's) breaks the drag.
         # The auto-login, too: it clicks. Its own state, as a request that gave up leaves it running.
         state = self.account.captcha
-        return bool(self._humans or state.pending or state.solving or self.account.relogin.running)
+        return bool(self._humans or state.pending or state.solving or self.account.relogin.running or self.account.signing_in)
 
     async def _keep_active(self) -> None:
         """Until :meth:`close`: QWEN_PROXY_ACTIVITY mouse movements a minute over the tab, and a focus event
@@ -945,7 +967,8 @@ class BrowserTransport:
             error.said = "could not be checked"
             return error
         account.switches.logged_in = False
-        text = f"account {account.label}: {login.problem} in its Chrome; `qwen-proxy accounts login {account.id}` opens it"
+        text = (f"account {account.label}: {login.problem} in its Chrome; Sign in on the dashboard's Accounts page or "
+                f"`qwen-proxy accounts login {account.id}` opens it")
         if login.state == "over":
             text += ", sign in again there"
             if login.problem == DEFAULT_WEB.switches.login_problem:

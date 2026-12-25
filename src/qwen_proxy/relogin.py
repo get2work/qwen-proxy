@@ -299,6 +299,12 @@ def _state(page: CDPPage) -> ReloginState:
     return RELOGIN if account is None else account.relogin
 
 
+def _signing_in(page: CDPPage) -> bool:
+    from .account_runtime import DEFAULT_WEB
+
+    return bool(getattr(getattr(page, "account", None) or DEFAULT_WEB, "signing_in", False))
+
+
 def method_of(settings: Settings) -> str:
     """``QWEN_PROXY_AUTO_LOGIN`` as one of :data:`METHODS`; anything else counts as off."""
     value = str(getattr(settings, "auto_login", None) or "off").strip().lower()
@@ -363,6 +369,8 @@ async def relogin(page: CDPPage, *, base: str = QWEN_BASE_URL, headless: bool = 
     state = _state(page)
     task = state._task
     if task is None or task.done():
+        if _signing_in(page):
+            return Outcome("off", method, "somebody is signing in there")
         if method == "password" and getattr(page, "account", None) is not None:
             return Outcome("no_credentials", method, "QWEN_PROXY_LOGIN_EMAIL and its password are the default account's")
         left = state.cooldown()

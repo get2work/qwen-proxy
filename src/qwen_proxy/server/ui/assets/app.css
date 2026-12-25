@@ -1225,6 +1225,20 @@ rect.seg-wait { fill: none; stroke: var(--text-muted); stroke-width: 1.5px; vect
 .account-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-2); }
 .account-body p, .account-steps p { margin: 0; color: var(--text-muted); font-size: var(--text-sm); }
 .account-steps { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-2); }
+.account-body .code-login { margin-bottom: 0; font-size: var(--text-sm); overflow-wrap: anywhere; }
+.account-body .code-login p, .account-body .code-login .muted { color: var(--text); }
+.account-join { display: grid; gap: var(--s-2); }
+.account-check .setting-hint { display: block; font-weight: 400; }
+.rotation-head strong { align-self: baseline; }
+.signin-steps { display: grid; gap: var(--s-3); margin: 0; padding: 0; list-style: none; }
+.signin-steps li { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: var(--s-3); }
+.signin-steps li > div { display: grid; gap: var(--s-1); justify-items: start; }
+.signin-mark { display: grid; place-items: center; width: 22px; height: 22px; border: 1px solid var(--border-strong); border-radius: 50%; background: var(--surface); font-size: var(--text-xs); }
+.signin-steps .is-done .signin-mark { border-color: transparent; color: var(--ok); }
+.signin-steps .is-now .signin-mark { border-color: transparent; background: none; }
+.signin-steps .is-next strong { font-weight: var(--weight-medium); }
+.signin-address .copy-btn { margin-left: var(--s-1); vertical-align: middle; }
+.account-body .signin-ok { display: flex; align-items: flex-start; gap: var(--s-2); color: var(--ok); }
 .account-limits { margin: 0; padding: 0; list-style: none; color: var(--warn); font-size: var(--text-sm); font-weight: var(--weight-medium); overflow-wrap: anywhere; }
 .group-orders { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 var(--s-6); }
 .group-orders .subhead { margin-top: 0; }

@@ -68,9 +68,9 @@ async def test_without_accounts_json_only_the_defaults_are_there():
         "rotation": {"on": True, "captcha": "never", "order": "list", "return": False,
                      "events": ["chat_limit", "model_limit", "upload_limit", "code_quota"]},
         "browser": [{"id": "default", "label": "default", "default": True, "enabled": True, "group": None, "running": None,
-                     "signed_in": None, "login_problem": None, "limits": []}],
+                     "signed_in": None, "login_problem": None, "limits": [], "signin": None}],
         "code": [{"id": "default", "label": "default", "default": True, "enabled": True, "group": None, "logged_in": False,
-                  "verified": None, "linked_browser": "default", "weekly_left_pct": None, "limits": []}],
+                  "verified": None, "linked_browser": "default", "weekly_left_pct": None, "limits": [], "signin": None}],
         "groups": [], "moves": []}
     assert not accounts.accounts_path().exists() and not SENDS.path.exists()
 

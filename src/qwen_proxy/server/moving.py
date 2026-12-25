@@ -639,7 +639,8 @@ async def usable(member: Member, default: Callable[[], Awaitable[ChatBackend]],
 
 
 def _signed_out(member: Member) -> AccountNotSignedIn:
-    how = "" if member.id == accounts.DEFAULT else f"; `qwen-proxy accounts login {member.id}` opens its Chrome, leave that open"
+    how = "" if member.id == accounts.DEFAULT else (
+        f"; Sign in on the dashboard's Accounts page or `qwen-proxy accounts login {member.id}` opens its Chrome, leave that open")
     error = AccountNotSignedIn(f"account {member.label} is not signed in to chat.qwen.ai{how}")
     error.said = "is not signed in"
     return error

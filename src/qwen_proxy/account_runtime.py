@@ -25,9 +25,11 @@ from .errors import (
     AccountDisabled,
     AccountError,
     AccountForbidden,
+    AccountNotSignedIn,
     ConfigError,
     InvalidRequest,
     QwenError,
+    UnknownAccount,
 )
 
 if TYPE_CHECKING:
@@ -60,6 +62,15 @@ class DefaultWeb:
     id: str | None = None
     label = accounts.DEFAULT
     profile = None  # QWEN_BROWSER_PROFILE
+
+    @property
+    def signing_in(self) -> bool:
+        from .signin import SIGNINS
+
+        return SIGNINS.waits(accounts.DEFAULT)
+
+    def check_usable(self) -> None:
+        """Its requests go on while somebody signs in, as they do when nobody is signed in."""
 
     @property
     def usage(self) -> UsageState:
@@ -166,7 +177,8 @@ class WebAccount(_Own):
         self.profile = config.path
         self.relogin = ReloginState(path=accounts.account_dir(config.id) / "relogin_state.json")
         self._client: QwenClient | None = None
-        self.unread = False  # started for a turn that moves: what a first use reads is still to come
+        self.unread = False  # started for a turn that moves or a sign-in: what a first use reads is still to come
+        self.leaving = False  # it is being removed: nothing begins there any more
 
     @property
     def label(self) -> str:
@@ -176,9 +188,29 @@ class WebAccount(_Own):
     def started(self) -> bool:
         return self._client is not None
 
+    @property
+    def signing_in(self) -> bool:
+        """Whether somebody is being waited for to sign in in its Chrome."""
+        from .signin import SIGNINS
+
+        return SIGNINS.waits(self.id)
+
+    def check_usable(self) -> None:
+        """Raise an AccountError while nothing may use its Chrome: a request would open tabs next to the one in which somebody
+        signs in, or start the Chrome of an account that is just removed."""
+        if self.leaving:
+            raise UnknownAccount(f"account {self.label} was removed")
+        if self.signing_in and self.switches.logged_in is not True:
+            error = AccountNotSignedIn(f"account {self.label} is being signed in right now, so nothing was sent; try again when that "
+                                       "is done")
+            error.said = "is being signed in"
+            raise error
+
     def client(self) -> QwenClient:
         """The account's client, created at its first use; the browser itself waits for the first request."""
         if self._client is None:
+            if self.leaving:
+                self.check_usable()
             from .browser import BrowserTransport
             from .client import QwenClient
             from .settings import get_settings
@@ -250,7 +282,7 @@ class CodeRuntime:
 
         self.config = config
         self.id: str = config.id
-        auth = CodeAuth(path=config.path, hint=f"run `qwen-proxy accounts login {config.id}`", seen=self._seen)
+        auth = CodeAuth(path=config.path, hint=f"sign in on the dashboard's Accounts page or run `qwen-proxy accounts login {config.id}`", seen=self._seen)
         self._alone = NoWeb()
         self._own_captcha = self._alone.captcha
         self.route = CodeRoute(auth, web=self._alone, account=config.id)
@@ -423,15 +455,17 @@ class Runtimes:
     def __init__(self) -> None:
         self._web: dict[str, WebAccount] = {}
         self._code: dict[str, CodeRuntime] = {}
+        self._replaced: list[CodeRuntime] = []  # a turn may still use one; closed at the shutdown
 
     def clear(self) -> None:
         """Forget every account without closing it (tests)."""
         self._web.clear()
         self._code.clear()
+        self._replaced.clear()
 
     async def close(self) -> None:
         """Server shutdown: also ends every Chrome the proxy started, and no other."""
-        running: list[WebAccount | CodeRuntime] = [*self._code.values(), *self._web.values()]
+        running: list[WebAccount | CodeRuntime] = [*self._code.values(), *self._replaced, *self._web.values()]
         self.clear()
 
         async def close(runtime: WebAccount | CodeRuntime) -> None:
@@ -449,13 +483,29 @@ class Runtimes:
         runtime.config = config  # a new label
         return runtime
 
-    def code(self, config: CodeAccount, web: WebAccount | None) -> CodeRuntime:
+    def running_code(self, config: CodeAccount) -> CodeRuntime | None:
+        """The one there is for this account, unless accounts.json names another credentials file now (a hand edit): it would go on
+        with the login of the old file, and delete that one."""
         runtime = self._code.get(config.id)
+        return runtime if runtime is not None and runtime.route.auth.path == config.path else None
+
+    def code(self, config: CodeAccount, web: WebAccount | None) -> CodeRuntime:
+        runtime = self.running_code(config)
         if runtime is None:
+            if (old := self._code.get(config.id)) is not None:
+                self._replaced.append(old)
             runtime = self._code[config.id] = CodeRuntime(config, web)
         runtime.config = config
         runtime.link(web)
         return runtime
+
+    def drop(self, account_id: str) -> None:
+        """Forget an account that was removed and closed."""
+        gone = self._web.pop(account_id, None)
+        self._code.pop(account_id, None)
+        for code in self._code.values():
+            if gone is not None and code._linked is gone:
+                code.link(None)
 
     def choose(self, name: str | None, *, owner: str | None = None) -> Chosen:
         """The accounts for a request that names ``name`` (an id or label; None: the default account), and whose chat
@@ -501,7 +551,7 @@ class Runtimes:
             return None
         rows: dict[str, Any] = {BROWSER: [], CODE: []}
         for config in known:
-            runtime = (self._web if config.kind == BROWSER else self._code).get(config.id)
+            runtime = self._web.get(config.id) if isinstance(config, BrowserAccount) else self.running_code(config)
             if runtime is not None:
                 runtime.config = config
                 rows[config.kind].append(runtime.health())

@@ -1,9 +1,9 @@
-"""The dashboard's routes about the accounts, their groups and the estimated use of the web chat models.
+"""The dashboard's routes about the accounts, their sign-ins and groups, and the estimated use of the web chat models.
 
 Public API: add_routes.
 
 Reading starts no Chrome and asks Qwen nothing: what the running accounts know, accounts.json, the login files and sends.db.
-Changes go through ``account_changes``, as the command line's do, in a thread: they wait for a lock. A caller that may not use
+A sign-in is waited for by ``signin``, never by a request; ``removing`` takes an account out. Changes go through ``account_changes``, as the command line's do, in a thread: they wait for a lock. A caller that may not use
 the added accounts (``app._trusted_caller``) sees the default one only and one sentence, the same whether there are others. No
 email, token, title or path is in an answer.
 """
@@ -11,9 +11,12 @@ email, token, title or path is in an answer.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections import Counter
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -24,7 +27,8 @@ from ..account_runtime import DEFAULT_CODE, DEFAULT_WEB, RUNTIMES
 from ..accounts import BROWSER, CODE, DEFAULT, Accounts, Group
 from ..contracts import ChatBackend
 from ..errors import AccountConflict, AccountForbidden, ConfigError, InvalidRequest, QwenError
-from . import eventlog
+from ..signin import SIGNINS
+from . import eventlog, removing
 
 __all__ = ["add_routes"]
 
@@ -63,15 +67,17 @@ def _plain(exc: ConfigError, asked: Iterable[str] = ()) -> str:
 # GET /ui/api/accounts
 
 
-def _read() -> tuple[Accounts, str | None, dict[str, tuple[bool, bool]]]:
-    """accounts.json, what is wrong with it, and for each Qwen Code account whether it is logged in and verified."""
+def _read() -> tuple[Accounts, str | None, dict[str, tuple[bool, bool]], set[str]]:
+    """accounts.json, what is wrong with it, for each Qwen Code account whether it is logged in and verified, and the accounts
+    whose profile or login the proxy may delete."""
     from ..code.auth import CodeAuth
 
     try:
         known = accounts.load()
     except ConfigError as exc:
-        return Accounts(), _plain(exc), {}
-    return known, None, {c.id: (CodeAuth(path=c.path).load() is not None, accounts.verified(c.id)) for c in known.code}
+        return Accounts(), _plain(exc), {}, set()
+    logins = {c.id: (CodeAuth(path=c.path).load() is not None, accounts.verified(c.id)) for c in known.code}
+    return known, None, logins, {a.id for a in known if account_changes.keep_reason(a) is None}
 
 
 def _row(kind: str, model: str | None = None, since: float | None = None, until: float | None = None) -> dict[str, Any]:
@@ -105,8 +111,8 @@ def _running(web: Any, transport: Any) -> bool | None:
     """Whether the account's Chrome runs, as far as it is known without asking it."""
     from .moving import not_running
 
-    page = getattr(transport, "_page", None)
-    if page is not None and not page.closed:
+    page, process = getattr(transport, "_page", None), getattr(transport, "_proc", None)
+    if page is not None and not page.closed or process is not None and process.poll() is None:
         return True
     return False if not_running(web.id or DEFAULT) else None
 
@@ -123,27 +129,39 @@ def _code(route: Any) -> dict[str, Any]:
     return {"weekly_left_pct": left, "limits": _code_limits(route, left)}
 
 
-def _accounts_body(known: Accounts, error: str | None, logins: Mapping[str, tuple[bool, bool]],
-                   default: ChatBackend | None) -> dict[str, Any]:
+def _signin(account_id: str) -> dict[str, Any] | None:
+    found = SIGNINS.get(account_id)
+    return None if found is None else {
+        "state": found.state, "reason": found.reason, "message": found.message, "since": _utc(found.since), "until": _utc(found.until),
+        "url": found.url, "code": found.code}
+
+
+def _accounts_body(known: Accounts, error: str | None, logins: Mapping[str, tuple[bool, bool]], deletable: Collection[str],
+                   default: ChatBackend | None, *, trusted: bool = True) -> dict[str, Any]:
+    from ..chat_log import CHATS
     from ..settings import get_settings
 
     rules = rotation.current_rules(get_settings())
     groups = {(kind, i): g.name for g in known.groups for kind in (BROWSER, CODE) for i in getattr(g, kind)}
+    chats = Counter(record.account for record in CHATS._ensure().values()) if known.browser else {}  # as last read
 
     def row(kind: str, account: Any, **more: Any) -> dict[str, Any]:
         whose = {"id": DEFAULT, "label": DEFAULT, "default": True, "enabled": True} if account is None else {
             "id": account.id, "label": account.label, "default": False, "enabled": account.enabled}
+        if account is not None:
+            more |= {"signin": _signin(account.id), "deletable": account.id in deletable}
         return {**whose, "group": groups.get((kind, whose["id"])), **more}
 
-    browser = [row(BROWSER, None, **_browser(DEFAULT_WEB, getattr(default, "transport", None)))]
+    browser = [row(BROWSER, None, **_browser(DEFAULT_WEB, getattr(default, "transport", None)),
+                   signin=_signin(DEFAULT) if trusted else None)]
     for account in known.browser:
         web = RUNTIMES._web.get(account.id)  # one that no request used yet is not made for this
-        browser.append(row(BROWSER, account, **({"running": None, "signed_in": None, "login_problem": None, "limits": []}
+        browser.append(row(BROWSER, account, chats=chats.get(account.id, 0), **({"running": None, "signed_in": None, "login_problem": None, "limits": []}
                                                 if web is None else _browser(web, web.client().transport if web.started else None))))
     code = [row(CODE, None, logged_in=DEFAULT_CODE.route.auth.load() is not None, verified=None, linked_browser=DEFAULT,
-                **_code(DEFAULT_CODE.route))]
+                signin=None, **_code(DEFAULT_CODE.route))]
     for account in known.code:
-        runtime, (logged_in, verified) = RUNTIMES._code.get(account.id), logins[account.id]
+        runtime, (logged_in, verified) = RUNTIMES.running_code(account), logins[account.id]
         if runtime is not None:
             logged_in = runtime.route.auth.load() is not None  # it can hold a login the disk did not take
             verified = verified if runtime._confirmed is None else runtime._confirmed
@@ -214,22 +232,54 @@ def _group_of(name: str, body: Mapping[str, Any]) -> Group:
 def _account_fields(body: Mapping[str, Any]) -> dict[str, Any]:
     from .dashboard import FieldErrors
 
-    kinds = {"label": (str, "text"), "enabled": (bool, "true or false")}
-    problems = {key: "only label and enabled can be changed here" for key in body if key not in kinds}
+    kinds = {"label": (str, "text"), "enabled": (bool, "true or false"), "take_over": (bool, "true or false")}
+    problems = {key: "only label and enabled (and take_over) can be changed here" for key in body if key not in kinds}
     problems |= {key: f"{key} must be {words}" for key, (kind, words) in kinds.items()
                  if key in body and not isinstance(body[key], kind)}
     if problems:
         raise FieldErrors(problems)
     if not body:
-        raise InvalidRequest("nothing to change: send label or enabled")
+        raise InvalidRequest("nothing to change: send label, enabled or take_over")
     return {key: value.strip() if isinstance(value, str) else value for key, value in body.items()}
+
+
+def _new_account(body: Mapping[str, Any]) -> dict[str, Any]:
+    from .dashboard import FieldErrors
+
+    kind = body.get("kind")
+    if kind not in (BROWSER, CODE):
+        raise FieldErrors({"kind": f"kind must be {BROWSER} or {CODE}"})
+    fields = ("kind", "label", "take_over", *((BROWSER,) if kind == CODE else ()))
+    problems = {key: f"not a field of a new {kind} account" for key in body if key not in fields}
+    if not isinstance(body.get("label"), str) or not body["label"].strip():
+        problems["label"] = "give the account a name"
+    if not isinstance(body.get(BROWSER), (str, type(None))):
+        problems.setdefault(BROWSER, "browser must be the id of a browser account, or null")
+    if not isinstance(body.get("take_over", False), bool):
+        problems["take_over"] = "take_over must be true or false"
+    if problems:
+        raise FieldErrors(problems)
+    return {"label": body["label"].strip(), "take_over": body.get("take_over", False), **({"link": body.get(BROWSER)} if kind == CODE else {})}
+
+
+def _what_goes(body: Mapping[str, Any], kind: str) -> dict[str, bool]:
+    from .dashboard import FieldErrors
+
+    delete = "delete_profile" if kind == BROWSER else "delete_credentials"
+    fields = (delete, "forget_chats") if kind == BROWSER else (delete,)
+    problems = {key: f"a {kind} account has no {key}" for key in body if key not in fields}
+    problems |= {key: f"{key} must be true or false" for key in fields if not isinstance(body.get(key, False), bool)}
+    if problems:
+        raise FieldErrors(problems)
+    return {"delete": body.get(delete, False), "forget_chats": body.get("forget_chats", False)}
 
 
 # ---------------------------------------------------------------------------
 # The routes
 
 
-def add_routes(router: APIRouter, writes: list[Any], current_backend: Callable[[], ChatBackend | None]) -> None:
+def add_routes(router: APIRouter, writes: list[Any], get_backend: Callable[[], Awaitable[ChatBackend]],
+               current_backend: Callable[[], ChatBackend | None], signed_in: Callable[[Any, ChatBackend], None]) -> None:
     def only_trusted(request: Request) -> None:
         from .app import _trusted_caller
 
@@ -239,20 +289,54 @@ def add_routes(router: APIRouter, writes: list[Any], current_backend: Callable[[
     async def body() -> dict[str, Any]:
         return _accounts_body(*await asyncio.to_thread(_read), current_backend())
 
-    async def changed(edit: Callable[[Accounts], Accounts], what: str, asked: Iterable[str],
-                      more: Callable[[], list[str]] = list) -> dict[str, Any]:
+    @contextlib.contextmanager
+    def refusals(asked: Iterable[str]) -> Iterator[None]:
         try:
-            before, after = await asyncio.to_thread(account_changes.change, edit)
+            yield
         except ConfigError as exc:  # not Refused: no such account or group any more, a lock, a file that cannot be used
             refusal = (InvalidRequest if isinstance(exc, account_changes.Refused) else AccountConflict)(_plain(exc, asked))
             refusal.logged = _plain(exc)  # whoever typed an address may read it again, the log may not
             raise refusal from None
         except OSError as exc:
             raise QwenError(f"accounts.json cannot be written ({type(exc).__name__}); nothing was changed") from None
-        log.info("dashboard: %s", what)
-        said = account_changes.notes(before, after, [g for g in after.groups if g not in before.groups]) + more()
+
+    async def told(before: Accounts, after: Accounts, more: Iterable[str] = ()) -> dict[str, Any]:
+        said = [*more, *account_changes.notes(before, after, [g for g in after.groups if g not in before.groups])]
         notice = " ".join(f"{text[:1].upper()}{text[1:]}." for text in said)
         return {**await body(), **({"notice": notice} if notice else {})}
+
+    async def changed(edit: Callable[[Accounts], Accounts], what: str, asked: Iterable[str],
+                      more: Callable[[], list[str]] = list) -> dict[str, Any]:
+        with refusals(asked):
+            before, after = await asyncio.to_thread(account_changes.change, edit)
+        log.info("dashboard: %s", what)
+        return await told(before, after, more())
+
+    async def named(account_id: str) -> tuple[Accounts, Any]:
+        """The accounts, and the added one with this id."""
+        with refusals((account_id,)):
+            known = await asyncio.to_thread(accounts.load)
+            account = next((a for a in known if a.id == account_id), None)
+            if account is None:
+                raise account_changes.Missing(f"no account {account_id!r} (qwen-proxy accounts list)")
+        return known, account
+
+    async def sign_in(known: Accounts, account: Any) -> None:
+        """Start waiting for a sign-in there; ``account`` None: the default one."""
+        if account is not None and account.kind == CODE:
+            SIGNINS.code(RUNTIMES._code_of(account, known))
+            return
+        web = DEFAULT_WEB if account is None else RUNTIMES.web(account)
+        if account is not None and web.leaving:
+            raise AccountConflict(f"{web.label} is being removed")
+        if account is None:
+            backend = await get_backend()
+        else:
+            web.unread = web.unread or not web.started  # read once somebody signed in
+            backend = web.client()
+        if getattr(backend.transport, "open_window", None) is None:
+            raise AccountConflict("the default account uses an API key and no Chrome (QWEN_BROWSER=0), so there is no sign-in")
+        SIGNINS.browser(web, backend.transport, default=current_backend, ready=lambda: signed_in(web, backend))
 
     @router.get("/ui/api/accounts")
     async def accounts_list(request: Request) -> dict[str, Any]:
@@ -260,7 +344,57 @@ def add_routes(router: APIRouter, writes: list[Any], current_backend: Callable[[
 
         if _trusted_caller(request, reads=True):
             return await body()
-        return {**_accounts_body(Accounts(), None, {}, current_backend()), "error": _NOT_SHOWN, "moves": []}
+        return {**_accounts_body(Accounts(), None, {}, (), current_backend(), trusted=False), "error": _NOT_SHOWN, "moves": []}
+
+    @router.post("/ui/api/accounts", dependencies=writes)
+    async def account_add(request: Request) -> dict[str, Any]:
+        from .app import _json_body
+        from .dashboard import FieldErrors
+
+        only_trusted(request)
+        asked = await _json_body(request)
+        fields = _new_account(asked)
+        add = account_changes.add_browser if asked["kind"] == BROWSER else account_changes.add_code
+        with refusals(()):
+            try:
+                before, after, account = await asyncio.to_thread(lambda: add(**fields))
+            except account_changes.Missing:
+                raise FieldErrors({BROWSER: "there is no such browser account any more"}) from None
+            except account_changes.Refused as exc:  # what is new in the file is the name
+                said = _plain(exc, (fields["label"],)).removeprefix(f"{asked['kind']} account {fields['label'][:40]!r}: ")
+                raise FieldErrors({"label": said.replace("a label has", "a name has").replace("has this label", "has this name")}) from None
+        log.info("dashboard: %s account %s added", account.kind, account.id)
+        await sign_in(after, account)
+        return {**await told(before, after), "added": account.id}
+
+    @router.post("/ui/api/accounts/{account_id}/login", dependencies=writes)
+    async def account_login(account_id: str, request: Request) -> dict[str, Any]:
+        only_trusted(request)
+        await sign_in(*(Accounts(), None) if account_id == DEFAULT else await named(account_id))
+        return await body()
+
+    @router.post("/ui/api/accounts/{account_id}/login/cancel", dependencies=writes)
+    async def account_login_cancel(account_id: str, request: Request) -> dict[str, Any]:
+        only_trusted(request)
+        if account_id != DEFAULT:
+            await named(account_id)
+        await SIGNINS.cancel(account_id)
+        return await body()
+
+    @router.delete("/ui/api/accounts/{account_id}", dependencies=writes)
+    async def account_delete(account_id: str, request: Request) -> dict[str, Any]:
+        from .app import _json_body
+
+        only_trusted(request)
+        asked = await _json_body(request) if await request.body() else {}
+        if account_id == DEFAULT:
+            raise InvalidRequest("the default account cannot be removed")
+        _, account = await named(account_id)
+        what = _what_goes(asked, account.kind)
+        with refusals((account_id,)):
+            before, after, said = await removing.remove(account_id, **what)
+        log.info("dashboard: %s account %s removed", account.kind, account_id)
+        return await told(before, after, said)
 
     @router.put("/ui/api/accounts/groups/{name}", dependencies=writes)
     async def group_put(name: str, request: Request) -> dict[str, Any]:
@@ -285,14 +419,21 @@ def add_routes(router: APIRouter, writes: list[Any], current_backend: Callable[[
         fields = _account_fields(await _json_body(request))
         if account_id == DEFAULT:
             raise InvalidRequest("the default account cannot be renamed or switched off")
+        take_over = fields.pop("take_over", None)
+
+        def edited(known: Accounts) -> Accounts:
+            known = account_changes.edited(known, account_id, **fields)
+            if take_over is None:
+                return known
+            return account_changes.taking_over(known, account_id) if take_over else replace(
+                known, groups=tuple(g.without(account_id) for g in known.groups))
 
         def chrome_stays() -> list[str]:
             web = RUNTIMES._web.get(account_id)
             open_ = web is not None and web.started and fields.get("enabled") is False
             return ["it gets no new requests from now on; its Chrome stays open until qwen-proxy stops"] if open_ else []
 
-        return await changed(lambda known: account_changes.edited(known, account_id, **fields),
-                             f"account {account_id} changed ({', '.join(sorted(fields))})",
+        return await changed(edited, f"account {account_id} changed ({', '.join(sorted([*fields, *(['group'] if take_over is not None else [])]))})",
                              (account_id, str(fields.get("label"))), chrome_stays)
 
     @router.get("/ui/api/usage/estimate")

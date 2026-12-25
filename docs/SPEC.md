@@ -362,7 +362,17 @@ What it does for a user is in [ACCOUNTS.md](ACCOUNTS.md). The rules it must keep
 - An account that was switched off or left the group while a request is under way is sent nothing more: `may_send` before every send, `AGAIN` after a captcha, `still_on` before its project is read [T] test_rotation_together, test_moving_captcha. A turn that had left it goes on with what was read before (`ProjectRegistry.last_details`, a kept summary).
 - `SendBudget.stopped` is cleared for an account once its captcha is gone while such captchas are kept (`QWEN_PROXY_ROTATE_CAPTCHA` not `never`): the account then answers itself. With `never` nobody knows that it was solved, and the account is not asked again in that request.
 - Moves at a captcha or a block: [ACCOUNTS.md](ACCOUNTS.md#captchas-and-blocks); one clock for all waits of a request (`waits.py`): 240 s, streamed 420 s.
-- `/health.chat_reuse` = `{enabled, cached_chats, reused, new, last_reason}`, plus `rollovers: {summary, full}` (as built, above; always present, both 0 until the first rollover).
+
+### 4.2 Adding, signing in and removing accounts on the dashboard (as built; `signin.py`, `server/removing.py`, `server/accounts_api.py`) [T] test_accounts_signin
+- The rules and the code are the command line's (`account_changes`, `warmup.wait_for_login`, `accounts.check_login`). Every route that writes needs a trusted caller and the page's token.
+- No request waits for a person: `SIGNINS` keeps one task per account, in an empty context. It ends when Qwen names the login, after `warmup.LOGIN_WAIT`, when the Chrome is closed, on a cancel, when the account is removed, and at the shutdown, before the accounts are closed.
+- One Chrome per account at a time: `BrowserTransport.open_window` starts it under the lock that a turn's `_ensure` takes, with a window whatever `QWEN_BROWSER_HEADLESS` says. It is the transport's process, so the shutdown ends it, and never one that something else started.
+- Fail closed: while somebody signs in, `_ensure` refuses the account's requests (`AccountNotSignedIn`), unless the account was confirmed before. The default account is never refused; no automatic log-in and no mouse movement happens in its tab meanwhile.
+- Before a login becomes an account's, the default account is asked who it is when its Chrome runs, so that signing in with the everyday login is noticed at once. A login that is another account's is not kept (Qwen Code: revoked).
+- Removing: `WebAccount.leaving` first, then the look whether it answers (`REQUESTS.answering`, the turns that hold a slot), so no request slips in between. Until accounts.json is saved a failure leaves the account as it was. After that it is gone and nothing raises: the answer is a 200 whose `notice` names what could not be deleted. The path that was checked is the path that is deleted: a runtime whose credentials file accounts.json no longer names is replaced (`Runtimes.running_code`), and a path that changes during the removal stops it. With the last added account the groups go too, unless one still does something (`account_changes._matters_alone`). A Chrome that the server did not start is closed over DevTools only when its command line names the account's profile (`cdp.close_browser`).
+- An answer and the log never hold an email, a token or a path; a refused label is not logged.
+
+`/health.chat_reuse` = `{enabled, cached_chats, reused, new, last_reason}`, plus `rollovers: {summary, full}` (as built, above; always present, both 0 until the first rollover).
 
 ## 5. Tool calls (OpenAI `tools` → Qwen text protocol) [T] test_tool_parsing, test_tools, test_tool_handling
 

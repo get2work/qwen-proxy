@@ -47,6 +47,7 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _reset_process_state() -> None:
     from qwen_proxy import account, account_runtime, captcha, client, concurrency, fallback, model_info, relogin, updates, usage
     from qwen_proxy.front_window import FRONT
+    from qwen_proxy.signin import SIGNINS
     from qwen_proxy.code import router as code_router
     from qwen_proxy.code.login_flow import LOGIN as code_login
     from qwen_proxy.server import app, eventlog, moving
@@ -66,6 +67,7 @@ def _reset_process_state() -> None:
     concurrency.TURNS.clear()
     concurrency.ACROSS.clear()
     account_runtime.RUNTIMES.clear()  # the default account's state is the singletons here
+    SIGNINS.clear()
     eventlog._account_secrets.clear()
     app._left_noted.clear()
     moving.clear()

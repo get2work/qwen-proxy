@@ -15,7 +15,6 @@ import ipaddress
 import json
 import logging
 import re
-import shutil
 import socket
 import sys
 import time
@@ -47,7 +46,6 @@ if TYPE_CHECKING:
 SERVER_APP = "qwen_proxy.server.app:app"
 STOP_REPLIES_SECONDS = 2  # under the tray: replies still running at a stop get this long (tray_process._STOP_TIMEOUT)
 PORT_SEARCH = 100
-FIRST_ACCOUNT_PORT = 9223  # 9222 is the default account's Chrome
 _COMMANDS = ("serve", "config", "mcp", "warmup", "accounts", "chats", "doctor", "usage", "update", "live-check", "code", "tray",
              "notify-test")
 _LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "trace")
@@ -315,13 +313,9 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
 
 
 def _port_free(host: str, port: int) -> bool:
-    family = socket.AF_INET6 if ":" in host else socket.AF_INET
-    try:
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.bind((host, port))
-    except OSError:
-        return False
-    return True
+    from .account_changes import port_free
+
+    return port_free(host, port)
 
 
 def pick_port(host: str, port: int, *, explicit: bool) -> int:
@@ -769,12 +763,12 @@ def _mcp_import(args: argparse.Namespace, path: Path, mcp_config) -> int:
 
 
 def _accounts(args: argparse.Namespace) -> int:
-    from .account_changes import Missing
+    from .account_changes import Missing, NotOurs
 
     set_settings(settings_from_args(args))
     try:
         return _accounts_action(args)
-    except Missing as exc:
+    except (Missing, NotOurs) as exc:
         _err(str(exc))
         return 1
 
@@ -894,38 +888,10 @@ def _accounts_list(known: Accounts) -> int:
     return 0
 
 
-def _own_folder(account_id: str) -> None:
-    from . import accounts
-
-    accounts.account_dir(account_id).mkdir(mode=0o700, parents=True, exist_ok=True)
-
-
-def _account_port(known: Accounts, settings: Settings) -> int:
-    taken = {b.port for b in known.browser} | {settings.port}
-    for port in range(FIRST_ACCOUNT_PORT, FIRST_ACCOUNT_PORT + PORT_SEARCH):
-        if port not in taken and _port_free("127.0.0.1", port):
-            return port
-    raise ConfigError(f"ports {FIRST_ACCOUNT_PORT}-{FIRST_ACCOUNT_PORT + PORT_SEARCH - 1} are all in use; pass --port")
-
-
-def _chosen_path(given: str) -> str:
-    return str(Path(given).expanduser().absolute())
-
-
 def _accounts_add_browser(args: argparse.Namespace) -> int:
-    from . import accounts
-    from .settings import get_settings
+    from . import account_changes
 
-    account_id = accounts.new_id(accounts.BROWSER)
-    with accounts.changing():
-        known = accounts.load()
-        account = accounts.BrowserAccount(
-            account_id, args.label,
-            _chosen_path(args.profile) if args.profile else f"accounts/{account_id}/browser-profile",
-            args.devtools_port if args.devtools_port is not None else _account_port(known, get_settings()),
-            custom_path=bool(args.profile))
-        accounts.save(replace(known, browser=(*known.browser, account)))
-        _own_folder(account_id)
+    *_, account = account_changes.add_browser(args.label, profile=args.profile, port=args.devtools_port)
     print(f"added browser account {account.label} ({account.id}), port {account.port}, profile {account.path}")
     print("note: using several accounts may be against Qwen's terms, and Qwen could restrict them")
     if args.no_open:
@@ -935,25 +901,9 @@ def _accounts_add_browser(args: argparse.Namespace) -> int:
 
 
 def _accounts_add_code(args: argparse.Namespace) -> int:
-    from . import accounts
+    from . import account_changes
 
-    account_id = accounts.new_id(accounts.CODE)
-    with accounts.changing():
-        known = accounts.load()
-        linked = None
-        if args.link:
-            linked = known.find(args.link)
-            if linked is None or linked.kind != accounts.BROWSER:
-                _err(f"no browser account {args.link!r} (qwen-proxy accounts list)")
-                return 1
-        account = accounts.CodeAccount(
-            account_id, args.label,
-            _chosen_path(args.credentials) if args.credentials else f"accounts/{account_id}/credentials.json",
-            linked.id if linked else None, custom_path=bool(args.credentials))
-        if _foreign_file(account):
-            return 1
-        accounts.save(replace(known, code=(*known.code, account)))
-        _own_folder(account_id)
+    *_, account = account_changes.add_code(args.label, credentials=args.credentials, link=args.link)
     print(f"added Qwen Code account {account.label} ({account.id}), credentials {account.path}")
     print("note: using several accounts may be against Qwen's terms, and Qwen could restrict them")
     print(f"log in with: qwen-proxy accounts login {account.id}")
@@ -1005,36 +955,13 @@ def _code_auth(account: CodeAccount):
     return CodeAuth(path=account.path, hint=f"run `qwen-proxy accounts login {account.id}`")
 
 
-def _foreign_file(account: CodeAccount) -> bool:
-    """Says so when a login would overwrite a file that is not one of the proxy's credentials files, or make one at a
-    path nobody chose: a relative one that is not the account's own is a hand edit."""
-    from . import accounts
-
-    if accounts.made_for(account) is not None:
-        return False
-    if not account.path.exists():
-        if account.custom_path:
-            return False
-        _err(f"{account.path} is not where qwen-proxy keeps the login of {account.label}, and there is no login. Set its "
-             f"credentials in {accounts.accounts_path()} to \"accounts/{account.id}/credentials.json\", or add the account "
-             "again with --credentials PATH for a file of your own")
-        return True
-    try:
-        record = json.loads(account.path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        record = None
-    if isinstance(record, dict) and {"auth_base", "client_id", "tokens"} <= set(record):
-        return False
-    _err(f"{account.path} exists and is not a Qwen Code login of qwen-proxy; logging in would overwrite it")
-    return True
-
-
 def _accounts_login(args: argparse.Namespace, account: Account, known: Accounts) -> int:
-    from . import accounts
+    from . import account_changes, accounts
 
     if account.kind == accounts.BROWSER:
         return _accounts_open(account)
-    if _foreign_file(account):
+    if problem := account_changes.foreign_file(account):
+        _err(problem)
         return 1
     linked = next((b for b in known.browser if b.id == account.browser), None)
     return asyncio.run(_accounts_code_login(args, account, linked.port if linked else 0))
@@ -1074,31 +1001,35 @@ async def _accounts_code_login(args: argparse.Namespace, account: CodeAccount, p
 
 def _accounts_remove(args: argparse.Namespace) -> int:
     from . import account_changes, accounts
+    from .cdp import probe
     from .chat_log import CHATS
 
-    with accounts.changing():
-        known = accounts.load()
+    def without(known: Accounts) -> Accounts:
         account = account_changes.account_named(known, args.account)
-        browser = account.kind == accounts.BROWSER
-        if args.delete_credentials if browser else args.delete_profile or args.forget_chats:
+        if args.delete_credentials if account.kind == accounts.BROWSER else args.delete_profile or args.forget_chats:
             raise UsageError(f"{account.label} is a {account.kind} account: that flag is for the other kind")
-        problem = _keep_reason(account) if args.delete_profile or args.delete_credentials else None
-        if problem:
-            _err(f"nothing was removed: {problem}")
-            return 1
-        left = account_changes.with_account(known, account.id, None)
-        unlinked = [c for c in left.code if c.browser == account.id]
-        accounts.save(replace(left, code=tuple(replace(c, browser=None) if c in unlinked else c for c in left.code)))
-        for name in ("login.json", "relogin_state.json"):  # only about an account that is gone
-            (accounts.account_dir(account.id) / name).unlink(missing_ok=True)
+        left = account_changes.removed(known, account, delete=args.delete_profile or args.delete_credentials)
+        if args.delete_profile and asyncio.run(probe(account.port)) is not None:
+            raise account_changes.NotOurs(f"nothing was removed: a browser is running on its port {account.port}; close it first")
+        return left
+
+    known, left = account_changes.change(without)
+    account = account_changes.account_named(known, args.account)
+    browser = account.kind == accounts.BROWSER
+    forgotten = account_changes.forget_login(account)
+    unlinked = [c for c in left.code if any(old.id == c.id and old.browser == account.id for old in known.code)]
     print(f"removed {account.label} ({account.id}) from {accounts.accounts_path()}; a running qwen-proxy takes no more "
           "requests for it")
     for code in unlinked:
         print(f"Qwen Code account {code.label} is no longer linked to a browser account")
     for group in known.groups:
-        if account.id in getattr(group, account.kind):
+        if account.id in getattr(group, account.kind) and left.group(group.name) is not None:
             print(f"it was in a group, now: {_group_line(left, group.without(account.id))}")
-    own = accounts.made_for(account)  # looked at again right before it goes
+        if left.group(group.name) is None:
+            print(f"group {group.name} is gone too, as only the default account is left")
+    if not forgotten:
+        print(f"left: the note about whose login it was, in {accounts.account_dir(account.id)}: it could not be deleted")
+    own = accounts.made_for(account)
     if not browser:
         if args.delete_credentials and own is not None:
             return asyncio.run(_code_run(argparse.Namespace(action="logout"), _code_auth(account)))
@@ -1106,31 +1037,21 @@ def _accounts_remove(args: argparse.Namespace) -> int:
             print(f"left: the Qwen Code login, still valid: {account.path}")
         return 0
     if args.delete_profile and own is not None:
-        shutil.rmtree(own, ignore_errors=True)
-        print(f"{'could not delete all of' if own.exists() else 'deleted'} the Chrome profile {own}")
+        print(f"{'could not delete all of' if account_changes.delete_profile(account) else 'deleted'} the Chrome profile {own}")
     else:
         print(f"left: the Chrome profile, still signed in: {account.path}")
     chats = [r.id for r in CHATS.records() if r.account == account.id]
     if args.forget_chats:
-        print(f"dropped {CHATS.remove(chats) if chats else 0} chat(s) from {CHATS.path}; they are still on chat.qwen.ai")
+        try:
+            dropped = CHATS.remove(chats) if chats else 0
+        except OSError as exc:
+            _err(f"the account is removed, but its {len(chats)} chat(s) are still in {CHATS.path}, which cannot be written "
+                 f"({type(exc).__name__}): `qwen-proxy chats forget ID...`")
+            return 1
+        print(f"dropped {dropped} chat(s) from {CHATS.path}; they are still on chat.qwen.ai")
     elif chats:
         print(f"left: {len(chats)} chat(s) recorded in {CHATS.path}, and on chat.qwen.ai")
     return 0
-
-
-def _keep_reason(account: Account) -> str | None:
-    """Why the account's profile folder or credentials file must not be deleted now."""
-    from . import accounts
-    from .cdp import probe
-
-    what = "folder" if account.kind == accounts.BROWSER else "file"
-    if account.custom_path:
-        return f"{account.path} is a {what} of your own; delete it yourself"
-    if accounts.made_for(account) is None:
-        return f"{account.path} is not the {what} qwen-proxy made for this account; delete it yourself"
-    if account.kind == accounts.BROWSER and asyncio.run(probe(account.port)) is not None:
-        return f"a browser is running on its port {account.port}; close it first"
-    return None
 
 
 # ---------------------------------------------------------------------------

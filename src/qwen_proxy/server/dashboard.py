@@ -657,8 +657,10 @@ def _map_text(mapping: dict[str, str]) -> str | None:
 
 def install_dashboard(
     app: FastAPI, get_backend: GetBackend, current_backend: Callable[[], ChatBackend | None] = lambda: None,
+    signed_in: Callable[[Any, ChatBackend], None] = lambda account, backend: None,
 ) -> None:
-    """Add the ``/ui`` routes and headers. Only ``current_backend`` is safe for inspecting an existing tab."""
+    """Add the ``/ui`` routes and headers. Only ``current_backend`` is safe for inspecting an existing tab. ``signed_in``: told
+    when somebody signed in in an account's Chrome."""
     state = _State()
     app.state.ui = state
     app.add_middleware(UiHeaders)
@@ -1313,7 +1315,7 @@ def install_dashboard(
         log.info("dashboard: project %s removed from the settings (nothing deleted at Qwen)", name)
         return _projects_body(state, "; ".join(notes) or None)
 
-    add_account_routes(router, writes, current_backend)
+    add_account_routes(router, writes, get_backend, current_backend, signed_in)
 
     @router.api_route("/ui/{rest:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def nothing_here(rest: str) -> None:

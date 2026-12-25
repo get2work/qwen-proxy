@@ -2,7 +2,7 @@
 
 Public API: DEFAULT, BROWSER, CODE, BrowserAccount, CodeAccount, Group, Accounts, accounts_path, account_dir, made_for,
 is_account_id, new_id, load, load_groups, unreadable, BUSY_WAITS, save, changing, configured, known_login, verified, mark_unverified, check_login,
-note_default_login, logins_version.
+note_default_login, logins_version, same_as.
 
 The file has two lists, ``browser`` and ``code``, and never a token, password or email. Today's login is the
 ``default`` account: it is not in the file, and keeps the identity it always had (None, or its API key's hash).
@@ -33,13 +33,13 @@ from difflib import get_close_matches
 from pathlib import Path
 from typing import Any, ClassVar
 
-from .errors import AccountDisabled, AccountsUnreadable, ConfigError, TransportError, UnknownAccount, WrongLogin
+from .errors import AccountDisabled, AccountsUnreadable, ConfigError, SameLogin, TransportError, UnknownAccount, WrongLogin
 from .settings import config_dir, get_settings
 
 __all__ = [
     "DEFAULT", "BROWSER", "CODE", "BrowserAccount", "CodeAccount", "Group", "Accounts", "accounts_path", "account_dir",
     "made_for", "is_account_id", "new_id", "load", "load_groups", "unreadable", "BUSY_WAITS", "save", "changing", "configured", "known_login", "verified",
-    "mark_unverified", "check_login", "note_default_login", "logins_version",
+    "mark_unverified", "check_login", "note_default_login", "logins_version", "same_as",
 ]
 
 log = logging.getLogger(__name__)
@@ -157,7 +157,8 @@ class Accounts:
         if account is None:
             raise UnknownAccount(f"no account {name.strip()[:60]!r}; `qwen-proxy accounts list` shows them")
         if not account.enabled:
-            raise AccountDisabled(f"account {account.label} is disabled; `qwen-proxy accounts enable {account.id}`")
+            raise AccountDisabled(f"account {account.label} is disabled; switch it on on the dashboard's Accounts page, or with "
+                                  f"`qwen-proxy accounts enable {account.id}`")
         return account
 
 
@@ -620,6 +621,15 @@ def _fingerprint(account_id: str, email: str) -> str:
     return hashlib.sha256(f"{account_id}\0{email.strip().lower()}".encode()).hexdigest()
 
 
+def same_as(email: str) -> str | None:
+    """The label of the added browser account whose login ``email`` is: the default account is not refused for that."""
+    for account in load().browser:
+        with contextlib.suppress(ConfigError):
+            if known_login(account.id) == _fingerprint(account.id, email):
+                return account.label
+    return None
+
+
 def _login_file(account_id: str) -> Path:
     return account_dir(account_id) / "login.json"
 
@@ -721,7 +731,8 @@ def _check_login(account: Account, email: str) -> None:
         raise WrongLogin(f"account {account.label}: {exc}; its login cannot be checked") from None
     if mine is not None and mine != _fingerprint(account.id, email):
         raise WrongLogin(f"account {account.label} is signed in with a different Qwen login than before. Sign in with "
-                         f"its own again (`qwen-proxy accounts login {account.id}`), or add another account for this one")
+                         f"its own again (on the dashboard's Accounts page, or `qwen-proxy accounts login {account.id}`), or add another "
+                         "account for this one")
     try:
         known = load()
     except ConfigError as exc:
@@ -736,8 +747,9 @@ def _check_login(account: Account, email: str) -> None:
             continue
         if taken == _fingerprint(other, email):
             named = known.find(other)
-            raise WrongLogin(f"account {account.label} is signed in with the same Qwen login as "
-                             f"{named.label if named else 'the default account'}; every account needs a login of its own")
+            whose = named.label if named else "the default account"
+            raise SameLogin(f"account {account.label} is signed in with the same Qwen login as {whose}; every account needs a "
+                            "login of its own", other=whose)
     if account.kind == CODE and account.browser is not None:
         try:
             linked = known_login(account.browser)
@@ -745,7 +757,8 @@ def _check_login(account: Account, email: str) -> None:
             raise WrongLogin(f"account {account.label} cannot be compared with its linked browser account: {exc}") from None
         if linked is not None and linked != _fingerprint(account.browser, email):
             raise WrongLogin(f"account {account.label} is signed in with a different Qwen login than its linked "
-                             "browser account; remove the one with the wrong login and add it again")
+                             "browser account; remove the one with the wrong login and add it again",
+                             other=next((b.label for b in known.browser if b.id == account.browser), None))
     for code in known.code if account.kind == BROWSER else ():
         if code.browser != account.id:
             continue
@@ -756,7 +769,7 @@ def _check_login(account: Account, email: str) -> None:
             continue
         if linked is not None and linked != _fingerprint(code.id, email):
             raise WrongLogin(f"account {account.label} is signed in with a different Qwen login than the linked Qwen "
-                             f"Code account {code.label}; remove the one with the wrong login and add it again")
+                             f"Code account {code.label}; remove the one with the wrong login and add it again", other=code.label)
     if mine is None or unverified:
         try:
             _keep_login(account.id, _fingerprint(account.id, email))

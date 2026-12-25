@@ -360,7 +360,7 @@ test("groups, order, projects, the linked login and Qwen's own weekly figure are
   assert.equal(named(panel, "Rename default"), undefined, "the default login is not in accounts.json");
   assert.match(panel.querySelector(".server").textContent, /Your first login, always on/);
   assert.match(text, /get past limits may break Qwen's terms/);
-  named(panel, "Change it or switch it off in Settings").click();
+  named(panel, "When it moves").click();
   assert.deepEqual(opened, ["QWEN_PROXY_ROTATE"]);
 });
 
@@ -378,7 +378,7 @@ test("moving is on by default, and says that nothing moves while no group has a 
   }
   const no = { ...three(), rotation: { on: false, captcha: "never", events: ["chat_limit"] } };
   const { panel } = await page(t, no);
-  assert.match(panel.querySelector(".rotation-line").textContent, /off.*A turn that meets a limit fails there.*Change it in Settings/);
+  assert.match(panel.querySelector(".rotation-line").textContent, /off.*A turn that meets a limit fails there.*When it moves/);
 });
 
 test("sign-in and removal give the exact command", async (t) => {

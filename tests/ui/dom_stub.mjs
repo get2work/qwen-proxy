@@ -376,6 +376,7 @@ class ElementNode extends NodeBase {
 
   showModal() {
     this.open = true;
+    this.setAttribute("open", ""); // for dialog[open]
   }
 
   // <canvas>, for image thumbnails.
@@ -389,6 +390,7 @@ class ElementNode extends NodeBase {
 
   close() {
     this.open = false;
+    this.removeAttribute("open");
     this.dispatchEvent(new Event("close"));
   }
 }
