@@ -16,6 +16,7 @@ export function offlineHelp() {
         el("li", {}, el("strong", { text: "Is WireGuard on, on this device?" }), " Without it this page cannot reach the computer."),
         el("li", { text: "Is the computer with qwen-proxy awake and online?" }),
         el("li", { text: `If both are, ${start} From here you can do that through Jump Desktop.` })),
+    el("p", { text: "If it won't start, choose Show Window to read the reason under the status. If an update is in progress, leave the app open and wait." }),
     el("details", { class: "fold" }, el("summary", { text: "No icon there?" }),
       el("p", {}, "Open Qwen Proxy from Finder or the Start menu. Without the app, start it in a terminal with ", el("code", { class: "mono", text: "qwen-proxy" }), ".")));
 }

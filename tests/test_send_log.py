@@ -22,7 +22,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from account_fakes import CODE_A, ID_A, ID_B, longest_stall
+from account_fakes import CODE_A, ID_A, ID_B, local, longest_stall
 from code_fakes import TOOL_EVENTS, answer_events, json_of, sse_bytes, stream_of
 from fakes import Call
 from qwen_proxy import captcha, cli, send_log, settings as settings_mod
@@ -960,15 +960,18 @@ def test_a_process_killed_in_the_middle_of_a_write_leaves_the_rows_before_it(tmp
 @pytest.mark.parametrize("lock", ["IMMEDIATE", "EXCLUSIVE"])
 async def test_a_locked_file_never_holds_up_a_request(lock, caplog):
     backend = QwenClient(FakeQwen(qwen_sse("one"), qwen_sse("two", rid="r2")))
-    assert (await post(backend, {"messages": HI})).status_code == 200
-    await asyncio.to_thread(SENDS.flush)
-    with closing(sqlite3.connect(SENDS.path, isolation_level=None)) as other:
-        other.execute(f"BEGIN {lock}")
-        began = time.monotonic()
-        worst, answer = await longest_stall(post(backend, {"messages": [{"role": "user", "content": "again"}]}))
-        assert answer.status_code == 200 and time.monotonic() - began < 2 and worst < 0.5
-        await asyncio.sleep(0.1)
-        other.execute("COMMIT")
+    app = create_app(backend_factory=lambda: backend)
+    async with local(app) as client:
+        assert (await client.post(CHAT, json={"messages": HI})).status_code == 200
+        await asyncio.to_thread(SENDS.flush)
+        body = {"messages": [{"role": "user", "content": "again"}]}
+        with closing(sqlite3.connect(SENDS.path, isolation_level=None)) as other:
+            other.execute(f"BEGIN {lock}")
+            began = time.monotonic()
+            worst, answer = await longest_stall(client.post(CHAT, json=body))
+            assert answer.status_code == 200 and time.monotonic() - began < 2 and worst < 0.5
+            await asyncio.sleep(0.1)
+            other.execute("COMMIT")
     assert len(await asyncio.to_thread(rows)) == 2 and warnings(caplog) == []
 
 

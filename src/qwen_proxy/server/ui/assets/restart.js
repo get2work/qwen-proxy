@@ -18,7 +18,7 @@ const REFUSED_MS = 15000;
 const ICON_SAYS = "Look at the Qwen Proxy icon (menu bar on a Mac, notification area on Windows): it says why. Start there tries again.";
 
 /** The server's sentence with its address as a link. */
-function withLink({ url, message }) {
+export function withLink({ url, message }) {
   const at = /^https?:\/\//.test(url ?? "") ? message.indexOf(url) : -1;
   return at < 0 ? [message] : [message.slice(0, at), el("a", { href: url, text: url }), message.slice(at + url.length)];
 }
@@ -49,9 +49,9 @@ function lossText(names, lead) {
 
 /**
  * `unsaved`: one question per place, each giving the names (or one, or nothing) of what a reload of the page would lose.
- * `cleaning()`: whether this page is deleting old chats.
+ * `cleaning()`, `retitling()`, `checking()`: work this page knows of that GET /control does not list.
  */
-export function createRestart(slot, { openSettings, unsaved, cleaning }) {
+export function createRestart(slot, { openSettings, unsaved, cleaning, retitling = () => false, checking = () => false, onReturn = () => false }) {
   let data = null; // GET /control
   let absent = false; // an older server
   let reads = 0;
@@ -60,6 +60,7 @@ export function createRestart(slot, { openSettings, unsaved, cleaning }) {
   let after = null;
   let agreed = [];
   let asking = false;
+  let installing = false;
   let question = null;
   let said = "";
   let unreached = false; // `said` is that nothing answered, which the next answer ends
@@ -98,7 +99,7 @@ export function createRestart(slot, { openSettings, unsaved, cleaning }) {
 
   const waitingKey = () => JSON.stringify(data?.waiting ?? []);
   const under = () => phase === "waiting" || phase === "lost";
-  const possible = () => !phase && Boolean(data?.restart.possible);
+  const possible = () => !phase && !installing && Boolean(data?.restart.possible);
   // One tab that fails must not take the restart away, nor the answers of the others.
   const answer = (question, otherwise) => {
     try {
@@ -109,6 +110,9 @@ export function createRestart(slot, { openSettings, unsaved, cleaning }) {
     }
   };
   const lost = () => [...new Set(unsaved.flatMap((question) => answer(question, UNKNOWN) || []))];
+
+  // Two different edits can have the same name, for example both on the local model form.
+  document.addEventListener("input", () => { if (under()) agreed = []; });
 
   // ---- drawing ----
 
@@ -161,7 +165,7 @@ export function createRestart(slot, { openSettings, unsaved, cleaning }) {
     const can = possible();
     const waiting = data?.waiting ?? [];
     const rows = data?.put_back ?? [];
-    const named = !phase && waiting.length > 0 && (can || dismissed !== waitingKey());
+    const named = !phase && !installing && waiting.length > 0 && (can || dismissed !== waitingKey());
     const note = can ? said : data?.restart.message ?? "";
     setText(barTitle, waiting.length === 1 ? "1 change waits for a restart" : `${waiting.length} changes wait for a restart`);
     setText(barLabels, `: ${waiting.map((row) => row.label).join(", ")}`);
@@ -185,6 +189,7 @@ export function createRestart(slot, { openSettings, unsaved, cleaning }) {
   // ---- reading ----
 
   function take(fresh) {
+    if (installing) return;
     if (!fresh.id || !fresh.restart) {
       absent = true;
       data = null;
@@ -200,7 +205,7 @@ export function createRestart(slot, { openSettings, unsaved, cleaning }) {
 
   /** Part of the page's heartbeat, and once after a setting is saved. */
   async function read() {
-    if (absent || under()) return;
+    if (absent || installing || under()) return;
     const own = ++reads;
     try {
       const fresh = await get("/control");
@@ -260,7 +265,8 @@ export function createRestart(slot, { openSettings, unsaved, cleaning }) {
       return;
     }
     looking.stop();
-    if (lost().every((name) => agreed.includes(name))) location.reload();
+    // A check can finish again under the same label while the server is going away.
+    if (!answer(onReturn, true) && lost().every((name) => agreed.includes(name))) location.reload();
     else {
       phase = "back";
       take(fresh);
@@ -293,7 +299,7 @@ export function createRestart(slot, { openSettings, unsaved, cleaning }) {
   }
 
   async function ask() {
-    if (asking || phase || !data) return;
+    if (asking || phase || installing || !data) return;
     asking = true;
     const known = data.id;
     try {
@@ -314,6 +320,14 @@ export function createRestart(slot, { openSettings, unsaved, cleaning }) {
     show();
   }
 
+  function interruptions(unknown = true) {
+    return [
+      answer(cleaning, unknown) ? "Old chats are being deleted. That stops, and the ones not deleted yet stay." : null,
+      answer(retitling, unknown) ? "Chats are being renamed. Restarting can interrupt this and lose the results. Check titles at Qwen before trying again." : null,
+      answer(checking, unknown) ? "A live check may still be running. Restarting stops it. See Live check on the Overview." : null,
+    ].filter(Boolean);
+  }
+
   /** Asks first when it costs something. */
   function confirm() {
     const running = data.running_requests;
@@ -321,7 +335,7 @@ export function createRestart(slot, { openSettings, unsaved, cleaning }) {
       running > 1 ? `${running} replies are running. They have 2 seconds, then they are cut off.`
         : running ? "1 reply is running. It has 2 seconds, then it is cut off." : null,
       signInCost(data.signing_in),
-      answer(cleaning, false) ? "Old chats are being deleted. That stops, and the ones not deleted yet stay." : null,
+      ...interruptions(false),
       data.after && (data.after.moves || !data.after.url) ? data.after.message : null,
       ...lossText(lost(), "The page reloads. Not saved yet, and lost then:"),
     ].filter(Boolean);
@@ -335,7 +349,7 @@ export function createRestart(slot, { openSettings, unsaved, cleaning }) {
       const cancel = el("button", { class: "btn", type: "button", text: "Cancel", onclick: () => dlg.close() });
       const go = el("button", { class: "btn btn-primary", type: "button", text: "Restart now", onclick() {
         dlg.close();
-        if (!phase) send();
+        if (possible()) send();
       } });
       return { body: costs.map((text) => el("p", { class: "restart-cost", text })), actions: [cancel, go], focus: cancel };
     });
@@ -359,7 +373,16 @@ export function createRestart(slot, { openSettings, unsaved, cleaning }) {
   }
 
   return {
-    read, ask, under, possible,
+    read, ask, under, possible, onReturn,
+    replacing: () => installing || Boolean(phase),
+    busy: () => Boolean(phase || asking || question?.dialog.open),
+    installing(value) {
+      installing = value;
+      reads++;
+      draw();
+    },
+    interruptions,
+    losses: () => lossText(lost(), "Lost on reload:").join(" "),
     overview: [el("span", { class: "spacer" }), overviewButton, overviewNote],
     onChange: (listener) => listeners.add(listener),
   };

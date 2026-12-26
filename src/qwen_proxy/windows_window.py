@@ -106,6 +106,8 @@ class WindowsWindow:
             self.buttons[action].grid(row=0, column=i + 2, padx=(px(6), 0))
         self.message = self._text(server, color=_MUTED)
         self.message.grid(row=1, column=1, columnspan=4, sticky="w", pady=(px(4), 0))
+        self.crash = self._text(server, color=_MUTED)
+        self.crash.grid(row=2, column=1, columnspan=4, sticky="w", pady=(px(4), 0))
 
         connections = self._panel()
         connections.columnconfigure(1, weight=1)
@@ -227,6 +229,12 @@ class WindowsWindow:
         else:
             self.message.configure(text="")
             self.message.grid_remove()
+        crash = getattr(view, "crash", "")
+        if crash:
+            self.crash.configure(text="Last app error: " + crash)
+            self.crash.grid()
+        else:
+            self.crash.grid_remove()
         self.feedback.configure(text="")
         if any(key.startswith(_WG) for key, _ in view.links):
             self.network.grid()

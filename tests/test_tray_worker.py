@@ -185,7 +185,6 @@ def bind_error(code, *, port=8156, wireguard=False):
 @pytest.mark.parametrize("code,wireguard,reply", [
     (errno.EADDRINUSE, False, {"error": "port", "port": 8156}),
     (errno.EADDRINUSE, True, {"error": "wireguard_port", "port": 8156}),
-    (errno.EADDRNOTAVAIL, True, {"error": "tunnel", "address": "10.77.0.5"}),
     (errno.EACCES, False, {"error": "permission", "port": 8156}),
     (errno.EPERM, True, {"error": "permission", "port": 8156}),
     (errno.EADDRNOTAVAIL, False, {"error": "crash_logged", "type": "OSError"}),

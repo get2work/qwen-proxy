@@ -14,7 +14,8 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from account_fakes import local
+from account_fakes import LoginChrome, local
+from fakes import FAKE_OWNER
 from qwen_proxy import chats
 from qwen_proxy.chat_cache import CACHE
 from qwen_proxy.chat_log import CHATS, ChatRecord
@@ -23,7 +24,7 @@ from qwen_proxy.contracts import ChatRequest
 from qwen_proxy.http_transport import HttpTransport
 from qwen_proxy.server.app import create_app
 from qwen_proxy.settings import Settings, set_settings
-from test_b_browser import CHALLENGE, Resp, chrome, quiet_captcha, transport  # noqa: F401 (fixtures)
+from test_b_browser import CHALLENGE, Resp, quiet_captcha, transport  # noqa: F401 (fixtures)
 from test_fix_chats_delete_all import no_waf
 from test_integration_chat import FakeQwen, qwen_sse
 
@@ -41,11 +42,18 @@ def fresh(monkeypatch):
     CACHE.clear()
 
 
+@pytest.fixture
+async def chrome():
+    async with LoginChrome("someone") as fake:
+        fake.add_tab("https://chat.qwen.ai/")
+        yield fake
+
+
 def record(count: int, age: float = OLD) -> list[str]:
     ids = [str(uuid.uuid4()) for _ in range(count)]
     for chat_id in ids:
         at = time.time() - age
-        CHATS.add(ChatRecord(chat_id, None, None, None, "t", "qwen4-max", at, at))
+        CHATS.add(ChatRecord(chat_id, None, None, None, "t", "qwen4-max", at, at, owner=FAKE_OWNER))
     return ids
 
 
@@ -113,12 +121,12 @@ async def test_a_batch_parked_behind_a_captcha_is_taken_back_before_the_captcha_
     assert left() == {ids[1]}
 
 
-async def test_without_the_field_a_parked_batch_is_not_sent_twice(chrome, transport):  # noqa: F811
+async def test_even_without_the_field_a_parked_batch_is_taken_back_before_checking_the_login_again(chrome, transport):  # noqa: F811
     ids, tab = record(2), chrome.tab()
     chrome.routes[BATCH] = Resp(text=json.dumps(OK), parked=True)
     tab.captcha, tab.solve_after = "puzzle", 6
     assert await prune(QwenClient(transport), ids) == {"deleted": 2, "gone": 0, "failed": 0, "errors": []}
-    assert batches(tab) == [ids] and tab.aborted == []
+    assert batches(tab) == [ids, ids] and len(tab.aborted) == 1
 
 
 async def test_a_wait_before_the_first_send_counts_too(chrome, transport, monkeypatch):  # noqa: F811

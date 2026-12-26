@@ -30,6 +30,7 @@ OFF = {
 class Worker:
     def __init__(self):
         self.version = "0.4.1"
+        self.step = None
         self.started = asyncio.Event()
         self.ready = asyncio.Event()
         self.generating = asyncio.Event()

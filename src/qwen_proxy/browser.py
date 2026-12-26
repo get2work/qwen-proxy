@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import itertools
 import json
 import logging
@@ -71,6 +72,7 @@ from .errors import (
     AccountNotSignedIn,
     AuthError,
     CaptchaRequired,
+    ChromeNotRunning,
     ConnectionLost,
     InvalidRequest,
     KeyExpired,
@@ -82,12 +84,13 @@ from .errors import (
     UpstreamRejected,
     UpstreamTimeout,
     WafBlocked,
+    WrongLogin,
 )
-from .relogin import relogin, remember, whose_login
+from .relogin import relogin, remember, tagged_login, whose_login
 from .settings import Settings, get_settings
 from .sse import quota_in
 
-__all__ = ["BrowserTransport", "REFRESH_URL"]
+__all__ = ["BrowserTransport", "REFRESH_URL", "RUNNING_ONLY"]
 
 log = logging.getLogger(__name__)
 
@@ -97,7 +100,7 @@ _REFRESH_PARAM = "qwen_proxy_refresh"
 _FE_VERSION = "0.3.65"
 _HEAD = 800
 # An open tab keeps its helper across proxy restarts; a new version makes it re-install.
-_HELPER_VERSION = 3
+_HELPER_VERSION = 4
 # What Chrome answers when an evaluate races a navigation.
 _NAVIGATION_ERRORS = ("navigated or closed", "context was destroyed", "Cannot find context")
 _RELOGIN = "open the browser window of qwen-proxy and log in to chat.qwen.ai again"
@@ -112,21 +115,36 @@ _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
 
 T = TypeVar("T")
 
+# Deleting recorded chats must neither start a Chrome nor log back in, even after a wait.
+RUNNING_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar("running_only", default=False)
+
 _HELPER_JS = r"""(() => {
   const S = {};
+  let marked, tag;
+  const loginTag = t => {
+    if (marked !== t) { marked = t; tag = crypto.randomUUID(); }
+    return t ? tag : null;
+  };
   const b64 = (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
   const unb64 = (t) => Uint8Array.from(atob(t), (c) => c.charCodeAt(0));
   const ops = {
     ready: () => document.readyState === 'complete' && typeof fetch === 'function',
     logged_in: () => !!localStorage.getItem('token'),
     token: () => localStorage.getItem('token'),
+    login_tag: (a) => {
+      const t = localStorage.getItem('token');
+      return a.matches && !a.matches(t) ? null : loginTag(t);
+    },
     set_token: (a) => { localStorage.setItem('token', a.token); return true; },
     version: () => { const m = document.documentElement.outerHTML.match(/qwen-chat-fe\/([\d.]+)\//); return m ? m[1] : null; },
     scroll: (a) => { window.scrollBy(0, a.dy); return true; },
     start: (a) => {
+      const t = a.local_token && localStorage.getItem('token');
+      const same = !a.owner_tag || loginTag(t) === a.owner_tag;
+      if (a.require_owner && (!a.owner_tag || !same)) return false;
       const st = S[a.id] = {done: false, status: 0, ct: '', text: '', err: null, bufs: [], headers: {}, body: null, ctl: new AbortController()};
       const h = Object.assign({}, a.headers || {});
-      if (a.local_token) { const t = localStorage.getItem('token'); if (t) h['Authorization'] = 'Bearer ' + t; }
+      if (t) h['Authorization'] = 'Bearer ' + t;
       if (a.refresh) { h['Timezone'] = new Date().toString().replace(/\s*\(.*\)\s*$/, ''); h['x-request-origin'] = location.origin; }
       const init = {method: a.method, headers: h, credentials: a.credentials || 'include', signal: st.ctl.signal};
       if (a.redirect) init.redirect = a.redirect;
@@ -153,7 +171,7 @@ _HELPER_JS = r"""(() => {
         } catch (e) { st.err = st.big ? 'too_large' : st.ctl.signal.aborted ? 'aborted' : String((e && e.message) || e); }
         st.done = true;
       })();
-      return true;
+      return same;
     },
     poll: (a) => { const st = S[a.id]; if (!st) return null;
       return st.done ? {done: true, status: st.status, ct: st.ct, text: st.text, err: st.err, headers: st.headers, body: st.body} : {done: false, status: st.status}; },
@@ -348,6 +366,8 @@ class BrowserTransport:
         self._who: tuple[str, str] | None = None         # (the tab's token, the email Qwen said it is)
         self._checked: tuple[str, int] | None = None     # (token, accounts.logins_version()) that passed the check
         self._who_lock = asyncio.Lock()
+        self._last_owner: tuple[str, str] | None = None  # tab tag, login fingerprint
+        self.deleting: contextvars.ContextVar[str | None] = contextvars.ContextVar("deleting", default=None)
         self._page: CDPPage | None = None
         self._proc: Any = None
         self._lock = asyncio.Lock()
@@ -429,6 +449,8 @@ class BrowserTransport:
             launched = info is None
             if launched and self._closed:  # by the shutdown: nobody would end this Chrome
                 raise TransportError("the proxy's browser connection is closed")
+            if launched and RUNNING_ONLY.get():
+                raise ChromeNotRunning(f"the Chrome of account {self.account.label} is not running")
             if launched:
                 log.info("no browser on DevTools port %s; launching one", self.port)
                 self._stop_process()
@@ -461,7 +483,7 @@ class BrowserTransport:
                 raise
             self._page = page
             if not self._closed and (self._activity is None or self._activity.done()):
-                self._activity = asyncio.ensure_future(self._keep_active())
+                self._activity = contextvars.Context().run(asyncio.ensure_future, self._keep_active())
             return page
 
     async def focus(self) -> bool:
@@ -767,7 +789,7 @@ class BrowserTransport:
 
     async def _run_request(
         self, page: CDPPage, args: dict[str, Any], *, timeout: float, captcha: bool = True, rid: str | None = None,
-        before_send: Callable[[], None] | None = None,
+        before_send: Callable[[], Awaitable[None] | None] | None = None,
     ) -> dict[str, Any]:
         """Start an in-page fetch and poll until it completes; the page entry is always removed."""
         rid = rid or self._new_id()
@@ -809,7 +831,9 @@ class BrowserTransport:
             with contextlib.suppress(Exception):
                 await self._call(page, "drop" if done else "abort", {"id": rid}, timeout=5)
 
-    async def _start(self, page: CDPPage, args: dict[str, Any], before_send: Callable[[], None] | None = None) -> None:
+    async def _start(self, page: CDPPage, args: dict[str, Any], before_send: Callable[[], Awaitable[None] | None] | None = None) -> None:
+        from .chat_log import CREATOR, OWNER_WAIT
+
         # Every in-page request starts here, so the destructive-call guard cannot be bypassed.
         body = base64.b64decode(args["body_b64"]) if "body_b64" in args else args.get("body")
         url = str(request_url(args["method"], args["url"], body=body))
@@ -821,9 +845,66 @@ class BrowserTransport:
             self._note_tab(url)
             await self._pace()
             await look_again(page)
+
+        expected = self.deleting.get()
+        creating = args.get("local_token") and url == QWEN_BASE_URL + "/api/v2/chats/new"
+        if expected:
+            owner, tag = await self._chat_owner(page)
+            if owner != expected:
+                raise WrongLogin("this is not the Qwen login that created the chat")
+            self.account.check_usable()
+            args.update(owner_tag=tag, require_owner=True)
+        elif creating:
+            CREATOR.set(None)
+            with contextlib.suppress(Exception):  # unknown ownership never refuses an ordinary turn
+                owner, tag = await asyncio.wait_for(self._chat_owner(page), OWNER_WAIT)
+                args.update(owner_tag=tag)
+                CREATOR.set(owner)
         if before_send is not None:
-            before_send()
-        await self._call(page, "start", args)
+            guard = before_send()
+            if guard is not None:
+                await guard
+                if expected:
+                    self.account.check_usable()
+        same = await self._call(page, "start", args)
+        if same is not True:
+            if expected:
+                raise WrongLogin("the Qwen login changed before the request could be sent")
+            if creating:
+                CREATOR.set(None)
+
+    async def _chat_owner(self, page: CDPPage) -> tuple[str, str]:
+        """Ask Qwen after the waits. The helper compares the tag again in the same JS call that starts the fetch."""
+        await self._call(page, "login_tag")  # install the helper also after a reload
+        login, tag = await tagged_login(page)
+        self._last_owner = None
+        if login.status == 429:
+            raise RateLimited("Qwen answered 429 checking the login", status=429)
+        if login.state in ("none", "over"):
+            raise AccountNotSignedIn(login.problem)
+        if not login.email or not tag:
+            raise LoginUnchecked(login.problem)
+        owner = accounts._fingerprint(self.account.id or accounts.DEFAULT, login.email)
+        self._last_owner = tag, owner
+        if self.account.id is not None:
+            known = await asyncio.to_thread(accounts.confirmed_login, self.account.id)
+            if not known:
+                raise LoginUnchecked("the account's login has not been confirmed")
+            if known != owner:
+                raise WrongLogin("another Qwen login is signed in in this Chrome")
+        return owner, tag
+
+    async def known_owner(self) -> str | None:
+        """The last confirmed login if still in this tab. Never attach or ask Qwen for a list."""
+        page, last = self._page, self._last_owner
+        if page is not None and not page.closed:
+            with contextlib.suppress(QwenError):
+                if last and await self._call(page, "login_tag", timeout=2) == last[0]:
+                    return last[1]
+                who = self._who
+                if who and await self._call(page, "token", timeout=2) == who[0]:
+                    return accounts._fingerprint(self.account.id or accounts.DEFAULT, who[1])
+        return None
 
     async def _check_block(self, page: CDPPage) -> None:
         """During a captcha hard block nothing goes to Qwen: raise QwenBlocked, unless the tab was reloaded since."""
@@ -1031,14 +1112,14 @@ class BrowserTransport:
 
     async def fetch_json(
         self, path: str, payload: JsonDict | None = None, *, method: HttpMethod = "POST", token: str | None = None,
-        before_send: Callable[[], None] | None = None,
+        before_send: Callable[[], Awaitable[None] | None] | None = None,
     ) -> JsonDict:
         refuse_destructive(method, path, payload if method != "GET" else None)
         op = lambda: self._fetch_json(path, payload, method, token, before_send)  # noqa: E731
         return await (self._retry_once(op) if method == "GET" else op())
 
     async def _fetch_json(self, path: str, payload: JsonDict | None, method: HttpMethod, token: str | None,
-                          before_send: Callable[[], None] | None = None) -> JsonDict:
+                          before_send: Callable[[], Awaitable[None] | None] | None = None) -> JsonDict:
         page = await self._ensure()
         args: dict[str, Any] = {
             "url": self._url(path), "method": method, "mode": "json", "local_token": token is None,
@@ -1049,7 +1130,7 @@ class BrowserTransport:
             args["redirect"] = "error"  # none may carry the token to another host
         challenged = reloaded = False
         while True:
-            if token is None:
+            if token is None and not RUNNING_ONLY.get():
                 await self._check_login(page)
             args["headers"] = self._headers(token, path)
             try:

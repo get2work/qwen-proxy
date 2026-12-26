@@ -124,11 +124,12 @@ test("the restart in the page", async (t) => {
   });
 
   await t.test("a cleanup of old chats under way is named", async () => {
-    responses["chats?older_than=14d"] = { chats: [{ id: "c1", title: "Old", prunable: true }] };
+    const old = { accounts: [{ id: "default", label: "default", chats: 1 }], chats: [{ id: "c1", account: "default", title: "Old", prunable: true }] };
+    responses["chats?account=all"] = old;
     await visit("#chats");
     const panel = document.getElementById("panel-chats");
     const days = panel.querySelectorAll("input").find((node) => node.getAttribute("aria-label") === "Unused for this many days");
-    responses[`chats?older_than=${days.value}d`] = responses["chats?older_than=14d"];
+    for (const id of ["all", "default"]) responses[`chats?older_than=${days.value}d&account=${id}`] = old;
     days.dispatchEvent(new Event("input"));
     await seconds(2);
     panel.querySelector(".clean .btn-danger").click();

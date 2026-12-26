@@ -122,6 +122,10 @@ async function write(method, path, body, options) {
     return await send(path, { ...options, method, body });
   } catch (error) {
     if (error instanceof ApiError && error.status === 403 && error.code === "bad_ui_token") {
+      if (options.retryToken === false) {
+        token = null;
+        throw error;
+      }
       await session(true);
       return send(path, { ...options, method, body });
     }

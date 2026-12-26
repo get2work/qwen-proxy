@@ -72,6 +72,7 @@ __all__ = [
     "WrongLogin",
     "SameLogin",
     "AccountNotSignedIn",
+    "ChromeNotRunning",
     "LoginUnchecked",
     "ConversationTooLong",
     "AccountsUnreadable",
@@ -349,6 +350,13 @@ class AccountNotSignedIn(AccountError, AuthError):
     http_status = 401
     error_type = "authentication_error"
     code = "account_not_signed_in"
+
+
+class ChromeNotRunning(AccountError):
+    """The account's Chrome does not run, and what was asked is not worth starting it (``browser.RUNNING_ONLY``)."""
+
+    http_status = 503
+    error_type = "server_error"
 
 
 class LoginUnchecked(AccountError):

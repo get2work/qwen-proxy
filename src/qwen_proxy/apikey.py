@@ -215,7 +215,7 @@ class KeyStore:
         exp = jwt_expiry(pair.access)
         return exp is not None and exp - self._clock() <= margin
 
-    async def access_token(self, key: str, transport: Transport, *, force_refresh: bool = False) -> TokenPair:
+    async def access_token(self, key: str, transport: Transport, *, force_refresh: bool = False, ahead: bool = True) -> TokenPair:
         """The current pair for ``key``, refreshed through ``transport`` when due.
 
         Raises AuthError for a key that does not parse, and KeyExpired when a
@@ -226,7 +226,7 @@ class KeyStore:
         entry = self._entry(key)
         seen = entry.pair
         if not force_refresh and not self._expiring(seen):
-            if self._expiring(seen, EARLY_REFRESH):
+            if ahead and self._expiring(seen, EARLY_REFRESH):
                 self._refresh_later(key, entry, transport)
             return seen
         return await self._refresh(key, entry, seen, transport, force_refresh)

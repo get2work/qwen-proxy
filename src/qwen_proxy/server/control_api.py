@@ -22,7 +22,8 @@ from .. import ending, restarting
 from ..errors import ConfigError, QwenError
 from ..settings import (SETTINGS, SPECS_BY_KEY, Settings, SettingSpec, config_file_path, format_value, get_settings,
                         parse_value)
-from ..wireguard import interface, trusted
+from ..tunnel import has_address
+from ..wireguard import cut_off, interface, trusted
 from . import eventlog
 
 __all__ = ["add_routes", "may_restart"]
@@ -85,11 +86,11 @@ def _waiting(settings: Settings) -> list[tuple[SettingSpec, str, str | None]]:
     """The settings a restart brings in: the spec, ``pending`` as the settings page has it, and what config.env holds. One that
     a flag, the environment or a .env file sets does not change with a restart."""
     from ..settings_store import stored_values
-    from .dashboard import _pending
+    from .dashboard import UNUSED, _pending
 
     stored = stored_values(settings.config_path or config_file_path())
     rows = [(spec, _pending(spec, settings, stored), stored.get(spec.key)) for spec in SETTINGS
-            if settings.source_of(spec.key) not in ("flag", "env", ".env")]
+            if spec.key not in UNUSED and settings.winning_source(spec.key) not in ("flag", "env", ".env")]
     return [(spec, pending, raw) for spec, pending, raw in rows if pending is not None]
 
 
@@ -115,7 +116,7 @@ def _after(request: Request, settings: Settings, waiting: Sequence[tuple[Setting
             return now
 
     here = urlsplit(f"http://{request.headers.get('host', '')}")
-    host, port = here.hostname or "127.0.0.1", value("QWEN_PORT")
+    host, port, missing = here.hostname or "127.0.0.1", value("QWEN_PORT"), ""
     if not value("QWEN_PROXY_UI"):
         return {"url": None, "moves": True, "message": "The saved settings switch the dashboard off (QWEN_PROXY_UI), so this "
                                                        "page does not come back after a restart."}
@@ -127,7 +128,11 @@ def _after(request: Request, settings: Settings, waiting: Sequence[tuple[Setting
         if tunnel is None:
             return {"url": None, "moves": True, "message": "The saved settings switch the WireGuard address off, so this device "
                                                            "cannot open the dashboard after a restart."}
+        if warning := cut_off(request.scope, tunnel):
+            return {"url": None, "moves": True, "message": warning}
         host = str(tunnel.ip)
+        if host != here.hostname and not has_address(host):  # tray_process._cut_off
+            missing = f" This computer does not have that address now; if it is still missing then, {here.hostname} is kept."
     elif "QWEN_HOST" in saved:
         host = value("QWEN_HOST")
     # The app hands the port over in the environment: 0 there means a new one each time.
@@ -137,7 +142,7 @@ def _after(request: Request, settings: Settings, waiting: Sequence[tuple[Setting
     url = f"http://{f'[{host}]' if ':' in host else host}:{port}/ui"
     moves = (host, port) != (here.hostname, here.port or 80)
     return {"url": url, "moves": moves,
-            "message": f"After a restart the dashboard is at {url}. This page cannot go there by itself." if moves else None}
+            "message": f"After a restart the dashboard is at {url}. This page cannot go there by itself.{missing}" if moves else None}
 
 
 def _label(spec: SettingSpec) -> str:
@@ -176,7 +181,10 @@ def _body_of(request: Request) -> dict[str, Any]:
 
 
 def add_routes(router: APIRouter, writes: Sequence[Any]) -> None:
+    from . import desktop_api
     from .dashboard import _body
+
+    desktop_api.add_routes(router, writes)
 
     @router.get("/ui/api/control")
     async def control(request: Request) -> dict[str, Any]:

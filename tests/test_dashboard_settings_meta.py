@@ -57,7 +57,7 @@ def outside(spec) -> list[str]:
 def test_every_setting_has_an_input_and_the_metadata_of_its_kind():
     with serve() as http:
         rows = rows_of(http.get("/ui/api/settings").json())
-    assert set(rows) == {s.key for s in SETTINGS}
+    assert set(rows) == {s.key for s in SETTINGS} - {"QWEN_PROXY_URL"}  # nothing reads that one
     for key, row in rows.items():
         spec = SPECS_BY_KEY[key]
         assert row["input"] in INPUTS, key
@@ -114,7 +114,8 @@ def test_a_number_range_is_what_config_set_and_the_dashboard_accept(spec, capsys
                    for v in outside(spec)]
     assert (row["min"], row["max"], row["unit"]) == (spec.minimum, spec.maximum, spec.unit)
     if row["locked"]:
-        assert all(r.status_code == 403 and r.json()["error"]["code"] == "setting_locked" for r in refused)
+        code = {"expert": "setting_locked", "not_allowed": "not_allowed"}[row["locked_why"]]
+        assert all(r.status_code == 403 and r.json()["error"]["code"] == code for r in refused)
     else:
         assert all(r.status_code == 400 and f"{spec.key}: must be" in r.json()["error"]["message"] for r in refused)
     assert config_file_path().read_text(encoding="utf-8") == stored
@@ -185,7 +186,8 @@ def test_locked_settings_stay_locked():
     assert all(r.status_code == 403 and r.json()["error"]["code"] == "setting_locked" for r in answers.values())
     assert not config_file_path().exists() and before == after
     rows = rows_of(after)
-    assert {key for key, row in rows.items() if row["locked"]} == set(dashboard.LOCKED)
+    assert {key for key, row in rows.items() if row["locked_why"] == "expert"} == dashboard.LOCKED - {"QWEN_PROXY_URL"}
+    assert "Only for experts" in after["locked_note"] and all(row["locked"] == bool(row["locked_why"]) for row in rows.values())
 
 
 # How each list setting is really split: (its parser, two items to join with the row's separator).
@@ -262,7 +264,7 @@ def test_every_setting_sits_in_one_described_group():
     assert {"Login", "Qwen Code", "Captchas", "Chats", "Pacing", "Models", "Server"} <= set(names)
     assert all(g["description"] and g["description"].endswith(".") and g["settings"] for g in groups)
     keys = [row["key"] for g in groups for row in g["settings"]]
-    assert sorted(keys) == sorted(s.key for s in SETTINGS)  # each once
+    assert sorted(keys) == sorted(s.key for s in SETTINGS if s.key != "QWEN_PROXY_URL")  # each once
     code = next(g for g in groups if g["name"] == "Qwen Code")
     assert [row["key"] for row in code["settings"]] == ["QWEN_CODE_MODE", "QWEN_CODE_RESERVE", "QWEN_CODE_MODELS",
                                                        "QWEN_CODE_CACHE", "QWEN_CODE_DEDUPE", "QWEN_CODE_USER_AGENT"]

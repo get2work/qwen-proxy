@@ -1,14 +1,14 @@
 """Checks of a running qwen-proxy with two real Qwen accounts, for the person at its computer (docs/LIVE_TEST.md).
 
-Public API: main, harmless, HARMLESS, OTHER, CHECKS. Started with ``qwen-proxy live-check CHECK`` or
-``python -m qwen_proxy.live_check CHECK``; the server never imports it.
+Public API: main, harmless, HARMLESS, OTHER, CHECKS, TERMS, from_page. Started from the dashboard (server/live_api.py),
+``qwen-proxy live-check CHECK`` or ``python -m qwen_proxy.live_check CHECK``.
 
 It asks the running proxy over HTTP, as any program does, and asks the person before every step that sends something to Qwen. It
 changes no setting itself: it says what to click on the dashboard, looks whether that worked, and has it put back.
 
 **Two texts come out.** The one that is sent to the developers is made of the sentences in this file, filled only with what
 :func:`harmless` lets through: numbers, times and the words in :data:`HARMLESS`. No text from the proxy, Qwen, a page, a path or the
-person can get in, so nothing has to be cleaned. Everything else goes to a second file that is for the person only.
+person can get in, so nothing has to be cleaned. The command also writes a second file that is for the person only.
 
 **Whose login answered** is never taken from the proxy alone: the person looks in the Chrome of each account (``Kit.in_chrome``).
 """
@@ -33,6 +33,7 @@ import threading
 import time
 import zlib
 from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -42,19 +43,19 @@ from urllib.parse import urlsplit
 
 from . import accounts, chrome_process, errors, notify, rotation, updates
 from .cdp import DEFAULT_PORT, CDPPage
-from .chat_log import FLUSH_EVERY, ChatRecord, chats_path
+from .contracts import is_chat_id
 from .errors import ConfigError, QwenError
 from .fallback import MAX_SENDS
 from .models import FALLBACK_MODELS
 from .settings import SETTINGS
 from .settings_store import _write_atomic
 
-__all__ = ["main", "harmless", "HARMLESS", "OTHER", "CHECKS"]
+__all__ = ["main", "harmless", "HARMLESS", "OTHER", "CHECKS", "TERMS", "from_page"]
 
 CHAT = "/v1/chat/completions"
 MODEL = "qwen3.8-max"
 QUICK, OPENS_CHROME, ANSWER = 20, 240, 420  # seconds to wait for the proxy
-MARK = "qwen-proxy live check"  # every message of a person's turn begins with it, so that the chats can be found again
+MARK = "qwen-proxy live check"  # a hint for the person, never proof of which chats are ours
 PROJECT = "live-check"
 PLAN = ("look", "accounts", "side-by-side", "followup")  # what `all` does
 WINDOWS, MAC = sys.platform == "win32", sys.platform == "darwin"
@@ -206,7 +207,8 @@ class Check:
         """For the person's own file and screen only."""
         text = "".join(c if c.isprintable() else " " for c in str(text))[:700]
         self.own.append(f"      {text}")
-        say(f"       (only for you: {text})")
+        if _page.get() is None:
+            say(f"       (only for you: {text})")
 
     @property
     def result(self) -> str:
@@ -222,11 +224,27 @@ class Check:
 # The person
 
 
+# Only the kit's worker talks to the page. Never replace input, stdout or the CLI's answers in the process.
+_page: ContextVar[Any] = ContextVar("live_page", default=None)
+
+
 def say(text: str = "") -> None:
-    print(text, flush=True)
+    if page := _page.get():
+        page.show(text.strip())
+    else:
+        print(text, flush=True)
+
+
+def _pause(seconds: float = 0) -> None:
+    if page := _page.get():
+        page.pause(seconds)
+    elif seconds:
+        time.sleep(seconds)
 
 
 def _typed(prompt: str) -> str | None:
+    if _page.get():
+        raise Stop("this question needs a terminal")
     try:
         return input(prompt).strip().lower()
     except EOFError:
@@ -234,11 +252,17 @@ def _typed(prompt: str) -> str | None:
 
 
 def told(question: str) -> bool | None:
+    if page := _page.get():
+        said = page.ask(question.replace("Enter if", "I cannot say if"), yes="Yes", no="No", unknown="I cannot say")
+        return {"yes": True, "no": False, "unknown": None}[said]
     said = _typed(f"   {question} [y/n, Enter = I cannot say] ")
     return True if said in ("y", "yes") else False if said in ("n", "no") else None
 
 
 def by_hand(what: str) -> bool:
+    if page := _page.get():
+        say(what.replace("press Enter", "continue").replace("After Enter", "After you continue"))
+        return page.ask("Ready?", done="Continue", skip="Skip") == "done"
     say(f"\n   Please do this: {what}")
     said = _typed("   Press Enter when it is done, or type s and Enter to skip it: ")
     return said is not None and said != "s"
@@ -246,8 +270,21 @@ def by_hand(what: str) -> bool:
 
 def allow(what: str, cost: str, most: int) -> None:
     say(f"\n   Next: {what}\n   Cost: {cost}\n   Never more than {most} messages: when Qwen is busy or answers badly, qwen-proxy may ask again by itself.")
-    if _typed("   Go on? [y/N] ") not in ("y", "yes"):
+    if page := _page.get():
+        said = page.ask("Send these messages to Qwen? This can open the accounts' Chrome windows and use their logins.",
+                        yes="Send messages", no="No")
+    else:
+        said = _typed("   Go on? [y/N] ")
+    if said not in ("y", "yes"):
         raise Stop("you said no. Nothing was sent for this step", "no")
+
+
+def _test_lengths(value: str) -> dict[str, str]:
+    return {m.lower(): n for m, n in re.findall(r"(?:^|[;,\n])\s*([a-zA-Z0-9.-]+)\s*=\s*([0-9]+)\s*(?=[;,\n]|$)", value)}
+
+
+def _test_word(word: Any) -> bool:
+    return isinstance(word, str) and re.fullmatch(r"(?:[bdfgklmnprstvz][aeiou]){5}", word) is not None
 
 
 def made_up_word() -> str:
@@ -258,6 +295,10 @@ def made_up_word() -> str:
 
 # ---------------------------------------------------------------------------
 # The proxy
+
+
+def _browser_id(value: Any) -> bool:
+    return value == "default" or accounts.is_account_id(value) and value.startswith("browser-")
 
 
 @dataclass
@@ -368,8 +409,10 @@ class Proxy:
         began = seen = time.monotonic()
         try:
             for call in calls:
+                _pause()
                 call.start()
             while any(call.is_alive() for call in calls):
+                _pause()
                 for call in calls:
                     call.join(0.1)
                 if watch is not None and time.monotonic() - seen >= 4:
@@ -378,6 +421,10 @@ class Proxy:
         except BaseException:
             for call in calls:
                 call.give_up()
+            if _page.get():
+                for call in calls:
+                    if call.is_alive():
+                        call.join()
             raise
         for call in calls:
             if call.failure is not None:
@@ -535,6 +582,8 @@ class Kit:
         self.whose_id: dict[str, str] = {"default": OTHERS}  # account id -> what a result calls it
         self.pids: dict[int, int | None] = {}
         stamp = time.strftime("%Y%m%d-%H%M%S")
+        if _page.get():
+            stamp += f"-{time.time_ns()}"
         self.to_send, self.to_keep = self.out / f"send-this-{stamp}.txt", self.out / f"only-for-you-{stamp}.txt"
         self.state_file = self.out / "only-for-you-state.json"
         self.state: dict[str, Any] = {}
@@ -550,6 +599,14 @@ class Kit:
             raise Stop("the folder for the results, or the kit's own file in it, cannot be used. Another folder can be named with --out",
                        mine=f"{self.state_file}: {exc}") from None
         self.state = found if isinstance(found, dict) else {}
+        if _page.get():
+            if "rule" in self.state and not _test_word(self.state["rule"]):
+                raise Stop("the saved word for the test project is not usable")
+            allowed = {"QWEN_CODE_MODE", "QWEN_CODE_RESERVE", "QWEN_PROJECT_HEADER", "QWEN_PROJECTS_ALLOWED", "QWEN_REUSE_CHATS",
+                       "QWEN_PROXY_CONTEXT_LENGTH", "QWEN_PROXY_HANDOFF", "QWEN_PROXY_ROTATE", "QWEN_PROXY_ROTATE_RESERVE",
+                       "QWEN_PROXY_ROTATE_ORDER", "QWEN_PROXY_ROTATE_RETURN"}
+            if set(self.state.get("settings", {})) - allowed:
+                raise Stop("the saved settings include one these checks never change. Check the live test folder")
 
     def keep(self, **changes: Any) -> None:
         self.state.update(changes)
@@ -656,7 +713,7 @@ class Kit:
         title = "{first}"
         with contextlib.suppress(Stop):
             title = str((self.settings().get("QWEN_PROXY_CHAT_TITLE") or {}).get("value"))
-        say("\n   `qwen-proxy live-check undo` lists the address of every chat that these checks make at Qwen, so that you can delete them." + (
+        say("\n   `qwen-proxy live-check undo` lists the chat addresses returned in test replies for you to review." + (
             f' Their names have "{MARK}" in them.' if "{first}" in title else
             " Your setting QWEN_PROXY_CHAT_TITLE gives them names that do not show where they come from."))
 
@@ -753,8 +810,17 @@ class Kit:
         used = str(data.get("qwen_model") or ask.model or self.model).lower()
         if not ask.code and used != (ask.model or self.model).lower():
             check.note("{who}: a backup model answered, {model}", who=who, model=used)
-        if chat and not ask.code and chat not in [known["id"] for known in self.state.get("chats", [])]:
-            self.keep(chats=[*self.state.get("chats", []), {"id": chat, "account": str(said or "default")}])
+        # Only this request's reply identifies a chat. An old `chats` list mixed replies with title guesses.
+        if not ask.code and is_chat_id(data.get("conversation_id")):
+            account = reply.headers.get("X-Qwen-Account") or data.get("qwen_account")
+            if not account and row.get("chat_id") == chat:
+                account = row.get("account")
+            if not account and ask.account:
+                account = ask.account.name
+            # Rotation can pick a browser outside the pair. Match its id, never a label.
+            if _browser_id(account) and (account in self.whose_id or any(a.get("id") == account for a in self.added())):
+                self.keep(replies={**self.our_chats(), chat: account},
+                          whose={**self.state.get("whose", {}), account: self.whose(account)})
         return Answer(text, chat, str(data.get("parent_id") or ""), str(said), row, call.began, call.ended)
 
     # -- what the person sees -----------------------------------------------------------
@@ -764,13 +830,15 @@ class Kit:
         login in ``account``'s Chrome must have, and must not have."""
         who, other = account.who, TWO if account.number == 1 else ONE
         which = ("the Chrome qwen-proxy has always used" if account.name == "default" else
-                 f"the Chrome that opened when you added {account.label}")
+                 f"the Chrome that opened when you added {who if _page.get() else account.label}")
         say(f"\n   Now look yourself, because only you can see which Qwen login really got the messages.\n"
             f"   Go to {which}: that is the one of {who}. Open the address in a new tab there.\n"
             "   Just say what you see: both y and n can be the right answer.")
         answered = []
         for chats, right in ((there, True), (gone, False)):
             for chat, word in chats:
+                if _page.get() and not is_chat_id(chat):
+                    raise Stop("the test chat address is not usable")
                 say(f"      https://chat.qwen.ai/c/{chat}")
                 inside = f'the word "{word}" in it' if word else "your conversation in it"
                 said = told(f"In the Chrome of {who}: does this address show a chat with {inside}?")
@@ -830,7 +898,8 @@ class Kit:
             todo = {key: value for key, value in todo.items() if not self.same(rows[key], value)}
             if not todo:
                 return True
-            say(f"\n   {why}\n   In your own browser open  {self.proxy.url}/ui#settings  and change these. Press Save where there is such a button:")
+            where = "open Settings in another tab" if _page.get() else f"In your own browser open  {self.proxy.url}/ui#settings"
+            say(f"\n   {why}\n   {where} and change these. Press Save where there is such a button:")
             for key, value in todo.items():
                 row = rows[key]
                 choice = next((c["label"] for c in row.get("choices") or [] if str(c["value"]) == str(value)), None)
@@ -839,6 +908,19 @@ class Kit:
                        "switch it " + ("on" if str(value) == "1" else "off") if row.get("kind") == "bool" else
                        f'choose "{choice}"' if choice else
                        f"it must hold exactly: {', '.join(str(value).split(','))}" if row.get("kind") == "list" else f"type exactly this: {value}")
+                if _page.get() and value not in (None, "") and not unset and not choice and row.get("kind") != "bool":
+                    if key == "QWEN_PROJECTS_ALLOWED":
+                        action = "add" if PROJECT in [p.strip() for p in str(value).split(",")] else "remove"
+                        how = f"{action} {PROJECT} and leave the other projects as they were"
+                    elif key == "QWEN_PROXY_CONTEXT_LENGTH":
+                        # Only the tested model changes; other entries and project names are private.
+                        lengths = _test_lengths(str(value))
+                        current = _test_lengths(str(row.get("value") or ""))
+                        changes = [f"set {m}={lengths[m]}" if m in lengths else f"remove {m}" for m in (MODEL, "qwen4-max")
+                                   if current.get(m) != lengths.get(m)]
+                        how = "; ".join(changes) or "put back the original formatting and order"
+                    elif key != "QWEN_CODE_RESERVE" or not re.fullmatch(r"[0-9]{1,3}", str(value)):
+                        raise Stop("the saved setting is not one the dashboard check can show")
                 say(f'      - card "{row["card"]}", "{row["label"]}" ({key}): {how}')
             if not by_hand("change them now."):
                 return False
@@ -1090,6 +1172,27 @@ class Kit:
         one, two = self.account(1), self.account(2)
         self.ready(one, two)
         port, began, word = self.second_port(), self.started_at(), made_up_word()
+        if page := _page.get():
+            if page.check == "after-restart":
+                self.after_restart(check, one, two, port)
+                return
+            allow("begin a conversation. After you restart qwen-proxy and close account 2's Chrome, start after-restart separately",
+                  "1 message to start, 2 more only if you continue after the restart", MAX_SENDS)
+            first = self.send(check, Ask(remember(word)), watched=(one, two))[0]
+            if first is None:
+                return
+            pair = self.logins()
+            if first.text.strip().upper().rstrip(".") != "OK" or not is_chat_id(first.chat) or not pair:
+                check.unsure("the first reply or the accounts were not as expected, so do not restart for this check")
+                return
+            _pause()
+            at = time.time()
+            self.keep(restart={"server": page.server, "at": at, "pair": pair, "word": word,
+                               "chat": first.chat, "account": first.account})
+            page.restart_saved(at)
+            check.note("first part done. Quit Qwen Proxy, quit account 2's Chrome, then start Qwen Proxy again. Open Live check and "
+                       "choose after-restart with the same accounts within an hour. Nothing is sent again until you agree")
+            return
         allow("a short conversation begins. You restart qwen-proxy and close account 2's Chrome. Then the conversation goes on, and account 2 "
               "is asked once", "3 messages, 2 on account 1 and 1 on account 2", 3 * MAX_SENDS)
         talk = remember(word)
@@ -1112,6 +1215,29 @@ class Kit:
         if not began or self.started_at() == began:
             check.unsure("qwen-proxy was not restarted, so this says nothing")
             return
+        self.finish_restart(check, one, two, port, word, talk, first)
+
+    def after_restart(self, check: Check, one: Account, two: Account, port: int) -> None:
+        saved = self.state.get("restart")
+        if not saved or not saved.get("server") or not 0 <= time.time() - saved.get("at", 0) < 3600:
+            raise Stop("start the restart check first. Its second part is available for one hour")
+        if saved["server"] == _page.get().server:
+            raise Stop("qwen-proxy was not restarted. Quit Qwen Proxy, quit account 2's Chrome and start Qwen Proxy again first")
+        pair = self.logins()
+        if not pair or saved.get("pair") != pair:
+            raise Stop("the accounts or logins have changed since the first part. Start the restart check again")
+        # Never replay text from a file as the model's reply. Only an OK can have got us here.
+        word = saved["word"]
+        if not _test_word(word):
+            raise Stop("the record of the first part is damaged. Start the restart check again")
+        allow("go on with the conversation from before the restart, then ask account 2 once", "2 short messages", 2 * MAX_SENDS)
+        if self.logins() != pair or not 0 <= time.time() - saved["at"] < 3600:
+            raise Stop("the accounts changed or the hour is up. Start the restart check again")
+        self.keep(restart=None)
+        first = Answer("OK", saved["chat"], account=saved["account"])
+        self.finish_restart(check, one, two, port, word, remember(word), first)
+
+    def finish_restart(self, check: Check, one: Account, two: Account, port: int, word: str, talk: list[dict[str, Any]], first: Answer) -> None:
         closed = not answers_on(port)
         second = self.send(check, Ask([*talk, {"role": "assistant", "content": first.text}, user(WHICH_WORD)]), watched=(one, two))[0]
         if second is not None:
@@ -1229,7 +1355,7 @@ class Kit:
             wanted["QWEN_PROXY_HANDOFF"] = "auto"
         check.mine("the decisions: " + ", ".join(f"{room} = {word}" for room, word in facts.items()))
         with self.changed_settings(check, wanted):
-            before, began = self.sends().get(two.name, {}).get(model.lower(), 0), time.time()
+            before = self.sends().get(two.name, {}).get(model.lower(), 0)
             answer = self.send(check, Ask(talk), watched=(one, two))[0]
             if answer is None:
                 return
@@ -1250,25 +1376,11 @@ class Kit:
         check.add("+" if len(kept) >= 9 else "?" if len(kept) >= 7 else "-", "{kept} of {all} decisions from the summarized part were still known",
                   kept=len(kept), all=len(facts))
         self.in_chrome(check, two, [(answer.chat, facts[kept[0]] if kept else "")])
-        written = self.handoffs(two, began)
-        self.keep(chats=[*self.state.get("chats", []), *({"id": i, "account": two.name} for i in written)])
-        say("\n   Still in the Chrome of account 2, look at the chat in which the summary was written" + (":" if written else
-            '. It is named "Handoff summary ...":'))
-        for chat in written:
-            say(f"      https://chat.qwen.ai/c/{chat}")
+        say("\n   Still in the Chrome of account 2, look for the summary of the made-up library move. Check the contents: "
+            "the reply does not name the summary chat, and other conversations can also be called Handoff summary.")
         check.asked(told("Is it there?"), "the chat with the summary is in account 2", "account 2 has no chat with the summary")
         check.asked(told("Read the summary. Does it hold what one needs to go on?"), "the summary is good enough to go on with",
                     "the summary is not good enough to go on with")
-
-    def handoffs(self, account: Account, since: float) -> list[str]:
-        """The chats in which ``account`` wrote summaries just now, from the proxy's record of its chats."""
-        until = time.monotonic() + FLUSH_EVERY + 3
-        while True:
-            found = [r.id for r in recorded() if r.account == account.name and r.created >= since - 1
-                     and (r.title_source or "").startswith("Handoff summary")]
-            if found or time.monotonic() > until:
-                return found
-            time.sleep(0.5)
 
     # -- Qwen Code with two logins ------------------------------------------------------------------
 
@@ -1329,7 +1441,7 @@ class Kit:
             rows = {r["id"]: r.get("weekly_left_pct") for r in self.page()["code"]}
             if all(isinstance(rows.get(name), (int, float)) for name in ids):
                 return [rows[name] for name in ids]
-            time.sleep(self.options.click / 6)
+            _pause(self.options.click / 6)
         return [None for _ in ids]
 
     # -- sound and phone ---------------------------------------------------------------------------------
@@ -1345,7 +1457,13 @@ class Kit:
         if not (rows.get("QWEN_PROXY_NTFY_URL") or {}).get("value"):
             check.note("alerts on the phone are not set up. The README of qwen-proxy says how, under Captchas")
             return
-        if by_hand("in the Terminal run  qwen-proxy notify-test  and look at your phone."):
+        if page := _page.get():
+            sent = page.test_alert()
+            if sent is False:
+                check.bad("the test alert could not be sent. Check phone alerts in Settings")
+        else:
+            sent = by_hand("in the Terminal run  qwen-proxy notify-test  and look at your phone.")
+        if sent:
             check.asked(told('Did your phone show "CAPTCHA test"?'), "the alert reached the phone", "the alert did not reach the phone")
         target, tunnel = rows["QWEN_PROXY_NTFY_TARGET"].get("value"), str(rows["QWEN_PROXY_WIREGUARD"].get("value") or "").partition("/")[0]
         if target != "verify" or not tunnel:
@@ -1355,7 +1473,8 @@ class Kit:
         two = self.account(2)
         say(f"\n   An alert for account 2 opens this address:  http://{tunnel}:{self.proxy.port}/ui#verify/{two.name}")
         if by_hand("open it on your phone, with WireGuard on."):
-            say(f"   It must be about the account {two.label}, not about another one.")
+            say("It must be about account 2, not another one." if _page.get() else
+                f"   It must be about the account {two.label}, not about another one.")
             check.asked(told("Is it the page of account 2?"), "the phone opens the page of the right account",
                         "the phone did not open the page of account 2")
 
@@ -1380,7 +1499,8 @@ class Kit:
             check.note("two accounts met a captcha within 10 minutes, so no request moves because of one now. Limits still move")
         moved = [n for n, row in enumerate(rows) if row.get("moves")]
         worked = [n for n in moved[:10] if self.one_move(check, rows, n)]
-        self.log(check)
+        if _page.get() is None:
+            self.log(check)
         if not known and not moved:
             check.verdict = NOT_RUN
             check.note("no limit, no captcha and no move is on record. Moving at a limit is on: {on}. Just go on working, and start this again "
@@ -1537,11 +1657,12 @@ class Kit:
                                                               "start this check again." if MAC else "")):
             check.unsure("the window test was skipped")
             return
-        time.sleep(self.options.click)
+        _pause(self.options.click)
         start = in_front()
         if start is not None and start not in self.own_chromes():
             check.unsure("your own Chrome was not in front before the window test, so it says nothing")
             return
+        _pause()
         done = on_the_tab(port, lambda page: notify.bring_forward(page, asked=True))
         time.sleep(min(2.0, self.options.click))
         end = in_front()
@@ -1562,12 +1683,13 @@ class Kit:
         end = time.monotonic() + wait
         while (left := end - time.monotonic()) > 0:
             say(f"   ... {left:.0f} seconds left")
-            time.sleep(min(30.0, left))
+            _pause(min(30.0, left))
 
         async def slowest_second(page: CDPPage) -> float:
             """How many ms a timer of 1000 ms takes in the tab, by its clock or by ours, whichever is longer."""
             took = []
             for _ in range(5):
+                _pause()
                 began = time.monotonic()
                 inside = await page.evaluate("new Promise(r=>{const t=performance.now();setTimeout(()=>r(performance.now()-t),1000)})", timeout=90)
                 took += [inside if isinstance(inside, (int, float)) else 0, (time.monotonic() - began) * 1000]
@@ -1608,6 +1730,7 @@ class Kit:
             return count
 
         before = examples()
+        _pause()
         try:
             opened = os.startfile("https://example.com") is None if WINDOWS else ran("open", "https://example.com") is not None  # type: ignore[attr-defined]
         except OSError:
@@ -1615,7 +1738,7 @@ class Kit:
         if not opened:
             check.unsure("the system did not open the link")
             return
-        time.sleep(self.options.click)
+        _pause(self.options.click)
         check.either(examples() <= before, "with your own Chrome closed, a link from another program does not open in a Chrome of the proxy",
                      "with your own Chrome closed, a link from another program opens in a Chrome of the proxy. Close that tab, and keep your own "
                      "Chrome open while you use the proxy")
@@ -1630,31 +1753,35 @@ class Kit:
             check.good("every setting that these checks had changed is as it was")
         self.switched_off(check)
         ours = self.our_chats()
+        if _page.get() and len(ours) > 400:
+            raise Stop("too many test chats to list safely on the page. Review them with the undo command")
+        say("Only addresses from test replies are listed. Older checks, unanswered messages and separate summary chats can be missing. "
+            "Never delete a chat by its title alone.")
         if not ours:
-            check.good("no chat of these checks is left on record")
+            check.good("no chat address from a test reply is left on record")
             return
-        say("\n   These chats at Qwen are from the checks, and nothing else is in this list. Open each one in the Chrome of its account and delete it.\n"
-            f"   Delete the project {PROJECT} there too, in both accounts, if you did the check `move`.")
+        say("\n   Review each chat in the Chrome of its account. Delete it only if you have checked its contents and want nothing in it.\n"
+            f"   If you did `move`, also review the project {PROJECT} in both accounts.")
         for account in dict.fromkeys(ours.values()):
-            who = self.state.get("whose", {}).get(account)
-            say(f"\n   In the Chrome of {who or 'the default account'}:")
+            who = self.state["whose"][account]
+            if who == OTHERS:
+                who = f"{who} ({account})"
+            say(f"\n   In the Chrome of {who}:")
             for chat in (c for c, a in ours.items() if a == account):
                 say(f"      https://chat.qwen.ai/c/{chat}")
         if told(f"Did you delete all {len(ours)} of them?"):
-            self.keep(chats=[], deleted=[*self.state.get("deleted", []), *ours])
+            self.keep(replies={})
             check.good("you deleted the {count} chats of these checks", count=len(ours))
         else:
             check.unsure("{count} chats of these checks are still at Qwen. `qwen-proxy live-check undo` lists them again", count=len(ours))
 
     def our_chats(self) -> dict[str, str]:
-        """Chat id -> account id: what the answers named, and what the proxy recorded for a message that begins with :data:`MARK` (one
-        that was never answered too)."""
-        found = {c["id"]: c["account"] for c in self.state.get("chats", [])}
-        for record in recorded():
-            if MARK in (record.title_source or ""):  # an account that no check used is the default one's API key
-                found.setdefault(record.id, record.account if record.account in self.state.get("whose", {}) else "default")
-        gone = set(self.state.get("deleted", []))
-        return {chat: account for chat, account in found.items() if chat not in gone}
+        """Chat id -> account id from successful test replies only. Unknown records are not deletion candidates."""
+        replies, whose = self.state.get("replies"), self.state.get("whose")
+        if not isinstance(replies, dict) or not isinstance(whose, dict):
+            return {}
+        return {chat: account for chat, account in replies.items() if is_chat_id(chat) and _browser_id(account)
+                and whose.get(account) in (ONE, TWO, OTHERS)}
 
     # -- running and telling ---------------------------------------------------------------------------------------------
 
@@ -1702,18 +1829,23 @@ class Kit:
                                  "`qwen-proxy live-check all` first, with the same --second NAME if you use one")
                 self.save()
         except Stop as exc:
-            say(f"\nCould not start: {exc}")
+            if _page.get():
+                say(exc.text.format(**{name: harmless(value) for name, value in exc.values.items()}))
+            else:
+                say(f"\nCould not start: {exc}")
             return 2
         except KeyboardInterrupt:
             code = 130
             say("\n\nStopped by you.")
             if self.checks:
                 self.checks[-1].verdict = STOPPED
-                self.checks[-1].note("stopped with Ctrl+C. Messages of this check already sent or on their way: {count}", count=self.checks[-1].sent)
+                self.checks[-1].note("stopped. Messages of this check already sent or on their way: {count}" if _page.get() else
+                                     "stopped with Ctrl+C. Messages of this check already sent or on their way: {count}", count=self.checks[-1].sent)
         if self.state.get("settings") and self.checks:
             self.checks[-1].unsure("settings may still be different from before. `qwen-proxy live-check undo` says how to put them back")
         self.save()
-        self.tell()
+        if _page.get() is None:
+            self.tell()
         results = {c.result for c in self.checks}
         return code or (1 if FAILED in results else 0 if results & {PASSED, NOT_PROVEN} else 3)
 
@@ -1733,7 +1865,8 @@ class Kit:
             own += [f"{check.name}: {check.result}", *(f"  {line}" for line in check.own)]
         try:
             _write_atomic(self.to_send, self.text() + "\n")
-            _write_atomic(self.to_keep, "\n".join(own) + "\n")
+            if _page.get() is None:
+                _write_atomic(self.to_keep, "\n".join(own) + "\n")
         except OSError as exc:
             raise Stop("the results cannot be saved. Another folder can be named with --out", mine=f"{self.out}: {exc.strerror}") from None
 
@@ -1763,15 +1896,6 @@ CHECKS: dict[str, tuple[str, bool, Callable[[Kit, Check], None]]] = {
 
 # ---------------------------------------------------------------------------
 # What the checks send and read
-
-
-def recorded() -> list[ChatRecord]:
-    """The proxy's record of the chats it made, only read: moving a damaged file aside is the proxy's own work."""
-    try:
-        rows = json.loads(chats_path().read_text(encoding="utf-8"))["chats"]
-        return [r for r in map(ChatRecord.from_json, rows) if r is not None]
-    except (OSError, ValueError, KeyError, TypeError):
-        return []
 
 
 def data_url(kind: str, data: bytes) -> str:
@@ -1849,6 +1973,25 @@ def parser() -> argparse.ArgumentParser:
             one.add_argument("--click", type=float, default=6.0, metavar="SECONDS", help="how long you have for a click")
     commands.add_parser("all", help=f"{', '.join(PLAN)}: 6 short messages", parents=[shared])
     return top
+
+
+def from_page(page: Any, url: str, second: str | None, token: str) -> tuple[int, str | None]:
+    """In the dashboard's worker, with the command's lock and undo record. Only text(), never own or a file, goes back."""
+    name = "restart" if page.check == "after-restart" else page.check
+    options = parser().parse_args([name])
+    options.url, options.second = url, second
+    was = _page.set(page)
+    try:
+        with accounts._locked(folder() / ".lock", 0, "another live check runs already"):
+            kit = Kit(options)
+            session = kit.proxy.get("/ui/api/session")
+            if session.status != 200 or session.data.get("token") != token:
+                say("The local server is not this dashboard. Check its address and port.")
+                return 2, None
+            code = kit.run(name)
+            return code, kit.text() if kit.checks else None
+    finally:
+        _page.reset(was)
 
 
 def main(argv: list[str] | None = None) -> int:

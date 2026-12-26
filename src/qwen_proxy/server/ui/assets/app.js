@@ -22,6 +22,7 @@ import { initPalette, register } from "./palette.js";
 import { createUsage } from "./usage.js";
 import { watchWebCooldown, WEB_CHECK, WEB_VERIFY } from "./limits.js";
 import { createUpdate } from "./update.js";
+import { createDesktop } from "./desktop.js";
 import { createCode } from "./code.js";
 import { offlineHelp } from "./offline.js";
 import { openHistory } from "./history.js";
@@ -211,7 +212,7 @@ function updateCaptcha(captcha, code, who = captchaOf) {
 }
 
 function updateOffline() {
-  if (online === false && !restart.under()) {
+  if (online === false && !restart.under() && !desktop.installing()) {
     const last = lastAnswerAt();
     setText(offlineSince, `${last ? `Last answer at ${fmtTime(last)}. ` : ""}Retrying every 5 s; this clears by itself when it answers again.`);
     if (!offlineBanner.isConnected) offlineSlot.append(offlineBanner);
@@ -234,7 +235,6 @@ onConnection((value) => {
 
 const topbar = $("topbar");
 const usage = createUsage(topbar);
-const update = createUpdate(topbar);
 const openSettings = (name) => tabs.settings.reveal(name);
 const code = createCode({ openSettings });
 const restart = createRestart($("banner-restart"), {
@@ -244,11 +244,19 @@ const restart = createRestart($("banner-restart"), {
     () => code.unsaved() && "when to use Qwen Code on the Overview",
     () => tabs.accounts.unsaved().map((name) => `${name} in Accounts`),
     () => chat.kept() && "your chat in the Chat tab",
+    () => status.hasReport() && "the Live check report on the Overview",
     // One without a field, like the steps of a sign-in, has nothing to lose.
     () => [...document.querySelectorAll("dialog")].some((dialog) => dialog.open && dialog.querySelector("input, select, textarea")) && "the open dialog",
   ],
   cleaning: () => tabs.chats.cleaning(),
+  retitling: () => tabs.chats.retitling(),
+  checking: () => status.checking(),
+  onReturn: () => status.serverChanged(),
 });
+
+const desktop = createDesktop(restart);
+$("banner-restart").after(desktop.banner);
+const update = createUpdate(topbar, desktop);
 
 // ---- tabs ----
 
@@ -257,8 +265,9 @@ const status = createStatus(panels.status, {
   openSettings,
   hero: usage.hero,
   usageSection: usage.section,
-  sections: [code.section, update.section],
+  sections: [code.section, update.section, desktop.section],
   restart: restart.overview,
+  replacing: restart.replacing,
   onChecks(count) {
     const badgeNode = $("status-count");
     badgeNode.hidden = count === 0;
@@ -283,10 +292,10 @@ const chat = createChat(panels.chat, {
 
 const tabs = {
   verify: { show() {}, hide() {} },
-  status: { show() {}, hide() {} },
+  status: { show() { status.show(); desktop.read(); }, hide: status.hide },
   chat,
   requests: createRequests(panels.requests),
-  logs: createLogs(panels.logs),
+  logs: createLogs(panels.logs, desktop),
   accounts: createAccounts(panels.accounts, { openSettings }),
   projects: createProjects(panels.projects),
   chats: createChats(panels.chats),
@@ -405,6 +414,11 @@ TABS.forEach((id, index) => register({
 for (const { id, name, groups } of SETTINGS_TABS) {
   register({ id: `settings-${id}`, group: "Settings", label: `Settings: ${name}`, iconName: "settings", keywords: groups.join(" "), run: () => openSettings(id) });
 }
+for (const [name, label, keywords] of [
+  ["Phone alerts", "Phone alerts", "ntfy notification topic android iphone captcha"],
+  ["WireGuard", "Open the dashboard on the phone (WireGuard)", "vpn network address remote"],
+  ["Local assistance", "Local model", "mlx llama install review"],
+]) register({ id: `setup-${name}`, group: "Settings", label, iconName: "settings", keywords, run: () => openSettings(name) });
 register({ id: "mode", group: "Appearance", label: "Switch between light and dark", iconName: "moon", keywords: "theme dark light mode", run: toggleMode });
 register({ id: "system", group: "Appearance", label: "Follow the system's light or dark setting", iconName: "monitor", keywords: "theme mode auto", run: () => window.qpTheme.setMode("system") });
 register({ id: "appearance", group: "Appearance", label: "Appearance and accent colour", iconName: "palette", keywords: "theme accent colour color", run: openAppearance });
@@ -444,6 +458,7 @@ async function beat() {
     status.update(data);
     usage.setSeveral(Boolean(others?.browser?.length || others?.code?.length));
     tabs.mcp.updateEndpoint(data.health?.mcp_url);
+    tabs.settings.learn(data);
     const version = data.server?.version ?? getVersion();
     if (version) setText(versionNode, `v${version}`);
   } catch (error) {

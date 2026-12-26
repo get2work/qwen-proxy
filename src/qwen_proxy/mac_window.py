@@ -53,6 +53,8 @@ class MacWindow:
         self.state.setFont_(kit.NSFont.boldSystemFontOfSize_(17))
         self.version = self._text("", secondary=True)
         self.message = self._wrapping_label(6)
+        self.crash = self._wrapping_label()
+        self.crash.setTextColor_(kit.NSColor.secondaryLabelColor())
         self.network = kit.NSSegmentedControl.segmentedControlWithLabels_trackingMode_target_action_(
             ["Local", "WireGuard"], kit.NSSegmentSwitchTrackingSelectOne, self.target, b"pressed:")
         self.network.setIdentifier_("network")
@@ -69,6 +71,7 @@ class MacWindow:
         self.content = self._column([
             self._row(self.dot, self.state, self._space(), self.version),
             self.message,
+            self.crash,
             self._row(buttons["start"], buttons["stop"], buttons["restart"], self._space()),
             self._rule(),
             self._row(self._text("Connections", bold=True), self.network, self._space(), self.feedback),
@@ -182,6 +185,10 @@ class MacWindow:
         self.message.setStringValue_(message)
         self.message.setToolTip_(message)
         self.message.setHidden_(not message)
+        crash = getattr(view, "crash", "")
+        self.crash.setStringValue_("Last app error: " + crash if crash else "")
+        self.crash.setToolTip_(crash)
+        self.crash.setHidden_(not crash)
         self.feedback.setStringValue_("")
         remote = any(key.startswith(_WG) for key, _ in view.links)
         self.network.setHidden_(not remote)

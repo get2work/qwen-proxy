@@ -93,6 +93,11 @@ def _http_error(status: int, message: str, code: str) -> JSONResponse:
 def install_handlers(app: FastAPI) -> None:
     """Route every exception through :func:`error_response`, so no error has a non-OpenAI body."""
 
+    from ..chat_log import HistoryError
+
+    async def on_history(_request: Request, _exc: Exception) -> JSONResponse:
+        return _http_error(503, "The chat list is unavailable. Check it again before retrying.", "chats_unavailable")
+
     async def on_exception(_request: Request, exc: Exception) -> JSONResponse:
         return error_response(exc)
 
@@ -112,6 +117,7 @@ def install_handlers(app: FastAPI) -> None:
     # 500 path, which re-raises and logs a traceback even after responding.
     for expected in (QwenError, TimeoutError, ConnectionError, aiohttp.ClientError):
         app.add_exception_handler(expected, on_exception)
+    app.add_exception_handler(HistoryError, on_history)
     app.add_exception_handler(Exception, on_exception)
     app.add_exception_handler(RequestValidationError, on_validation)  # type: ignore[arg-type]
     app.add_exception_handler(StarletteHTTPException, on_http)  # type: ignore[arg-type]

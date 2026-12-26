@@ -5,6 +5,7 @@ import { post } from "./api.js";
 import { el, setText, setTitle, setBadge, stateBox, fmtSpan, fmtTokens, fmtInt, fmtFull, fmtTime, fmtDuration, plural } from "./dom.js";
 import { sparkline } from "./charts.js";
 import { watchWebCooldown, WEB_CHECK } from "./limits.js";
+import { createLiveCheck } from "./live_check.js";
 import { createConnections } from "./connections.js";
 import { createAssistance } from "./assistance.js";
 import { icon } from "./icons.js";
@@ -40,11 +41,13 @@ function median(values) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-export function createStatus(panel, { refresh, onChecks, openSettings, hero = null, usageSection = null, sections = [], restart = null }) {
+export function createStatus(panel, { refresh, onChecks, openSettings, hero = null, usageSection = null, sections = [], restart = null, replacing }) {
   const updated = el("span", { class: "muted small num", "aria-live": "off" });
   const refreshButton = el("button", { class: "btn btn-sm", type: "button", onclick: () => refresh() }, icon("refresh", { size: 15 }), "Refresh");
   const state = stateBox();
   const warning = el("div", { class: "callout", role: "note", hidden: true });
+  const tunnelSays = el("span");
+  const tunnel = el("div", { class: "callout", role: "note", hidden: true }, tunnelSays, " ", el("a", { href: "#settings/phone", text: "WireGuard in Settings" }));
 
   const tiles = {};
   const tileList = el("dl", { class: "tiles" });
@@ -71,6 +74,7 @@ export function createStatus(panel, { refresh, onChecks, openSettings, hero = nu
       el("a", { class: "btn-link", href: "#requests", text: "All requests" })),
     el("div", { class: "act-body" }, actFiguresRow, chart, actNote));
 
+  const live = createLiveCheck(replacing);
   const checks = el("ul", { class: "checks", "aria-label": "Checks" });
   const checkNodes = new Map();
   const noChecks = el("li", { class: "check-item muted", text: "No checks reported yet" });
@@ -92,7 +96,8 @@ export function createStatus(panel, { refresh, onChecks, openSettings, hero = nu
     el("div", { class: "overview-top" }, activityCard,
       el("section", { class: "card checks-card", "aria-labelledby": "checks-title" },
         el("div", { class: "card-head" }, el("h3", { id: "checks-title", text: "Checks" }), el("span", { class: "spacer" }), recheckNote, recheckButton),
-        checks)),
+        checks, live.entry)),
+    live.panel,
     el("section", { class: "section", "aria-labelledby": "health-title" },
       el("div", { class: "section-head" }, el("h3", { id: "health-title", text: "Health" }), server, restart), tileList),
     sections,
@@ -105,6 +110,7 @@ export function createStatus(panel, { refresh, onChecks, openSettings, hero = nu
       el("a", { class: "btn-link verify-link", href: "#verify", text: "Verification" }), refreshButton),
     state.node,
     warning,
+    tunnel,
     access,
     hero,
     content,
@@ -166,8 +172,8 @@ export function createStatus(panel, { refresh, onChecks, openSettings, hero = nu
     setText(node.detail, check.detail ?? "");
     const showFix = kind !== "ok" && Boolean(check.fix);
     node.fix.hidden = !showFix;
-    // The server names the pip command here; the app does it without a terminal.
-    setText(node.fix, !showFix ? "" : id === "update" ? "Fix: in the app's menu, Check for Updates. The steps are under Update below." : `Fix: ${check.fix}`);
+    // The server names the pip command here, and does not know whether it runs under the app, which does it without a terminal.
+    setText(node.fix, !showFix ? "" : id === "update" ? "Fix: see Update below to check and install with the Qwen Proxy app, or for steps without it." : `Fix: ${check.fix}`);
     checks.append(node.li);
   }
 
@@ -197,6 +203,8 @@ export function createStatus(panel, { refresh, onChecks, openSettings, hero = nu
       console.error("overview: could not show the tiles", error);
     }
     renderChecks(doctor);
+    setText(tunnelSays, info.wireguard?.message);
+    tunnel.hidden = !info.wireguard?.message;
 
     connections.update(info.base_url, health.mcp_url);
     assistance.update(health.mlx, health.tool_calls);
@@ -327,5 +335,6 @@ export function createStatus(panel, { refresh, onChecks, openSettings, hero = nu
     });
   }
 
-  return { update, fail, activity, showCaptcha };
+  return { update, fail, activity, showCaptcha, show: live.show, hide: live.hide, checking: live.busy, hasReport: live.hasReport,
+    serverChanged: live.serverChanged };
 }

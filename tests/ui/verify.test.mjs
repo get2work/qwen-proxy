@@ -48,23 +48,17 @@ test("#verify shares the heartbeat and manual banner controls, without dashboard
   const refresh = button("Refresh status");
   const back = page.querySelector('a[href="#status"]');
   const jump = page.querySelector('.verify-start').querySelector('a[target="_blank"]');
-  const alerts = page.querySelector("details");
+  const alerts = page.querySelector(".verify-alerts");
   const health = { captcha: { pending: false }, project: { name: "Private project" } };
   const tick = async (ms = 5000) => { clock.tick(ms); await idle(); };
 
   assert.equal(document.title, "Verification · qwen-proxy");
   assert.ok(visible(page) && !visible($("dashboard")) && !visible($("banner-captcha")));
-  assert.ok(alerts && visible(alerts) && !alerts.open);
-  assert.equal(alerts.querySelector("summary").textContent, "Phone alerts");
-  alerts.open = true;
-  const ntfy = alerts.querySelector("a");
-  assert.equal(ntfy.href, "https://ntfy.sh/app");
-  assert.equal(ntfy.getAttribute("target"), "_blank");
-  assert.equal(ntfy.getAttribute("rel"), "noopener noreferrer");
+  assert.ok(visible(alerts));
+  assert.equal(alerts.href, "#settings/phone");
+  assert.match(alerts.textContent, /alert on your phone/);
+  assert.doesNotMatch(page.textContent, /CLI|QWEN_PROXY_|ntfy/);
   assert.equal(page.querySelectorAll("a").length, 3);
-  assert.match(alerts.textContent, /mobile app.*subscribe.*same topic/i);
-  assert.match(alerts.textContent, /iOS 16\.4\+.*Safari.*Add to Home Screen.*Android.*Chrome.*Firefox.*background notifications/);
-  assert.match(alerts.textContent, /QWEN_PROXY_NTFY_URL.*QWEN_PROXY_NTFY_TARGET.*jump/);
   assert.ok(visible(back) && !visible(jump));
   assert.equal(page.querySelector("iframe, img, input, video, canvas, .tile, .banner"), null);
   assert.match(heading(), /Connecting/);
@@ -85,7 +79,7 @@ test("#verify shares the heartbeat and manual banner controls, without dashboard
   health.captcha = { pending: true, remaining: 99 };
   await tick();
   assert.match(heading(), /Waiting for you/);
-  assert.ok(visible(alerts) && alerts.open, "status polls preserve the open instructions");
+  assert.ok(visible(alerts));
   assert.doesNotMatch(page.textContent, /Private project|Retry in|stub/);
   assert.deepEqual(buttons(), ["Show the browser", "Refresh status"]);
   assert.ok(visible(jump));

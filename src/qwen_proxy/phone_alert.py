@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import logging
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -16,7 +17,7 @@ from .settings import Settings
 if TYPE_CHECKING:
     from .account_runtime import WebAccount
 
-__all__ = ["send", "schedule", "close"]
+__all__ = ["send", "send_test", "schedule", "close"]
 
 log = logging.getLogger(__name__)
 _TIMEOUT = 4.0
@@ -40,26 +41,53 @@ def _click(settings: Settings, account: WebAccount | None = None) -> str | None:
     return f"http://{tunnel.ip}:{port}/ui#{page}" if tunnel else None
 
 
+async def _publish(settings: Settings, account: WebAccount | None = None, *, test: bool = False, login: bool = False) -> int:
+    """Publish once: the HTTP status of the ntfy server. Neither its reply nor what this raises is safe to log or show."""
+    topic = validate_topic(settings.ntfy_url)
+    if not topic:
+        raise ValueError
+    headers = {"Title": "CAPTCHA test" if test else "Login needed" if login else "CAPTCHA needed"}
+    click = _click(settings, account)
+    if click:
+        headers["Click"] = click
+    body = ("Test notification. No action needed." if test else "Please log in to Qwen in Chrome." if login
+            else "Please complete verification in Chrome.")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_TIMEOUT), trust_env=False,
+                                     cookie_jar=aiohttp.DummyCookieJar(), auto_decompress=False,
+                                     skip_auto_headers={"User-Agent", "Accept-Encoding"}) as http:
+        async with http.post(topic, headers=headers, data=body, allow_redirects=False) as response:
+            return response.status
+
+
 async def send(settings: Settings, account: WebAccount | None = None, *, test: bool = False, login: bool = False) -> bool:
-    """Publish once. ``account``: the added one that needs the person; ``login``: to log in, not for a captcha. Neither a
-    transport exception nor a server reply is safe to log."""
+    """Publish once. ``account``: the added one that needs the person; ``login``: to log in, not for a captcha."""
     try:
-        topic = validate_topic(settings.ntfy_url)
-        if not topic:
-            return False
-        headers = {"Title": "CAPTCHA test" if test else "Login needed" if login else "CAPTCHA needed"}
-        click = _click(settings, account)
-        if click:
-            headers["Click"] = click
-        body = ("Test notification. No action needed." if test else "Please log in to Qwen in Chrome." if login
-                else "Please complete verification in Chrome.")
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_TIMEOUT), trust_env=False,
-                                         cookie_jar=aiohttp.DummyCookieJar(), auto_decompress=False,
-                                         skip_auto_headers={"User-Agent", "Accept-Encoding"}) as http:
-            async with http.post(topic, headers=headers, data=body, allow_redirects=False) as response:
-                return 200 <= response.status < 300
+        return 200 <= await _publish(settings, account, test=test, login=login) < 300
     except Exception:
         return False
+
+
+async def send_test(settings: Settings) -> tuple[bool, str]:
+    """One test alert, and what became of it in a sentence for the person, without the topic."""
+    if not settings.ntfy_url:
+        return False, "Phone alerts are off: there is no topic yet."
+    try:
+        server = urlsplit(validate_topic(settings.ntfy_url)).netloc
+    except ValueError:
+        return False, "The saved ntfy address cannot be used. Set a new one."
+    try:
+        status = await _publish(settings, test=True)
+    except asyncio.TimeoutError:
+        return False, f"{server} did not answer within {_TIMEOUT:g} seconds. Try again."
+    except Exception:
+        return False, f"{server} could not be reached. Check the internet connection of this computer."
+    if 200 <= status < 300:
+        return True, f"{server} took it. It shows on every device that subscribed to the topic."
+    if status in (401, 403):
+        return False, f"{server} does not let qwen-proxy send to this topic. Use another topic."
+    if status == 429:
+        return False, f"{server} takes no more alerts for now. Try again later."
+    return False, f"{server} refused it (HTTP {status})."
 
 
 def schedule(settings: Settings, account: WebAccount | None = None, *, login: bool = False) -> asyncio.Task[bool] | None:

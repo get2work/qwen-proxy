@@ -248,8 +248,18 @@ def _trusted_caller(request: Request, *, reads: bool = False) -> bool:
     return _local_request(request.scope, settings.port, typed=reads) or trusted(request.scope, settings)
 
 
-async def _chosen(*args: Any, **kwargs: Any) -> Chosen:
-    return await shared.once_readable(lambda: _choose(*args, **kwargs))
+async def _chosen(request: Request, body_token: Any = None, conversation_id: str | None = None, *,
+                  parent_id: str | None = None, ref: ModelRef | None = None, messages: list[Message] | None = None) -> Chosen:
+    from ..chat_log import CHATS
+
+    # Both chat reuse and account rotation match a previous assistant reply. A new turn without a project needs no log.
+    continuing = conversation_id or parent_id or any(m.get("role") == "assistant" for m in messages or [])
+    # Leave validation of an explicit project where it was, after the caller's account permissions.
+    header = get_settings().project_header and request.headers.get("x-qwen-project", "").strip()
+    project = ref is not None and (ref.project is not None or header or _asked_project(request, ref, messages or []) is not None)
+    if continuing or project:
+        await CHATS.ready()
+    return await shared.once_readable(lambda: _choose(request, body_token, conversation_id, ref=ref, messages=messages))
 
 
 def _choose(request: Request, body_token: Any = None, conversation_id: str | None = None, *,
@@ -1268,6 +1278,9 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        from ..chat_log import CHATS
+
+        CHATS.start()
         settings = get_settings()
         if settings.ui:
             eventlog.install()
@@ -1292,6 +1305,7 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
                 try:
                     yield
                 finally:
+                    app.state.ui.live.cancel()
                     await write_records(RECORDS_SECONDS)  # first: the process may be ended before the rest is done
         finally:
             if settings.ui:
@@ -1507,6 +1521,8 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
+        from ..chat_log import CHATS
+
         if MLX_HEADER in request.headers:
             raise InvalidRequest("MLX requests must go to a local MLX-VLM server, not qwen-proxy")
         body = await _json_body(request)
@@ -1528,7 +1544,10 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         chat_type = explicit_type if explicit_type and explicit_type != "t2t" else ref.chat_type or "t2t"
         effort = _opt_str(body, "reasoning_effort") or ref.reasoning_effort or "medium"
 
-        chosen = await _chosen(request, body.get("token"), _opt_str(body, "conversation_id"), ref=ref, messages=messages)
+        conversation_id = _opt_str(body, "conversation_id")
+        parent_id = _opt_str(body, "parent_id")
+        eventlog.hold(CHATS.running(conversation_id))  # its login and project can take minutes before the turn begins
+        chosen = await _chosen(request, body.get("token"), conversation_id, parent_id=parent_id, ref=ref, messages=messages)
         backend = await backend_of(chosen)
         of_group = _code_of_group(request, body, ref, messages, backend, chosen, current_backend)
         reasoning = get_settings().reasoning
@@ -1536,8 +1555,8 @@ def create_app(backend_factory: BackendFactory | None = None) -> FastAPI:
         def asked_turn(**of_the_account: Any) -> ChatRequest:
             return ChatRequest(
                 model=ref.base, messages=messages, chat_type=chat_type, reasoning_effort=effort,
-                thinking_mode=_opt_str(body, "thinking_mode"), tools=tools, conversation_id=_opt_str(body, "conversation_id"),
-                parent_id=_opt_str(body, "parent_id"), files=files, aspect_ratio=_opt_str(body, "aspect_ratio"),
+                thinking_mode=_opt_str(body, "thinking_mode"), tools=tools, conversation_id=conversation_id,
+                parent_id=parent_id, files=files, aspect_ratio=_opt_str(body, "aspect_ratio"),
                 **of_the_account,
             )
 

@@ -51,7 +51,7 @@ class LoginTab(FakeTab):
                 return {"token": False}
             url = re.search(r"fetch\(['\"]([^'\"]+)", expression)[1]
             status, answer = self.says or auths(url, self.email)
-            return {"token": True, "status": status, "answer": answer}
+            return {"token": True, "tag": self.op_login_tag({}), "status": status, "answer": answer}
         return super().evaluate(expression)
 
 

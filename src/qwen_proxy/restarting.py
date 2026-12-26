@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import secrets
 import time
 from collections.abc import Mapping
 from contextlib import suppress
@@ -37,8 +38,6 @@ AT_START = frozenset({
     "QWEN_HOST", "QWEN_PORT", "QWEN_DEBUG", "QWEN_BROWSER", "QWEN_BROWSER_HEADLESS", "QWEN_PROXY_BROWSER_PATH",
     "QWEN_CHROME", "QWEN_BROWSER_PROFILE", "QWEN_PROXY_UI", "QWEN_PROXY_MCP_MODEL", "QWEN_PROXY_MCP_TIMEOUT",
     "QWEN_PROXY_WIREGUARD",
-    "QWEN_PROXY_MLX_MODE", "QWEN_PROXY_MLX_MODEL", "QWEN_PROXY_MLX_PORT", "QWEN_PROXY_MLX_URL",
-    "QWEN_PROXY_MLX_MODEL_ID", "QWEN_PROXY_MLX_TIMEOUT", "QWEN_PROXY_MLX_AUTO_UPDATE", "QWEN_PROXY_MLX_REVIEW",
 })
 
 RESTARTING = "restarting"
@@ -66,6 +65,10 @@ class App:
         self._answer: asyncio.Future[str] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._at = 0.0
+        self.desktop = False  # The app also knows the dashboard's desktop commands.
+        self._command: asyncio.Task[dict | None] | None = None
+        self._tag = ""
+        self._result: asyncio.Future[dict] | None = None
 
     def listen(self, pipe: BinaryIO) -> None:
         self._pipe = pipe
@@ -83,6 +86,8 @@ class App:
 
     async def restart(self, waiting: Waiting) -> str | None:
         """Ask for a restart, once for all who ask at the same time. The app's answer; None: it gave none."""
+        if self._command is not None and not self._command.done():
+            return "busy"
         if self._asking is None or (self._asking.done() and not self.restarting):
             self._asking = asyncio.ensure_future(self._ask(waiting))
         return await asyncio.shield(self._asking)
@@ -98,6 +103,26 @@ class App:
             return None
         self._at = time.monotonic()
         return answer
+
+    async def command(self, action: str, fields: dict) -> dict | None:
+        """One at a time on the same pipe as restart. A client going away does not free the pipe."""
+        if (self.restarting or self._asking is not None and not self._asking.done()
+                or self._command is not None and not self._command.done()):
+            return {"error": "busy"}
+        self._command = asyncio.create_task(self._exchange(action, fields))
+        return await asyncio.shield(self._command)
+
+    async def _exchange(self, action: str, fields: dict) -> dict | None:
+        self._loop = asyncio.get_running_loop()
+        self._tag = secrets.token_hex(16)
+        self._result = self._loop.create_future()
+        body = {"desktop": action, "tag": self._tag, "at": time.monotonic(), "fields": fields}
+        if not await ending.within(_WRITE_SECONDS, self._send, json.dumps(body).encode("ascii") + b"\n"):
+            return None
+        try:
+            return await asyncio.wait_for(self._result, 30 if action == "check" else ANSWER_SECONDS)
+        except asyncio.TimeoutError:
+            return None
 
     def _send(self, line: bytes) -> bool:
         pipe = self._pipe
@@ -115,9 +140,19 @@ class App:
 
     def hear(self, line: bytes) -> None:
         """A line from the app, on the thread that reads stdin."""
-        answer = _said(line)
-        if isinstance(answer, str) and answer in (RESTARTING, *_REFUSED) and self._loop is not None:
-            self._loop.call_soon_threadsafe(self._heard, answer)
+        message = _message(line)
+        answer = message.get("restart")
+        if self._loop is None:
+            return
+        with suppress(RuntimeError):  # A late reply after shutdown must not end the stdin watcher.
+            if isinstance(answer, str) and answer in (RESTARTING, *_REFUSED):
+                self._loop.call_soon_threadsafe(self._heard, answer)
+            elif isinstance(message.get("result"), dict):
+                self._loop.call_soon_threadsafe(self._received, message.get("tag"), message["result"])
+
+    def _received(self, tag: str, result: dict) -> None:
+        if tag == self._tag and self._result is not None and not self._result.done():
+            self._result.set_result(result)
 
     def _heard(self, answer: str) -> None:
         if self._answer is not None and not self._answer.done():
@@ -127,12 +162,12 @@ class App:
 APP = App()
 
 
-def _said(line: bytes) -> Any:
+def _message(line: bytes) -> dict:
     try:
         message = json.loads(line)
     except (ValueError, RecursionError):
-        return None
-    return message.get("restart") if isinstance(message, dict) else None
+        return {}
+    return message if isinstance(message, dict) else {}
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +176,7 @@ def _said(line: bytes) -> Any:
 
 def request(line: bytes) -> Waiting | None:
     """What a line from the server asks to restart with; None: it asks for nothing."""
-    waiting = _said(line)
+    waiting = _message(line).get("restart")
     if not isinstance(waiting, dict):
         return None
     for key, pair in waiting.items():

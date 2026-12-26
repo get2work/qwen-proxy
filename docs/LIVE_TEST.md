@@ -6,6 +6,16 @@
 
 **Account 1** is the login that qwen-proxy has always used. **Account 2** is the one you add.
 
+## From the dashboard
+
+1. In **Accounts**, add a browser account and sign in there. Put both accounts in a group, default first, that also takes requests without a project. For `code`, add and sign in to the second Qwen Code account too; the check uses the first group with two Code logins.
+2. Open **Overview → Checks → Live check** on the proxy computer or a trusted WireGuard device. Choose `look` first. Choose account 2 if there is more than one added browser account. Review the check and start it. **Opening the page never starts anything.** The table below gives the order and costs. You can run `accounts`, `side-by-side` and `followup` separately too.
+3. Follow the private directions. For `chrome` use another browser for the dashboard, since the check asks you to quit your everyday Chrome. For `alerts` you can send the test alert from here. Before `move`, `code` or `summary`, close other clients: any settings you change affect them too. Open **Settings** in a separate tab. Make the changes yourself and come back to confirm. You are asked separately before spending quota. If you cannot verify what happened, choose **I cannot say**.
+4. For `restart`, **copy the first report before quitting**. Only when it says the first part is done, quit Qwen Proxy, quit account 2's Chrome, and open Qwen Proxy again. Go back to Live check and start **`after-restart`** within an hour with the same accounts. It asks again before sending. Nothing continues by itself, and an ordinary restart interrupts any other check.
+5. **Copy report** takes only the shareable text. Do not share the private directions. The server keeps one current check across tabs and trusted devices. Leaving the page does not stop it: open Live check again to answer or stop it. Each question waits 15 minutes and the run has an hour. Stopping cannot take back messages already on their way. Run `undo` even after a stop to review changes and test chats. Restore settings and delete only the test chats you verified yourself.
+
+The dashboard uses the same `qwen-livecheck` folder, undo record and lock as the command. It saves `send-this-....txt`, **not** the private transcript. It never uploads reports. The instructions below include the optional terminal commands and explain what to look for at each step.
+
 ## The steps and what they cost
 
 | Step | Check | Messages, normally | At most | What we learn |
@@ -28,6 +38,8 @@
 - **Nothing here tries to reach a limit or to cause a captcha.** Please do not try either.
 
 ## Part 1: Get ready
+
+If the app runs your server, try [updating from Overview](desktop.md#subsequent-updates) first. If you already have **Live check**, use [the dashboard steps](#from-the-dashboard) instead of the commands below.
 
 The commands are the same on a Mac (in Terminal) and on Windows (in PowerShell). Type `qwen-proxy` the way you always start it.
 
@@ -211,7 +223,7 @@ Leave out what you did not do.
    qwen-proxy live-check undo
    ```
 
-   The check `undo` says which settings are still different (one that you had never set goes back to its default), and lists the address of every test chat in both accounts, whatever your chats are named. Delete those chats at Qwen by hand. **Go by the addresses, not by the names:** summaries of your own moved conversations are called `Handoff summary` too. It also reminds you of the project `live-check`. If you stopped `summary` halfway, a `Handoff summary` chat from that time can be missing in the list: look for it in both accounts.
+   The check `undo` says which settings are still different (one that you had never set goes back to its default), and lists only the addresses returned in successful test replies. **Inspect each conversation before deleting it by hand.** Older records, unanswered messages and separate summary chats are not listed: the checks cannot reliably identify them. A title alone is never proof. Your own conversations can also have a chat called `Handoff summary`. If you did `move`, review the project `live-check` in both accounts too.
 2. Remove the group. Without it nothing moves:
 
    ```sh
@@ -234,11 +246,11 @@ Leave out what you did not do.
 
 ## Part 6: What you send, and what you keep
 
-Each run writes two files into the folder `qwen-livecheck` in your home folder.
+On the dashboard, use **Copy report** before the next check or restart. The dashboard saves the report in `qwen-livecheck` in your home folder on the proxy computer. Only a terminal run writes both files below.
 
 | File | What is in it |
 |---|---|
-| `send-this-....txt` | **For us.** The same text as between the two lines on the screen: fixed sentences, numbers, times, the name of the model, error codes, "account 1" and "account 2". Names, emails, addresses, folders, message texts and Qwen's own words cannot get in. What we do not know beforehand is written as "something else (it is in your own file)" |
+| `send-this-....txt` | **For us.** The same text as **Report to share** or between the two lines in the terminal: fixed sentences, numbers, times, the name of the model, error codes, "account 1" and "account 2". Names, emails, addresses, folders, message texts and Qwen's own words cannot get in. What we do not know beforehand is written as "something else (it is in your own file)" |
 | `only-for-you-....txt` | **Do not send it.** The same lines with the details: the test words, error texts, and lines of qwen-proxy's log. They can name your accounts and projects |
 
 The other files there are for the checks themselves. Do not send those either.
@@ -254,7 +266,7 @@ The other files there are for the checks themselves. Do not send those either.
 | `No module named pip` during the update | Run the same Python with `-m ensurepip`, then the update line again |
 | `are not the same version` | Quit qwen-proxy and start it again. If it stays, two versions are installed: tell us |
 | `nothing answers at the proxy's address` | Start qwen-proxy. If it shows another address, use `--url` |
-| `Another live check runs already` | Finish it, or press Ctrl+C in its window |
+| `Another live check runs already` | Finish it, choose **Stop check** on the dashboard or press Ctrl+C in its terminal |
 | `has no Accounts page` | Update qwen-proxy (part 1) and restart it |
 | `needs a second account`, `no group holds both` | Part 2 |
 | `is not signed in` | `qwen-proxy accounts login spare`, or `qwen-proxy warmup` for account 1 |

@@ -22,7 +22,8 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   `/ui#verify/<account id>` is the page of one added account. It stays with that account while others get a captcha, says
   when it is solved, and then offers the next one that waits. `/ui#verify` is the default account's page; while that one
   needs nothing it shows whichever account does. So it is for an unknown id and for a viewer that is not shown the
-  added accounts.
+  added accounts. *Get an alert on your phone next time* opens **Settings → Phone & WireGuard**. The verification page itself
+  never asks for the topic.
 - **Accounts.** The browser and [Qwen Code accounts](ACCOUNTS.md) with their state, group and current limits; the groups with their
   accounts in order of use and their projects; what moves a turn at a limit, or that no group has a second account that is on; and the
   latest moves. *New group*, *Edit* and *Delete* change the groups, the
@@ -55,27 +56,54 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   far it is in the page itself, not in a dialog, so a captcha banner can be used meanwhile. Before each batch it reads the list again: a chat that
   was used or removed since stays out, and none is added; the server looks once more right before it asks Qwen (`older_than`, below). It stops at the first error, captcha, lost answer or after *Stop*, says how
   many are left, and the button goes on with those (`chats_clean.js`). In a terminal: `qwen-proxy chats prune`.
+  **With several accounts** the tab shows the chats of all of them, whose each one is, and a choice of one account or all (`chat_owners.js`).
+  The button takes one account after the other, with one confirmation that counts the chats of each. An account whose Chrome is not open, or
+  whose sign-in is missing or not confirmed, keeps its chats: the page names it, says why and links to *Accounts*; no Chrome is started for a
+  deletion. A captcha, a limit or an error stops that account only, and the result says per account what went and what is left. Chats of an
+  account that was removed can only be forgotten. *Delete at Qwen* for selected chats works the same way, and keeps a chat that is answering right now.
+  Even the default Chrome must have the login that made the chat. With no confirmation from then, as for older records, only *Forget* is available here.
+  To delete the chat itself, use chat.qwen.ai. *Forget* drops the local record and stops automatic reuse in this server, as does a successful deletion.
+  A client can still explicitly request a forgotten chat by `conversation_id`.
+  To fix empty titles, `Untitled chat` or titles starting with `[`, tick the chats and choose *Preview titles*. Compare the recorded and
+  proposed titles by account and check which chats are excluded. The preview uses the saved request, not a live read of Qwen: *Rename*
+  can overwrite a title you edited there. Confirm once for all the changes shown. Keep the page open; it reports progress between batches
+  of up to 200 per account. *Stop* leaves the current batch to finish. If a rename is unconfirmed, check the title on chat.qwen.ai
+  before trying again (`chats_retitle.js`). Without a saved request there is no title to preview.
+  For the default browser or configured API key: `qwen-proxy chats retitle --dry-run` to preview, `qwen-proxy chats retitle` to rename.
+  Unlike the dashboard, this command does not check the recorded owner.
 - **Projects.** *Routing* has the two switches that let a request choose its project (`QWEN_PROJECT_HEADER` as *By model id*,
   `QWEN_PROJECT_FROM_PROMPT` as *By the agent's folder*); they apply at once. Each row has *Make default*, and *Folder* to add a folder, which
   also turns the folder switch on unless you untick that. Taking a folder away is a change of `QWEN_PROJECT_MAP` in Settings.
 - **Logs.** *Copy* and *Download* take the lines on the screen, with the filter and level chosen, as the same text: time, level, logger and
   message as shown. The server masked secrets before it kept a line; names of projects, accounts and folders are in it. Over plain HTTP
   (WireGuard) browsers offer no clipboard API, so *Copy* falls back to the older `execCommand`.
-- **Not responding, and updates.** The banner says what to do: the Qwen Proxy icon, *Start*; on a page that was not opened on the
-  computer itself (its address is not loopback) first whether WireGuard is on there (`offline.js`). The update notice and card give the steps in the app;
-  the pip command is folded under *No app, or Install Update… is grey?*, and there are no steps while nothing is to be updated.
+- **Not responding.** From another device, check WireGuard and whether the computer running qwen-proxy is awake. On that computer choose
+  *Show Window* from the Qwen Proxy icon to read the current reason and *Start* to try again. During an update, leave the app open and wait instead.
+  *Last app error* in Logs and in that window is a dated summary of the last recorded unexpected error, not necessarily the current problem.
+  It is separate from the live log and not part of *Copy* or *Download*. No traceback is sent to the page.
+- **Launch at Login.** Under *Qwen Proxy app* on Overview, use the switch for your next login on the computer running qwen-proxy.
+  *Refresh app status* reads it again, for instance after a change from the icon’s menu.
+- **Update.** On Overview under *Update*, or from the update notice on any tab, choose *Check for updates*. The app checks GitHub.
+  Checking never installs anything. If offered, choose *Review update…*, compare the installed and proposed commits from `get2work/qwen-proxy`,
+  then choose *Install update*. Finish running requests, sign-ins, chat cleanup, renaming and live checks first.
+  The page only knows about cleanup, renaming and live checks it has seen itself. The offer lasts at most five minutes.
+  The app stops the server, replaces the package in its virtual environment and relaunches with saved settings. Leave it open. The page waits
+  for the requested commit, not just a server that answers. If it can confirm that version it reloads the same tab, unless that could lose
+  your work; then it offers *Reload*. If the connection breaks, the page checks again, never sends another install. Check *Show Window*
+  if it cannot tell what happened. When the app cannot control this server, the page keeps the older instructions and separate *Check now*.
 - **With several accounts** the usage strip, the Overview's *Weekly Agent limit* and the Usage dialog say that they are about the default account.
-- **Settings.** The groups of `GET /ui/api/settings` are cards on five sub-tabs (`settings.js` `SETTINGS_TABS`), one open at a time:
+- **Settings.** The page arranges the rows of `GET /ui/api/settings` into cards on six sub-tabs (`settings.js` `SETTINGS_TABS`), one open at a time:
 
   | sub-tab | address | cards |
   |---|---|---|
   | Accounts & login | `#settings` or `#settings/accounts` | Login, Accounts, Qwen Code |
   | Captchas & pacing | `#settings/captchas` | Captchas, Pacing |
+  | Phone & WireGuard | `#settings/phone` | Phone alerts, WireGuard |
   | Chats & projects | `#settings/chats` | Chats, Projects |
   | Models & answers | `#settings/models` | Models, Refusals, Local assistance |
-  | System | `#settings/system` | Browser, Server, MCP, Updates and usage |
+  | System | `#settings/system` | Browser, Server, MCP, Updates and usage, Only for experts |
 
-  A group the page does not know (a newer server) shows on a sixth one, *Other* (`#settings/other`).
+  A group the page does not know (a newer server) shows on *Other* (`#settings/other`).
   `#settings/QWEN_PROXY_ROTATE` opens the sub-tab of that setting, scrolls to it and marks it for a moment. Reload and Back work with
   all of them, and the command palette lists the sub-tabs.
   *Search all settings* looks through every sub-tab for all the words typed, in the label, the `QWEN_...` name, the description,
@@ -85,10 +113,29 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   What is typed but not saved stays while the sub-tab or the search changes (not over a reload): its sub-tab has a dot,
   and *Not saved yet* links to each such setting that is not on the screen.
   The limits that move a turn (`QWEN_PROXY_ROTATE_ON`) also have a checkbox each; they write the list into the text field, and *Save* stores it.
+  The browser is a choice of four names or *Automatic*. A program path set outside the page can be shown but not set here.
+  *Only for experts* folds the 11 read-only settings into one line. Searching or opening a setting by its address unfolds the rows that match.
+  When the server asks for confirmation, the page shows its question, with *Cancel* focused. Only a yes repeats that change with `confirm: true`.
+- **Phone alerts.** *Turn on alerts* makes a random topic on ntfy.sh and shows how to subscribe. On Android the link opens the ntfy app;
+  on iPhone tap **+** in ntfy and paste the topic. There is also a web link. Allow notifications, then press *Send a test alert*.
+  The answer tells you whether the service accepted it, not whether your phone showed it. Choose where a tap leads: the verification page
+  over WireGuard, Jump Desktop, or no link. *Subscribe a phone* shows the topic again; *New topic* means subscribing again on every device.
+  Anyone with the topic can read and send alerts. The page does not put it in the dashboard address or browser storage. *Turn off* forgets it.
+  To use your own server, unfold the settings below the choices and save the full HTTPS topic address.
+- **WireGuard.** Enter this computer's private address and network prefix, for example `10.77.0.5/24`, then *Save* and *Restart now*.
+  Every device in that network can do everything on the dashboard, including adding MCP servers that run programs on this computer.
+  This does not set up the tunnel. The card shows the current phone address with *Copy* and whether qwen-proxy is listening there.
+  If not, the Overview also says why. The server checks again by itself.
+- **Local assistance.** On the Overview, *Set up a local model* opens the card in **Settings → Models & answers**. For a server already
+  running on this computer, enter the address and model ID and choose *Save and test*. On a Mac with Apple silicon the page can instead
+  install and start a model, with optional automatic package updates. During setup the card shows the current step and how much has downloaded,
+  updated every two seconds while visible. *Stop* leaves the download on disk. After a failure, use *Try again*. *Test* asks one short question.
+  Reply review is separate: *All web replies* sends an excerpt of every web text answer to the local model and holds the answer back until review.
+  Changes apply without restarting. Unfold the rows below for individual settings, including the port and time limit.
 - **Restart.** While saved settings wait for a restart, a bar on every tab names them and has *Restart now*; so does the row of each in Settings. Without any,
   *Restart now* is on the Overview beside *Health*, and *Restart qwen-proxy* in the command palette (`restart.js`). It works while the Qwen Proxy app runs the server
   ([desktop.md](desktop.md#use-the-window-and-menu)); otherwise the server's reason stands there instead. The page asks first only when it costs something: replies that run,
-  a sign-in or a cleanup of old chats under way, another address afterwards, or what is typed and not saved, also when it could not check that. Then it waits, usually 5 to 15 seconds, and
+  a sign-in, cleanup, rename or live check under way, another address afterwards, a live check report or what is typed and not saved, also when it could not check that. Then it waits, usually 5 to 15 seconds, and
   loads the same tab again; after two minutes it says where to look. If something was typed since, it offers *Reload* instead. Settings that kept the server from
   starting and were put back are listed on every tab, each with *Open the setting*, until *OK*.
 - **Per-model limits.** Qwen can stop one model (say Qwen4-Max) while the account's chat limit and the other models
@@ -125,6 +172,33 @@ page as text (`textContent` or text nodes); nothing sets `innerHTML`.
   End move between tabs. `/` focuses the open tab's filter, or the chat's message box. In the chat: Enter sends,
   Shift+Enter starts a new line, Esc stops a reply, Ctrl+U attaches files. Every control shows a focus ring; dialogs
   keep Tab inside them and give focus back when they close.
+
+### Live check
+
+Open **Overview → Checks → Live check**. Opening it only reads. *Re-read the account* is separate and never starts a live check.
+
+1. For two logins, add a browser account under **Accounts** and let it take over at a limit. Keep the default first in their group.
+   **Using several accounts to get past limits may break Qwen’s terms. Qwen could restrict or close any of them, including your main one.**
+2. Start with **look**. Account 1 is the default. Choose account 2 if you added several. *Review check* explains the cost and what
+   can happen. *Start check* starts just the named check. Answer the questions as they come. No messages are sent without your agreement.
+   A question waits up to 15 minutes. **Stop check** asks to stop; messages already on the way can still count. Hiding the panel does not stop it.
+3. Use **chrome** from a different browser: you may be asked to quit your everyday Chrome. **all** checks both logins, including
+   simultaneous messages and a follow-up. Look in each account’s Chrome when asked. Only you can tell which login really got a chat.
+4. **restart** starts a conversation. Once it tells you to, quit Qwen Proxy, quit account 2’s Chrome and start Qwen Proxy again.
+   Within an hour, open **Overview → Checks → Live check** again and choose **after-restart** with the same account 2. It asks again
+   before sending the remaining messages. It does not restart or resume by itself.
+5. Close other programs using qwen-proxy before **move**, **code** or **summary**. Settings changes apply to them too.
+   *Settings* opens separately so you can follow the directions. **code** uses the first group with two Qwen Code accounts.
+   **summary** uses about 36,000 tokens. **happened** is for a real limit or captcha, before restarting. Don’t try to cause one.
+6. **Copy report** copies only *Report to share*. Copy before another check or a restart. The directions can contain test words
+   and chat addresses: keep them private. Use **undo** even if you stopped early, to see what to put back and which test chats to delete.
+
+One check is shared across the dashboard, including trusted WireGuard devices. Opening the panel again reads its latest state
+(`GET /ui/api/live-check`). While active it checks every 1.5 s on the visible Overview. `POST /ui/api/live-check/start`
+takes the snapshot’s `id`, `check`, `confirm: true` and optionally a `second` browser account id. `/answer` takes `id`, `question`
+(the question id) and `answer` (the chosen value); `/cancel` takes `id`. All return the full snapshot. Only a completed `restart`
+with `restart_ready: true` shows the instructions to continue after restarting. A stale click gets 409;
+the page reads again instead of repeating it. See [the live test guide](LIVE_TEST.md) for costs and the optional commands.
 
 ### The Chat tab
 
@@ -241,13 +315,16 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
 ## Read routes
 
 - `GET /ui/api/session` → `{"token", "version"}`
-- `GET /ui/api/status` → `{"health": <the /health object>, "doctor": [{"id","label","state","detail","fix"}], "server": {"version","base_url","started_at","uptime_s","transport"}}`.
+- `GET /ui/api/status` → `{"health": <the /health object>, "doctor": [{"id","label","state","detail","fix"}], "server": {"version","base_url","started_at","uptime_s","transport","wireguard"}}`.
   `doctor` rows: `config`, `transport`, `login`, `memory`, `custom_instruction`, `tools`, `update`, from what the server
   last read (nothing is sent to Qwen by this GET). `login` is `unknown` until the server or a recheck has looked.
   On the primary listener, `health.mcp_url` gives the local Streamable HTTP endpoint when available.
   For trusted WireGuard peers, `server.base_url` uses the tunnel address and port with `/v1`. The response
   replaces `health.mcp_url` with the tunnel's `/mcp` URL and adds `server.mcp_url` with the same value.
   Both MCP fields are `null` if MCP is unavailable.
+  `server.wireguard` **(addition)**: null when there is no WireGuard address or for a caller that is not trusted, else `{"address","url","state","message"}`
+  (`tunnel.py`). `state`: `listening`; `waiting` (this computer has not had the address since the start), `away` (it had it) or `port` (another
+  program has the port there), each with a sentence in `message`. The server looks every 3 seconds and goes on by itself.
   `health.tool_calls` is the number of tool calls returned in completed chat replies across the web and Qwen Code
   routes since server start. It includes calls read by the normal parser and does not count downstream tool executions.
   `health.mlx` reports the local assistant's `mode`, `state`, managed MLX-VLM `version`, `model`, `auto_update` and `error`.
@@ -357,7 +434,14 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   **(addition: `allowed`, per-entry `models`, and `note`)**. `models` lists `base@name`,
   `base-thinking@name`, `base-fast@name` and `base-nothink@name` for the live (else built-in) base models, only while `QWEN_PROJECT_HEADER=1`.
 - `GET /ui/api/chats?older_than=&project=` → as in the contract. `total` counts all recorded chats of this
-  login before the filters **(clarification)**. `prunable` is false for ids that are not UUIDs.
+  login before the filters **(clarification)**. `prunable` is false for ids that are not UUIDs, running chats and records with no confirmed owner.
+  With `&account=all` or the id of one account (`default` too) **(addition)** it covers the added accounts: each chat has `"account"`, and there are
+  `"accounts": [{"id","label","chats","reason"}]` for all of them and `"accounts_error"` (accounts.json cannot be read, so only the default
+  account's chats are listed). `reason` (of the accounts asked for) is why nothing can be deleted there now, else null: `closed` (its Chrome does not
+  run), `signed_out`, `unchecked`, `off`, `removed` (`label` null, its chats are not `prunable`), `no_login` (`QWEN_BROWSER=0` without a key).
+  A chat can itself have `prunable:false` with `reason` of `running`, `owner_unknown` (no login confirmed at creation) or `wrong_login` (a different login is known).
+  Nothing is asked of Qwen
+  and no Chrome is started for it. A caller who may not use the added accounts gets the default one only, and 403 for another id.
 - `GET /ui/api/mcp` → `{"path", "servers": [...], "warning"}`; each server
   `{"name","transport","target","command","args","env","headers","url","disabled","timeout","auto_approve","allowed_tools","is_self"}`.
   `args` and `url` are masked as in `qwen-proxy mcp list`; `env` and `headers` values are always `"***"`.
@@ -365,10 +449,12 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   `--key`/`--token`-like flag, `KEY=value` with a secret-looking key, known key prefixes (`sk-`, `ghp_`, ...), and in
   every URL the userinfo password (or a bare userinfo), every query value, the fragment, path segments of 16+
   characters with at least 2 letters and 2 digits, and the segment after one named like key/token/secret.
-- `GET /ui/api/settings` → `{"path", "groups": [{"name", "description", "settings": [row]}]}`. `kind` is `"str"` for path
+- `GET /ui/api/settings` → `{"path", "locked_note", "groups": [{"name", "description", "settings": [row]}]}`. `kind` is `"str"` for path
   and decimal (`QWEN_PROXY_MIN_INTERVAL`) settings **(deviation)**. Secrets show `"set"` or null and their `default` is
-  null. Each row also has `"locked": bool` **(addition)**: true for the settings the dashboard may not change (see
-  `POST /ui/api/settings`). **(Addition)** What the page needs to draw a fitting control, all from `settings.SETTINGS`
+  null. Each row also has `"locked": bool` and `"locked_why"` **(addition)**: `"expert"` for the settings nobody changes here, `"not_allowed"` for those
+  that this caller may not change (see `POST /ui/api/settings`), else null. `"locked_note"` beside `groups` is the sentence for the first kind.
+  A bad flag, environment or `.env` value still overrides config.env even when the running value fell back to a default.
+  `QWEN_PROXY_BROWSER_PATH` is a `select` of the four browser names, plus the path that is set, if one is. `QWEN_PROXY_URL` has no row: nothing reads it. **(Addition)** What the page needs to draw a fitting control, all from `settings.SETTINGS`
   (`SettingSpec.choices`, `minimum`, `maximum`, `step`, `unit`, `placeholder`, `input_type`):
 
   | field | what |
@@ -381,15 +467,21 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   | `pending` | the value config.env holds when the running server uses another one (a restart-only setting saved since the start, or one a flag, the environment or `.env` overrides), in `value`'s form; a key the file no longer holds while the running value came from it shows its default. Secrets show `"set"`, or `""` for a value removed. Null when nothing is pending. Values are compared parsed, so `~/x` or `on` vs `1` are not pending |
 
   `description` is one sentence about what the group is for. Every setting is in a named group (no "Other").
-  **Local assistance** groups the eight `QWEN_PROXY_MLX_*` settings. All require a restart. The page can save
-  the MLX preset (`auto`, `4b`, `9b`) and timeout (0.1-30 s). Set the mode, port (1-65535), external URL,
-  custom model ID, automatic updates and review with the [local CLI](../README.md#local-assistance).
+  **Local assistance** groups the eight `QWEN_PROXY_MLX_*` settings. A change on the page is used at once (`MLX.follow`): a managed
+  model stays as it is when only the review, the timeout or the updates change, even after a failed installation.
   `external` uses a running OpenAI-compatible server on loopback, such as llama.cpp on Windows.
   On Apple Silicon, `managed` authorizes installing MLX-VLM and downloading weights.
   [Answer review](../README.md#optional-answer-review) is a separate opt-in: unlike masked punctuation repair,
   `suspicious` and `all` send potentially sensitive assistant text excerpts to the local model. `all` also delays
   streaming by buffering web text answers.
   Choices and ranges are checked by `settings.check_value`, the same check `qwen-proxy config set` and server start use.
+- `GET /ui/api/alerts` **(addition)** → `{"on","server","changeable","message","target","targets": [{"value","label","needs","ready","note"}]}`
+  (`server/setup_api.py`). `server` is the host alerts go to, null for a caller that is not trusted. `message` says why `changeable` is false. `targets` are
+  the choices of `QWEN_PROXY_NTFY_TARGET` with what each needs, and in `note` what is missing now. The topic is never in it.
+- `GET /ui/api/local-model` **(addition)** → `{"changeable","message","managed": {"possible","message","installed"},"settings": {"mode","port","url","model","model_id",
+  "review","auto_update","timeout"},"overridden": {field: where},"state","says","progress","error","running": {"model","version"}|null}`. `state` is that of
+  `health.mlx`, `says` a sentence on it, `error` one while it is `unavailable`. `progress`, only while a managed model starts:
+  `{"step": "environment"|"packages"|"model","number","of","since","downloaded"}`; `downloaded` is the size of the model's files in Hugging Face's cache.
 - `GET /ui/api/code` → the `/health.code` object (`mode`, `logged_in`, `plan`, `reserve`, `remaining_pct`,
   `remaining_read_at`, `remaining_pct_age_s`, `exhausted_until`, `cooldown_until`, `requests`, `fallbacks`,
   `empty_replies` (Qwen Code replies that finished with no text and no tool call), `last_error`, `prompt_tokens`
@@ -435,6 +527,10 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   `tokens_unknown`, `tokens_complete`, `chars`, `first` and `last`; a limit has `route`, `kind`, `model`, `times`,
   `last_met`, `recovers_at` and `ended`, and for the chat, model and weekly limits `periods` and `since_then`. A web model also has `estimate`, the fields of a row of
   `/ui/api/usage/estimate` without account, route and model.
+- `GET /ui/api/desktop` **(addition)** → `{"id","available","message","login":{"enabled","revision","message"},"update":{"message","offer"},"crash"}`.
+  On this computer or a trusted WireGuard peer, read the app status without checking GitHub. `id` is the start in `/control`. Unknown login state:
+  `enabled` and `revision` null. `crash` is null or `{"at","message"}`. `offer` is null or `{"sha","installed","offer","expires"}`:
+  two full commit ids, an opaque offer and the expiry in Unix seconds. The background check below never authorizes an installation.
 - `GET /ui/api/update` → `{"enabled","repo","installed": {"version","commit","short","kind","where"},"latest": {"sha","short","date","message"}|null,"behind","ahead","checked_at","error","command"}`
   from the last check **(addition)**; nothing is sent to GitHub.
 - `GET /ui/api/models` → as in the contract, each model with `"project": name|null` **(addition)**;
@@ -477,21 +573,30 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   `{"candidates": [{"key","name","transport","target","source","status","note"}]}` **(deviation: was
   `GET /ui/api/mcp/import/claude`)**. Each listing makes new keys (a hash of a random listing id, the source, the
   name and the target); keys of an earlier listing stop working, and every key expires after 5 minutes.
-- `POST /ui/api/settings` `{"key","value"|null}` → `{"ok", "applied", "restart", "note"}`. A value outside the
+- `POST /ui/api/settings` `{"key","value"|null,"confirm"?: true}` → `{"ok", "applied", "restart", "note"}`. A value outside the
   setting's `choices` (compared case-insensitively) or its `min`/`max` is 400 `invalid_request`, e.g.
   `QWEN_CODE_MODE: must be one of off, explicit, prefer, fallback` or `QWEN_CODE_RESERVE: must be from 0 to 100%`,
   and nothing is stored.
-  Settings that widen access or choose a program, profile, folder, config or [ntfy alert destination](../README.md#mobile-alerts-with-ntfy) are
-  refused with 403 `setting_locked` ("… change this with `qwen-proxy config set`"), set or unset:
-  `QWEN_HOST`, `QWEN_PROXY_WIREGUARD`, `QWEN_PUBLIC_URL`, `QWEN_PROXY_ALLOWED_HOSTS`, `QWEN_PROXY_ALLOWED_ORIGINS`,
-  `QWEN_PROXY_UI`, `QWEN_PROXY_BROWSER_PATH`, `QWEN_CHROME`, `QWEN_BROWSER_PROFILE`, `QWEN_PROXY_MCP_CONFIG`,
-  `QWEN_PROXY_URL`, `QWEN_PROXY_DUMP_SSE`, `QWEN_PROXY_ALLOW_API_RESET`, `QWEN_PROXY_UPDATE_REPO`,
-  `QWEN_PROXY_NTFY_URL`, `QWEN_PROXY_NTFY_TARGET`,
-  `QWEN_PROXY_MLX_MODE`, `QWEN_PROXY_MLX_PORT`, `QWEN_PROXY_MLX_URL`, `QWEN_PROXY_MLX_MODEL_ID`,
-  `QWEN_PROXY_MLX_AUTO_UPDATE`, `QWEN_PROXY_MLX_REVIEW` (`dashboard.LOCKED`).
+  Settings that widen access or choose a program, profile, folder or config are refused with 403 `setting_locked` ("… change this with
+  `qwen-proxy config set`"), set or unset: `QWEN_HOST`, `QWEN_PUBLIC_URL`, `QWEN_PROXY_ALLOWED_HOSTS`, `QWEN_PROXY_ALLOWED_ORIGINS`,
+  `QWEN_PROXY_UI`, `QWEN_CHROME`, `QWEN_BROWSER_PROFILE`, `QWEN_PROXY_MCP_CONFIG`, `QWEN_PROXY_URL`, `QWEN_PROXY_DUMP_SSE`,
+  `QWEN_PROXY_ALLOW_API_RESET`, `QWEN_PROXY_UPDATE_REPO` (`dashboard.LOCKED`).
+  **(Addition)** Only this computer or a trusted WireGuard peer changes `QWEN_PROXY_WIREGUARD`, `QWEN_PROXY_BROWSER_PATH`, `QWEN_PROXY_NTFY_URL`,
+  `QWEN_PROXY_NTFY_TARGET` and the `QWEN_PROXY_MLX_*` other than the timeout (`setup_api.TRUSTED`); others get 403 `not_allowed`. Where a slip
+  costs something the answer is a 409 `needs_confirmation`, and nothing is saved: `message` is the question, and the same request with
+  `"confirm": true` is the yes. Asked about are: the managed local model and another model for it, its automatic updates, the review of replies, every change of
+  the WireGuard address, a new topic in place of one, and another browser. `QWEN_PROXY_BROWSER_PATH` takes `chrome`, `edge`, `brave` or `chromium` when it is
+  installed, never a path; the managed model is a 409 `not_here` on anything but a Mac with Apple silicon.
   `applied` is true only when the running server now uses the value. When a flag, the environment or a `.env`
   file wins, the answer is `applied: false, restart: false` with a `note` saying which source wins
   **(deviation: a restart would not help)**; settings read only at start give `restart: true`.
+- `POST /ui/api/alerts/topic` `{"confirm"?: true}` **(addition)** → the `GET /ui/api/alerts` object with `"subscribe"`: makes a random topic on ntfy.sh and uses it at once.
+  `POST /ui/api/alerts/subscribe` `{}` → `{"topic","server","web","app"}`: the topic, its web page and the link that opens ntfy's Android app. These two
+  answers are the only ones that hold it. `POST /ui/api/alerts/test` `{}` → `{"ok","message"}`: one test alert, as `qwen-proxy notify-test` sends it, and what became of it.
+  `POST /ui/api/alerts/off` `{}` → the object. 403 `not_allowed`; 409 `alerts_off` without a topic; 409 `overridden` when a flag, the environment or `.env` sets it.
+- `POST /ui/api/local-model` `{field: value|null, ..., "confirm"?}` **(addition)** → the `GET /ui/api/local-model` object: saves the fields in one write and uses them at once.
+  `{"mode": "off"}` also ends an installation. Sending `{"mode": "managed"}` again after a failure asks before retrying. 400 with `error.fields`.
+  `POST /ui/api/local-model/test` `{}` → `{"ok","message"}`: one short question to it, which counts as no repair.
 - `POST /ui/api/chats/prune` `{"ids","confirm": "DELETE <n>","older_than"?}` → `{"deleted","gone","failed","errors"}`;
   ids must be UUIDs in this login's record, at most 200, no repeats; deletion goes through `chats.delete_chats`. A login that was refused, a captcha or
   a WAF block ends it early, with `"stopped: WHY"` last in `errors`. It can take minutes (a captcha waits up to 3; one by one, a second apart, after
@@ -499,8 +604,18 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   With `older_than` (as for `GET /ui/api/chats`, e.g. `7d`; 400 when it cannot be read) a chat is deleted only if it is still unused for that
   long at the moment the request to Qwen leaves: looked at before a batch, again after a captcha or another wait, and before each single one.
   A chat used since, one with a turn running in it now and one no longer in the record stay, and are counted in `"kept"`. Without the
-  field nothing is looked at again and there is no `kept`.
-- `POST /ui/api/chats/forget` `{"ids"}` → `{"forgotten"}`.
+  field the server still checks the login, the record and running turns. Without either field (`account`, `older_than`) it reports any kept chats in `errors` instead of `kept`.
+  With `"account"` (an id, or `default`) **(addition)** all ids must be chats of that account, and they are deleted with its login only: an added account's
+  Chrome must run and be signed in with the login that is known for it, asked again after every wait. No Chrome is started. The answer then
+  always has `kept` (a chat with a turn running stays, also without `older_than`) and `"stopped"`: null or `{"reason","message"}`, with the reasons above and
+  `owner_unknown`, `wrong_login`, `unchecked` (Qwen did not say whose sign-in it is, or it is not known whose it should be), `unreadable`, `captcha`, `limit`, `error`.
+  A stop leaves the untried chats in the record; they aren't counted as used (`kept`). A limit (429)
+  stops the run, here and without `account`. Unknown and removed accounts have different 400 messages. Without the field it is the default login's chats, as before.
+- `POST /ui/api/chats/retitle/preview` `{"account","ids"}` **(addition)** → `{"account","changes","skipped","stopped"}`. One account, up to 200 ids.
+  Each proposed change is `{"id","before","title","proof"}`. `POST /ui/api/chats/retitle` `{"account","changes","confirm":true}` sends the changes
+  exactly as previewed → `{"account","renamed","skipped","failed","stopped"}`. `renamed` lists ids; `skipped` and `failed` list `{"id","reason"}`.
+  `stopped` is null or `{"reason","message"}`. The page does not retry a confirmed rename automatically.
+- `POST /ui/api/chats/forget` `{"ids"}` → `{"forgotten"}`. Rechecks for running turns at submission and skips those chats, adding `"kept"` with their count when nonzero. `running` takes precedence over other row reasons, even on older records.
 - `POST /ui/api/mcp/{name}` `{"disabled"?, "auto_approve"?: {tool: bool}, "allowed"?: {tool: bool}}` → the server object.
   Blocking a tool of a server with no `allowedTools` lists its tools once (starts it).
 - `POST /ui/api/captcha/focus` `{"account"?: id}` → `{"ok"}`; false when no browser tab is open (it never launches one).
@@ -518,6 +633,10 @@ The token is `secrets.token_urlsafe(32)`, made when the app is built and kept on
   reset card (it must be one Qwen lists now); restores the weekly Agent limit only. 400 `fields.confirm` without the exact
   text, 404 `unknown_reset_card`, 409 `reset_conflict`. Logged at WARNING. Works whatever `QWEN_PROXY_ALLOW_API_RESET`
   says (that setting is for `POST /v1/usage/reset` only, and is locked here) **(addition)**.
+- `POST /ui/api/desktop/check` `{"id"}` and `POST /ui/api/desktop/login` `{"id","enabled":boolean,"revision"}` **(additions)** → the desktop object.
+  Check for an update or set Launch at Login using the last revision read. `POST /ui/api/desktop/install` `{"id","offer","sha","confirm":true}`
+  → 202 `{"id","after"}` when the app accepts the request, not a promise the installation will succeed. The page sends the original offer and
+  commit only after confirmation. It never repeats these writes automatically, even after a change of server.
 - `POST /ui/api/update/check` → the update object after asking GitHub (at most every 30 s; otherwise the last check)
   **(addition)**.
 - `POST /ui/api/code/login` → the login object of `GET /ui/api/code` **(addition)**. Starts Qwen Code's device login

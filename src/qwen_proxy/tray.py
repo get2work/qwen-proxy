@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import __version__, tray_install, tray_process, tray_show
+from . import __version__, tray_desktop, tray_diagnostics, tray_install, tray_process, tray_show
 from .restarting import RESTARTING
 from .tray_icon import image
 
@@ -109,6 +109,7 @@ class _View:
     links: tuple[tuple[str, str], ...] = ()
     target: str | None = None
     retrying: bool = False
+    crash: str = ""
 
     @property
     def state(self) -> str:
@@ -211,7 +212,8 @@ def _worker(commands: queue.Queue, results: queue.Queue, windowed: bool = False,
     retry_at = give_up_at = None
     process = None
     login = None
-    notice = ""
+    desktop = tray_desktop.Desktop()
+    crash = notice = ""
     while True:
         wait = _POLL if retry_at is None else min(_POLL, max(0.0, retry_at - time.monotonic()))
         try:
@@ -222,7 +224,26 @@ def _worker(commands: queue.Queue, results: queue.Queue, windowed: bool = False,
                 action = "retry"
         if action in ("start", "stop", "restart", "install", "quit", "shutdown"):
             retry_at = give_up_at = None
-        if action in ("quit", "shutdown"):
+        page = isinstance(view, tray_desktop.Question)
+        if action in ("check", "install"):
+            if page:
+                target = None
+            else:
+                desktop.revoke()
+        if action == "login" and not page:
+            desktop.revision = None
+        if page:
+            try:
+                if desktop.run(process, view):
+                    results.put(("install", None))
+                    return
+                if action in ("check", "install"):
+                    notice = desktop.message
+                if action != "install":
+                    login = desktop.login
+            except Exception:
+                view.answer(error="failed")
+        elif action in ("quit", "shutdown"):
             try:
                 if process is not None:
                     process.close()  # ProxyProcess owns only its own child.
@@ -265,7 +286,7 @@ def _worker(commands: queue.Queue, results: queue.Queue, windowed: bool = False,
                 notice = f"{name or action.capitalize()} failed: {str(exc) or type(exc).__name__}"
 
         login_error = ""
-        if login is None or action == "login":
+        if not page and (login is None or action == "login"):
             try:
                 login = tray_install.login_enabled()
             except Exception as exc:
@@ -305,8 +326,13 @@ def _worker(commands: queue.Queue, results: queue.Queue, windowed: bool = False,
         if target and not _current(target):
             target = None
             notice = "Update offer expired or changed. Check for updates again."
+        if snapshot.state == "error" and (action or not crash):
+            last = tray_diagnostics.latest()
+            crash = f"{last['at']} · {last['message']}" if last else ""
+        elif snapshot.state != "error":
+            crash = ""
         results.put((action, _View(snapshot, login, notice or login_error, version, links, target,
-                                   retry_at is not None)))
+                                   retry_at is not None, crash)))
 
 
 class _Tray:
@@ -402,6 +428,15 @@ class _Tray:
         server that is only just up waits for a restart of its own."""
         waited = getattr(self.process, "asked", lambda: None)()
         if waited is None:
+            if not self.busy and not self.closing and self.view.state == "running":
+                question = getattr(self.process, "take_desktop", lambda: None)()
+                if question and question.fresh():
+                    # The usual busy state also protects Quit and the relaunch during installation.
+                    self.busy = question.action
+                    self.commands.put((self.busy, question))
+                    if self.window:
+                        self.window.refresh()
+                    self.icon.update_menu()
             return
         if self.busy == "install":
             self.process.answer("update")

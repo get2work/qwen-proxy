@@ -1018,6 +1018,6 @@ export function createChat(panel, { onCaptcha = null, onBusy = null, onLimit = n
     attach: () => fileInput.click(),
     busy: () => busy,
     /** Whether a reload of the page would lose something. */
-    kept: () => messages.length > 0 || pending.length > 0 || input.value.trim() !== "",
+    kept: () => messages.length > 0 || pending.length > 0 || input.value !== "" || keyInput.value !== "",
   };
 }

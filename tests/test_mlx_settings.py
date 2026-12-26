@@ -6,11 +6,12 @@ from functools import partial
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 from qwen_proxy import cli, mlx_support, settings_store
 from qwen_proxy.mlx_review import review_answer
 from qwen_proxy.settings import Settings, check_settings, config_file_path, load_settings
-from test_dashboard_api import serve, token_of
+from test_dashboard_api import BASE, serve, token_of
 
 MODE = "QWEN_PROXY_MLX_MODE"
 MODEL = "QWEN_PROXY_MLX_MODEL"
@@ -209,8 +210,8 @@ def test_dashboard_exposes_the_local_options():
     for key in (URL, MODEL_ID):
         assert (rows[key]["input"], rows[key]["default"], rows[key]["value"]) == ("text", "", "")
         assert "external" in rows[key]["help"].lower()
-    assert all(row["restart"] and row["label"].startswith("MLX ") for row in rows.values())
-    assert {key for key, row in rows.items() if row["locked"]} == {MODE, PORT, URL, MODEL_ID, AUTO_UPDATE, REVIEW}
+    assert all(not row["restart"] and row["label"].startswith("MLX ") for row in rows.values())  # used at once
+    assert {key for key, row in rows.items() if row["locked_why"] == "not_allowed"} == set(rows) - {TIMEOUT}
     assert [c["value"] for c in rows[MODE]["choices"]] == ["off", "external", "managed"]
     assert [c["value"] for c in rows[MODEL]["choices"]] == ["auto", "4b", "9b"]
     assert [c["value"] for c in rows[REVIEW]["choices"]] == ["off", "suspicious", "all"]
@@ -219,29 +220,29 @@ def test_dashboard_exposes_the_local_options():
     assert (rows[AUTO_UPDATE]["input"], rows[AUTO_UPDATE]["default"]) == ("toggle", "0")
 
 
-def test_dashboard_cannot_enable_redirect_update_or_clear_mlx():
+def test_who_is_not_trusted_cannot_enable_redirect_update_or_clear_mlx():
     with serve() as http:
         headers = token_of(http)
         for key, value in ((MODE, "managed"), (MODE, "external"), (PORT, "9000"), (URL, "http://localhost"),
-                           (MODEL_ID, "llama"), (AUTO_UPDATE, "1"),
+                           (MODEL_ID, "llama"), (AUTO_UPDATE, "1"), (MODEL, "9b"),
                            (REVIEW, "suspicious"), (REVIEW, "all")):
             for attempt in (value, None):
-                reply = http.post(API, headers=headers, json={"key": key, "value": attempt})
-                assert reply.status_code == 403 and reply.json()["error"]["code"] == "setting_locked"
+                reply = http.post(API, headers=headers, json={"key": key, "value": attempt, "confirm": True})
+                assert reply.status_code == 403 and reply.json()["error"]["code"] == "not_allowed"
     assert not config_file_path().exists()
 
 
 @pytest.mark.parametrize(("key", "bad", "good"), [(MODEL, "custom/model", "9b"), (TIMEOUT, "31", "0.1")])
-def test_dashboard_can_save_and_clear_only_valid_values_for_next_start(key, bad, good):
-    with serve() as http:
+def test_dashboard_can_save_and_clear_only_valid_values(key, bad, good):
+    with TestClient(serve().app, base_url=BASE, client=("127.0.0.1", 5000)) as http:
         headers = token_of(http)
         refused = http.post(API, headers=headers, json={"key": key, "value": bad})
         assert refused.status_code == 400 and not config_file_path().exists()
         saved = http.post(API, headers=headers, json={"key": key, "value": good})
-        assert saved.json()["restart"] is True and saved.json()["applied"] is False
+        assert saved.json()["restart"] is False and saved.json()["applied"] is True
         row = local_rows(http)[key]
-        assert row["value"] == row["default"] and row["pending"] == good
+        assert row["value"] == good and row["pending"] is None
         assert str(load_settings().get(key)) == good
         cleared = http.post(API, headers=headers, json={"key": key, "value": None})
-        assert cleared.status_code == 200 and local_rows(http)[key]["pending"] is None
+        assert cleared.status_code == 200 and local_rows(http)[key]["value"] == row["default"]
         assert key not in settings_store.stored_values()

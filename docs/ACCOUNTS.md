@@ -353,7 +353,7 @@ In a terminal:
 
    `remove` forgets the account, takes it out of its group and says what it leaves. `--delete-profile`, `--delete-credentials` (also revokes the login) and `--forget-chats` delete more. Only the folder or file that qwen-proxy made for this account is ever deleted. With a path of your own nothing is removed, and you are told why.
 
-Removing does not delete anything at Qwen. Chats, and projects that a move created, stay in that account: delete them on chat.qwen.ai. The record of sends (`sends.db`) keeps its rows for that account.
+Removing does not delete anything at Qwen. Chats, and projects that a move created, stay in that account. To delete its chats there, do it before you remove it (dashboard, **Qwen chats**, choose the account); after that only on chat.qwen.ai. The same applies if qwen-proxy didn't confirm the original login when it created a chat. **Forget** removes the record here, not the chat at Qwen. The record of sends (`sends.db`) keeps its rows for that account.
 
 ## Technical details
 
@@ -372,7 +372,7 @@ Each account has its own Chrome (started at its sign-in or first request; when t
 
 ### Not per account yet
 
-- The dashboard's Accounts page, the estimate in its Usage dialog, the captcha banner, the verification page and the request details cover every account. The rest of the dashboard, `qwen-proxy usage` (except `usage history`), `doctor` and `chats` (with prune and delete) work on the default account only.
+- The dashboard's Accounts page, the estimate in its Usage dialog, the captcha banner, the verification page, the request details and the Qwen chats tab cover every account. The rest of the dashboard, `qwen-proxy usage` (except `usage history`), `doctor` and the command `qwen-proxy chats` work on the default account only.
 - `QWEN_PROXY_AUTO_LOGIN=password` is for the default account. `google` works for all.
 - `QWEN_PROJECT_ID` names a project of one login. In a group whose first account is another login it is a 400.
 - With `QWEN_PROXY_ROTATE=0`, or with one browser account in the group, `QWEN_CODE_MODE=fallback` looks at the captcha of the browser account linked to the Qwen Code account, not at the group's first browser account.

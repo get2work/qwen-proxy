@@ -327,7 +327,7 @@ def _left_behind(before: Accounts, after: Accounts) -> list[str]:
 
     owners: dict[str, list[str | None]] = {}
     names: dict[str, str] = {p.casefold(): p for known in (before, after) for g in known.groups for p in g.projects}
-    for record in CHATS._ensure().values():  # as last read: records() reads the file, and this runs on the server's loop
+    for record in CHATS.current():
         if record.project:
             owners.setdefault(record.project.casefold(), []).append(record.account)
             names.setdefault(record.project.casefold(), record.project)

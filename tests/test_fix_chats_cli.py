@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from fakes import FAKE_OWNER
 from qwen_proxy import cli
 from qwen_proxy.chat_log import CHATS, ChatRecord, chats_path
 from test_chats_cli import DAY, FRESH, IN_APP, OK, OLD1, OLD2, OTHER, batches, nth, qwen, recorded, seed, standard  # noqa: F401
@@ -30,7 +31,7 @@ def test_only_an_explicit_zero_age_selects_every_chat_of_the_login(qwen):
 
 
 def test_a_malformed_recorded_id_is_skipped_not_fatal(qwen, monkeypatch, capsys):
-    good = ChatRecord(nth(1), None, None, None, None, "m", 0.0, 0.0)
+    good = ChatRecord(nth(1), None, None, None, None, "m", 0.0, 0.0, owner=FAKE_OWNER)
     bad = ChatRecord("%2e", None, None, None, None, "m", 0.0, 0.0)  # cannot come from the loader any more
     seed({"id": nth(1), "age": 30 * DAY})
     monkeypatch.setattr(CHATS, "records", lambda: [bad, good])

@@ -3,20 +3,6 @@ import { el, setText, fmtTime } from "./dom.js";
 import { icon } from "./icons.js";
 import { WEB_CHECK } from "./limits.js";
 
-function phoneAlerts() {
-  return el("details", { class: "verify-alerts" },
-    el("summary", { text: "Phone alerts" }),
-    el("p", {}, "To opt in, open ",
-      el("a", { href: "https://ntfy.sh/app", target: "_blank", rel: "noopener noreferrer", text: "ntfy web" }),
-      " or the ntfy mobile app. Manually subscribe to the same topic configured on the server and allow notifications."),
-    el("p", {}, el("strong", { text: "iOS 16.4+: " }),
-      "In Safari, choose Share → Add to Home Screen. Open ntfy from there before subscribing."),
-    el("p", {}, el("strong", { text: "Android: " }), "In Chrome or Firefox, enable background notifications."),
-    el("p", { class: "muted" }, "Server CLI: Set ", el("code", { text: "QWEN_PROXY_NTFY_URL" }),
-      " to the secret topic URL. Without a phone VPN, set ", el("code", { text: "QWEN_PROXY_NTFY_TARGET" }),
-      " to ", el("code", { text: "jump" }), "."));
-}
-
 export function createVerify(panel, { focusButton, recheckButton, note, refresh }) {
   const heading = el("h1");
   const detail = el("p", { class: "muted" });
@@ -44,7 +30,8 @@ export function createVerify(panel, { focusButton, recheckButton, note, refresh 
       el("span", { class: "brand-name", text: "qwen-proxy" }), el("span", { class: "muted", text: "Verification" })),
     el("div", { class: "card verify-card" },
       el("div", { role: "status", "aria-atomic": "true" }, heading, detail), timer,
-      start, feedback, steps, finish, refreshButton, phoneAlerts()),
+      start, feedback, steps, finish, refreshButton,
+      el("a", { class: "btn-link verify-alerts", href: "#settings/phone", text: "Get an alert on your phone next time" })),
     el("div", { class: "verify-foot" },
       el("a", { href: "#status", class: "btn-link" }, icon("overview", { size: 16 }), "Dashboard"), updated)));
 

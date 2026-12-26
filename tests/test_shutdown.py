@@ -211,17 +211,20 @@ async def test_a_late_write_never_replaces_a_newer_one_and_is_whole(monkeypatch,
     CHATS.flush_here()
     monkeypatch.setattr(CHATS, "flush_every", 0.0)
     CHATS.set_title(CHATS_MADE[0], "after")                               # a program that goes on writes as always
+    await CHATS.save_apart()
     assert "after" in texts[-1] and not list(CHATS.path.parent.glob("*.tmp"))
 
 
 async def test_a_write_that_fails_at_the_shutdown_is_logged_and_kept_for_the_next(monkeypatch, caplog):
     CHATS.add(ChatRecord(CHATS_MADE[0], None, None, None, "t", "m", 1.0, 1.0))
+    await CHATS.save_apart()
     CHATS.touch(CHATS_MADE[0])
-    _, go_on, _ = hang(monkeypatch, fails=True)
-    go_on.set()
-    assert await CHATS.flush_apart(10) is False and "the disk is gone" in caplog.text
-    monkeypatch.undo()
+    with monkeypatch.context() as broken:
+        _, go_on, _ = hang(broken, fails=True)
+        go_on.set()
+        assert await CHATS.flush_apart(10) is False and "the disk is gone" in caplog.text
     assert await CHATS.flush_apart(10) is True
+    assert json.loads(CHATS.path.read_text("utf-8"))["chats"][0]["last_used"] > 1
 
 
 async def test_a_chat_another_process_removed_does_not_come_back_or_keep_the_shutdown_busy(monkeypatch):

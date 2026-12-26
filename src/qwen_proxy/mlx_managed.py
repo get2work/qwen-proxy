@@ -30,6 +30,40 @@ def _environment() -> dict[str, str]:
     return env
 
 
+def _folder() -> Path:
+    return settings.config_file_path().absolute().parent / "mlx-vlm"
+
+
+def _active(root: Path, slot: str) -> Path | None:
+    if slot not in ("a", "b") or (root / slot).is_symlink() or not (root / f"{slot}.managed").is_file():
+        return None
+    python = root / slot / "bin/python"
+    return python if python.is_file() else None
+
+
+def installed() -> bool:
+    """Whether the next start can use the current environment without an installation."""
+    root = _folder()
+    with suppress(OSError, UnicodeError):
+        current = root / "current"
+        if not root.is_symlink() and current.is_file():
+            return _active(root, current.read_text(encoding="ascii")) is not None
+    return False
+
+
+def downloaded(model: str) -> int:
+    """The bytes of ``model`` in Hugging Face's cache, unfinished files too: where the worker's ``load`` puts them."""
+    env = _environment()
+    home = env.get("HF_HOME") or os.path.join(env.get("XDG_CACHE_HOME") or Path.home() / ".cache", "huggingface")
+    blobs = Path(env.get("HF_HUB_CACHE") or os.path.join(home, "hub")) / f"models--{model.replace('/', '--')}" / "blobs"
+    total = 0
+    with suppress(OSError):
+        for entry in os.scandir(blobs):
+            with suppress(OSError):  # renamed when it is complete
+                total += entry.stat().st_size
+    return total
+
+
 async def _read(proc: Process) -> object:
     assert proc.stdout is not None
     line = await proc.stdout.readline()
@@ -43,8 +77,9 @@ class ManagedMLX:
 
     def __init__(self, model: str, auto_update: bool) -> None:
         self.version: str | None = None
+        self.step: tuple[str, float] | None = None  # environment, packages or model, and since when
+        self.auto_update = auto_update
         self._model = model
-        self._auto_update = auto_update
         self._lock = asyncio.Lock()
         self._closed = False
         self._proc: Process | None = None
@@ -97,6 +132,7 @@ class ManagedMLX:
         self._proc = None
 
     async def _warm(self, root: Path, python: Path) -> str:
+        self.step = "model", time.time()
         proc = await self._spawn(root, str(python), "-I", str(_WORKER), self._model, pipes=True)
         reply = await _read(proc)
         version = reply.get("ready") if isinstance(reply, dict) else None
@@ -107,7 +143,9 @@ class ManagedMLX:
 
     async def _install(self, root: Path, candidate: Path, *, upgrade: bool) -> str:
         python = candidate / "bin/python"
+        self.step = "environment", time.time()
         await self._setup(root, sys.executable, "-I", "-m", "venv", "--clear", str(candidate))
+        self.step = "packages", time.time()
         flags = ("--upgrade",) if upgrade else ()
         await self._setup(
             root, str(python), "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
@@ -117,7 +155,8 @@ class ManagedMLX:
         return await self._warm(root, python)
 
     async def _start(self, upgrade_deadline: float | None) -> str:
-        root = settings.config_file_path().absolute().parent / "mlx-vlm"
+        self.step = None
+        root = _folder()
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if root.is_symlink():
             raise RuntimeError
@@ -130,12 +169,9 @@ class ManagedMLX:
 
         current, checked = root / "current", root / "checked"
         slot = current.read_text(encoding="ascii") if current.exists() else ""
-        active = root / slot / "bin/python" if slot in ("a", "b") else None
-        if active and active.is_file() and (root / f"{slot}.managed").is_file() and not (root / slot).is_symlink():
-            if not self._auto_update or (checked.exists() and time.time() - checked.stat().st_mtime < _WEEK):
-                return await self._warm(root, active)
-        else:
-            active = None
+        active = _active(root, slot)
+        if active and (not self.auto_update or (checked.exists() and time.time() - checked.stat().st_mtime < _WEEK)):
+            return await self._warm(root, active)
 
         # Venv scripts embed absolute paths. Switch a pointer only after a real warmup, never move the venv.
         candidate = root / ("b" if slot == "a" else "a")

@@ -1,54 +1,14 @@
-// Local assistance status comes from the existing heartbeat. Locked settings change only from the terminal.
-import { el, setBadge, setText, copyButton, fmtDuration, fmtInt, plural } from "./dom.js";
+// Local assistance on the Overview, from the existing heartbeat. It is set up on the Settings tab (local_model.js).
+import { el, setBadge, setText, fmtDuration, fmtInt, plural } from "./dom.js";
 import { icon } from "./icons.js";
+import { LOCAL_MODEL } from "./settings_cards.js";
 
-export const ASSISTANCE = "Local assistance";
 const STATES = {
   __proto__: null, off: ["Off"], starting: ["Starting", "accent"], ready: ["Ready", "ok"],
   busy: ["Busy", "accent"], unavailable: ["Unavailable", "warn"],
 };
 const REVIEW = { __proto__: null, off: "Off", suspicious: "Suspicious replies", all: "All web replies (buffered)" };
 const VERDICT = { __proto__: null, clean: "clean", tool_leak: "tool leak", simulated_result: "simulated result", incomplete: "incomplete" };
-const REVIEW_NOTE = "Review sends a limited excerpt of the assistant's reply to the local model. Choosing “all” buffers web replies before delivery and delays streaming.";
-
-function command(key, value) {
-  const text = `qwen-proxy config set QWEN_PROXY_MLX_${key} ${value}`;
-  return el("div", { class: "mlx-command" }, el("code", { class: "mono", text }), copyButton(text, `Copy ${key.toLowerCase().replaceAll("_", " ")} command: ${value}`));
-}
-
-const URL_EXAMPLE = "http://127.0.0.1:8080/v1";
-const MODEL_EXAMPLE = "local-model";
-
-function modeSetup({ inSettings = false } = {}) {
-  return el("div", { class: "mlx-setup" },
-    el("p", {}, "Choose a mode in a terminal, then ", el("strong", { text: "restart qwen-proxy" }), "."),
-    el("p", {}, el("strong", { text: "External" }), " uses a running local server: llama.cpp on Windows, MLX-VLM or another OpenAI-compatible server."),
-    command("MODE", "external"),
-    inSettings ? el("p", { text: "For llama.cpp, also set the loopback URL and model ID below." })
-      : el("details", { class: "mlx-details" }, el("summary", { text: "Set the server URL and model ID" }),
-        el("p", { text: "For llama.cpp and other OpenAI-compatible servers, use the loopback URL and replace local-model with your server's model ID. Without a URL, the proxy uses MLX-VLM at 127.0.0.1:8080 by default (QWEN_PROXY_MLX_PORT)." }),
-        command("URL", URL_EXAMPLE), command("MODEL_ID", MODEL_EXAMPLE)),
-    el("p", {}, el("strong", { text: "Managed" }), " is for Apple Silicon only. It installs MLX-VLM privately and downloads the model automatically."),
-    command("MODE", "managed"),
-    inSettings ? [el("p", { text: "Disable local assistance" }), command("MODE", "off")] : null);
-}
-
-export function lockedSetup(key) {
-  if (key === "QWEN_PROXY_MLX_MODE") return modeSetup({ inSettings: true });
-  if (key === "QWEN_PROXY_MLX_URL" || key === "QWEN_PROXY_MLX_MODEL_ID" || key === "QWEN_PROXY_MLX_PORT") {
-    const example = key.endsWith("_URL") ? URL_EXAMPLE : key.endsWith("_ID") ? MODEL_EXAMPLE : "8080";
-    return el("div", { class: "mlx-setup" },
-      el("p", { text: "Adjust this example in a terminal, then restart qwen-proxy." }), command(key.slice("QWEN_PROXY_MLX_".length), example));
-  }
-  if (key === "QWEN_PROXY_MLX_AUTO_UPDATE") return el("div", { class: "mlx-setup" },
-    el("p", { text: "Opt in to weekly updates for managed MLX (1) or turn them off (0). Restart qwen-proxy to apply." }),
-    command("AUTO_UPDATE", "1"), command("AUTO_UPDATE", "0"));
-  if (key !== "QWEN_PROXY_MLX_REVIEW") return null;
-  return el("div", { class: "mlx-setup" },
-    el("p", { text: `Off by default. ${REVIEW_NOTE}` }),
-    el("p", { text: "Choose “suspicious” to review only unusual replies when tools are enabled. Run one command, then restart qwen-proxy." }),
-    ["suspicious", "all", "off"].map((value) => command("REVIEW", value)));
-}
 
 function reviewText(mlx) {
   const label = REVIEW[mlx.review];
@@ -66,7 +26,7 @@ function reviewText(mlx) {
 export function createAssistance(openSettings) {
   const state = el("span", { role: "status" });
   const settings = el("button", { class: "btn-link", type: "button", text: "Settings", "aria-label": "Local assistance settings",
-    onclick: () => openSettings(ASSISTANCE) });
+    onclick: () => openSettings(LOCAL_MODEL) });
   const returned = el("dd");
   const calls = el("dl", { class: "assistance-calls num" },
     el("dt", { text: "Tool calls returned" }), returned,
@@ -82,10 +42,9 @@ export function createAssistance(openSettings) {
   const error = el("div", { class: "inline-error" });
   const review = el("div", { class: "mlx-review inline-note" });
   const note = el("p", { class: "mlx-note" });
-  const reviewHint = el("div", { class: "inline-note", text: `Optional reply review is off by default. ${REVIEW_NOTE}` });
-  const setup = el("details", { class: "mlx-details" }, el("summary", { text: "Setup commands" }), modeSetup(), reviewHint);
+  const setup = el("button", { class: "btn btn-small", type: "button", text: "Set up a local model", onclick: () => openSettings(LOCAL_MODEL) });
   const node = el("section", { class: "assistance", "aria-labelledby": "assistance-title" },
-    el("div", { class: "access-head" }, icon("monitor"), el("h3", { id: "assistance-title", text: ASSISTANCE }), state, settings),
+    el("div", { class: "access-head" }, icon("monitor"), el("h3", { id: "assistance-title", text: LOCAL_MODEL }), state, settings),
     calls, note, model, runtime, metrics, error, review, setup);
 
   function update(mlx, toolCalls) {
@@ -97,8 +56,7 @@ export function createAssistance(openSettings) {
     const active = status && !off;
     setBadge(state, ...(status ?? ["Not reported"]));
     settings.hidden = !status || !openSettings;
-    setup.hidden = !off;
-    reviewHint.hidden = !REVIEW[mlx?.review];
+    setup.hidden = !off || !openSettings;
     metrics.hidden = !active;
     setText(note, !status ? "Local model status is unavailable on this server." : off
       ? "A local model can repair malformed tool calls using only masked syntax, never raw argument values." : "");

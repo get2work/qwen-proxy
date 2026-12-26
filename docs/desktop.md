@@ -24,14 +24,16 @@ Use these steps for a tray-only version or a manual upgrade. On Windows, the lau
 - **Restart from the dashboard.** **Restart now** is in the bar above every tab while saved settings wait for a restart, and always on **Overview** beside **Health**. It asks the app for the same **Restart**, also from another device over WireGuard. Replies still running get 2 seconds, then they are cut off. A sign-in in progress ends, and every Chrome that qwen-proxy started closes; the dashboard asks first.
   - If the dashboard doesn't come back within two minutes, look at the app's icon: it says why, and **Start** tries again.
   - After an update installed from a terminal, quit the app and open it again once. Until then the dashboard can't restart the server.
+- **WireGuard may be connected later.** If this computer doesn't have the saved [WireGuard address](../README.md#wireguard) yet, the server starts anyway, for this computer. It answers on the WireGuard address a few seconds after you connect the tunnel. The dashboard says that it is waiting.
 - **If the server doesn't start with new settings,** the app puts back the ones that can be the cause and starts it again. The window or menu says so, and the dashboard lists what was put back and why. This applies to **Restart** and **Start**, from the app or the dashboard, and also to settings you edited in `config.env` yourself.
   - Only settings that differ from the last start that worked go back, and nothing you change while the app is trying. A busy port undoes only the port. After a failure that names no setting, the new ones that are only read at a start go back; a restart from the dashboard puts back everything that was waiting for it.
   - If the server doesn't start with the old settings either, they were not the cause. Then `config.env` holds your new ones again, and the app shows the error itself. Only a setting that is certainly wrong, such as a port that another program uses, stays put back.
+  - A new WireGuard address that this computer doesn't have goes back too, but only while the one before still works, so your phone doesn't lose the dashboard.
   - The app remembers the last start that worked until you quit it. Nothing is put back at its first start, and that includes the one after an update.
 - Choose **Open Dashboard** from the menu to open the local web UI in your browser.
 - **Closing the window only hides it.** Open Qwen Proxy again from Finder or the Start menu, or choose **Show Window** from the icon's menu, to bring it back. Opening it again also restarts a server that failed, but not one you stopped. **Quit** in the window or **Quit Qwen Proxy** in the menu exits the app and stops only the server it started.
 
-**If the server doesn't start,** the window shows the full reason under the status. The menu shows a shortened version. When the problem can clear by itself, such as a busy port or a WireGuard tunnel that isn't connected yet, the status says **Retrying** and the app tries again about every 5 seconds for up to 2 minutes. Choose **Start** to try immediately or **Stop** to cancel.
+**If the server doesn't start,** the window shows the full reason under the status. The menu shows a shortened version. When the problem can clear by itself, such as a busy port, the status says **Retrying** and the app tries again about every 5 seconds for up to 2 minutes. Choose **Start** to try immediately or **Stop** to cancel.
 
 **If the app itself can't start,** a dialog says what failed and what to do, such as the command that repairs a missing package. If you started it from a terminal, the reason appears there instead.
 
@@ -55,9 +57,11 @@ If the app started the proxy with a [WireGuard listener](../README.md#wireguard)
 
 ## Subsequent updates
 
-1. Choose **Check for Updates** in the window or menu. Checking alone installs nothing. Background checks and the web dashboard can't start an installation.
-2. If **Install Update…** is enabled in the window, finish any active requests first. Click it, review the commit and confirm with **Install Update**. The offer expires after five minutes; check again if needed.
+1. On the **dashboard**, choose **Overview → Update → Check for updates**. Or choose **Check for Updates** in the window or menu. A check never installs anything. The dashboard's ordinary update report and background checks don't make an install offer.
+2. If offered an update, finish active requests and sign-ins, check saved settings and review the exact commit before confirming installation. In the window use **Install Update…**. Offers expire after five minutes; checking again replaces the previous offer.
 3. Leave the app open. It stops its server, installs the exact commit you confirmed in the current virtual environment and verifies it. On success the app relaunches and starts the proxy, even if it was stopped before the update.
+
+An accepted update is not a successful installation. The dashboard may disconnect for several minutes or move to a new address. Open it again from the app and check the installed commit. On failure the app can restart the old version only if it can verify that installation and confirm it is safe to start. If the dashboard stays down, look at the app window before retrying. Never start another installer while the first may still be running.
 
 **If Install Update is unavailable:** Update checks must be enabled and point to the official `get2work/qwen-proxy` repository. Your installed revision must be behind `main`, with no local commits ahead of it. Only pip installs from the official Git URL in a writable, isolated virtual environment qualify. Local checkouts, editable installs and forks don't. Stop any external proxy before installing.
 
@@ -67,8 +71,12 @@ If the app started the proxy with a [WireGuard listener](../README.md#wireguard)
 
 ## Login and settings
 
-**Launch at Login** in the menu is off by default. It applies to your account starting at your next login. Reinstalling the launcher keeps your choice.
+**Launch at Login** under **Overview → Qwen Proxy app** or in the menu is off by default. It applies to the app user's next login on the server computer, not the device viewing the page. It reports the app's own login item (macOS LaunchAgent or Windows Startup shortcut); system policy can still prevent launch. Reinstalling the launcher keeps your choice.
+
+These dashboard controls work only for the app's own server, from the same computer or a trusted WireGuard peer. If the app is out of date, quit it and open it again. If it doesn't answer, close its menu, check the app and refresh the status before trying again.
+
+**Last app error** on **Logs** is a time and a short description of the latest unexpected server error the app recorded, not a live health check. It can be old or missing. The dashboard doesn't show the private log, paths, traceback or exception text. When the server is down, check the app window for the current startup problem.
 
 The app reads your [saved settings](../README.md#configuration) (`~/.qwen-proxy/config.env` by default). Change them on the dashboard's **Settings** tab, or with `qwen-proxy config set KEY VALUE` and a restart, rather than relying on shell variables or one-off flags.
 
-If the app starts before the WireGuard tunnel is ready at login, connect the tunnel. The app keeps retrying for up to 2 minutes; after that, choose **Start**.
+The app can start before the WireGuard tunnel is ready at login: the server runs at once and uses the tunnel when it is up.

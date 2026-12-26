@@ -30,6 +30,7 @@ _LARGE = "mlx-community/Qwen3.5-9B-4bit"
 _COOLDOWN = 30.0
 _START_TIMEOUT = 30 * 60
 _MAX_PROMPT = 4096
+_QUESTION = 'Reply with just the JSON object {"ok": true}.'
 _VERDICTS = ("clean", "tool_leak", "simulated_result", "incomplete")
 _MAX_TEXT = 4096
 _MAX_BODY = 32 * 1024
@@ -72,8 +73,14 @@ async def _external(url: str, model: str, prompt: str, *, standard: bool) -> str
     return message["content"]
 
 
+def weights(preset: str) -> str:
+    """The model a value of QWEN_PROXY_MLX_MODEL stands for."""
+    return _LARGE if preset == "9b" else _SMALL
+
+
 class _Runtime:
     def __init__(self) -> None:
+        self._serving: asyncio.Lock | None = None  # held by who changes the settings of a running server
         self._reset()
 
     def _reset(self) -> None:
@@ -102,15 +109,41 @@ class _Runtime:
             "last_verdict": self._last_verdict,
         }
 
+    @property
+    def step(self) -> tuple[str, float] | None:
+        """What the managed setup does, or failed at, and since when (epoch)."""
+        return self._worker.step if self._worker is not None else None
+
+    async def follow(self, settings: Settings, *, start_managed: bool = False, timeout_only: bool = False) -> None:
+        """Apply live changes without treating a settings edit as consent to install or retry."""
+        lock = self._serving
+        if lock is None:
+            return
+        async with lock:
+            if timeout_only:
+                self._timeout = settings.mlx_timeout
+                return
+            if settings.mlx_mode == "managed" and not start_managed:
+                self._review, self._timeout = settings.mlx_review, settings.mlx_timeout
+                self._auto_update = settings.mlx_auto_update
+                if self._worker is not None:
+                    self._worker.auto_update = self._auto_update
+                return
+            await self._end()
+            if self._serving is lock and (settings.mlx_mode != "managed" or start_managed):
+                self.start(settings)
+
     def start(self, settings: Settings) -> None:
         """Called once per lifespan; neither a probe nor a model load delays serving."""
+        if self._serving is None:
+            self._serving = asyncio.Lock()
         if self._mode != "off":
             return
         self._review = settings.mlx_review if settings.mlx_review in ("suspicious", "all") else "off"
         if settings.mlx_mode not in ("external", "managed"):
             return
         self._mode = settings.mlx_mode
-        self._model = _LARGE if settings.mlx_model == "9b" else _SMALL
+        self._model = weights(settings.mlx_model)
         self._timeout = settings.mlx_timeout
         self._state = "unavailable"
         if not 0 < self._timeout <= 30:
@@ -185,6 +218,10 @@ class _Runtime:
                 logger.info("Local assistant ready: %s", self._model)
 
     async def close(self) -> None:
+        self._serving = None
+        await self._end()
+
+    async def _end(self) -> None:
         was_busy = self._state == "busy"
         self._state = "off"
         for task in (self._starting, self._pending):
@@ -204,13 +241,17 @@ class _Runtime:
         if self._pending is task:
             self._pending = None
 
-    async def suggest(self, prompt: str, *, review: bool = False) -> str | None:
+    async def answers(self) -> bool:
+        """Whether the model answers one short question now, also in the pause after a failure. It counts as no repair."""
+        return await self.suggest(_QUESTION, asked=True) is not None
+
+    async def suggest(self, prompt: str, *, review: bool = False, asked: bool = False) -> str | None:
         if self._state not in ("ready", "unavailable") or (review and self._review == "off"):
             return None
         if not isinstance(prompt, str) or len(prompt) > _MAX_PROMPT or not prompt.strip():
             return None
         if self._state == "unavailable":
-            if not self._retry_at or monotonic() < self._retry_at:
+            if not self._retry_at or (monotonic() < self._retry_at and not asked):
                 return None
             if self._pending is not None and not self._pending.done():
                 return None
@@ -223,7 +264,7 @@ class _Runtime:
         self._state, self._error = "busy", None
         if review:
             self._reviews += 1
-        else:
+        elif not asked:
             self._attempts += 1
         work = (self._worker.complete(prompt) if self._worker is not None
                 else _external(self._url, self._model, prompt, standard=self._standard))

@@ -22,6 +22,7 @@ async function open(t, records, { prune = null, key = null } = {}) {
     if (pathname.endsWith("/session")) return Response.json({ token: "t" });
     if (pathname.endsWith("/settings")) return Response.json({ groups: [{ name: "Login", settings: [{ key: "QWEN_API_KEY", value: key }] }] });
     if (pathname.endsWith("/chats/prune")) {
+      if ("account" in JSON.parse(options.body)) return Response.json({ detail: "unknown field" }, { status: 400 });
       const { ids, confirm, older_than } = JSON.parse(options.body);
       server.ages.push(older_than);
       const known = new Set(server.records.map((record) => record.id));
@@ -258,7 +259,7 @@ test("Stop ends it after the batch that runs, and the other delete buttons wait 
     answer = resolve;
   });
   const { server, confirm, stop, outcome, panel } = await open(t, many(450), { prune: async () => void await held });
-  const others = () => panel.querySelectorAll("button").filter((node) => /^(Delete at Qwen|Forget)$/.test(node.textContent));
+  const others = () => panel.querySelectorAll("button").filter((node) => /^(Delete at Qwen|Forget locally)$/.test(node.textContent));
   panel.querySelectorAll("button").find((node) => node.textContent === "Select all shown").click();
   assert.deepEqual(others().map((node) => node.disabled), [false, false]);
   await confirm("DELETE 450");
@@ -271,4 +272,18 @@ test("Stop ends it after the batch that runs, and the other delete buttons wait 
   assert.equal(server.batches.length, 1);
   assert.equal(outcome.textContent, "Stopped as you asked. Deleted 200 of 450 chats. 250 chats are left; the button goes on with them.");
   assert.deepEqual(others().map((node) => node.disabled), [false, false]);
+});
+
+test("on an older server a selection still sends an age to protect chats in use", async (t) => {
+  const { panel, server, type, dialogs, go } = await open(t, [chat(1)]);
+  const click = (label) => panel.querySelectorAll("button").find((node) => node.textContent === label).click();
+  click("Select all shown");
+  click("Delete at Qwen");
+  await settle();
+  const question = dialogs()[0];
+  type(question.querySelector("input"), "DELETE 1");
+  go(question).click();
+  await settle();
+  assert.deepEqual(server.ages, ["0d"]);
+  assert.deepEqual(server.batches, [["chat-1"]]);
 });

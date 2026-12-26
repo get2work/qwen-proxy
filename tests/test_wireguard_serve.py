@@ -195,13 +195,13 @@ async def test_only_the_peer_gets_tunnel_urls(monkeypatch, sdk):
         assert status["health"]["mcp_url"] == (LOCAL + "/mcp" if sdk else None)
 
 
-async def test_private_http_changes_need_token_and_exact_origin_and_cannot_change_sharing():
+async def test_private_http_changes_need_token_and_exact_origin():
     set_settings(Settings(wireguard=TUNNEL, port=8156))
     path = "/ui/api/settings"
     async with dashboard(REMOTE) as peer:
         groups = (await peer.get(path)).json()["groups"]
         [row] = [r for group in groups if group["name"] == "Server" for r in group["settings"] if r["key"] == KEY]
-        assert row["locked"] and row["restart"] and row["value"] == TUNNEL
+        assert not row["locked"] and row["restart"] and row["value"] == TUNNEL
         token = {"X-QP-Token": (await peer.get("/ui/api/session")).json()["token"]}
         origin = {"Origin": REMOTE}
         valid = {**token, **origin}
@@ -209,8 +209,10 @@ async def test_private_http_changes_need_token_and_exact_origin_and_cannot_chang
         for headers in (origin, token, {**token, "Sec-Fetch-Site": "same-origin"}, {**token, "Origin": LOCAL},
                         {**valid, "Sec-Fetch-Site": "cross-site"}, [*valid.items(), *origin.items()]):
             assert (await peer.post(path, headers=headers, json=body)).status_code == 403
-        locked = await peer.post(path, headers=valid, json={"key": KEY, "value": None})
-        assert locked.json()["error"]["code"] == "setting_locked" and not config_file_path().exists()
+        for name, value in ((KEY, None), ("QWEN_HOST", "0.0.0.0"), ("QWEN_PROXY_ALLOWED_HOSTS", "*")):
+            refused = await peer.post(path, headers=valid, json={"key": name, "value": value})
+            assert refused.json()["error"]["code"] == ("needs_confirmation" if name == KEY else "setting_locked")
+        assert not config_file_path().exists()
         assert (await peer.post(path, headers=valid, json=body)).status_code == 200
         assert get_settings().reasoning is False
     async with dashboard(LOCAL) as local:

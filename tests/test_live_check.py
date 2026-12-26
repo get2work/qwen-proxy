@@ -57,9 +57,8 @@ GUIDE = (Path(__file__).resolve().parent.parent / "docs" / "LIVE_TEST.md").read_
 LABEL = "geheim"
 FORBIDDEN = (8090, 9222)
 # The second process: no connection but to this computer, the person's answers over HTTP, and the commands of a Mac.
-BOOT = """
-import builtins, os, runpy, sys, threading, _thread
-import asyncio, aiohttp, qwen_proxy.accounts, qwen_proxy.cli, qwen_proxy.code.auth, qwen_proxy.notify
+CHILD_GUARD = """
+import os, sys
 def hook(event, args):
     if event == "socket.connect" and isinstance(args[1], tuple):
         host, port = args[1][:2]
@@ -70,6 +69,10 @@ if hasattr(os, "startfile"):
     def startfile(*_):
         os.write(2, b"FORBIDDEN BROWSER"); os._exit(99)
     os.startfile = startfile
+"""
+BOOT = CHILD_GUARD + """
+import builtins, runpy, threading, _thread
+import asyncio, aiohttp, qwen_proxy.accounts, qwen_proxy.cli, qwen_proxy.code.auth, qwen_proxy.notify
 if os.environ.get("KIT_PERSON"):
     import http.client, json
     shown_since, plain_print = [], print
@@ -150,12 +153,20 @@ runpy.run_module("qwen_proxy", run_name="__main__", alter_sys=True)
 """
 
 
-def only_here(event, args):
-    if event == "socket.connect" and isinstance(args[1], tuple):
-        assert args[1][0] in ("127.0.0.1", "::1") and args[1][1] not in FORBIDDEN, args[1]
+@pytest.fixture(scope="module", autouse=True)
+def local_connections_only():
+    # Audit hooks cannot be removed. Stop checking when this module's fixtures have shut down.
+    active = True
 
+    def only_here(event, args):
+        if active and event == "socket.connect" and isinstance(args[1], tuple):
+            assert args[1][0] in ("127.0.0.1", "::1") and args[1][1] not in FORBIDDEN, args[1]
 
-sys.addaudithook(only_here)
+    sys.addaudithook(only_here)
+    try:
+        yield
+    finally:
+        active = False
 
 
 # -- what may be sent --------------------------------------------------------------------------------------------------------
@@ -357,7 +368,8 @@ async def world(tmp_path):
     async def running():
         default = QwenClient(it.one)
         connect()
-        async with serving(app_module.create_app(backend_factory=lambda: default), port):
+        it.app = app_module.create_app(backend_factory=lambda: default)
+        async with serving(it.app, port):
             yield
 
     async def restart():
@@ -463,7 +475,7 @@ async def kit(world, *args: str, say: str = "", url: str | None = None, **env: s
 
 
 def titled() -> int:
-    """How many chats the proxy recorded; each must show what it is, or `undo` cannot list it."""
+    """How many chats the proxy recorded, with a recognizable hint for the person."""
     records = CHATS.records()
     assert all("qwen-proxy live check" in (r.title_source or "") for r in records), [r.title_source for r in records]
     return len(records)
@@ -820,7 +832,8 @@ async def test_the_state_of_the_first_version_still_counts_for_its_own_accounts(
     (world.out / "only-for-you-state.json").write_text(json.dumps(state))
     done = await with_person(world, "restart")
     assert done.checks["restart"].result == result and "may break Qwen's terms" not in done.text, done.text
-    assert "/c/chat-from-before" in (await with_person(world, "undo")).text
+    # Older records mixed reply ids with guesses by title. Their login proof still counts, their chat list does not.
+    assert "/c/chat-from-before" not in (await with_person(world, "undo")).text
 
 
 # -- limits, captchas, missing things --------------------------------------------------------------------------------------------------
@@ -897,7 +910,7 @@ async def test_without_the_dashboard_the_person_still_proves_it(world):
 
 
 @pytest.mark.parametrize("title", ["{project}{first}", "{model} {date}", "0"])
-async def test_undo_lists_every_chat_of_the_checks_and_no_other(world, title):
+async def test_undo_lists_only_addresses_from_test_replies(world, title):
     world.use(send_log=True, chat_title=title)
     await used_more(world, 4)
     mine = {p["chat_id"] for p in world.one.sent}
@@ -905,6 +918,7 @@ async def test_undo_lists_every_chat_of_the_checks_and_no_other(world, title):
         done = await with_person(world, name)
         assert done.checks[name].result == "PASSED", done.text
         assert ("do not show where they come from" in done.text) == (title != "{project}{first}")
+    answered = {p["chat_id"] for p in world.two.sent}
     world.two.replies = [UpstreamRejected("no", status=400)]                # a chat that no answer named
     assert (await with_person(world, "followup")).code == 1
     CHATS.flush_quietly()
@@ -914,11 +928,12 @@ async def test_undo_lists_every_chat_of_the_checks_and_no_other(world, title):
     assert done.checks["undo"].result == "NOT PROVEN"
     listed = {who: set(re.findall(r"/c/(\S+)", part)) for who, part in re.findall(
         r"^   In the Chrome of (.+):\n((?: +https://chat\.qwen\.ai/c/\S+\n)+)", done.text, re.MULTILINE)}
-    assert listed == {"account 1": {p["chat_id"] for p in world.one.sent} - mine, "account 2": {p["chat_id"] for p in world.two.sent}}
-    assert any((r.title_source or "").startswith("Handoff summary") for r in CHATS.records())
+    summaries = {r.id for r in CHATS.records() if (r.title_source or "").startswith("Handoff summary")}
+    assert summaries and summaries < answered and world.two.sent[-1]["chat_id"] not in answered
+    assert listed == {"account 1": {p["chat_id"] for p in world.one.sent} - mine, "account 2": answered - summaries}
     done = await with_person(world, "undo")
     assert done.checks["undo"].result == "PASSED" and re.search(r"deleted the \d+ chats", done.to_send)
-    assert "no chat of these checks is left" in (await with_person(world, "undo")).to_send
+    assert "no chat address from a test reply is left" in (await with_person(world, "undo")).to_send
 
 
 async def test_undo_lists_chats_whose_first_words_a_setting_leaves_out(world):
@@ -1069,8 +1084,8 @@ async def test_a_long_conversation_goes_on_with_a_summary(world):
     assert world.two.summarized == 10                                       # every decision was in the summarized part
     assert sent(world) == (start[0], start[1] + check.sent) and check.sent in (2, 3) and bound("summary") in done.text
     assert values() == before and ("QWEN_PROXY_CONTEXT_LENGTH", "qwen3.7-max=200000;qwen4-max=150000") in done.person.changed
-    written = done.text.split("in which the summary was written:")[1].split("Is it there?")[0]
-    assert re.findall(r"/c/(\S+)", written) and set(re.findall(r"/c/(\S+)", written)) < {p["chat_id"] for p in world.two.sent}
+    written = done.text.split("look for the summary of the made-up library move")[1].split("Is it there?")[0]
+    assert "reply does not name the summary chat" in written and "/c/" not in written
 
 
 async def test_a_poor_summary_is_seen(world):
@@ -1388,7 +1403,14 @@ def test_the_command_hands_everything_over(monkeypatch, capsys):
     assert got == [["chrome", "--second", "two", "--port", "--", "-h"]]
 
 
-async def test_the_module_can_still_be_started_itself(tmp_path):
+@pytest.fixture
+def guarded_python(tmp_path, monkeypatch):
+    # These two children start Python directly, without BOOT.
+    (tmp_path / "sitecustomize.py").write_text(CHILD_GUARD, encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+
+
+async def test_the_module_can_still_be_started_itself(tmp_path, guarded_python):
     url = f"http://127.0.0.1:{free_port()}"
     process = await asyncio.create_subprocess_exec(sys.executable, "-B", "-m", "qwen_proxy.live_check", "look", "--url", url, "--out", str(tmp_path / "out"),
                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
@@ -1396,9 +1418,9 @@ async def test_the_module_can_still_be_started_itself(tmp_path):
     assert process.returncode == 2 and b"nothing answers at" in printed
 
 
-def test_the_server_never_imports_it():
+def test_the_server_loads_it_only_on_demand(guarded_python):
     package = Path(live_check.__file__).parent
-    assert not [p.name for p in package.rglob("*.py") if p.name not in ("live_check.py", "cli.py")
+    assert not [p.name for p in package.rglob("*.py") if p.name not in ("live_check.py", "cli.py", "live_api.py")
                 and "live_check" in p.read_text(encoding="utf-8")]
     loaded = subprocess.run([sys.executable, "-B", "-c", "import sys, qwen_proxy.cli, qwen_proxy.server.app; print('qwen_proxy.live_check' in sys.modules)"],
                             capture_output=True, text=True, timeout=60)

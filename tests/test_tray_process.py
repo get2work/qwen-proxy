@@ -81,7 +81,7 @@ def test_default_command_and_launch_failure(monkeypatch):
         assert options["creationflags"] & subprocess.CREATE_NO_WINDOW
     else:
         assert options["start_new_session"]
-    assert command == [str(python), "-I", "-u", "-m", "qwen_proxy.tray_worker", "--app", "QWEN_HOST=env"]
+    assert command == [str(python), "-I", "-u", "-m", "qwen_proxy.tray_worker", "--app", "--desktop", "QWEN_HOST=env"]
     assert options["stdin"] == options["stdout"] == subprocess.PIPE
     assert options["stderr"] == subprocess.DEVNULL
 
@@ -192,10 +192,11 @@ def test_dead_or_stuck_worker_is_reaped(controller, monkeypatch, mode):
     monkeypatch.setenv("MODE", mode)
     monkeypatch.setattr(tray, "_STOP_TIMEOUT", 0.25)
     monkeypatch.setattr(tray, "_KILL_TIMEOUT", 0.5)
-    if mode == "hang":
-        monkeypatch.setattr(tray, "_START_TIMEOUT", 1.0)
     before = time.monotonic()
-    controller.start()
+    with monkeypatch.context() as patch:
+        if mode == "hang":
+            patch.setattr(tray, "_START_TIMEOUT", 1.0)
+        controller.start()
     if mode == "stuck":
         assert controller.status().state == "running"
         port = int(Path("actual").read_text())
@@ -264,8 +265,6 @@ def test_repeated_failures_leave_no_child_pipe_or_thread(controller, monkeypatch
     monkeypatch.setenv("REPLY", '{"error":"port","port":12345}')
     monkeypatch.setattr(tray, "_STOP_TIMEOUT", 0.25 if mode == "hang" else 2.0)
     monkeypatch.setattr(tray, "_KILL_TIMEOUT", 2.0)
-    if mode == "hang":
-        monkeypatch.setattr(tray, "_START_TIMEOUT", 1.0)
     children = []
     popen = subprocess.Popen
 
@@ -276,9 +275,14 @@ def test_repeated_failures_leave_no_child_pipe_or_thread(controller, monkeypatch
 
     monkeypatch.setattr(subprocess, "Popen", launch)
     before = threading.active_count()
-    for _ in range(3):
-        controller.start()
-        assert controller.status().state == "error" and controller._proc is None
+    with monkeypatch.context() as patch:
+        if mode == "hang":
+            patch.setattr(tray, "_START_TIMEOUT", 1.0)
+        for _ in range(3):
+            controller.start()
+            assert controller.status().state == "error" and controller._proc is None
+            if mode == "hang":
+                assert controller.status().retry and "timed out" in controller.status().message
     assert len(children) == 3 and all(child.returncode is not None for child in children)
     deadline = time.monotonic() + 2  # The reader closes stdout itself, on EOF.
     while threading.active_count() > before and time.monotonic() < deadline:
@@ -381,6 +385,46 @@ def test_cancel_ends_a_hanging_start(controller, children, monkeypatch, mode, re
         thread.join(timeout=20)
     assert time.monotonic() - before < 5
     cancelled(controller, children, monkeypatch)
+
+
+def test_worker_itself_is_the_child_we_can_stop(controller, children):
+    # A Windows venv redirector could be killed between starting Python and assigning it to its job.
+    controller._command[-1] = r'''
+import os, sys
+from pathlib import Path
+Path("worker").write_text(f"{os.getpid()}\n{sys.executable}\n{sys.prefix}", encoding="utf-8")
+''' + _HELPER
+    controller.start()
+    assert controller.status().state == "running"
+    pid, executable, prefix = Path("worker").read_text(encoding="utf-8").splitlines()
+    assert Path(executable) == Path(tray._command()[0]) and Path(prefix) == Path(sys.prefix)
+    assert int(pid) == children[0].pid
+
+
+def test_reader_start_failure_closes_both_pipes(controller, children, monkeypatch):
+    def unavailable(thread):
+        raise RuntimeError("no thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", unavailable)
+        controller.start()
+    assert controller.status().state == "error" and controller._proc is None
+    child, = children
+    assert child.returncode is not None and child.stdin.closed and child.stdout.closed
+
+
+def test_interrupted_start_stops_the_worker(controller, children, monkeypatch):
+    ready = tray._ready
+
+    def interrupted(*args):
+        ready(*args)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tray, "_ready", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        controller.start()
+    child, = children
+    assert controller._proc is None and child.returncode is not None and child.stdin.closed
 
 
 def test_cancel_during_the_preflight_launches_nothing(controller, children, monkeypatch):

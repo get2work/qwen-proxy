@@ -103,9 +103,16 @@ def test_port_taken_after_the_check(isolated_home, monkeypatch):
 def test_tunnel_address_that_is_not_local(isolated_home):
     with socket.socket() as sock, pytest.raises(OSError):
         sock.bind(("10.254.253.252", 0))
-    with failing(configure(isolated_home, "QWEN_PROXY_WIREGUARD=10.254.253.252/24\n")) as (proxy, log):
-        assert not log and proxy.status() == tray.ProxyStatus(
-            "error", "WireGuard address 10.254.253.252 is not available. Connect the tunnel.", retry=True)
+    proxy = tray.ProxyProcess(command=configure(isolated_home, "QWEN_PROXY_WIREGUARD=10.254.253.252/24\n"))
+    try:
+        proxy.start()
+        first, port = running(proxy)  # on this computer, at once
+        with httpx.Client(trust_env=False) as client:
+            tunnel = client.get(f"http://127.0.0.1:{port}/ui/api/status").json()["server"]["wireguard"]
+        assert (tunnel["address"], tunnel["state"]) == ("10.254.253.252", "waiting") and "Connect WireGuard" in tunnel["message"]
+    finally:
+        proxy.close()
+    assert first.returncode == 0
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="macOS has no second IPv4 loopback address")

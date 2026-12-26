@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from fakes import FakeTransport
+from fakes import FAKE_OWNER, FakeTransport
 from qwen_proxy import apikey, cli
 from qwen_proxy.apikey import account_id
 from qwen_proxy.chat_log import chats_path
@@ -33,7 +33,7 @@ def seed(*chats: dict) -> None:
     items = [{
         "id": c["id"], "account": c.get("account"), "project_id": c.get("project_id"), "project": c.get("project"),
         "title": c.get("title", f"title of {c['id']}"), "model": "qwen4-max",
-        "created": now - c["age"] - 60, "last_used": now - c["age"],
+        "created": now - c["age"] - 60, "last_used": now - c["age"], "owner": c.get("owner", FAKE_OWNER),
     } for c in chats]
     path = chats_path()
     path.parent.mkdir(parents=True, exist_ok=True)

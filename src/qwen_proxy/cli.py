@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import ipaddress
 import json
 import logging
@@ -37,6 +38,7 @@ from .settings import (
     set_settings,
 )
 from .terminal import banner as _banner
+from .tunnel import TUNNEL, watched
 
 if TYPE_CHECKING:
     import uvicorn
@@ -432,27 +434,41 @@ def _wireguard_host(settings: Settings) -> str | None:
     return str(tunnel.ip)
 
 
+def _bound(host: str, port: int) -> socket.socket:
+    sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if sys.platform == "darwin":  # Rebind over TIME_WAIT. Elsewhere this lets two servers bind one port.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
 def _reserve_sockets(stack: ExitStack, settings: Settings, tunnel: str | None) -> list[socket.socket]:
-    """Reserve the chosen port before the banner or any guard sees it."""
+    """Reserve the chosen port before the banner or any guard sees it. A tunnel that is not up yet is no failure:
+    ``TUNNEL`` waits for its address."""
     if settings.port and tunnel is None:
         return []  # Let uvicorn bind as usual.
     sockets = []
     for host in (settings.host, tunnel):
         if host is None:
             continue
-        family = socket.AF_INET6 if ":" in host else socket.AF_INET
         try:
-            sock = stack.enter_context(socket.socket(family, socket.SOCK_STREAM))
-            if sys.platform == "darwin":  # Rebind over TIME_WAIT. Elsewhere this lets two servers bind one port.
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((host, settings.port))
+            sock = stack.enter_context(_bound(host, settings.port))
             if settings.port == 0:
                 settings.port = sock.getsockname()[1]
         except OSError as exc:
+            if host == tunnel and exc.errno == errno.EADDRNOTAVAIL:
+                TUNNEL.begin(tunnel, settings.port, None, _bound)
+                continue
             hint = "; check the WireGuard tunnel or unset QWEN_PROXY_WIREGUARD" if host == tunnel else ""
             raise BindError(f"cannot bind {host} on port {settings.port}: {exc}{hint}",
                             host=host, port=settings.port, wireguard=host == tunnel) from exc
         sockets.append(sock)
+        if host == tunnel:
+            TUNNEL.begin(tunnel, settings.port, sock, _bound)
     return sockets
 
 
@@ -483,6 +499,7 @@ def _serve(args: argparse.Namespace, *, server_type: type[uvicorn.Server] | None
     level = args.log_level or ("debug" if settings.debug else None)
     try:
         with ExitStack() as stack:
+            stack.callback(TUNNEL.clear)
             sockets = _reserve_sockets(stack, settings, tunnel)
             set_settings(settings)
             stack.enter_context(_serve_logging(level))
@@ -498,7 +515,8 @@ def _serve(args: argparse.Namespace, *, server_type: type[uvicorn.Server] | None
                 if server_type is not None:  # the tray ends the process soon after it asked: replies still running go first
                     options["timeout_graceful_shutdown"] = STOP_REPLIES_SECONDS
                 config = uvicorn.Config(SERVER_APP, workers=1, proxy_headers=tunnel is None, **options)
-                server = (server_type or uvicorn.Server)(config)
+                kind = server_type or uvicorn.Server
+                server = (kind if tunnel is None else watched(kind))(config)
                 server.run(sockets=sockets or None)
                 if not server.started:  # Older uvicorn returns on startup failure.
                     raise SystemExit(3)
@@ -1095,7 +1113,7 @@ def _chat_line(record, now: float, *, show_login: bool = False) -> str:
     return f"{_age(now - record.last_used):>5}  {record.id[:8]}  {login}{project[:20]:<20}  {record.title or '(no title)'}"
 
 
-def _select_chats(args: argparse.Namespace, account: str | None) -> list:
+def _select_chats(args: argparse.Namespace, account: str | None, *, refreshed: bool = False) -> list:
     from .chat_log import CHATS, parse_age, select
 
     older = None
@@ -1104,7 +1122,7 @@ def _select_chats(args: argparse.Namespace, account: str | None) -> list:
             older = parse_age(args.older_than)
         except ValueError as exc:
             raise UsageError(f"--older-than: {exc}") from None
-    return select(CHATS.records(), account=account, older_than=older, project=getattr(args, "project", None),
+    return select(CHATS.current() if refreshed else CHATS.records(), account=account, older_than=older, project=getattr(args, "project", None),
                   every=getattr(args, "all", False))
 
 
@@ -1145,6 +1163,11 @@ def _chats_prune(args: argparse.Namespace, settings: Settings, key: str | None, 
         _err(f"skipped {chat_id!r}: not a Qwen chat id (a UUID), nothing was sent for it "
              "(`qwen-proxy chats forget ID` drops a chat from the record)")
     chats = [r for r in chats if is_chat_uuid(r.id)]
+    for chat in chats:
+        if not chat.owner:
+            skipped.append(chat.id)
+            _err(f"kept {chat.id}: the original login was not confirmed; only Forget is available here")
+    chats = [r for r in chats if r.owner]
     count = len(chats)
     print(f"{count} chat(s) unused for {args.older_than} or longer")
     if not chats:
@@ -1165,11 +1188,13 @@ def _chats_prune(args: argparse.Namespace, settings: Settings, key: str | None, 
     from .errors import QwenError
 
     try:
-        report = asyncio.run(_delete_recorded(settings, key, [r.id for r in chats]))
+        report = asyncio.run(_delete_recorded(settings, key, [r.id for r in chats], args))
     except QwenError as exc:
         _err(f"error: {exc.message}")
         return 1
     CHATS.remove(report.removed)
+    if report.kept:
+        print(f"kept {len(report.kept)} chat(s) in use or no longer eligible")
     print(f"deleted {len(report.deleted)}, already gone {len(report.gone)}, failed {len(report.failed)}"
           + (f", skipped {len(skipped)}" if skipped else "")
           + (f", not tried {count - len(report.removed) - len(report.failed)}" if report.stopped else ""))
@@ -1180,15 +1205,20 @@ def _chats_prune(args: argparse.Namespace, settings: Settings, key: str | None, 
     return 1 if report.failed or report.stopped or skipped else 0
 
 
-async def _delete_recorded(settings: Settings, key: str | None, ids: list[str]):
-    from .apikey import KEYS
-    from .chats import delete_chats
+async def _delete_recorded(settings: Settings, key: str | None, ids: list[str], args: argparse.Namespace):
+    from .chat_log import CHATS
+    from .chats import delete_recorded
     from .client import make_transport
+
+    account, _ = _login_of(settings)
+
+    def unused(wanted: list[str]) -> list[str]:
+        old = {r.id for r in _select_chats(args, account, refreshed=True)}
+        return [i for i in wanted if i in old and not CHATS.is_running(i)]
 
     transport = make_transport(settings)
     try:
-        token = (await KEYS.access_token(key, transport)).access if key else None
-        return await delete_chats(transport, ids, token=token)
+        return await delete_recorded(transport, ids, account, key, unused)
     finally:
         await transport.close()
 
@@ -1660,15 +1690,11 @@ async def _code_run(args: argparse.Namespace, auth=None, *, port: int | None = N
 def _notify_test() -> int:
     from . import phone_alert
 
-    try:
-        sent = asyncio.run(phone_alert.send(load_settings(), test=True))
-    except Exception:
-        # Transport exceptions may include the secret topic URL.
-        sent = False
+    sent, said = asyncio.run(phone_alert.send_test(load_settings()))
     if not sent:
-        _err("Test notification failed. Check QWEN_PROXY_NTFY_URL and your connection.")
+        _err(f"Test notification failed. {said}")
         return 1
-    print("Test notification sent.")
+    print(f"Test notification sent. {said}")
     return 0
 
 

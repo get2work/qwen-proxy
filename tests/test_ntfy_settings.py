@@ -118,7 +118,8 @@ def test_bad_hand_edited_settings_stay_private(capsys, caplog):
         assert piece not in response.text + out.out + out.err + caplog.text
 
 
-def test_dashboard_captchas_locked_secret_and_restart(caplog):
+def test_dashboard_keeps_the_topic_from_who_is_not_trusted(caplog):
+    """A trusted caller: test_setup_api.py."""
     settings_store.set_value(URL, TOPIC + "Pending")
     with serve(Settings(ntfy_url=TOPIC)) as http:
         headers = token_of(http)
@@ -130,25 +131,26 @@ def test_dashboard_captchas_locked_secret_and_restart(caplog):
         assert [c["value"] for c in rows[TARGET]["choices"]] == ["verify", "jump", "none"]
         assert eventlog.mask(TOPIC) == "[redacted]"
         for key, value in ((URL, TOPIC + "New"), (URL, None), (TARGET, "jump")):
-            assert rows[key]["locked"] and rows[key]["restart"]
+            assert rows[key]["locked"] and rows[key]["locked_why"] == "not_allowed" and not rows[key]["restart"]
             refused = http.post(API, headers=headers, json={"key": key, "value": value})
-            assert refused.status_code == 403 and refused.json()["error"]["code"] == "setting_locked"
+            assert refused.status_code == 403 and refused.json()["error"]["code"] == "not_allowed"
             assert "Private" not in refused.text
         assert "Private" not in response.text + http.get("/ui/api/logs").text + caplog.text
     assert settings_store.stored_values() == {URL: TOPIC + "Pending"}
 
 
-@pytest.mark.parametrize("result", [True, False, OSError(TOPIC)])
-def test_notify_test_uses_one_explicit_send(monkeypatch, capsys, caplog, result):
+@pytest.mark.parametrize("result,says", [(200, "took it"), (500, "HTTP 500"), (OSError(TOPIC), "could not be reached"),
+                                         (TimeoutError(TOPIC), "did not answer")])
+def test_notify_test_uses_one_explicit_send(monkeypatch, capsys, caplog, result, says):
     monkeypatch.setenv(URL, TOPIC)
     monkeypatch.setenv(TARGET, "jump")
     send = AsyncMock(return_value=result, side_effect=result if isinstance(result, Exception) else None)
-    monkeypatch.setattr(phone_alert, "send", send)
-    assert cli.main(["notify-test"]) == (0 if result is True else 1)
+    monkeypatch.setattr(phone_alert, "_publish", send)
+    assert cli.main(["notify-test"]) == (0 if result == 200 else 1)
     send.assert_awaited_once_with(load_settings(), test=True)
     out = capsys.readouterr()
-    if result is True:
-        assert "sent" in out.out.lower() and not out.err
+    if result == 200:
+        assert "sent" in out.out.lower() and says in out.out and not out.err
     else:
-        assert "failed" in out.err.lower() and not out.out
+        assert "failed" in out.err.lower() and says in out.err and not out.out
     assert "Private" not in out.out + out.err + caplog.text

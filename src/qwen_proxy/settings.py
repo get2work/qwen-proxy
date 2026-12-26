@@ -273,6 +273,9 @@ def _check_project_names(value: str | tuple[str, ...] | Mapping[str, str] | None
 
 # Names for settings whose key says too little (SettingSpec.label).
 _LABELS = {
+    "QWEN_PROXY_WIREGUARD": "WireGuard address",
+    "QWEN_PROXY_NTFY_URL": "Address of the alerts",
+    "QWEN_PROXY_NTFY_TARGET": "Where a tap on an alert leads",
     "QWEN_PROXY_ROTATE": "Move at a limit",
     "QWEN_PROXY_ROTATE_ON": "Which limits",
     "QWEN_PROXY_ROTATE_CAPTCHA": "At a captcha",
@@ -306,7 +309,8 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 "0 lets the system pick a free port.", off=8090, minimum=0, maximum=65535),
     SettingSpec("QWEN_PROXY_WIREGUARD", "str", "wireguard", "",
                 "Also listen on this computer's WireGuard IPv4 address. The prefix selects the peers trusted with the "
-                "API, MCP and dashboard. Leave empty to keep sharing off.", check=_check_wireguard, off=""),
+                "API, MCP and dashboard. Leave empty to keep sharing off.", check=_check_wireguard, off="",
+                placeholder="10.77.0.5/24"),
     SettingSpec("QWEN_DEBUG", "bool", "debug", False, "Write much more detail to the log, for tracking down a problem."),
     SettingSpec("QWEN_PUBLIC_URL", "str", "public_url",
                 help="The address people use to reach this server when it sits behind another proxy; it is shown in "
@@ -565,7 +569,7 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 check=validate_topic, off="", soft=True),
     SettingSpec("QWEN_PROXY_NTFY_TARGET", "str", "ntfy_target", "verify",
                 "Which link to include in ntfy alerts.", off="none", soft=True, choices=(
-                    Choice("verify", "Verify", "Open the verification dashboard over WireGuard."),
+                    Choice("verify", "The verification page", "Open the verification dashboard over WireGuard."),
                     Choice("jump", "Jump Desktop", "Open Jump Desktop on the web over HTTPS without WireGuard."),
                     Choice("none", "No link", "Send the alert without a link."),
                 )),
@@ -710,6 +714,7 @@ class Settings:
     browser_profile: Path = field(default_factory=lambda: Path.home() / ".qwen" / "browser-profile")
     sources: dict[str, Source] = field(default_factory=dict, repr=False, compare=False)
     config_path: Path | None = field(default=None, repr=False, compare=False)
+    rejected_overrides: dict[str, Source] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def effective_api_key(self) -> str | None:
@@ -729,6 +734,10 @@ class Settings:
             raise KeyError(key)
         return self.sources.get(key, "default")
 
+    def winning_source(self, key: str) -> Source:
+        """Even a bad flag or environment value that fell back to the default still overrides config.env."""
+        return self.rejected_overrides.get(key, self.source_of(key))
+
     def get(self, key: str) -> Any:
         """Value by setting KEY (``"QWEN_PORT"``)."""
         return getattr(self, SPECS_BY_KEY[key].attr)
@@ -740,10 +749,11 @@ class Settings:
             raise ConfigError(f"unknown setting {key}")
         setattr(self, spec.attr, parse_value(spec, raw))
         self.sources[key] = source
+        self.rejected_overrides.pop(key, None)
 
 
 def _settings_attrs_match_registry() -> None:
-    names = {f.name for f in fields(Settings)} - {"sources", "config_path"}
+    names = {f.name for f in fields(Settings)} - {"sources", "config_path", "rejected_overrides"}
     if names != set(_SPECS_BY_ATTR):
         raise RuntimeError(f"Settings fields and SETTINGS differ: {sorted(names ^ set(_SPECS_BY_ATTR))}")
 
@@ -915,7 +925,10 @@ def _disable_invalid_mlx(settings: Settings, invalid: set[str]) -> None:
     if target & invalid:
         logger.warning("Invalid %s assistant settings; turning off local assistance", settings.mlx_mode)
         settings.mlx_mode = "off"
-        settings.sources["QWEN_PROXY_MLX_MODE"] = "default"
+        key = "QWEN_PROXY_MLX_MODE"
+        if (source := settings.source_of(key)) in ("flag", "env", ".env"):
+            settings.rejected_overrides[key] = source
+        settings.sources[key] = "default"
 
 
 def load_settings(
@@ -936,6 +949,7 @@ def load_settings(
     layers = read_layers(flags, environ=environ, cwd=cwd, config_path=config_path)
     values: dict[str, Any] = {}
     sources: dict[str, Source] = {}
+    rejected: dict[str, Source] = {}
     invalid: set[str] = set()
     for spec in SETTINGS:
         raw, source = layers.winner(spec.key)
@@ -958,9 +972,11 @@ def load_settings(
                     values[spec.attr] = spec.default_value()
                     logger.warning("%s (from %s); using the default %s", exc, source,
                                    format_value(spec, values[spec.attr]))
+                if source in ("flag", "env", ".env"):
+                    rejected[spec.key] = source
                 source = "default"
         sources[spec.key] = source
-    settings = Settings(**values, sources=sources, config_path=layers.config_path)
+    settings = Settings(**values, sources=sources, config_path=layers.config_path, rejected_overrides=rejected)
     _disable_invalid_mlx(settings, invalid)
     return settings
 

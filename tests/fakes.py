@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextvars
 import itertools
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,7 +26,11 @@ from qwen_proxy.contracts import (
     UploadSource,
     refuse_delete_all,
 )
-from qwen_proxy.errors import KeyExpired
+from qwen_proxy.errors import KeyExpired, WrongLogin
+from qwen_proxy import accounts
+from qwen_proxy.chat_log import CREATOR
+
+FAKE_OWNER = accounts._fingerprint(accounts.DEFAULT, "someone@example.com")
 
 
 @dataclass
@@ -71,6 +76,7 @@ class FakeTransport:
         self.json_routes = dict(json_routes or {})
         self.streams = dict(streams or {})
         self._logged_in = logged_in
+        self.deleting = contextvars.ContextVar("deleting", default=None)
         self.refresh = dict(refresh or {})
         self.renew = renew
         self.calls: list[Call] = []
@@ -83,11 +89,15 @@ class FakeTransport:
 
     async def fetch_json(
         self, path: str, payload: JsonDict | None = None, *, method: HttpMethod = "POST", token: str | None = None,
-        before_send: Callable[[], None] | None = None,
+        before_send: Callable[[], Awaitable[None] | None] | None = None,
     ) -> JsonDict:
         refuse_delete_all(method, path)  # as the real transports do
+        if self.deleting.get() and self.deleting.get() != FAKE_OWNER:
+            raise WrongLogin("another login")
         if before_send is not None:
-            before_send()
+            guard = before_send()
+            if guard is not None:
+                await guard
         self.calls.append(Call("fetch_json", {"path": path, "payload": payload, "method": method, "token": token}))
         route = self.json_routes.get((method, path))
         if route is None and path.endswith("/auths/"):
@@ -103,6 +113,7 @@ class FakeTransport:
         self.calls.append(Call("create_chat", {
             "model": model, "chat_type": chat_type, "chat_mode": chat_mode, "token": token, "project_id": project_id,
         }))
+        CREATOR.set(FAKE_OWNER if not token and self._logged_in else None)
         return next(self._chat_ids)
 
     async def stream(self, path: str, payload: JsonDict, *, token: str | None = None) -> AsyncIterator[str]:

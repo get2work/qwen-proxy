@@ -9,7 +9,8 @@ starts a process, calls Qwen or changes anything, and a GET another site's page 
 other than ``same-origin``/``none``) is refused. Every other route needs ``X-QP-Token`` (from
 ``GET /ui/api/session``, which only the page's own origin gets) AND ``Sec-Fetch-Site: same-origin`` (on
 WireGuard: an exact Origin and, if sent, same-origin Fetch Metadata). Settings that
-widen who can reach the server or choose a program or folder it uses (:data:`LOCKED`) are read-only here.
+widen who can reach the server or choose a program or folder it uses (:data:`LOCKED`) are read-only here; those of the
+phone alerts, WireGuard, the local model and the browser are for this computer and its WireGuard peers (``setup_api``).
 ``QWEN_PROXY_UI=0`` (``serve --no-ui``) turns all of ``/ui`` into 404s. Everything stays behind the
 Host/Origin guard, which gives ``/ui`` no CORS.
 """
@@ -23,6 +24,7 @@ import json
 import logging
 import secrets
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime
@@ -36,8 +38,11 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .. import __version__
+from ..account_runtime import not_for_this_caller
+from ..accounts import DEFAULT
+from ..chat_log import ChatRecord
 from ..contracts import ChatBackend, is_chat_id, is_chat_uuid
-from ..errors import ConfigError, InvalidRequest, QwenError, classify
+from ..errors import AccountError, ConfigError, InvalidRequest, QwenError, classify
 from ..mcp.config import DEFAULT_TIMEOUT, ServerEntry
 from ..restarting import AT_START as _RESTART
 from ..settings import (
@@ -51,9 +56,10 @@ from ..settings import (
     parse_value,
 )
 from ..wireguard import trusted
-from . import eventlog
+from . import eventlog, setup_api
 from .accounts_api import add_routes as add_account_routes
 from .control_api import add_routes as add_control_routes
+from .live_api import Live, add_routes as add_live_routes
 
 __all__ = ["UI_DIR", "ASSET_TYPES", "CSP", "LOCKED", "install_dashboard", "UiHeaders"]
 
@@ -80,15 +86,15 @@ MAX_IDS = 200
 _PROJECT_KEYS = {"QWEN_PROJECTS_ALLOWED", "QWEN_PROJECT_MAP", "QWEN_PROJECT", "QWEN_PROJECT_ID"}
 _MCP_FIELDS = ("name", "transport", "command", "args", "env", "url", "headers", "timeout", "disabled")
 _KEEP = ("***", "")  # an edit form sends these for a stored env/header value it was not shown
-# Who may reach the server, and which programs, profile, config and folders it uses: `config set` only.
+# Who may reach the server, and which programs, profile, config and folders it uses: `config set` only, for experts.
 LOCKED = frozenset({
     "QWEN_HOST", "QWEN_PUBLIC_URL", "QWEN_PROXY_ALLOWED_HOSTS", "QWEN_PROXY_ALLOWED_ORIGINS", "QWEN_PROXY_UI",
-    "QWEN_PROXY_BROWSER_PATH", "QWEN_CHROME", "QWEN_BROWSER_PROFILE", "QWEN_PROXY_MCP_CONFIG", "QWEN_PROXY_URL",
-    "QWEN_PROXY_DUMP_SSE", "QWEN_PROXY_ALLOW_API_RESET", "QWEN_PROXY_UPDATE_REPO", "QWEN_PROXY_WIREGUARD",
-    "QWEN_PROXY_MLX_MODE", "QWEN_PROXY_MLX_PORT", "QWEN_PROXY_MLX_URL", "QWEN_PROXY_MLX_MODEL_ID",
-    "QWEN_PROXY_MLX_AUTO_UPDATE", "QWEN_PROXY_MLX_REVIEW", "QWEN_PROXY_NTFY_URL", "QWEN_PROXY_NTFY_TARGET",
+    "QWEN_CHROME", "QWEN_BROWSER_PROFILE", "QWEN_PROXY_MCP_CONFIG", "QWEN_PROXY_URL",
+    "QWEN_PROXY_DUMP_SSE", "QWEN_PROXY_ALLOW_API_RESET", "QWEN_PROXY_UPDATE_REPO",
 })
 LOCKED_NOTE = "change this with `qwen-proxy config set`"
+_EXPERTS_NOTE = "Only for experts, not changeable here. `qwen-proxy config set` changes them."
+UNUSED = frozenset({"QWEN_PROXY_URL"})  # still accepted in config.env; nothing reads it, so the page has no row for it
 _LEVELS = {"DEBUG": logging.DEBUG, "INFO": logging.INFO, "WARNING": logging.WARNING, "ERROR": logging.ERROR}
 # (name, what the group is for, its settings in display order)
 _GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -130,8 +136,7 @@ _GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
      ("QWEN_PORT", "QWEN_HOST", "QWEN_PUBLIC_URL", "QWEN_PROXY_ALLOWED_HOSTS", "QWEN_PROXY_ALLOWED_ORIGINS",
       "QWEN_PROXY_WIREGUARD", "QWEN_PROXY_UI", "QWEN_DEBUG", "QWEN_PROXY_DUMP_SSE")),
     ("MCP", "The built-in HTTP endpoint at /mcp, the MCP servers file and legacy stdio settings.",
-     ("QWEN_PROXY_MCP_CONFIG", "QWEN_PROXY_URL", "QWEN_PROXY_MCP_MODEL", "QWEN_PROXY_MCP_TIMEOUT",
-      "QWEN_PROXY_MCP_LOG_LEVEL")),
+     ("QWEN_PROXY_MCP_CONFIG", "QWEN_PROXY_MCP_MODEL", "QWEN_PROXY_MCP_TIMEOUT", "QWEN_PROXY_MCP_LOG_LEVEL")),
     ("Updates and usage", "Whether qwen-proxy looks for a newer version on GitHub, keeps a record of its use of Qwen, and "
                           "whether the API may spend a reset card.",
      ("QWEN_PROXY_SEND_LOG", "QWEN_PROXY_UPDATE_CHECK", "QWEN_PROXY_UPDATE_REPO", "QWEN_PROXY_ALLOW_API_RESET")),
@@ -316,8 +321,8 @@ def _pending(spec: SettingSpec, settings: Settings, stored: dict[str, str]) -> s
     return None if wanted == format_value(spec, running) else wanted
 
 
-def _setting_row(spec: SettingSpec, settings: Settings, stored: dict[str, str]) -> dict[str, Any]:
-    source = settings.source_of(spec.key)
+def _setting_row(spec: SettingSpec, settings: Settings, stored: dict[str, str], locked_why: str | None) -> dict[str, Any]:
+    source = settings.winning_source(spec.key)
     value = settings.get(spec.key)
     if spec.is_secret:
         shown = "set" if value else None
@@ -326,17 +331,18 @@ def _setting_row(spec: SettingSpec, settings: Settings, stored: dict[str, str]) 
         shown = format_value(spec, value) if value is not None else None
         default_value = spec.default_value()
         default = format_value(spec, default_value) if default_value is not None else None
-    return {
+    row = {
         "key": spec.key, "label": spec.label or _label(spec.key), "help": spec.help,
         "kind": "str" if spec.kind in ("path", "float") else spec.kind, "value": shown, "source": source,
         # A locked one is changed in config.env only, which the running server does not read again.
         "default": default, "restart": spec.key in _RESTART or spec.key in LOCKED, "overridden": source in ("flag", "env", ".env"),
-        "locked": spec.key in LOCKED, "input": spec.input_type,
+        "locked": locked_why is not None, "locked_why": locked_why, "input": spec.input_type,
         "choices": [{"value": c.value, "label": c.label, "hint": c.hint} for c in spec.choices] or None,
         "min": spec.minimum, "max": spec.maximum, "step": spec.step_size, "unit": spec.unit,
         "placeholder": spec.placeholder, "separator": spec.list_separator,
         "pending": _pending(spec, settings, stored),
     }
+    return setup_api.browser_row(row) if spec.key == setup_api.BROWSER else row
 
 
 def _code_body() -> dict[str, Any]:
@@ -543,6 +549,7 @@ def _bool_map(body: dict[str, Any], key: str) -> dict[str, bool] | None:
 class _State:
     def __init__(self) -> None:
         self.token = secrets.token_urlsafe(32)
+        self.live = Live()
         self.started = time.time()
         self.started_mono = time.monotonic()
         self.rechecked: float | None = None
@@ -554,7 +561,7 @@ class _State:
 def _apply_live(running: Settings, key: str, value: str | None) -> bool:
     """Give the running server a value just saved to the config file; False when it cannot use it now
     (a flag, the environment or a .env file wins, or the server reads it only at start)."""
-    if running.source_of(key) in ("flag", "env", ".env") or key in _RESTART:
+    if running.winning_source(key) in ("flag", "env", ".env") or key in _RESTART:
         return False
     spec = SPECS_BY_KEY[key]
     if value is None:
@@ -746,6 +753,7 @@ def install_dashboard(
         else:
             base = settings.public_url.rstrip("/") if settings.public_url else str(request.base_url).rstrip("/")
         server["base_url"] = base + "/v1"
+        server["wireguard"] = setup_api.tunnel_status(request, settings)
         return {"health": health, "doctor": _doctor(settings), "server": server}
 
     def told_of_accounts(request: Request) -> bool:
@@ -798,16 +806,54 @@ def install_dashboard(
             seconds = parse_age(older) if older else None
         except ValueError as exc:
             raise InvalidRequest(f"older_than: {exc}") from None
-        account, _ = default_login(get_settings())
-        mine = select(CHATS.records(), account=account)
-        now = time.time()
-        rows = [{
-            "id": r.id, "title": r.title, "project": r.project or r.project_id, "model": r.model,
-            "created": _iso(r.created), "last_used": _iso(r.last_used), "age_s": int(max(0.0, now - r.last_used)),
-            "prunable": is_chat_uuid(r.id),
-        } for r in select(mine, account=account, older_than=seconds, project=request.query_params.get("project"),
-                          now=now)]
-        return {"chats": rows, "total": len(mine), "path": str(CHATS.path)}
+        now, records, project = time.time(), await CHATS.records_apart(), request.query_params.get("project")
+
+        def row(r: ChatRecord) -> dict[str, Any]:
+            return {
+                "id": r.id, "title": r.title, "project": r.project or r.project_id, "model": r.model,
+                "created": _iso(r.created), "last_used": _iso(r.last_used), "age_s": int(max(0.0, now - r.last_used)),
+                "prunable": is_chat_uuid(r.id) and bool(r.owner) and not CHATS.is_running(r.id),
+            }
+
+        asked = request.query_params.get("account")
+        if asked is None:
+            account, _ = default_login(get_settings())
+            mine = select(records, account=account)
+            rows = [row(r) for r in select(mine, account=account, older_than=seconds, project=project, now=now)]
+            return {"chats": rows, "total": len(mine), "path": str(CHATS.path)}
+
+        from . import chat_accounts
+        from .app import _trusted_caller
+
+        trusted = _trusted_caller(request, reads=True)
+        if not trusted and asked not in ("all", DEFAULT):
+            raise not_for_this_caller()
+        owners, error = await chat_accounts.owners(records, trusted=trusted)
+        shown = {o.account: o for o in owners if asked in ("all", o.id)}
+        if not shown and not error:
+            raise InvalidRequest("unknown account")
+        counts = Counter(r.account for r in records)
+        reasons = dict(zip(shown, await asyncio.gather(*(chat_accounts.why_not(o, current_backend) for o in shown.values()))))
+        logins = dict(zip(shown, await asyncio.gather(*(chat_accounts.known(o, current_backend) for o in shown.values()))))
+        rows = []
+        for r in select(records, account=None, every=True, older_than=seconds, project=project, now=now):
+            if r.account not in shown:
+                continue
+            owner = shown[r.account]
+            item = row(r) | {"account": owner.id}
+            if CHATS.is_running(r.id):
+                item["reason"] = "running"
+            elif owner.removed:
+                item["prunable"] = False
+            elif not r.owner:
+                item["reason"] = "owner_unknown"
+            elif logins[r.account] and r.owner != logins[r.account]:
+                item.update(prunable=False, reason="wrong_login")
+            rows.append(item)
+        return {"chats": rows, "total": sum(counts[account] for account in shown), "path": str(CHATS.path),
+                "accounts": [{"id": o.id, "label": o.label, "chats": counts[o.account],
+                              **({"reason": reasons[o.account]} if o.account in reasons else {})} for o in owners],
+                "accounts_error": error}
 
     @router.get("/ui/api/mcp")
     async def mcp() -> dict[str, Any]:
@@ -822,7 +868,7 @@ def install_dashboard(
         return {"path": str(path), "servers": [_server_row(e) for e in entries], "warning": "; ".join(problems) or None}
 
     @router.get("/ui/api/settings")
-    async def settings_list() -> dict[str, Any]:
+    async def settings_list(request: Request) -> dict[str, Any]:
         from ..settings_store import stored_values
 
         settings = get_settings()
@@ -830,13 +876,14 @@ def install_dashboard(
         stored = stored_values(path)
         grouped = {key for _, _, keys in _GROUPS for key in keys}
         groups = list(_GROUPS)
-        rest = tuple(s.key for s in SETTINGS if s.key not in grouped)
+        rest = tuple(s.key for s in SETTINGS if s.key not in grouped | UNUSED)
         if rest:
             groups.append(("Other", "Settings not sorted into a group yet.", rest))
         return {
-            "path": str(path),
+            "path": str(path), "locked_note": _EXPERTS_NOTE,
             "groups": [{"name": name, "description": about,
-                        "settings": [_setting_row(SPECS_BY_KEY[k], settings, stored) for k in keys]}
+                        "settings": [_setting_row(SPECS_BY_KEY[k], settings, stored, setup_api.locked_why(k, LOCKED, request))
+                                     for k in keys]}
                        for name, about, keys in groups],
         }
 
@@ -880,7 +927,6 @@ def install_dashboard(
 
     @router.get("/ui/api/usage/history")
     async def usage_history(request: Request) -> dict[str, Any]:
-        from ..accounts import DEFAULT
         from ..send_log import KEEP_DAYS, SENDS
         from .app import _trusted_caller
 
@@ -981,6 +1027,7 @@ def install_dashboard(
             raise InvalidRequest("value must be a string, or null to unset it")
         path = config_file_path()
         try:
+            start_managed = setup_api.allow(request, {key: value}, body.get("confirm") is True)
             if value is None:
                 settings_store.unset_value(key)
                 note = settings_store._override_note(key, path)
@@ -989,7 +1036,7 @@ def install_dashboard(
         except ConfigError as exc:
             raise InvalidRequest(str(exc)) from None
         running = get_settings()
-        source = running.source_of(key)
+        source = running.winning_source(key)
         applied = _apply_live(running, key, value)
         restart = not applied and key in _RESTART and source not in ("flag", "env", ".env")
         if applied:
@@ -1002,59 +1049,82 @@ def install_dashboard(
             note = note or "takes effect the next time qwen-proxy starts"
         log.info("dashboard: %s %s in %s%s", "unset" if value is None else "set", key, path,
                  "" if applied else " (not applied to the running server)")
+        if applied:
+            await setup_api.follow({key: value}, start_managed)
         return {"ok": True, "applied": applied, "restart": restart, "note": note}
 
     @router.post("/ui/api/chats/prune", dependencies=writes)
     async def chats_prune(request: Request) -> dict[str, Any]:
-        from ..apikey import KEYS, default_login
         from ..chat_log import CHATS, parse_age, select
-        from ..chats import delete_chats
+        from . import chat_accounts
+        from .app import _trusted_caller
 
         body = await _body(request)
         ids = _id_list(body)
-        older, unused = body.get("older_than"), None
+        older, seconds = body.get("older_than"), None
         if older is not None:
             try:
                 seconds = parse_age(older if isinstance(older, str) else "")
             except ValueError as exc:
                 raise InvalidRequest(f"older_than: {exc}") from None
 
-            def unused(wanted: list[str]) -> list[str]:
-                old = {r.id for r in select(CHATS.records(), account=account, older_than=seconds)}
-                return [i for i in wanted if i in old and not CHATS.is_running(i)]
+        def unused(wanted: list[str]) -> list[str]:
+            old = {r.id for r in select(CHATS.current(), account=account, older_than=seconds)}
+            return [i for i in wanted if i in old and not CHATS.is_running(i)]
 
-        settings = get_settings()
-        account, key = default_login(settings)
-        mine = {r.id for r in select(CHATS.records(), account=account)}
+        asked = body.get("account", DEFAULT)
+        if not isinstance(asked, str):
+            raise InvalidRequest("account must be the id of an account")
+        if asked != DEFAULT and not _trusted_caller(request):
+            raise not_for_this_caller()
+        owner = await chat_accounts.named(asked, await CHATS.records_apart())
+        if owner is None:
+            raise InvalidRequest("unknown account; nothing was deleted")
+        if owner.removed:
+            raise InvalidRequest("that account was removed, so its chats can only be forgotten here; nothing was deleted")
+        account = owner.account
+        mine = {r.id for r in select(await CHATS.records_apart(), account=account)}
         foreign = [i for i in ids if i not in mine or not is_chat_uuid(i)]
         if foreign:
             raise InvalidRequest(f"{len(foreign)} id(s) are not chats qwen-proxy created for this login "
                                  f"(first: {foreign[0]!r}); nothing was deleted")
         if body.get("confirm") != f"DELETE {len(ids)}":
             raise InvalidRequest(f"confirm must be exactly 'DELETE {len(ids)}'")
-        if not settings.browser and not key:
+        named = "account" in body
+        if not named and not get_settings().browser and account is None:
             raise InvalidRequest("QWEN_BROWSER=0 needs QWEN_API_KEY to delete chats")
-        transport = (await get_backend()).transport
-        login_token = (await KEYS.access_token(key, transport)).access if key else None
-        report = await delete_chats(transport, ids, token=login_token, unused=unused)
-        CHATS.remove(report.removed)
-        log.info("dashboard: deleted %d chat(s), already gone %d, failed %d%s%s", len(report.deleted),
+        report, reason = await chat_accounts.delete(owner, ids, unused, get_backend, current_backend)
+        await chat_accounts.remove(report.removed)
+        log.info("dashboard: deleted %d chat(s)%s, already gone %d, failed %d%s%s", len(report.deleted),
+                 f" of account {owner.label}" if owner.config is not None else "",
                  len(report.gone), len(report.failed), f", used since and kept {len(report.kept)}" if report.kept else "",
                  f"; stopped: {report.stopped}" if report.stopped else "")
         errors = [f"{chat_id}: {why}" for chat_id, why in report.failed.items()]
-        if report.stopped:
-            errors.append(f"stopped: {report.stopped}")
+        # What is wrong with an account can name a file, so it is only the reason: the page has words for each.
+        said = report.stopped
+        if report.cause is None or isinstance(report.cause, AccountError):
+            said = None if named else reason
+        if said:
+            errors.append(f"stopped: {said}")
+        if not named and older is None and report.kept:
+            errors.append(f"kept {len(report.kept)} chat(s) in use or no longer recorded")
         return {"deleted": len(report.deleted), "gone": len(report.gone), "failed": len(report.failed),
-                **({} if older is None else {"kept": len(report.kept)}), "errors": errors}
+                **({"kept": len(report.kept)} if named or older is not None else {}), "errors": errors,
+                **({"stopped": None if reason is None else {"reason": reason, "message": said}} if named else {})}
 
     @router.post("/ui/api/chats/forget", dependencies=writes)
     async def chats_forget(request: Request) -> dict[str, Any]:
         from ..chat_log import CHATS
+        from . import chat_accounts
 
         ids = _id_list(await _body(request))
-        count = CHATS.remove(ids)
+        idle = [i for i in ids if not CHATS.is_running(i)]
+        await CHATS.records_apart()
+        idle = [i for i in idle if not CHATS.is_running(i)]  # a turn may have started while the read waited
+        kept = len(ids) - len(idle)
+        count = await chat_accounts.remove(idle)
         log.info("dashboard: forgot %d chat(s); they are still on chat.qwen.ai", count)
-        return {"forgotten": count}
+        return {"forgotten": count, **({"kept": kept} if kept else {})}
 
     @router.post("/ui/api/mcp/{name}/tools", dependencies=writes)
     async def mcp_tools(name: str) -> dict[str, Any]:
@@ -1309,8 +1379,13 @@ def install_dashboard(
         log.info("dashboard: project %s removed from the settings (nothing deleted at Qwen)", name)
         return _projects_body(state, "; ".join(notes) or None)
 
+    from .retitle_api import add_routes as add_retitle_routes
+
+    add_retitle_routes(router, writes, get_backend, current_backend)
     add_account_routes(router, writes, get_backend, current_backend, signed_in)
     add_control_routes(router, writes)
+    add_live_routes(router, writes, state.live)
+    setup_api.add_routes(router, writes, lambda updates: _save_settings(state, updates))
 
     @router.api_route("/ui/{rest:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def nothing_here(rest: str) -> None:

@@ -94,6 +94,7 @@ def test_the_exit_hook_writes_nothing_under_a_test_or_into_a_folder_that_is_gone
     assert [r["id"] for r in json.loads((folder / "chats.json").read_text(encoding="utf-8"))["chats"]] == ["chat-aaaa-0001"]
     log._under_test = False
     (folder / "chats.json").unlink()
+    (folder / "chats.json.lock").unlink()
     folder.rmdir()
     log._at_exit()
     assert not folder.exists()

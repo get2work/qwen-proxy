@@ -1,5 +1,5 @@
-// The update notice in the top bar and the Status tab's section. qwen-proxy never updates itself: this says how to do it
-// in the app, with the pip command folded away. GET /update is the last check; POST /update/check asks GitHub (at most every 30 s).
+// The update notice and Overview share the last background check. Only desktop.js asks the app for an install offer.
+// Older servers keep the steps for the app and POST /update/check (GitHub, at most every 30 s).
 
 import { get, post } from "./api.js";
 import { el, fill, setText, none, fmtFull, plural, copyText, dashboardVisible, watchDashboard } from "./dom.js";
@@ -24,7 +24,7 @@ function statusText(data) {
   return "not checked yet";
 }
 
-export function createUpdate(slot) {
+export function createUpdate(slot, desktop = null) {
   let data = null;
   const listeners = new Set();
 
@@ -33,7 +33,7 @@ export function createUpdate(slot) {
     "Update", el("span", { class: "update-word", text: " available" }), behindNode);
   slot.append(notice);
 
-  function details() {
+  function details(close = null) {
     const kv = el("dl", { class: "kv" });
     const command = el("code", { class: "mono update-command" });
     const copyNote = el("span", { class: "inline-note", "aria-live": "polite" });
@@ -53,20 +53,31 @@ export function createUpdate(slot) {
         checkButton.disabled = false;
       }
     });
-    const how = el("div", { class: "update-how" },
+    const steps = el("div", {},
       el("div", { class: "subhead", text: "How to update" }),
       onThisComputer() ? null : el("p", { class: "muted", text: "It is installed on the computer that qwen-proxy runs on, not from here. Through Jump Desktop you can do it from this device." }),
       el("ol", {},
         el("li", {}, `Click ${ICON} and choose `, el("strong", { text: "Check for Updates" }), "."),
         el("li", {}, "In the same menu choose ", el("strong", { text: "Show Window" }), ", there ", el("strong", { text: "Install Update…" }), ", and confirm."),
-        el("li", { text: "The app installs it and starts qwen-proxy again. This page comes back by itself." })),
-      el("details", { class: "fold" }, el("summary", { text: "No app, or Install Update… is grey?" }),
-        el("p", {}, "Then it takes a terminal: stop qwen-proxy, run this with the Python it is installed in, and start it again. ",
+        el("li", { text: "The app installs it and starts qwen-proxy again. This page comes back by itself." })));
+    const how = el("div", { class: "update-how" }, steps,
+      el("details", { class: "fold" }, el("summary", { text: "Manual update" }),
+        el("p", {}, "On the computer running the proxy, stop qwen-proxy, run this in a terminal with the Python it is installed in, and start it again. ",
           el("code", { class: "mono", text: "qwen-proxy update" }), " prints the line with the full path of that Python."),
         el("div", { class: "update-command-row" }, command, copyButton, copyNote)));
-    const node = el("div", { class: "update-details" }, kv, how,
-      el("div", { class: "toolbar" }, checkButton, checkNote),
-      el("p", { class: "inline-note", text: "qwen-proxy only looks for updates. It never installs one by itself." }));
+    const legacy = el("div", { class: "toolbar" }, checkButton, checkNote);
+    const fallback = el("div", {}, how, legacy);
+    function showHow() {
+      // The app can require a manual update even when the background check is off.
+      how.hidden = !legacy.hidden && (!data?.latest || data.behind === 0);
+    }
+    const app = desktop?.actions(close, (available, hide) => {
+      fallback.hidden = hide;
+      steps.hidden = legacy.hidden = available;
+      showHow();
+    });
+    const node = el("div", { class: "update-details" }, kv, app?.node, fallback,
+      el("p", { class: "inline-note", text: "Checking never installs an update. Installation needs your confirmation." }));
 
     function render() {
       const mine = data?.installed;
@@ -75,15 +86,19 @@ export function createUpdate(slot) {
           ? [`qwen-proxy ${mine.version}`, mine.short ? el("span", { class: "mono", text: ` ${mine.short}` }) : null, el("span", { class: "muted", text: ` (${mine.kind})` })]
           : none("unknown")),
         el("dt", { text: "Latest on main" }), el("dd", {}, commitLine(data?.latest)),
-        el("dt", { text: "Status" }), el("dd", { text: statusText(data) }),
+        el("dt", { text: "Background check" }), el("dd", { text: statusText(data) }),
         el("dt", { text: "Checked" }), el("dd", {}, data?.checked_at ? fmtFull(data.checked_at) : none("never")),
       );
       setText(command, data?.command ?? "");
-      how.hidden = !data?.latest || data.behind === 0;
+      copyButton.hidden = !data?.command;
+      showHow();
     }
     render();
     listeners.add(render);
-    return { node, stop: () => listeners.delete(render) };
+    return { node, stop() {
+      app?.stop();
+      listeners.delete(render);
+    } };
   }
 
   function changed() {
@@ -104,8 +119,9 @@ export function createUpdate(slot) {
   }
 
   function openPanel() {
+    desktop?.read();
     openDialog("Update available", (dlg) => {
-      const view = details();
+      const view = details(() => dlg.close());
       const close = el("button", { class: "btn btn-primary", type: "button", text: "Close", onclick: () => dlg.close() });
       dlg.dialog.addEventListener("close", view.stop);
       return { body: [view.node], actions: [close], focus: close };

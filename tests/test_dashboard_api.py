@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from fakes import FAKE_OWNER
 from qwen_proxy import apikey, cli
 from qwen_proxy.account import CONFIG_PATH, SETTINGS_PATH
 from qwen_proxy.chat_cache import CACHE
@@ -78,7 +79,7 @@ def record(chat_id: str, *, account: str | None = None, age: float = 0.0) -> str
     import time
 
     now = time.time() - age
-    CHATS.add(ChatRecord(chat_id, account, None, None, "a title", "qwen4-max", now, now))
+    CHATS.add(ChatRecord(chat_id, account, None, None, "a title", "qwen4-max", now, now, owner=FAKE_OWNER))
     return chat_id
 
 
@@ -125,7 +126,7 @@ def test_every_get_route_returns_the_contract_shape(ui_dir, tmp_path, monkeypatc
     assert {row["id"] for row in status["doctor"]} >= {"config", "transport", "login", "memory", "tools"}
     assert all(set(row) == {"id", "label", "state", "detail", "fix"} for row in status["doctor"])
     assert all(row["state"] in ("ok", "warn", "bad", "unknown") for row in status["doctor"])
-    assert set(status["server"]) == {"version", "base_url", "started_at", "uptime_s", "transport"}
+    assert set(status["server"]) == {"version", "base_url", "started_at", "uptime_s", "transport", "wireguard"}
     assert status["server"]["base_url"] == BASE + "/v1" and status["server"]["transport"] == "browser"
     assert set(logs) == {"lines", "next", "dropped"}
     assert all(set(line) == {"seq", "t", "level", "logger", "message"} for line in logs["lines"])
@@ -142,18 +143,18 @@ def test_every_get_route_returns_the_contract_shape(ui_dir, tmp_path, monkeypatc
         {"name": "read", "description": "read a file", "allowed": True, "auto": False},
         {"name": "write", "description": "write a file", "allowed": False, "auto": False},
     ]}
-    assert set(settings) == {"path", "groups"}
+    assert set(settings) == {"path", "locked_note", "groups"}
     rows = [row for group in settings["groups"] for row in group["settings"]]
-    assert {row["key"] for row in rows} == {spec.key for spec in SETTINGS}
+    assert {row["key"] for row in rows} == {spec.key for spec in SETTINGS} - {"QWEN_PROXY_URL"}
     assert [g["settings"] for g in settings["groups"] if g["name"] == "Other"] == []  # every setting has its group
     assert all(set(row) == {"key", "label", "help", "kind", "value", "source", "default", "restart", "overridden",
-                            "locked", "input", "choices", "min", "max", "step", "unit", "placeholder", "separator",
+                            "locked", "locked_why", "input", "choices", "min", "max", "step", "unit", "placeholder", "separator",
                             "pending"} for row in rows)
     assert all(set(group) == {"name", "description", "settings"} for group in settings["groups"])
     assert all(row["kind"] in ("bool", "int", "str", "list", "map", "secret") for row in rows)
     port = next(row for row in rows if row["key"] == "QWEN_PORT")
     assert port == {**port, "value": "8090", "source": "default", "default": "8090", "restart": True, "overridden": False,
-                    "locked": False}
+                    "locked": False, "locked_why": None}
     assert set(models) == {"models", "fallback"}
     assert all(set(m) == {"id", "context", "max_output", "source", "capabilities", "project"} for m in models["models"])
     assert models["fallback"] == {"rules": "", "on": ["unavailable", "rate_limit", "upstream", "refusal"],

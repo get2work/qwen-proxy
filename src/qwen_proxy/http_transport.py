@@ -223,7 +223,7 @@ class HttpTransport:
         *,
         method: HttpMethod = "POST",
         token: str | None = None,
-        before_send: Callable[[], None] | None = None,
+        before_send: Callable[[], Awaitable[None] | None] | None = None,
     ) -> JsonDict:
         url = self._target(method, path, payload if method != "GET" else None)
         session = await self._ready()
@@ -231,7 +231,9 @@ class HttpTransport:
         if path == AUTHS_URL:
             headers |= {"Sec-Fetch-Site": "same-site", "x-request-origin": self.base_url}
         if before_send is not None:
-            before_send()
+            guard = before_send()
+            if guard is not None:
+                await guard
         try:
             async with session.request(
                 method,

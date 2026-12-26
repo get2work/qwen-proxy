@@ -975,7 +975,7 @@ def test_every_failure_of_the_worker_has_a_cause_to_put_back():
 @pytest.mark.parametrize("key,value,blamed", [
     ("QWEN_HOST", "SECRET.invalid", "QWEN_HOST"), ("QWEN_PORT", "99999", "QWEN_PORT"), ("QWEN_PROXY_REFUSAL_RETRIES", "x", None),
     ("QWEN_BROWSER", "SECRET", "QWEN_BROWSER"), ("QWEN_PROXY_WIREGUARD", "SECRET", "QWEN_PROXY_WIREGUARD"),
-    ("QWEN_PROXY_WIREGUARD", "10.254.253.252/24", "QWEN_PROXY_WIREGUARD"),
+    ("QWEN_PROXY_WIREGUARD", "10.254.253.252/24", None),  # the server waits for the first address there is
 ])
 def test_a_value_nobody_can_use_is_put_back(key, value, blamed):
     """As edited by hand; the page refuses most of these. Without a desktop: the same controller."""
@@ -1009,21 +1009,46 @@ def test_a_value_nobody_can_use_is_put_back(key, value, blamed):
 # Which settings wait
 
 
-def test_a_restart_is_asked_for_exactly_when_a_change_needs_one(monkeypatch):
+@pytest.mark.parametrize("here,back", [
+    ({"10.77.0.5"}, True), (set(), False), ({"10.77.0.5", "10.77.0.9"}, False), ({"10.77.0.9"}, False)])
+@pytest.mark.parametrize("by_the_page", [True, False])
+def test_a_new_tunnel_address_does_not_cut_the_phone_off(monkeypatch, here, back, by_the_page):
+    """The one before is there and the new one is not: it goes back. Otherwise the server waits for the new one."""
+    key, old, new = "QWEN_PROXY_WIREGUARD", "10.77.0.5/24", "10.77.0.9/24"
+    path = config(QWEN_PORT="0", QWEN_PROXY_WIREGUARD=new)
+    launched = []
+    monkeypatch.setattr(tray_process, "_available", lambda host, port: host in here)
+
+    def launch(command, **options):
+        launched.append(settings_store.stored_values(path)[key])
+        raise OSError
+
+    monkeypatch.setattr(tray_process.subprocess, "Popen", launch)
+    process = tray_process.ProxyProcess(command=[])
+    if by_the_page:
+        process._waiting = {key: (old, new)}
+    else:
+        process._worked = restarting.Saved({**restarting.saved().values, key: old}, {})
+    process.start()
+    assert launched == [old if back else new]
+    why = "This computer does not have the WireGuard address 10.77.0.9 now."
+    assert [(n["refused"], n["back"], n["why"]) for n in restarting.notes()] == ([(new, old, why)] if back else [])
+
+
+def test_a_restart_is_asked_for_exactly_when_a_change_needs_one():
     """Of a locked setting only config.env can be changed, which the running server does not read again. One that the page may
     change it takes over at once, unless it is read at the start only."""
     from qwen_proxy.server import dashboard
 
-    path, topic = config(), "https://ntfy.sh/a-topic"
+    path = config()
     rows = lambda http: {r["key"]: r for g in http.get("/ui/api/settings").json()["groups"] for r in g["settings"]}  # noqa: E731
     with serve(load_settings()) as http:
-        settings_store.set_value("QWEN_PROXY_NTFY_URL", topic, path=path)
+        settings_store.set_value("QWEN_PROXY_ALLOW_API_RESET", "1", path=path)
+        settings_store.set_value("QWEN_PROXY_URL", "http://127.0.0.1:1", path=path)  # nothing reads it: nothing waits
         shown = rows(http)
-        assert shown["QWEN_PROXY_NTFY_URL"]["pending"] == "set" and get_settings().ntfy_url == ""
-        assert {key for key, row in shown.items() if row["restart"]} == dashboard._RESTART | dashboard.LOCKED
+        assert shown["QWEN_PROXY_ALLOW_API_RESET"]["pending"] == "1" and not get_settings().allow_api_reset
+        assert {key for key, row in shown.items() if row["restart"]} == (dashboard._RESTART | dashboard.LOCKED) - {"QWEN_PROXY_URL"}
         assert not shown["QWEN_PROXY_MCP_LOG_LEVEL"]["restart"]  # nothing reads it
-        # In a release that lets the page change it, the alert has it at once.
-        monkeypatch.setattr(dashboard, "LOCKED", dashboard.LOCKED - {"QWEN_PROXY_NTFY_URL"})
-        assert not rows(http)["QWEN_PROXY_NTFY_URL"]["restart"]
-        saved = http.post("/ui/api/settings", headers=token_of(http), json={"key": "QWEN_PROXY_NTFY_URL", "value": topic}).json()
-        assert saved["applied"] and get_settings().ntfy_url == topic
+        assert [row["key"] for row in http.get(CONTROL).json()["waiting"]] == ["QWEN_PROXY_ALLOW_API_RESET"]
+        saved = http.post("/ui/api/settings", headers=token_of(http), json={"key": "QWEN_PROXY_NTFY_TARGET", "value": "jump"}).json()
+        assert saved["applied"] and get_settings().ntfy_target == "jump"

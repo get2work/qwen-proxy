@@ -38,7 +38,7 @@ from .settings import config_dir, get_settings
 
 __all__ = [
     "DEFAULT", "BROWSER", "CODE", "BrowserAccount", "CodeAccount", "Group", "Accounts", "accounts_path", "account_dir",
-    "made_for", "is_account_id", "new_id", "load", "load_groups", "unreadable", "BUSY_WAITS", "save", "changing", "configured", "known_login", "verified",
+    "made_for", "is_account_id", "new_id", "load", "load_groups", "unreadable", "BUSY_WAITS", "save", "changing", "configured", "known_login", "verified", "confirmed_login",
     "mark_unverified", "check_login", "note_default_login", "logins_version", "same_as",
 ]
 
@@ -51,7 +51,7 @@ _VERSION = 1
 _ID = re.compile(r"(browser|code)-[0-9a-f]{12}")
 _LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,38}[A-Za-z0-9._-])?")  # an HTTP header value; no @: not an email
 # Files of our own in the config folder that a path must not name.
-_OURS = frozenset({"accounts.json", "accounts.json.lock", "chats.json", "code_credentials.json.lock", "config.env",
+_OURS = frozenset({"accounts.json", "accounts.json.lock", "chats.json", "chats.json.lock", "code_credentials.json.lock", "config.env",
                    "mcp.json", "relogin_state.json", "sends.db", "sends.db-journal", "sends.db.lock"})
 _OWN_FILES = ("login.json", "relogin_state.json")  # in each account's folder
 _LOCK_WAIT = 10.0
@@ -664,11 +664,16 @@ def known_login(account_id: str) -> str | None:
 
 def verified(account_id: str) -> bool:
     """Whether the login the account has now was compared with the others (:func:`check_login`)."""
+    return confirmed_login(account_id) is not None
+
+
+def confirmed_login(account_id: str) -> str | None:
+    """The fingerprint only when verified, in one read even if another process is signing in."""
     try:
         login, unverified = _login_record(account_id)
     except ConfigError:
-        return False
-    return login is not None and not unverified
+        return None
+    return None if unverified else login
 
 
 def mark_unverified(account_id: str) -> None:

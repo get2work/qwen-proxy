@@ -253,6 +253,17 @@ test("what was typed since is not lost with the reload; what he agreed to lose i
   assert.equal(page.reloads, 1);
 });
 
+test("typing again in the same unsaved field during restart needs a manual reload", async (t) => {
+  const { server, page, press, seconds, dialog, names } = await open(t, {}, ["the local model in Settings"]);
+  await press("Restart now");
+  await press("Restart now", dialog().querySelectorAll("button"));
+  document.dispatchEvent(new Event("input"));
+  server.control = control({ id: "two" });
+  await seconds(2);
+  assert.equal(page.reloads, 0);
+  assert.deepEqual(names(), ["Reload"]);
+});
+
 test("what he agreed to lose does not hold the reload up", async (t) => {
   const { server, page, press, seconds, dialog } = await open(t, {}, ["Port in Settings"]);
   await press("Restart now");

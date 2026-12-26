@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -20,7 +21,7 @@ from functools import partial
 from pathlib import Path
 from typing import BinaryIO
 
-from . import restarting, settings
+from . import restarting, settings, tray_desktop
 from .tray_worker import setting_key
 from .wireguard import interface
 
@@ -93,6 +94,21 @@ def _command() -> list[str]:
     if sys.platform == "win32":
         python = str(Path(python).with_name("pythonw.exe"))
     return [python, "-I", "-u", "-m", "qwen_proxy.tray_worker"]
+
+
+def _executable(command: list[str], env: dict[str, str]) -> str | None:
+    # Like multiprocessing on Windows, own Python itself. Killing a venv redirector just after
+    # it creates the child can leave that child outside its job, still holding both pipes.
+    if sys.platform != "win32" or sys.prefix == sys.base_prefix or not command:
+        return None
+    if command[0] == sys.executable:
+        python = sys._base_executable
+    elif command[0] == _command()[0]:
+        python = str(Path(sys._base_executable).with_name("pythonw.exe"))
+    else:
+        return None
+    env["__PYVENV_LAUNCHER__"] = command[0]
+    return python
 
 
 def _origin(host: str, port: int) -> str:
@@ -219,7 +235,11 @@ def _field(name: str, value: object, expected: int) -> bool:
 
 def _ready(pipe: BinaryIO, expected: int, result: queue.Queue[bytes],
            hear: Callable[[bytes], None]) -> tuple[int, bool, str]:
-    threading.Thread(target=_read_ready, args=(pipe, result, hear), daemon=True).start()
+    try:
+        threading.Thread(target=_read_ready, args=(pipe, result, hear), daemon=True).start()
+    except Exception:
+        pipe.close()  # No reader to take ownership.
+        raise
     line = result.get(timeout=_START_TIMEOUT)
     if not line:
         raise EOFError
@@ -281,6 +301,7 @@ class ProxyProcess:
         self._lock = threading.Lock()  # Only for _attempt, and the status that ends it.
         self._attempt: _Attempt | None = None
         self._asked: _Asked | None = None
+        self._desktop: deque[tray_desktop.Question] = deque(maxlen=1)
         self._waiting: restarting.Waiting = {}  # Of a restart the dashboard asked for, until the server is up.
         self._failure = restarting.Failure()
         self._tried: restarting.Saved | None = None  # What config.env held for this start...
@@ -390,10 +411,20 @@ class ProxyProcess:
             asked.proc.stdin.write(restarting.reply(word))
             asked.proc.stdin.flush()
 
+    def take_desktop(self) -> tray_desktop.Question | None:
+        """On the GUI thread. A command belongs only to the server that sent it."""
+        if self._desktop:
+            question = self._desktop.popleft()
+            if question.proc is self._proc:
+                return question
+        return None
+
     def _hear(self, proc: subprocess.Popen[bytes], line: bytes) -> None:
         waiting = restarting.request(line)
         if waiting is not None:
             self._asked = _Asked(proc, waiting, time.monotonic())
+        elif proc is self._proc and (question := tray_desktop.question(proc, line)):
+            self._desktop.append(question)
 
     def _start(self, attempt: _Attempt) -> None:
         self._failure = restarting.Failure()
@@ -448,6 +479,11 @@ class ProxyProcess:
             self._external = external
             return
 
+        if address := self._cut_off(config.wireguard):
+            self._failure = restarting.failure("tunnel", address=address)
+            self._status = ProxyStatus("error", _FAILURES["tunnel"][1].format(address=address), retry=True)
+            return
+
         if attempt.cancelled.is_set():
             return
         message, retry = _FALLBACK, False
@@ -459,7 +495,8 @@ class ProxyProcess:
             pinned = [f"{key}={config.source_of(key)}" for key, same in
                       (("QWEN_HOST", host == config.host), ("QWEN_PORT", port != 0)) if same]
             self._proc = subprocess.Popen(
-                [*self._command, "--app", *pinned], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                [*self._command, "--app", "--desktop", *pinned], executable=_executable(self._command, env),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
                 start_new_session=os.name == "posix", env=env,
             )
@@ -473,7 +510,7 @@ class ProxyProcess:
         except EOFError:
             self._failure = restarting.failure("exit")
             if not attempt.cancelled.is_set():
-                with suppress(subprocess.TimeoutExpired):  # Read the code before stopping can cause one.
+                with suppress(subprocess.TimeoutExpired, OSError):  # Read the code before stopping can cause one.
                     message = f"Server exited with code {self._proc.wait(timeout=_KILL_TIMEOUT)}. {_TERMINAL}"
         except Exception as exc:
             if self._proc is None:
@@ -488,9 +525,24 @@ class ProxyProcess:
                     self._worked = self._tried
                     self._status = ProxyStatus("running", f"Running on port {actual}", url, origin, wireguard)
                     return
-        self._stop(attempt.cancelled)
+        finally:
+            if self._status.state != "running":
+                self._stop(attempt.cancelled)
         if self._proc is None:
             self._status = ProxyStatus("error", message, retry=retry)
+
+    def _cut_off(self, wireguard: str) -> str | None:
+        """The new WireGuard address, if this computer does not have it but still has the one the last server had. The server
+        would wait for it, and the phone that knows the old one would get no page."""
+        key = "QWEN_PROXY_WIREGUARD"
+        before = self._waiting[key][0] if key in self._waiting else self._worked.values.get(key) if self._worked else None
+        try:
+            old, new = interface(before or ""), interface(wireguard)
+        except ValueError:
+            return None
+        if old is None or new is None or old.ip == new.ip or not _available(str(old.ip), 0) or _available(str(new.ip), 0):
+            return None
+        return str(new.ip)
 
     def stop(self) -> None:
         self._waiting = {}  # The user takes over.

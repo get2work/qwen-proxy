@@ -287,18 +287,20 @@ class QwenClient:
         return "normal" if await self._transport.logged_in(relogin=True) else "guest"
 
     async def create_chat(self, request: ChatRequest) -> AsyncIterator[StreamEvent]:
-        """Run one turn (:meth:`_send_turn`); the chat it continues counts as in use from its start on."""
+        """Run one turn (:meth:`_send_turn`); the chat it continues, and one it makes, count as in use until it ends."""
         from .chat_log import CHATS
 
-        events = self._send_turn(request)
-        with CHATS.running(request.conversation_id):
+        with CHATS.running(request.conversation_id) as made:
+            if request.conversation_id:  # standalone clients, without the server's account selection
+                await CHATS.ready()
+            events = self._send_turn(request, made)
             try:
                 async for event in events:
                     yield event
             finally:
                 await events.aclose()
 
-    async def _send_turn(self, request: ChatRequest) -> AsyncIterator[StreamEvent]:
+    async def _send_turn(self, request: ChatRequest, created: Callable[[str], None]) -> AsyncIterator[StreamEvent]:
         """Run one turn: THE attempt loop (spec §2.6; README "Backup models and refusals").
 
         Errors before any output are raised. Until content, tool calls or media reach the caller, a
@@ -383,13 +385,21 @@ class QwenClient:
                     if known is not None:
                         raise known
                     if target.chat_id is None:
-                        target.chat_id = await self._transport.create_chat(
-                            model=model, chat_type=request.chat_type, chat_mode=chat_mode, token=request.token,
-                            project_id=request.project_id,
-                        )
+                        from .chat_log import CREATOR
+
+                        mark = CREATOR.set(None)
+                        try:
+                            target.chat_id = await self._transport.create_chat(
+                                model=model, chat_type=request.chat_type, chat_mode=chat_mode, token=request.token,
+                                project_id=request.project_id,
+                            )
+                            owner = CREATOR.get()
+                        finally:
+                            CREATOR.reset(mark)
                         target.created = True
+                        created(target.chat_id)
                         made = target.attempt(model)
-                        untitled[target.chat_id] = (made, self._record_chat(made, target.chat_id))
+                        untitled[target.chat_id] = (made, await self._record_chat(made, target.chat_id, owner))
                     attempt = self._fitted(target.attempt(model))
                     undo = self._undo(target, can_leave)
                     # The last send allowed returns even a refusal: there is nothing to send it to.
@@ -602,17 +612,24 @@ class QwenClient:
 
     # -- the chat record and titles -------------------------------------------
 
-    def _record_chat(self, request: ChatRequest, chat_id: str) -> str:
+    async def _record_chat(self, request: ChatRequest, chat_id: str, owner: str | None) -> str:
         """Record a chat this request created; returns its title source (``chat_log.title_source``)."""
-        from .chat_log import CHATS, ChatRecord
+        from .chat_log import CHATS, OWNER_WAIT, ChatRecord
+        from .chats import key_owner
+        from .contracts import is_chat_uuid
 
         _note_chat("new", chat_id)
+        if request.token and is_chat_uuid(chat_id):
+            try:
+                owner = await asyncio.wait_for(key_owner(self._transport, request.token), OWNER_WAIT)
+            except Exception:
+                owner = None  # the turn goes on; only Forget will be available
         now = time.time()
         source = ""
         try:
             source = self._title_source(request)
             CHATS.add(ChatRecord(chat_id, request.account, request.project_id, self._project_name(request.project_id),
-                                 None, request.model, now, now, source))
+                                 None, request.model, now, now, source, owner))
         except Exception as exc:  # the record is bookkeeping; the turn goes on
             logger.warning("Could not record chat %s: %s", chat_id, exc)
         return source

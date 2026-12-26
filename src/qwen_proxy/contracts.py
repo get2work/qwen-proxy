@@ -679,12 +679,12 @@ class Transport(Protocol):
         *,
         method: HttpMethod = "POST",
         token: str | None = None,
-        before_send: Callable[[], None] | None = None,
+        before_send: Callable[[], Awaitable[None] | None] | None = None,
     ) -> JsonDict:
         """Send a JSON request and return the decoded body.
 
-        ``before_send`` is called each time right before the request leaves, after every wait for a login, a captcha or
-        a back-off. When it raises, nothing is sent and the caller gets the exception.
+        ``before_send`` is called (and its result awaited if not None) right before every send, after all waits for
+        a login, a captcha or a back-off. When it raises, nothing is sent and the caller gets the exception.
 
         A 200 JSON answer is returned as is (normally ``{"success": ..., "data": ...}``).
         Any other status returns ``{"success": False, "status": n, "raw": text}``.

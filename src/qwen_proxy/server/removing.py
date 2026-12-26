@@ -109,13 +109,17 @@ async def _browser(account: Any, delete: bool, forget_chats: bool) -> tuple[Acco
         said.append("its Chrome profile was deleted" + (", and with it the sign-in on this computer" if web.profile == account.path else ""))
     if web.profile != account.path:  # a hand edit while it ran
         said.append("the Chrome profile it used before accounts.json named this one stays on this computer, still signed in")
-    chats = [record.id for record in CHATS.records() if record.account == account.id]
+    try:
+        chats = [record.id for record in await CHATS.records_apart() if record.account == account.id]
+    except OSError:
+        chats = []
+        said.append("the list of chats could not be read; this account's chats were not forgotten")
     if chats:
         one, count = len(chats) == 1, account_changes.chats_said(len(chats))
         if forget_chats:
             said.append(f"{count} {'was' if one else 'were'} dropped from the list here, and {'is' if one else 'are'} still on chat.qwen.ai")
             try:
-                CHATS.remove(chats)
+                await CHATS.remove_apart(chats)
             except OSError as exc:  # it stays to be written: with the next change of the list, and at the shutdown
                 log.warning("the list of chats could not be written (%s)", type(exc).__name__)
                 said.append("the file of that list could not be written yet, so they can be back after a restart; it is tried again with "

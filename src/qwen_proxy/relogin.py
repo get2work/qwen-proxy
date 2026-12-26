@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from .settings import Settings
 
 __all__ = ["METHODS", "Outcome", "ReloginState", "RELOGIN", "check_method", "check_setup", "method_of", "remember",
-           "whose_login", "relogin"]
+           "whose_login", "tagged_login", "relogin"]
 
 log = logging.getLogger(__name__)
 
@@ -138,6 +138,7 @@ _AUTH_JS = r"""(async () => {
   try { t = localStorage.getItem('token'); } catch (e) {}
   if (!t) return {token: false};
   try {
+    const tag = window.__qpxCall?.v >= 4 ? window.__qpxCall('login_tag', {matches: x => x === t}) : null;
     const v = document.documentElement.outerHTML.match(/qwen-chat-fe\/([\d.]+)\//);
     const r = await fetch(__URL__, {credentials: 'include', redirect: 'error', headers: {
       Authorization: 'Bearer ' + t, Accept: 'application/json', source: 'web', ...(v ? {Version: v[1]} : {}),
@@ -145,7 +146,7 @@ _AUTH_JS = r"""(async () => {
       'x-request-origin': location.origin}, signal: AbortSignal.timeout(13000)});
     const d = await r.json().catch(() => null) || {};
     const u = d.data && typeof d.data === 'object' ? d.data : d;
-    return {token: true, status: r.status, answer: {success: d.success, data: {id: !!u.id, email: u.email, code: u.code}}};
+    return {token: true, tag, status: r.status, answer: {success: d.success, data: {id: !!u.id, email: u.email, code: u.code}}};
   } catch (e) { return {token: true, status: null, answer: {}}; }
 })()""".replace("__URL__", json.dumps(AUTHS_URL))
 
@@ -345,6 +346,12 @@ async def remember(page: CDPPage) -> None:
 
 async def whose_login(page: CDPPage) -> Login:
     """The login in the tab, asked from Qwen with the page's token. Of the errors only ConnectionLost gets out."""
+    login, _ = await tagged_login(page)
+    return login
+
+
+async def tagged_login(page: CDPPage) -> tuple[Login, str | None]:
+    """The login and, with the browser helper, a random tag for the exact token used to ask."""
     try:
         value = await page.evaluate(_AUTH_JS, await_promise=True, timeout=_ASK_TIMEOUT)
     except ConnectionLost:
@@ -352,8 +359,10 @@ async def whose_login(page: CDPPage) -> Login:
     except (TransportError, UpstreamTimeout):
         value = None
     if not isinstance(value, dict):
-        return Login("unknown")
-    return read_login(value["answer"], value["status"]) if value.get("token") else Login("none")
+        return Login("unknown"), None
+    if not value.get("token"):
+        return Login("none"), None
+    return read_login(value["answer"], value["status"]), value.get("tag")
 
 
 async def relogin(page: CDPPage, *, base: str = QWEN_BASE_URL, headless: bool = False) -> Outcome:

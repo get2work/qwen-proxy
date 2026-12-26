@@ -2,7 +2,7 @@
 
 Public API: LogLine, LogBuffer, LOGS, RequestSummary, RequestLog, REQUESTS, RequestRecorder, install, uninstall,
 stopping, mask, set_secrets, set_account_secrets, secret_values, current, note, note_upload_limit, note_switch,
-note_error, timing_line, timing_health.
+note_error, hold, timing_line, timing_health.
 
 :func:`install` (at server start) adds a logging handler that keeps the last :data:`MAX_LINES` lines,
 numbered, with secrets masked (:func:`mask`: ``sse.redact`` plus the configured API keys).
@@ -15,6 +15,7 @@ A summary holds ids, models, statuses, times and counts, never prompt or reply t
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import logging
 import re
@@ -39,7 +40,7 @@ from ..sse import redact
 __all__ = [
     "MAX_LINES", "MAX_REQUESTS", "LogLine", "LogBuffer", "LOGS", "RequestSummary", "RequestLog", "REQUESTS",
     "RequestRecorder", "install", "uninstall", "stopping", "mask", "set_secrets", "set_account_secrets", "secret_values", "current", "note",
-    "note_upload_limit", "note_switch", "note_error",
+    "note_upload_limit", "note_switch", "note_error", "hold",
     "timing_line", "timing_health",
 ]
 
@@ -95,7 +96,13 @@ def secret_values(settings: Any) -> list[str | None]:
     """For :func:`set_secrets`: the value of every setting declared ``secret`` (API keys, login email and password)."""
     from ..settings import SETTINGS
 
-    return [getattr(settings, spec.attr, None) for spec in SETTINGS if spec.is_secret]
+    values = [getattr(settings, spec.attr, None) for spec in SETTINGS if spec.is_secret]
+    if url := getattr(settings, "ntfy_url", None):
+        values.append("ntfy://" + url.partition("://")[2])
+        topic = url.rpartition("/")[2]
+        if len(topic) >= 8:  # a short custom name could be a single letter in every log line
+            values.append(topic)
+    return values
 
 
 def mask(text: str) -> str:
@@ -377,6 +384,7 @@ class RequestLog:
 
 REQUESTS = RequestLog()
 _CURRENT: contextvars.ContextVar[RequestSummary | None] = contextvars.ContextVar("qwen_proxy_request", default=None)
+_HOLDS: contextvars.ContextVar[contextlib.ExitStack | None] = contextvars.ContextVar("qwen_proxy_holds", default=None)
 
 
 def current() -> RequestSummary | None:
@@ -390,6 +398,13 @@ def note(**fields: Any) -> None:
     if summary is not None:
         for name, value in fields.items():
             setattr(summary, name, value)
+
+
+def hold(what: contextlib.AbstractContextManager[Any]) -> None:
+    """Enter ``what`` until the request being served is over: its response complete, failed, or its client gone."""
+    holds = _HOLDS.get()
+    if holds is not None:
+        holds.enter_context(what)
 
 
 def note_upload_limit(**fields: Any) -> None:
@@ -506,6 +521,8 @@ class RequestRecorder:
 
         token = _CURRENT.set(summary)
         timed = timings.CURRENT.set(summary.timing)
+        holds = contextlib.ExitStack()
+        held = _HOLDS.set(holds)
         REQUESTS.running += 1
         try:
             await self.app(scope, receive, recording)
@@ -519,6 +536,8 @@ class RequestRecorder:
             raise
         finally:
             REQUESTS.running -= 1
+            holds.close()
+            _HOLDS.reset(held)
             timings.CURRENT.reset(timed)
             _CURRENT.reset(token)
             keep(complete=False)

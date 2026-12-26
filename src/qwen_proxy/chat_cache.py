@@ -220,6 +220,7 @@ class _Record:
     task: tuple[int, ...] | None = None  # rollover.Reduced.task, for a chat a handoff opened
     asked: tuple[str | None, str] | None = None  # (parent_id, reply) of the summary asked here: asked once
     summarized: int | None = None  # turns answered since the conversation last asked for a summary (None: never)
+    forgotten: bool = False
 
 
 @dataclass
@@ -276,6 +277,11 @@ class ChatCache:
         self.reused = self.new = 0
         self.rollovers = dict.fromkeys(rollover.MODES, 0)
         self.last_reason = None
+
+    def forget(self, ids: set[str]) -> None:
+        """Stop matching these chats without clearing other conversations or the reuse counters."""
+        for key in [k for k, r in self._records.items() if r.chat_id in ids]:
+            self._records.pop(key).forgotten = True
 
     @staticmethod
     def _enabled() -> bool:
@@ -412,6 +418,8 @@ class ChatCache:
         return None
 
     def _store(self, plan: _Plan, done: DoneEvent, reply: Message, *, previous: str | None, record: _Record | None) -> None:
+        if record is not None and record.forgotten:
+            return  # a turn started after a delete went out and finished after its answer
         if previous is not None:
             self._records.pop(previous, None)
         key = _link(plan.end, message_key(reply))

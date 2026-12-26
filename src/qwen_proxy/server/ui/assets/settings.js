@@ -1,25 +1,31 @@
 // Settings tab: sub-tabs that hold one card per group, one control per setting chosen by its `input`, saved per row.
 // Secrets are write-only: the field starts empty and only what is typed into it is ever sent.
 
-import { get, post } from "./api.js";
-import { lockedSetup } from "./assistance.js";
+import { get } from "./api.js";
+import { createAlerts } from "./alerts.js";
+import { postAsking } from "./asking.js";
+import { createLocalModel } from "./local_model.js";
+import { arrange, ALERTS, EXPERTS, LOCAL_MODEL, TUNNEL } from "./settings_cards.js";
+import { createTunnel } from "./tunnel.js";
 import { ROTATE, ROTATE_ON, eventChoices } from "./rotation.js";
 import { el, setText, setTitle, setBadge, stateBox, fmtTime, fill, copyText } from "./dom.js";
 
-// The sub-tabs and the groups (dashboard._GROUPS) in each, in display order. `id` is the address: "#settings/<id>".
+// The server's groups (dashboard._GROUPS) and the extra cards the page makes from them, in display order. `id` is the address: "#settings/<id>".
 export const SETTINGS_TABS = [
   { id: "accounts", name: "Accounts & login", groups: ["Login", "Accounts", "Qwen Code"] },
   { id: "captchas", name: "Captchas & pacing", groups: ["Captchas", "Pacing"] },
+  { id: "phone", name: "Phone & WireGuard", groups: [], extra: [ALERTS, TUNNEL] },
   { id: "chats", name: "Chats & projects", groups: ["Chats", "Projects"] },
   { id: "models", name: "Models & answers", groups: ["Models", "Refusals", "Local assistance"] },
-  { id: "system", name: "System", groups: ["Browser", "Server", "MCP", "Updates and usage"] },
+  { id: "system", name: "System", groups: ["Browser", "Server", "MCP", "Updates and usage"], extra: [EXPERTS] },
 ];
 // For the groups of a newer server; not there while it is empty.
 const OTHER = { id: "other", name: "Other", groups: [] };
 const ALL_TABS = [...SETTINGS_TABS, OTHER];
 const FOUND_MS = 2500;
 
-const tabOf = (group) => SETTINGS_TABS.find((tab) => tab.groups.includes(group)) ?? OTHER;
+const cardNames = (tab) => tab.groups.concat(tab.extra ?? []);
+const tabOf = (group) => SETTINGS_TABS.find((tab) => cardNames(tab).includes(group)) ?? OTHER;
 // The server's note on a saved value that waits, which the page says as its bar does.
 const AT_NEXT_START = "takes effect the next time qwen-proxy starts";
 const isKey = (name) => /^QWEN_\w+$/i.test(name);
@@ -42,6 +48,9 @@ const SEPARATOR = {
 const COMMA = [",", "Separate the items with a comma (,)."];
 
 const on = (value) => TRUE.has(String(value ?? "").toLowerCase());
+
+/** A sentence of the server with its `commands` set as code. */
+const withCode = (text) => String(text).split("`").map((part, index) => (index % 2 ? el("code", { class: "mono", text: part }) : part));
 
 function slug(key) {
   return String(key).replace(/[^\w-]/g, "_");
@@ -67,8 +76,9 @@ function choiceOf(s, value) {
 function display(s, value) {
   const input = inputOf(s);
   if (input === "toggle") return on(value) ? "on" : "off";
+  const choice = input === "select" ? choiceOf(s, value) : null;
+  if (choice) return choice.label ?? String(value);
   if (value === null || value === undefined || value === "") return "none";
-  if (input === "select") return choiceOf(s, value)?.label ?? String(value);
   if (input === "number" && s.unit) return `${value} ${s.unit}`;
   return String(value);
 }
@@ -117,6 +127,17 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
     class: "input input-search", type: "search", placeholder: "Search all settings", "aria-label": "Search all settings", "data-shortcut": "/",
     oninput: applyFilter,
   });
+  // What sets up a card's subject, above its rows.
+  const around = { changed: () => load(true), goTo, managed: allowManaged };
+  let possible = false;
+  let visible = false;
+  function allowManaged(value) {
+    possible = value;
+    const mode = rows.get("QWEN_PROXY_MLX_MODE")?.field;
+    const option = mode?.options && [...mode.options].find((item) => item.value === "managed");
+    if (option) option.disabled = !possible;
+  }
+  const guides = { [ALERTS]: createAlerts(around), [TUNNEL]: createTunnel(), [LOCAL_MODEL]: createLocalModel(around) };
   const changedOnly = el("input", { type: "checkbox", onchange: applyFilter });
   const changedCount = el("span", { class: "seg-count num" });
   const strip = el("div", { class: "segmented settings-tabs", role: "tablist", "aria-label": "Settings by topic", hidden: true });
@@ -168,7 +189,8 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
 
     if (row.input === "select") {
       row.field = el("select", { id, class: "select", "aria-describedby": described },
-        s.choices.map((c) => el("option", { value: String(c.value), text: c.label ?? String(c.value) })));
+        s.choices.map((c) => el("option", { value: String(c.value), text: c.label ?? String(c.value),
+          disabled: s.key === "QWEN_PROXY_BROWSER_PATH" && !["", "chrome", "edge", "brave", "chromium"].includes(c.value) })));
       row.field.addEventListener("change", () => {
         showHint(row);
         markDirty(row);
@@ -216,8 +238,8 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
   function lockedControl(row) {
     const s = row.setting;
     row.lockedValue = el("div", { class: "setting-locked-value mono" });
-    const setup = lockedSetup(s.key);
-    if (setup) return [row.lockedValue, setup];
+    if (s.locked_why === "expert") return row.lockedValue;
+    if (s.locked_why) return [row.lockedValue, el("p", { class: "inline-note setting-lock-note", text: "Only the computer with qwen-proxy or a device in its WireGuard network can change this." })];
     const command = el("code", { class: "command mono", text: `qwen-proxy config set ${s.key} VALUE` });
     const copyNote = el("span", { class: "inline-note", "aria-live": "polite" });
     return [
@@ -255,14 +277,14 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
     const separatorNote = row.input === "list" && !setting.locked ? el("div", { class: "setting-hint", text: separator(setting)[1] }) : null;
     row.title = title;
     row.defaultLine = el("div", { class: "setting-default-line" }, row.changedMark,
-      row.secretState ? [row.secretState, el("span", { text: "the stored value is never shown" })] : row.defaultText, row.reset);
+      row.secretState ? [row.secretState, el("span", { text: setting.key === "QWEN_PROXY_NTFY_URL" ? "Use Subscribe a phone to see the topic." : "the stored value is never shown" })] : row.defaultText, row.reset);
 
     row.node = el("div", { class: "setting" },
       el("div", { class: "setting-info" },
         el("div", { class: "setting-title" }, title, el("span", { class: "setting-key mono", text: setting.key })),
-        setting.help ? el("p", { class: "setting-help", id: `${id}-help`, text: setting.help }) : null,
+        setting.help ? el("p", { class: "setting-help", id: `${id}-help` }, withCode(setting.help)) : null,
         el("div", { class: "setting-meta" }, row.sourceBadge, row.restart, row.restartNow,
-          setting.locked ? el("span", { class: "badge badge-outline", text: "locked" }) : null),
+          setting.locked && setting.locked_why !== "expert" ? el("span", { class: "badge badge-outline", text: "locked" }) : null),
         row.note),
       el("div", { class: "setting-control" }, control, separatorNote, row.defaultLine, row.message));
     return row;
@@ -295,7 +317,7 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
   }
 
   function syncRestart(row) {
-    row.restart.hidden = !row.setting.restart && !row.waits;
+    row.restart.hidden = (!row.setting.restart || row.setting.locked_why === "expert") && !row.waits;
     setText(row.restart, row.waits ? "waits for a restart" : "needs restart");
     row.restartNow.hidden = !row.waits || !restart?.possible();
   }
@@ -398,11 +420,13 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
       const problem = numberProblem(row.field);
       if (problem) return refuse(row, problem);
     }
+    if (row.input === "select" && row.field.value === "" && (row.setting.default ?? "") === "") return save(row, null);
     save(row, row.input === "secret" || row.input === "select" ? row.field.value : row.field.value.trim());
   }
 
   async function save(row, value) {
     const s = row.setting;
+    const focused = row.node.contains(document.activeElement);
     row.busy = true;
     row.field.disabled = true;
     if (row.save) row.save.disabled = true;
@@ -410,8 +434,15 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
     row.reset.disabled = true;
     row.message.className = "setting-msg inline-note";
     setText(row.message, "Saving");
+    let declined = false;
     try {
-      const result = await post("/settings", { key: s.key, value });
+      const result = await postAsking("/settings", { key: s.key, value }, { title: `Change ${s.label || s.key}?` });
+      if (!result) {
+        declined = true;
+        setText(row.message, "Not changed.");
+        if (row.input === "toggle") row.field.checked = !row.field.checked;
+        return;
+      }
       row.field.classList.remove("is-invalid");
       row.field.removeAttribute("aria-invalid");
       if (row.input === "secret") row.field.value = "";
@@ -426,8 +457,10 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
       if (result.restart && row.input !== "secret") row.pending = value;
       else delete row.pending;
       if (s.key.startsWith("QWEN_CODE_")) code?.refresh();
+      if (s.key === "QWEN_PROXY_NTFY_URL") guides[ALERTS].forget();
       restart?.read();
       await load(true);
+      if (result.restart && !row.waits) setText(row.message, what); // the running server has this value already
     } catch (error) {
       row.message.className = "setting-msg inline-error";
       setText(row.message, `Not saved: ${serverMessage(s, error)}`);
@@ -446,7 +479,8 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
       else syncSave(row);
       row.choices?.sync();
       syncTabs();
-      if (row.message.className === "setting-msg inline-error" && row.input !== "toggle") row.field.focus();
+      if (declined || (row.message.className === "setting-msg inline-error" && row.input !== "toggle")
+          || (focused && document.activeElement === document.body)) row.field.focus({ preventScroll: true });
     }
   }
 
@@ -510,7 +544,7 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
     }
     setText(changedCount, changes || "");
     strip.classList.toggle("is-filtering", filtering);
-    const away = [...rows.values()].filter((row) => row.dirty && (row.node.hidden || row.card.tab.panel.hidden));
+    const away = [...rows.values()].filter((row) => row.dirty && (row.node.hidden || row.card.tab.panel.hidden || row.folded && !row.card.fold.open));
     const key = away.map((row) => row.setting.key).join();
     if (unsaved.dataset.key === key) return; // typing must not take the focus off a link
     unsaved.dataset.key = key;
@@ -534,8 +568,9 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
   }
 
   /** The open sub-tab, or with a search or "Changed only" what matches in all of them. */
-  function applyFilter() {
+  function applyFilter(refreshing = false) {
     const words = search.value.toLowerCase().split(/[\s"“”]+/).filter(Boolean);
+    const before = filtering;
     filtering = words.length > 0 || changedOnly.checked;
     let shown = 0;
     for (const tab of tabs) {
@@ -545,11 +580,23 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
         const hits = card.rows.filter((row) => !row.node.hidden).length;
         card.node.hidden = !hits;
         card.where.hidden = !filtering;
+        // With a search the setup shows only where it means the whole card.
+        if (card.guide) card.guide.hidden = filtering && hits < card.rows.length;
+        if (card.fold) {
+          if (filtering && !before) card.wasOpen = card.fold.open;
+          card.fold.open = filtering ? card.rows.some((row) => row.folded && !row.node.hidden) : before ? Boolean(card.wasOpen) : card.fold.open;
+        }
         any ||= hits > 0;
         shown += hits;
       }
       const open = tab.id === active;
       tab.panel.hidden = filtering ? !any : !open;
+      for (const card of tab.cards) {
+        if (!card.guide) continue;
+        const guide = guides[card.name];
+        if (tab.panel.hidden || card.node.hidden || card.guide.hidden) guide.hide();
+        else if (visible) guide.show?.(refreshing === true);
+      }
       tab.jump.hidden = filtering || tab.cards.length < 2;
       tab.button.setAttribute("aria-selected", String(open && !filtering));
       tab.button.tabIndex = open ? 0 : -1;
@@ -563,7 +610,7 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
 
   // ---- loading ----
 
-  function makeCard(group) {
+  function makeCard(group, arranged) {
     const card = { name: group.name, rows: [] };
     const id = `set-group-${slug(group.name)}`;
     card.where = el("button", { class: "btn-link group-link", type: "button", text: `in ${tabOf(group.name).name}`, hidden: true, onclick() {
@@ -578,29 +625,39 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
       groupLinks.push(link);
       card.title.append(link);
     }
+    if (group.name === "Captchas" && arranged) card.title.append(el("a", { class: "group-link", href: "#settings/phone", text: "Get an alert on your phone" }));
     if (group.settings.some((s) => s.key === ROTATE)) card.title.append(el("a", { class: "group-link", href: "#accounts", text: "See your accounts and groups" }));
+    for (const setting of group.settings) {
+      const row = makeRow(setting);
+      row.node.dataset.key = setting.key;
+      row.card = card;
+      row.words = wordsOf(row, group.name);
+      row.folded = Boolean(group.fold) && setting.locked_why !== "not_allowed";
+      rows.set(setting.key, row);
+      card.rows.push(row);
+    }
+    const [folded, plain] = [true, false].map((which) => card.rows.filter((row) => row.folded === which).map((row) => row.node));
+    const alone = group.name === EXPERTS;
+    if (folded.length) {
+      const line = el("summary", alone ? { id } : {}, withCode(group.fold), ` (${folded.length})`);
+      card.fold = el("details", { class: "setting-fold", ontoggle: syncTabs }, line, alone ? card.where : null, folded);
+      if (alone) card.title = line;
+    }
+    card.guide = arranged && guides[group.name] ? el("div", {}, guides[group.name].node) : null;
     card.node = el("section", { class: "group", "aria-labelledby": id, "data-name": group.name },
-      card.title,
+      alone ? null : card.title,
       group.description ? el("p", { class: "group-desc", text: group.description }) : null,
-      group.settings.map((setting) => {
-        const row = makeRow(setting);
-        row.node.dataset.key = setting.key;
-        row.card = card;
-        row.words = wordsOf(row, group.name);
-        rows.set(setting.key, row);
-        card.rows.push(row);
-        return row.node;
-      }));
+      card.guide, plain, card.fold);
     return card;
   }
 
-  function build(groups) {
+  function build(groups, arranged) {
     const drafts = [...rows.values()].filter((row) => row.dirty).map((row) => [row.setting.key, row.field.value]);
     rows.clear();
     groupLinks.length = 0;
-    const place = ({ name }) => tabOf(name).groups.indexOf(name);
+    const place = ({ name }) => cardNames(tabOf(name)).indexOf(name);
     tabs = ALL_TABS.map((tab) => [tab, groups.filter((group) => tabOf(group.name) === tab).sort((a, b) => place(a) - place(b))])
-      .filter(([, own]) => own.length).map(([tab, own]) => makeTab(tab, own.map(makeCard)));
+      .filter(([, own]) => own.length).map(([tab, own]) => makeTab(tab, own.map((group) => makeCard(group, arranged))));
     if (!tabs.some((tab) => tab.id === active)) active = tabs[0]?.id ?? active;
     fill(strip, tabs.map((tab) => tab.button));
     fill(groupsNode, tabs.map((tab) => tab.panel));
@@ -609,11 +666,12 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
   }
 
   function render(data) {
-    const groups = (Array.isArray(data.groups) ? data.groups : []).filter((group) => group.settings?.length);
+    const groups = arrange(data);
+    const arranged = Boolean(data.locked_note); // an older server has no routes for the guides
     fill(pathNote, data.path ? el("span", {}, "Saved to ", el("span", { class: "mono", text: data.path })) : "");
-    const shape = JSON.stringify(groups.map((g) => [g.name, g.description ?? null,
-      g.settings.map((s) => [s.key, inputOf(s), Boolean(s.locked), s.choices ?? null, s.unit ?? null, s.min ?? null, s.max ?? null, s.step ?? null])]));
-    const drafts = shape === layout ? [] : build(groups);
+    const shape = JSON.stringify(groups.map((g) => [g.name, g.description ?? null, g.fold ?? null,
+      g.settings.map((s) => [s.key, inputOf(s), Boolean(s.locked), s.locked_why ?? null, s.choices ?? null, s.unit ?? null, s.min ?? null, s.max ?? null, s.step ?? null])]));
+    const drafts = shape === layout ? [] : build(groups, arranged);
     layout = shape;
     for (const group of groups) for (const setting of group.settings) show(rows.get(setting.key), setting);
     // What was typed before a restarted server offered other settings.
@@ -628,7 +686,12 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
     for (const link of groupLinks) link.hidden = !code.available();
     if (!groups.length) state.empty("No settings reported");
     else state.hide();
-    applyFilter();
+    applyFilter(true);
+    if (arranged) {
+      allowManaged(possible);
+      const settings = new Map([...rows].map(([key, row]) => [key, row.setting]));
+      for (const guide of Object.values(guides)) guide.load(settings);
+    }
   }
 
   async function load(quiet = false) {
@@ -664,6 +727,7 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
       return;
     }
     openTab(card.tab.id);
+    if (row?.folded) card.fold.open = true;
     (row?.node ?? card.node).scrollIntoView({ block: "start" });
     (row?.title ?? card.title).focus({ preventScroll: true });
     clearTimeout(foundTimer);
@@ -699,7 +763,21 @@ export function createSettings(panel, { code = null, restart = null } = {}) {
   restart?.onChange(() => rows.forEach(syncRestart));
 
   /** The labels of what is typed and not saved. */
-  const unsavedLabels = () => [...rows.values()].filter((row) => row.dirty).map((row) => row.setting.label || row.setting.key);
+  const unsavedLabels = () => [...[...rows.values()].filter((row) => row.dirty).map((row) => row.setting.label || row.setting.key),
+    ...Object.values(guides).flatMap((guide) => guide.unsaved())];
+  const tell = (what, ...args) => { for (const guide of Object.values(guides)) guide[what]?.(...args); };
 
-  return { show: () => load(), hide() {}, reveal, go, address, unsaved: unsavedLabels };
+  return {
+    show() {
+      visible = true;
+      return load();
+    },
+    hide() {
+      visible = false;
+      tell("hide");
+    },
+    /** GET /status, from the page's heartbeat. */
+    learn: (status) => tell("learn", status),
+    reveal, go, address, unsaved: unsavedLabels,
+  };
 }

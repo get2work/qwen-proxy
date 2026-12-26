@@ -8,6 +8,7 @@ from .contracts import DEFAULT_MODEL
 from .mcp.http import endpoint_url
 from .server.guard import loopback_host
 from .settings import Settings, display_url
+from .tunnel import TUNNEL
 
 
 def banner(settings: Settings) -> str:
@@ -64,6 +65,7 @@ def banner(settings: Settings) -> str:
             tunnel = None
         if tunnel is not None:
             paths = ("/ui  " if settings.ui else "") + "/v1" + ("  /mcp" if mcp else "")
-            lines.append(f"  WireGuard       http://{tunnel.ip}:{settings.port}   {paths}")
+            lines.append(f"  WireGuard       http://{tunnel.ip}:{settings.port}   {paths}"
+                         + ("   (once the tunnel is up)" if TUNNEL.state == "waiting" else ""))
     lines.extend(["", "  Ctrl+C to stop"])
     return "\n".join(lines)

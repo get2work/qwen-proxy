@@ -11,7 +11,6 @@ const server = { base_url: "https://proxy.example/api/v1", version: "1.2" };
 const mcp = "http://[::1]:8264/mcp";
 const mlx = { mode: "external", state: "ready", model: "Qwen3.5-4B-4bit", attempts: 7, repaired: 5, rejected: 1, last_ms: 123 };
 const mode = "QWEN_PROXY_MLX_MODE";
-const command = `qwen-proxy config set ${mode} `;
 
 function overview() {
   const panel = el("section");
@@ -152,32 +151,24 @@ test("recent activity has distinct empty, error, single and multiple request sta
   assert.match(panel.querySelector(".act-figures").textContent, /1 of 2/);
 });
 
-test("Off gives terminal instructions, not a start action, and polling keeps setup open", async (t) => {
-  const copied = clipboard(t);
-  const { panel, update } = overview();
-  const off = { mlx: { mode: "off", state: "off" } };
-  update(off);
-  const setup = panel.querySelector(".assistance details");
-  setup.open = true;
-  update(off);
-  assert.equal(panel.querySelector(".assistance details").open, true);
-  assert.match(setup.textContent, /Apple Silicon/);
-  assert.match(setup.textContent, /download/i);
-  assert.match(setup.textContent, /restart/i);
-  assert.match(setup.textContent, /127\.0\.0\.1:8080/);
-  assert.match(setup.textContent, /llama\.cpp/);
-  assert.match(setup.textContent, /loopback/i);
-  for (const button of setup.querySelectorAll("button")) button.click();
-  await idle();
-  assert.ok(copied.includes(command + "external"));
-  assert.ok(copied.includes(command + "managed"));
-  assert.ok(copied.includes("qwen-proxy config set QWEN_PROXY_MLX_URL http://127.0.0.1:8080/v1"));
-  assert.ok(copied.some((text) => text.includes("QWEN_PROXY_MLX_MODEL_ID")));
-  update({ mlx });
-  assert.ok(setup.hidden || !panel.contains(setup));
+test("Off leads to the setup in Settings, without a command, and a poll leaves the button alone", () => {
+  const panel = el("section");
+  const opened = [];
+  const status = createStatus(panel, { refresh() {}, openSettings: (name) => opened.push(name) });
+  const off = { health: { mlx: { mode: "off", state: "off" } }, server };
+  status.update(off);
+  const setup = panel.querySelector(".assistance").querySelectorAll("button").find((node) => node.textContent === "Set up a local model");
+  assert.equal(setup.hidden, false);
+  setup.click();
+  assert.deepEqual(opened, ["Local assistance"]);
+  status.update(off);
+  assert.ok(panel.contains(setup));
+  assert.doesNotMatch(panel.querySelector(".assistance").textContent, /qwen-proxy config|terminal/);
+  status.update({ health: { mlx }, server });
+  assert.equal(setup.hidden, true);
 });
 
-test("page heartbeat feeds both tabs; Settings opens at the locked mode even with a previous filter", async (t) => {
+test("page heartbeat feeds both tabs; Settings opens at the locked mode of an older server even with a previous filter", async (t) => {
   const groups = [{ name: "Local assistance", settings: [
     { key: mode, label: "MLX mode", locked: true, value: "off", default: "off", restart: true },
     { key: "QWEN_PROXY_MLX_TIMEOUT", label: "Timeout", input: "number", value: "4", default: "4" },
@@ -215,18 +206,8 @@ test("page heartbeat feeds both tabs; Settings opens at the locked mode even wit
   const locked = settings.querySelector(".setting");
   assert.equal(locked.hidden, false);
   assert.equal(locked.querySelector("select, input"), null);
-  assert.ok(locked.textContent.includes(command + "managed"));
-  assert.ok(!locked.textContent.includes(command + "VALUE"));
-  const review = settings.querySelectorAll(".setting")[2];
-  assert.match(review.textContent, /QWEN_PROXY_MLX_REVIEW suspicious/);
-  assert.match(review.textContent, /QWEN_PROXY_MLX_REVIEW all/);
-  assert.match(review.textContent, /excerpt/);
-  assert.match(review.textContent, /delays streaming/);
-  const updates = settings.querySelectorAll(".setting")[3];
-  assert.match(updates.textContent, /QWEN_PROXY_MLX_AUTO_UPDATE 1/);
-  assert.equal(updates.querySelector("input"), null);
-  assert.match(settings.textContent, /QWEN_PROXY_MLX_URL http:\/\/127\.0\.0\.1:8080\/v1/);
-  assert.match(settings.textContent, /QWEN_PROXY_MLX_MODEL_ID local-model/);
+  assert.ok(locked.textContent.includes(`qwen-proxy config set ${mode} VALUE`));
+  assert.equal(settings.querySelector(".setup"), null, "that server has no routes for the setup");
   search.value = "not found";
   search.dispatchEvent(new Event("input"));
   assert.equal(locked.hidden, true);

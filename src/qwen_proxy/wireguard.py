@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
     from .settings import Settings
 
-__all__ = ["interface", "trusted"]
+__all__ = ["interface", "trusted", "cut_off"]
 
 _PRIVATE = tuple(ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
@@ -36,6 +36,17 @@ def interface(value: str) -> ipaddress.IPv4Interface | None:
             or not any(address.ip in block for block in _PRIVATE) or not _usable(address.ip, address.network)):
         raise ValueError("expected an RFC 1918 host address with /24 through /32, e.g. 10.77.0.5/24")
     return address
+
+
+def cut_off(scope: Scope, tunnel: ipaddress.IPv4Interface) -> str | None:
+    """For a currently trusted peer, what a change of the trusted network would mean."""
+    client = scope["client"]
+    assert client is not None  # trusted() checked it
+    peer = ipaddress.IPv4Address(client[0])
+    if _usable(peer, tunnel.network):
+        return None
+    return (f"After a restart this device ({peer}) cannot open the dashboard: its address is not a usable peer address "
+            f"in {tunnel.network}. Change the setting on this computer or from a device still in that network.")
 
 
 def trusted(scope: Scope, settings: Settings) -> bool:

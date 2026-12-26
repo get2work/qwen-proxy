@@ -103,7 +103,9 @@ def test_no_get_starts_calls_or_changes_anything(app, mcp_path, probes, isolated
     assert ("GET", "/ui/api/mcp") in routes and len(routes) >= 9
     for _, path in routes:
         for headers in ({}, {"Sec-Fetch-Site": "same-origin"}):
-            assert app.get(path, headers=headers).status_code in (200, 404), path
+            # TestClient's peer is not loopback. Even progress is private to trusted callers.
+            expected = (403,) if path == "/ui/api/live-check" else (200, 404)
+            assert app.get(path, headers=headers).status_code in expected, path
     after = (mcp_path.read_bytes(), config_file_path().exists(), dict(state.imports), dict(state.tools),
              set(state.pending), state.rechecked)
     assert probes == [] and qwen_calls(app) == [] and after == before
@@ -151,14 +153,14 @@ def test_every_write_needs_the_page_itself(app, mcp_path, probes, headers):
 # 4. Locked settings
 
 
-BRIEF_LOCKED = {"QWEN_PROXY_ALLOWED_HOSTS", "QWEN_PROXY_ALLOWED_ORIGINS", "QWEN_HOST", "QWEN_PROXY_BROWSER_PATH",
+BRIEF_LOCKED = {"QWEN_PROXY_ALLOWED_HOSTS", "QWEN_PROXY_ALLOWED_ORIGINS", "QWEN_HOST",
                 "QWEN_CHROME", "QWEN_PROXY_UI"}
 
 
 def test_locked_settings_are_read_only_from_the_dashboard(app):
     assert BRIEF_LOCKED <= dashboard.LOCKED
     rows = {r["key"]: r for g in app.get("/ui/api/settings").json()["groups"] for r in g["settings"]}
-    assert {k for k, r in rows.items() if r["locked"]} == set(dashboard.LOCKED)
+    assert {k for k, r in rows.items() if r["locked_why"] == "expert"} == dashboard.LOCKED - {"QWEN_PROXY_URL"}
     for key in sorted(dashboard.LOCKED):
         for value in ("*", None):
             response = app.post("/ui/api/settings", headers=app.safe, json={"key": key.lower(), "value": value})

@@ -90,8 +90,6 @@ def _failure(exc: BaseException) -> dict[str, int | str]:
             return {"error": "permission", "port": exc.port}
         if cause.errno == errno.EADDRINUSE:
             return {"error": "wireguard_port" if exc.wireguard else "port", "port": exc.port}
-        if cause.errno == errno.EADDRNOTAVAIL and exc.wireguard:
-            return {"error": "tunnel", "address": exc.host}
         exc = cause
     if key := setting_key(exc):
         return {"error": "setting", "key": key}
@@ -174,6 +172,7 @@ def _serve(reply: BinaryIO) -> int:
                         settings.sources[key] = source
                         os.environ.pop(key, None)
                 if sources is not None:
+                    restarting.APP.desktop = "--desktop" in sys.argv[2:]
                     restarting.APP.listen(os.fdopen(os.dup(reply.fileno()), "wb"))
                 _report(reply, port=self.config.port, ui=settings.ui, wireguard=settings.wireguard)
             except OSError:  # Parent disappeared during startup. Still run lifespan shutdown.
@@ -203,6 +202,8 @@ def main() -> int:
                 except (Exception, SystemExit, KeyboardInterrupt) as exc:
                     if not reply.closed:
                         _report(reply, **_failure(exc))
+                    elif isinstance(exc, Exception):
+                        _log(exc)
     except OSError:  # No parent pipe.
         pass
     return 1

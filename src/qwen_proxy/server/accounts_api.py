@@ -143,7 +143,7 @@ def _accounts_body(known: Accounts, error: str | None, logins: Mapping[str, tupl
 
     rules = rotation.current_rules(get_settings())
     groups = {(kind, i): g.name for g in known.groups for kind in (BROWSER, CODE) for i in getattr(g, kind)}
-    chats = Counter(record.account for record in CHATS._ensure().values()) if known.browser else {}  # as last read
+    chats = Counter(record.account for record in CHATS.current()) if known.browser else {}  # as last read
 
     def row(kind: str, account: Any, **more: Any) -> dict[str, Any]:
         whose = {"id": DEFAULT, "label": DEFAULT, "default": True, "enabled": True} if account is None else {
@@ -287,7 +287,13 @@ def add_routes(router: APIRouter, writes: list[Any], get_backend: Callable[[], A
             raise AccountForbidden(_NOT_SHOWN)
 
     async def body() -> dict[str, Any]:
-        return _accounts_body(*await asyncio.to_thread(_read), current_backend())
+        from ..chat_log import CHATS
+
+        state = await asyncio.to_thread(_read)
+        if state[0].browser:
+            with contextlib.suppress(OSError):  # counts only; a change of accounts may already be saved
+                await CHATS.ready()
+        return _accounts_body(*state, current_backend())
 
     @contextlib.contextmanager
     def refusals(asked: Iterable[str]) -> Iterator[None]:
@@ -301,9 +307,10 @@ def add_routes(router: APIRouter, writes: list[Any], get_backend: Callable[[], A
             raise QwenError(f"accounts.json cannot be written ({type(exc).__name__}); nothing was changed") from None
 
     async def told(before: Accounts, after: Accounts, more: Iterable[str] = ()) -> dict[str, Any]:
+        result = await body()
         said = [*more, *account_changes.notes(before, after, [g for g in after.groups if g not in before.groups])]
         notice = " ".join(f"{text[:1].upper()}{text[1:]}." for text in said)
-        return {**await body(), **({"notice": notice} if notice else {})}
+        return {**result, **({"notice": notice} if notice else {})}
 
     async def changed(edit: Callable[[Accounts], Accounts], what: str, asked: Iterable[str],
                       more: Callable[[], list[str]] = list) -> dict[str, Any]:

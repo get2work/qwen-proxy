@@ -11,7 +11,7 @@ const POLL_MS = 2000;
 const STREAM_RETRY_MS = 30000;
 const RANK = { __proto__: null, DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40, CRITICAL: 50 };
 
-export function createLogs(panel) {
+export function createLogs(panel, desktop = null) {
   // The lowest level shown, as a radio group of buttons (was a select): the value keeps the select's meaning.
   const level = { value: "INFO" };
   const levelButtons = [["DEBUG", "All"], ["INFO", "Info and up"], ["WARNING", "Warnings and up"], ["ERROR", "Errors"]].map(([value, text]) =>
@@ -58,6 +58,7 @@ export function createLogs(panel) {
     el("div", { class: "panel-head" },
       el("div", { class: "panel-title" }, el("h2", { text: "Logs" }), el("p", { class: "panel-sub", text: "The proxy's own log, live. Secrets are hidden before a line is kept; names of projects, accounts and folders are not." })),
       el("span", { class: "spacer" }), el("span", { class: "log-mode" }, live, mode)),
+    ...(desktop ? [desktop.crash] : []),
     el("div", { class: "toolbar toolbar-panel" }, el("div", { class: "search-box" }, icon("search", { size: 16 }), filter), levels,
       el("span", { class: "spacer" }), el("div", { class: "toolbar log-tools" }, wrapButton, pause, copy, download)),
     state.node,
@@ -342,6 +343,7 @@ export function createLogs(panel) {
 
   async function show() {
     visible = true;
+    desktop?.read();
     if (!loaded) state.loading("Loading the log");
     try {
       await backfill();
@@ -369,7 +371,7 @@ export function createLogs(panel) {
 }
 
 /** Over WireGuard the page is plain HTTP, where the browser has no navigator.clipboard: then the older way. */
-async function toClipboard(text) {
+export async function toClipboard(text) {
   try {
     await navigator.clipboard.writeText(text);
     return true;

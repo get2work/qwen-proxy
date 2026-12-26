@@ -145,6 +145,7 @@ class FakeTab:
     def op_ready(self, a): return True
     def op_logged_in(self, a): return bool(self.token)
     def op_token(self, a): return self.token
+    def op_login_tag(self, a): return f"tag-{hash(self.token)}" if self.token else None
     def op_version(self, a): return self.version
 
     def op_set_token(self, a):
@@ -156,6 +157,9 @@ class FakeTab:
         return True
 
     def op_start(self, a):
+        same = not a.get("owner_tag") or a["owner_tag"] == self.op_login_tag({})
+        if a.get("require_owner") and not same:
+            return False
         self.started.append(a)
         self.events.append(("start", a["url"]))
         if REFRESH_URL in a["url"]:
@@ -166,7 +170,7 @@ class FakeTab:
         self.live[a["id"]] = Live(a, resp)
         if resp.on_start:
             asyncio.get_running_loop().create_task(resp.on_start())
-        return True
+        return same
 
     def _blocked(self, live: Live) -> bool:
         return live.resp is None or (live.resp.parked and self.captcha is not None)

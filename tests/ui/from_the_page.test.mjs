@@ -319,6 +319,7 @@ test("not responding: the icon first, on another device WireGuard before it, the
     fold.remove();
     assert.doesNotMatch(help.textContent, /terminal/);
     assert.match(help.textContent, /Qwen Proxy icon.*choose Start/);
+    assert.match(help.textContent, /Show Window/);
   }
   t.after(() => delete globalThis.location);
   for (const here of ["127.0.0.1", "localhost", "[::1]"]) assert.doesNotMatch(texts[here], /WireGuard/);
@@ -356,5 +357,5 @@ test("the Overview's update check points to those steps in place of the command"
   status.update({ health: {}, server: {}, doctor: [{ id: "update", label: "Update", state: "warn", detail: "3 behind", fix: "python -m pip install X" },
     { id: "tools", label: "Tools", state: "warn", detail: "", fix: "do that" }] });
   assert.deepEqual(panel.querySelectorAll(".check-fix").map((node) => node.textContent),
-    ["Fix: in the app's menu, Check for Updates. The steps are under Update below.", "Fix: do that"]);
+    ["Fix: see Update below to check and install with the Qwen Proxy app, or for steps without it.", "Fix: do that"]);
 });

@@ -488,6 +488,21 @@ async def test_removing_ends_its_chrome_and_deletes_what_was_asked_for(pc):
     assert pc.home.runs
 
 
+async def test_removing_reports_an_unreadable_chat_list_after_the_account_is_gone(pc, monkeypatch):
+    account_id = await added(pc)
+    chat(1, account_id)
+    CHATS.flush()
+
+    def locked(path):
+        raise PermissionError("PRIVATE")
+
+    with monkeypatch.context() as bad:
+        bad.setattr(CHATS, "_read", locked)
+        reply = await change(pc.http, "DELETE", f"/{account_id}", {"forget_chats": True})
+    assert reply.status_code == 200 and not accounts.load() and "PRIVATE" not in reply.text
+    assert "could not be read" in reply.json()["notice"] and owners() == [account_id]
+
+
 async def test_removing_leaves_the_profile_and_the_chats_unless_asked(pc):
     account_id = await added(pc)
     account = accounts.load().find(account_id)
