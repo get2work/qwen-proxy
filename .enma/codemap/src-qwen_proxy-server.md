@@ -28,6 +28,22 @@ hash: "span2:a80b0bba39f1a551"
 written: "2026-12-25"
 commit: "92656d4"
 by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/accounts_api.py"
+symbol: "add_routes"
+ordinal: 0
+kind: "where"
+text: "Dashboard accounts, login/cancel, removal, groups and usage estimate. account_changes shares CLI rules, signin.SIGNINS waits outside requests. For browser account counts body awaits CHATS.ready() best effort before _accounts_body counts CHATS.current(); an unreadable history need not fail an already saved edit."
+hash: "span2:01712291ed9a37ef"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -275,6 +291,18 @@ by: "agent-20"
 ---
 
 ---
+file: "src/qwen_proxy/server/chat_accounts.py"
+symbol: "remove"
+ordinal: 0
+kind: "how"
+text: "Dashboard Forget and successful prune invalidate matching entries in the default or already running account cache before CHATS.remove_apart. Do not start a cold account to forget history. See test_chat_forget.py."
+hash: "span2:e06e68403f5098ee"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
+---
+
+---
 file: "src/qwen_proxy/server/code_moving.py"
 symbol: "CodeMoving"
 ordinal: 0
@@ -343,6 +371,34 @@ by: "coder"
 ---
 
 ---
+file: "src/qwen_proxy/server/control_api.py"
+symbol: "add_routes"
+ordinal: 0
+kind: "how"
+text: "GET /ui/api/control exposes the start id, availability, costs, pending settings, expected address and rollback notes. Both POSTs require dashboard writes and may_restart (_trusted_caller). /control/restart rejects stale ids, recomputes waiting from dashboard._pending excluding flag/env/.env overrides, sends running and stored values to APP.restart. 202 means the app accepted, not that a new server started. /control/put-back/seen clears notes and returns updated state. Tests: tests/test_restarting.py."
+hash: "span2:f0f2bda116a00003"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/control_api.py"
+symbol: "add_routes"
+ordinal: 0
+kind: "how"
+text: "Registers desktop_api with the same writes guard. /control gives start id, running costs, pending settings, address and rollback; restart rechecks id and _waiting (exclude UNUSED and flag/env/.env winners). _after warns peers about cut_off. APP.restart acceptance (202) is not proof of startup. See test_restarting.py."
+hash: "span2:d6b556dd0f6a2f70"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
+---
+
+---
 file: "src/qwen_proxy/server/dashboard.py"
 symbol: "_pending"
 ordinal: 0
@@ -396,6 +452,38 @@ hash: "span2:8794674f8d53e6d2"
 written: "2026-12-25"
 commit: "92656d4"
 by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/dashboard.py"
+symbol: "install_dashboard"
+ordinal: 0
+kind: "how"
+text: "create_app installs /ui after RequestGuard so UiHeaders covers refusals. GET/HEAD under /ui/api/ refuse supplied Sec-Fetch-Site other than same-origin or none; /session checks Origin. Writes require X-QP-Token and same_origin. Before the catch-all, accounts_api.add_routes gets signed_in and control_api.add_routes gets the same writes dependencies for restart and acknowledging put-backs. Status advertises tunnel URLs only to trusted peers. Without told_of_accounts, logs are refused (open stream ends) and requests stripped. Usage history calls SendLog.report in a thread, restricting untrusted readers to default. captcha/focus and captcha/recheck take {account}; without one, recheck uses current_backend. /chats/prune with older_than passes unused to chats.delete_chats."
+hash: "span2:6bd2eb75527dfa31"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/dashboard.py"
+symbol: "install_dashboard"
+ordinal: 0
+kind: "how"
+text: "Register routes before the /ui catch-all. Retitle, accounts, control (including desktop), live and setup receive writes (token + same_origin); each gates sensitive actions separately. Live gets state.live, setup calls _save_settings. Legacy /chats without account differs from the account-aware list. See test_dashboard_api_security.py and test_chat_accounts.py."
+hash: "span2:0215a2bd003bfd91"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -437,6 +525,38 @@ hash: "span2:c6a189aad8f6542c"
 written: "2026-12-25"
 commit: "92656d4"
 by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/eventlog.py"
+symbol: "RequestRecorder"
+ordinal: 0
+kind: "how"
+text: "Middleware for HTTP /v1/* even without UI. REQUESTS.running counts calls around await self.app on the event loop, decremented in finally; /control shows that count. Distinct from REQUESTS.begin → add: keep runs once at final body send or from finally (unfinished marked errored), ending answering(account_id) used by server/removing.py. _CURRENT and timings.CURRENT hold the summary and Timing. RequestLog.add totals tool calls only for successful 2xx /v1/chat/completions. Never note prompt or reply text. Tests: test_tool_counts.py, test_request_timing.py, test_restarting.py::test_running_requests_are_counted."
+hash: "span2:db37195cf84081f3"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/eventlog.py"
+symbol: "RequestRecorder"
+ordinal: 0
+kind: "how"
+text: "For /v1 requests REQUESTS.running spans await self.app, unlike keep() at final body or failure. eventlog.hold enters the request's ExitStack until finally, including disconnect: app.chat_completions uses this to protect a named chat before login or project waits. See test_chat_accounts.py and test_restarting.py."
+hash: "span2:ed58f9ab5972b55c"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -475,6 +595,18 @@ hash: "span2:1ab98ba5d723facb"
 written: "2026-12-19"
 commit: "afe2c42"
 by: "coder"
+---
+
+---
+file: "src/qwen_proxy/server/live_api.py"
+symbol: "Live"
+ordinal: 0
+kind: "how"
+text: "One run per dashboard state at a time. start requires current id and confirmation, then runs live_check.from_page on a daemon thread against loopback. answer matches run, question and offered choice. Timeout or cancellation wakes the worker through the condition. Snapshot separates directions from report. Even GET is trusted-only."
+hash: "span2:fab9339ff6e89c85"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -668,6 +800,30 @@ text: "DELETE /ui/api/accounts/{id}. Browser account (_browser): `leaving` is se
 hash: "span2:264935f106ea06f4"
 written: "2026-12-25"
 commit: "92656d4"
+by: "agent-20"
+---
+
+---
+file: "src/qwen_proxy/server/retitle_api.py"
+symbol: "add_routes"
+ordinal: 0
+kind: "how"
+text: "Both /chats/retitle/preview and /chats/retitle require trusted writes for one account. Apply recomputes each proposal, excludes active ids and uses chats.original_login. _rename rechecks before send; only confirmed changes reach set_title(before=...) and save_apart. Never retry an uncertain result here. See test_retitle_api.py."
+hash: "span2:a9d467382bcaaae0"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
+---
+
+---
+file: "src/qwen_proxy/server/setup_api.py"
+symbol: "allow"
+ordinal: 0
+kind: "how"
+text: "locked_why distinguishes expert locks from caller restrictions. allow gates TRUSTED changes and combines browser, tunnel, topic and model questions before saving. Its return means confirmed managed start, not general permission. follow forwards live model changes to MLX.follow. See test_setup_api.py."
+hash: "span2:4119ef029fa4652c"
+written: "2026-12-26"
+commit: "baae342"
 by: "agent-20"
 ---
 

@@ -13,3 +13,13 @@ written: "2026-12-25"
 commit: "92656d4"
 by: "agent-20"
 ---
+
+---
+file: "tests/ui/press_restart.mjs"
+kind: "where"
+text: "Helper launched by restart_fresh.test.mjs in a new Node process per hash. Builds the real index.html in dom_stub, loads app.js, clicks Restart now and simulates a new server id. Catches reads from tabs never opened, unlike tests that visit multiple tabs in one page. Optional second argument makes a field throw when read."
+hash: "shape:c0da869614dec516"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+---

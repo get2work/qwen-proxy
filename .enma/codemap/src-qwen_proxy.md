@@ -38,6 +38,24 @@ quote: "quote:dc68e59c1b9243b1"
 written: "2026-12-25"
 commit: "92656d4"
 by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/account_changes.py"
+symbol: "_left_behind"
+ordinal: 0
+kind: "trap"
+text: "Account change warnings count the last known records, not a disk refresh. Keep CHATS.records() off the server loop; use ready() or records_apart() before relying on current()."
+evidence: "`for record in CHATS.current():`"
+hash: "span2:261b91eb2296b56c"
+quote: "quote:ce88a16db399b6ba"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -477,6 +495,22 @@ hash: "span2:ed6918b786ff212d"
 written: "2026-12-18"
 commit: "8258931"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/apikey.py"
+symbol: "access_token"
+ordinal: 0
+kind: "how"
+text: "EARLY_REFRESH may schedule one background refresh per key while returning the current pair. chats.original_login passes ahead=False for a protected change. This skips early scheduling only: force_refresh or expiry within REFRESH_MARGIN still waits under the key lock. See test_background_checks.py and test_chat_owner.py."
+hash: "span2:4d9520ba4992a53c"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -636,6 +670,18 @@ quote: "quote:29c7859826dcf70c"
 written: "2026-12-23"
 commit: "c4b5c00"
 by: "coder"
+---
+
+---
+file: "src/qwen_proxy/browser.py"
+symbol: "_start"
+ordinal: 0
+kind: "how"
+text: "After waits, the scoped deleting context requires a matching owner. Run before_send (possibly async), recheck account usability and require the login tag at the page fetch. Creation records CREATOR best effort; no proof leaves the turn usable but unverified for cleanup. See test_chat_owner.py."
+hash: "span2:9d94d319330228a6"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -1149,6 +1195,22 @@ hash: "span2:b0ac38e6d867fb2b"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/chat_cache.py"
+symbol: "_store"
+ordinal: 0
+kind: "how"
+text: "forget removes matching records and marks them forgotten so late replies cannot restore them here. Otherwise link plan.end with message_key(reply), count plan.chars plus reply, and carry handoff/tail/task for rollover.rebuild. See test_chat_forget.py and test_handoff.py."
+hash: "span2:51df95fb460ad27f"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -1217,6 +1279,18 @@ by: "coder"
 
 ---
 file: "src/qwen_proxy/chat_log.py"
+symbol: "ChatLog"
+ordinal: 0
+kind: "how"
+text: "app starts loading without blocking startup. ready waits for initial history; records_apart refreshes; current never refreshes. _disk merges changes under chats.json.lock across processes. _finish ignores superseded jobs, clears only saved revisions and reapplies pending changes. remove_apart drops in memory first. See test_chat_history.py."
+hash: "span2:6b77f39b6a863617"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
+---
+
+---
+file: "src/qwen_proxy/chat_log.py"
 symbol: "flush_apart"
 ordinal: 0
 kind: "how"
@@ -1225,6 +1299,22 @@ hash: "span2:3532c1e1460cc497"
 written: "2026-12-24"
 commit: "c598d28"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/chat_log.py"
+symbol: "flush_apart"
+ordinal: 0
+kind: "how"
+text: "Shutdown bounds the save_apart drain; a timed-out job can finish later, never beside another. Server writes (including the debounce timer) and refreshes share the daemon worker. CLI flush joins prior work. See test_shutdown.py and test_chat_history.py."
+hash: "span2:57d6c198d9f859a4"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -1236,6 +1326,34 @@ text: "`unused(ids)` (given by POST /ui/api/chats/prune with older_than) says wh
 hash: "span2:6cf8c13cb612a87b"
 written: "2026-12-25"
 commit: "92656d4"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/chats.py"
+symbol: "delete_chats"
+ordinal: 0
+kind: "how"
+text: "delete_recorded supplies an async guard through _look → fetch_json(before_send=) for batches, gone checks and singles, including resends. _Used keeps newly active ids. app holds named chats before account/project waits; client.create_chat also marks newly created ones. See test_prune_used_since.py and test_chat_owner.py."
+hash: "span2:7ad7c3c082b8bc6c"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
+---
+
+---
+file: "src/qwen_proxy/chats.py"
+symbol: "delete_recorded"
+ordinal: 0
+kind: "how"
+text: "CLI and dashboard require a single recorded creation login; no owner means Forget only. original_login scopes RUNNING_ONLY and checks the exact bearer or sets the transport's deleting context. Each check refreshes history, checks account selection, applies unused and compares the remaining owners. See test_chat_owner.py."
+hash: "span2:4e66028ea6ddacf3"
+written: "2026-12-26"
+commit: "baae342"
 by: "agent-20"
 ---
 
@@ -1313,6 +1431,22 @@ hash: "span2:e3bdb3261d6048a1"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/cli.py"
+symbol: "_serve"
+ordinal: 0
+kind: "how"
+text: "_reserve_sockets sets the actual port before set_settings. WireGuard uses watched(kind), proxy_headers=False and TUNNEL.clear on exit, even if the extra address is still missing. Plain CLI without sockets uses uvicorn.run; only the tray's server_type gets STOP_REPLIES_SECONDS. See test_tunnel.py, test_wireguard_serve.py and test_tray_worker.py."
+hash: "span2:3f45bfbf71dbade8"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -1388,6 +1522,24 @@ hash: "span2:c3ac076563dc9250"
 quote: "quote:401dfe37ade3de1c"
 written: "2026-12-25"
 commit: "92656d4"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/client.py"
+symbol: "_send_turn"
+ordinal: 0
+kind: "trap"
+text: "A remembered limit sent nothing. Using _undo could branch from a nonexistent message or prevent forwarding. Keep limits per attempt; request.hold can move the requested model before backups. For new chats capture CREATOR around create_chat and call created before awaiting _record_chat so cleanup sees a running turn. See test_forwarding.py and test_chat_accounts.py."
+evidence: "`undo = \"again\"  # nothing was sent: the next model goes where this one would have`"
+hash: "span2:4e36c50c6fd4bf5b"
+quote: "quote:401dfe37ade3de1c"
+written: "2026-12-26"
+commit: "baae342"
 by: "agent-20"
 ---
 
@@ -1858,6 +2010,20 @@ hash: "shape2:6c8f0e10d93cf06e"
 written: "2026-12-25"
 commit: "92656d4"
 by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/live_check.py"
+kind: "where"
+text: "Overview → Live check uses server/live_api.Live → from_page. CLI live-check shares Kit and CHECKS. undo lists only addresses from recorded test replies for manual review; MARK in a title is never proof. See docs/LIVE_TEST.md and test_live{_api,_check}.py."
+hash: "shape2:124d8bbcef6ae457"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -1900,6 +2066,22 @@ quote: "quote:965b0346f8b9ddc0"
 written: "2026-12-24"
 commit: "d621e8e"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/live_check.py"
+symbol: "save"
+ordinal: 0
+kind: "how"
+text: "With checks recorded, both paths write send-this-*.txt from text() (results and Check.lines). Only CLI writes only-for-you-*.txt from Check.own. Keep private details out of text(); only-for-you-state.json is separate continuation and undo state."
+hash: "span2:b0d0a082e3bc617b"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -1912,6 +2094,22 @@ hash: "span2:180a7b22a1906af1"
 written: "2026-12-19"
 commit: "afe2c42"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/mlx_managed.py"
+symbol: "ManagedMLX"
+ordinal: 0
+kind: "how"
+text: "Holds the private environment lease. Builds the inactive slot and switches only after warmup; an upgrade failure can fall back to the active slot. installed() shares _active checks, not just the slot marker. step records environment/packages/model with a timestamp; downloaded includes unfinished cache files."
+hash: "span2:58aced07772134c2"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -1925,6 +2123,22 @@ hash: "span2:08155b14b2402fc0"
 written: "2026-12-19"
 commit: "afe2c42"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/mlx_support.py"
+symbol: "_Runtime"
+ordinal: 0
+kind: "how"
+text: "start opens a serving lifetime. follow serializes live changes: timeout-only does not restart, managed setup needs start_managed; close clears _serving before draining so pending changes cannot restart it. answers uses suggest(asked=True) to test during backoff without counting a repair. See test_mlx_support.py and test_setup_api.py."
+hash: "span2:2639e2c7a37c27e6"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -2022,6 +2236,22 @@ hash: "span2:e19649731a6db045"
 written: "2026-12-24"
 commit: "d621e8e"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/phone_alert.py"
+symbol: "send"
+ordinal: 0
+kind: "how"
+text: "send returns a boolean; setup's send_test returns a safe sentence too. Both use _publish with fixed text, no redirects, cookies or system proxy. Never log its exception or response body: either may contain the topic. See test_phone_alert.py and test_setup_api.py."
+hash: "span2:7ec34c76affe18f7"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -2151,6 +2381,34 @@ text: "With the setting on, joins the running attempt of the page's account (_st
 hash: "span2:356fd18ab8b04de3"
 written: "2026-12-25"
 commit: "92656d4"
+by: "agent-20"
+---
+
+---
+file: "src/qwen_proxy/restarting.py"
+symbol: "App"
+ordinal: 0
+kind: "how"
+text: "Server side of dashboard restart. Only with --app does tray_worker.main_loop give APP a duplicate of the ready report pipe. tray_process._read_ready keeps reading after the first line until EOF. The tray replies over worker stdin: watch_parent → hear → call_soon_threadsafe on the server loop. Concurrent requests share a shielded task and briefly reuse an accepted answer. Tests: tests/test_restarting.py."
+hash: "span2:461ca2a048adb3bd"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/restarting.py"
+symbol: "App"
+ordinal: 0
+kind: "how"
+text: "tray_worker hands APP the ready pipe with --app; --desktop enables tagged commands on it. Restart callers share a shielded task; command rejects concurrent use and shields the exchange even on disconnect. stdin replies pass through hear to the server loop; stale tags are ignored. See test_desktop_api.py and test_restarting.py."
+hash: "span2:afcd268c915c8d66"
+written: "2026-12-26"
+commit: "baae342"
 by: "agent-20"
 ---
 
@@ -2580,6 +2838,22 @@ hash: "span2:078958d23edd9cf1"
 written: "2026-12-25"
 commit: "92656d4"
 by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/settings.py"
+symbol: "load_settings"
+ordinal: 0
+kind: "how"
+text: "Parse winning layers only. Invalid soft settings fall back to default or spec.off. source_of can then say default, but winning_source retains rejected flag/env/.env overrides (including disabled MLX mode) so dashboard changes cannot claim to supersede them. See test_ntfy_settings.py and test_setup_api.py."
+hash: "span2:da14f38223c39085"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -2603,6 +2877,22 @@ text: "The sign-ins the server waits for, one task per account id (\"default\" t
 hash: "span2:9e4d6b8e6f3984c1"
 written: "2026-12-25"
 commit: "92656d4"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/signin.py"
+symbol: "SignIns"
+ordinal: 0
+kind: "how"
+text: "One task per account id (default too) in SIGNINS; no request waits for one. browser() uses BrowserTransport.open_window and warmup.wait_for_login; _keep checks the default identity when its Chrome runs before checking an added login. code() runs CodeRuntime.flow then confirm(). Ended sign-ins stay readable KEEP_SECONDS (10 min), but labels() lists only open ones for control_api._signing_in. Shutdown cancels tasks() before closing browsers; cancel or removal can also end a sign-in early. conftest calls SIGNINS.clear(). Tests: test_accounts_signin.py, test_restarting.py."
+hash: "span2:157d7e908483302c"
+written: "2026-12-26"
+commit: "0153d13"
 by: "agent-20"
 ---
 
@@ -3885,6 +4175,39 @@ hash: "span2:072790d3b82a3626"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/tray.py"
+symbol: "_Tray"
+ordinal: 0
+kind: "how"
+text: "pystray setup signals ready. GUI tick starts the worker, ignores stale polls and skips equal idle views. Only cancel(), asked() and answer() cross into ProxyProcess from the GUI. _answer_dashboard refuses during install, stop, quit or after _ASK_SECONDS; when enabled it answers before submitting the normal restart, clearing debounce. _cancel_start runs before Start and after Stop during retries, each quitting tick and before join. tick raises on a dead worker. On Windows clear ready before icon.stop() to avoid pumping Tk after WM_STOP. Install requires the confirmed _View by identity and _install rechecks full ProxyStatus. _reopen handles a second launch; during Quit sets reopening for relaunch after unlock. self.stopped remembers user Stop even on later error."
+see_also: "tests/test_windows_tray.py, tests/test_mac_window.py, tests/test_tray_menu.py, tests/test_tray_show.py, tests/test_restarting.py"
+hash: "span2:ba31f7002c50ad4d"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/tray.py"
+symbol: "_Tray"
+ordinal: 0
+kind: "how"
+text: "GUI tick starts the worker and handles dashboard restart via _answer_dashboard before dispatching fresh desktop questions only when idle, running and not closing. Setting busy before enqueue also protects Quit during install. _cancel_start interrupts startup retries; tick detects worker death. See test_tray_menu.py, test_restarting.py, test_desktop_api.py."
+hash: "span2:99ae58c243c61b59"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -3910,6 +4233,51 @@ hash: "span2:4fc7a304a1182cc9"
 written: "2026-12-22"
 commit: "b3e709b"
 by: "frontend"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/tray.py"
+symbol: "_worker"
+ordinal: 0
+kind: "how"
+text: "With a native window, snapshot changes and server actions reset links. Worker probes running/external immediately and repeats after _LINK_RETRY while MCP is absent (timeout also counts). Without a window uses _check instead of _offer and does not install. Only auto/start/restart open _START_RETRY_FOR while error with retry=True; queue timeout at retry_at becomes retry. start/stop/restart/install/quit reset it, check/login do not. Start and restart report process.notice for settings put back; retry keeps the previous notice if none. show returns a snapshot; GUI decides whether to start."
+see_also: "tests/test_tray_menu.py (clock fixture), tests/test_mac_window.py test_missing_mcp_retries_on_worker_until_confirmed; src/qwen_proxy/tray_links.py"
+hash: "span2:ccc7d69b6acbc11d"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/tray.py"
+symbol: "_worker"
+ordinal: 0
+kind: "how"
+text: "Serializes native actions and tray_desktop.Question. Native check/install revoke the page offer, page check/install clear the native target. Desktop.run true signals relaunch; errors can populate _View.crash from tray_diagnostics.latest. Windowed link probes retry while MCP is missing, separately from startup retries."
+hash: "span2:b8306303669f678a"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
+---
+
+---
+file: "src/qwen_proxy/tray_desktop.py"
+symbol: "Desktop"
+ordinal: 0
+kind: "how"
+text: "server/desktop_api → restarting.APP.command → tray_process → GUI tick → serial tray worker. Desktop scopes offers and login revisions to the child. _install checks offer, SHA, freshness and running owner, revokes and answers before stopping the server. Acceptance is not installation success. See test_desktop_api.py."
+hash: "span2:b6e8cc1e4459c2f6"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -3948,6 +4316,95 @@ hash: "span2:90738f16fc35e6a7"
 written: "2026-12-22"
 commit: "b3e709b"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/tray_process.py"
+symbol: "ProxyProcess"
+ordinal: 0
+kind: "how"
+text: "Pins numeric loopback host and port. _ready validates the first JSON line (port/ui/wireguard or a _FAILURES error checked by _field); subsequent lines reach _hear. asked() ignores requests not from the current child. Only self._proc gets EOF/terminate/kill; stop_failed retains it. start() shares cancellation across put-back retries but replaces the result queue for each child. cancel() wakes _ready; _lock decides ready versus cancelled. During restart’s stop phase there is no start to cancel. _health identifies external servers; _External.check serializes later Start and daemon probes and sets done on loss only when _available succeeds at the original address. status() reads snapshots without waiting on HTTP."
+see_also: "tests/test_tray_process.py; tests/test_tray_lifecycle.py; tests/test_tray_links.py; tests/test_restarting.py; tray_worker._failure"
+hash: "span2:b8632438802f03fb"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/tray_process.py"
+symbol: "ProxyProcess"
+ordinal: 0
+kind: "how"
+text: "_ready consumes the first worker line; _hear handles later requests, take_desktop checks child identity again. Each attempt owns its pipes; unsuccessful starts run _stop in finally. _cut_off triggers put-back when the old WireGuard IP is available but the replacement is not. Otherwise the server can wait for an address. See test_tray_process.py and test_restarting.py."
+hash: "span2:e88ea754cf055f15"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
+---
+
+---
+file: "src/qwen_proxy/tray_process.py"
+symbol: "_hand_back"
+ordinal: 0
+kind: "how"
+text: "If startup still fails after put-backs and was not cancelled, walk them backwards. restarting.explained compares each failure with the next. For unproven causes hand_back restores the user’s settings except intervening changes, restores prior notes and rolls the reported error back to match. Remaining put-backs supply process.notice."
+hash: "span2:891f0318b2d87dfb"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+---
+
+---
+file: "src/qwen_proxy/tray_process.py"
+symbol: "_put_back"
+ordinal: 0
+kind: "how"
+text: "Prefer _waiting pairs from the accepted dashboard restart, even for an external server on the new port. With no pairs, only error (not external) compares config.env at the last working and attempted starts via restarting.changed; unknown cause considers only AT_START since live changes are unknown to the app. Skip keys already undone, retry after each successful put_back. Saved.lines preserves original spelling where the working value matches."
+hash: "span2:9dc9c90bdc83414d"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+---
+
+---
+file: "src/qwen_proxy/tray_process.py"
+symbol: "_start"
+ordinal: 0
+kind: "trap"
+text: "The app pins QWEN_HOST and QWEN_PORT in the child environment. Without --app KEY=SOURCE they look like env overrides and disappear from pending restart changes. tray_worker restores non-env sources and drops those pins after binding. Port 0 and a differently written host deliberately stay pinned. Tests: test_restarting.py::test_what_the_app_writes_another_way_does_not_wait and test_a_port_of_the_apps_environment_stays_one."
+evidence: "`((\"QWEN_HOST\", host == config.host), (\"QWEN_PORT\", port != 0)) if same]`"
+hash: "span2:d0c84b20db5be047"
+quote: "quote:4c0067188c4529a7"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/tray_process.py"
+symbol: "_start"
+ordinal: 0
+kind: "trap"
+text: "Pass KEY=SOURCE after --app --desktop for the preflight pins, or they look like environment overrides and disappear from pending settings. Port 0 and a differently written host deliberately stay pinned. See test_restarting.py."
+evidence: "`((\"QWEN_HOST\", host == config.host), (\"QWEN_PORT\", port != 0)) if same]`"
+hash: "span2:0a42718c2b1125b1"
+quote: "quote:4c0067188c4529a7"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -4013,6 +4470,51 @@ hash: "span2:a4c875357d0bce53"
 written: "2026-12-22"
 commit: "b3e709b"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/tray_worker.py"
+symbol: "_serve"
+ordinal: 0
+kind: "how"
+text: "Uvicorn runs on the main thread so eventlog.install finds server.should_exit through SIGINT. TrayServer.startup starts watch_parent before lifespan, captures lifespan exceptions and converts failed bind SystemExit via __context__. stdin commands go to APP.hear; EOF or stop sets stopping, then on_tick sets should_exit (not during startup, which would skip reporting). The watcher exits the process after _ORPHAN_TIMEOUT. After all binds main_loop restores --app sources and duplicates the pipe for APP.listen only with --app. _report sends port/ui/wireguard and closes the original, not the duplicate."
+see_also: "tests/test_tray_worker.py; tests/test_tray_lifecycle.py; tests/test_restarting.py; tray_process._FAILURES"
+hash: "span2:2299d4683f9343f7"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/tray_worker.py"
+symbol: "_serve"
+ordinal: 0
+kind: "how"
+text: "TrayServer starts watch_parent before lifespan. main_loop restores non-env pin sources, sets APP.desktop from --desktop and duplicates the ready pipe for APP.listen in app mode. _report gives the initial port/ui/wireguard, not proof the tunnel is listening. on_tick handles stop after startup. See test_tray_worker.py and test_tray_lifecycle.py."
+hash: "span2:b008ee0acccea415"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
+---
+
+---
+file: "src/qwen_proxy/tunnel.py"
+symbol: "Tunnel"
+ordinal: 0
+kind: "how"
+text: "cli._reserve_sockets can begin without a tunnel socket. watched wraps the uvicorn main loop; watch retries and _listen appends the late listener to server.servers for normal shutdown. Distinguish waiting (never bound), away, port taken and listening. See test_tunnel.py."
+hash: "span2:92361070726f90e2"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---

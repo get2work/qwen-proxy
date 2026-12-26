@@ -28,6 +28,22 @@ hash: "span:9ebc1a669c967bdd"
 written: "2026-12-25"
 commit: "92656d4"
 by: "agent-20"
+retired: true
+reason: "replaced by frontend, 2026-12-26"
+retired_by: "frontend"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/accounts.js"
+symbol: "createAccounts"
+ordinal: 0
+kind: "where"
+text: "Accounts tab: GET /ui/api/accounts. byButton() checks for `signin` in at least one row; otherwise the add/remove commands are shown. The new account request sets take_over when the group is empty. openProgress follows its sign-in. unsaved() reports edits to restart.js, empty until the tab was opened. Tests: tests/ui/signin.test.mjs and accounts.test.mjs."
+hash: "span:66e4214bccca67e7"
+written: "2026-12-26"
+commit: "0153d13"
+by: "frontend"
 ---
 
 ---
@@ -60,6 +76,24 @@ quote: "quote:ee8142ae002c921a"
 written: "2026-12-25"
 commit: "92656d4"
 by: "agent-20"
+retired: true
+reason: "replaced by frontend, 2026-12-26"
+retired_by: "frontend"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/accounts.js"
+symbol: "createAccounts"
+ordinal: 0
+kind: "how"
+text: "load() discards a read overtaken by an answered change or by a newer drawn read. send() wraps changes and signals when the caller must read again; an open dialog stops redraws unless it is the sign-in one (progress). unsaved() handles the never-opened tab (!data) since the restart bar asks on every tab."
+evidence: "`const old = () => began !== answered || read < shownRead;`"
+hash: "span:66e4214bccca67e7"
+quote: "quote:ee8142ae002c921a"
+written: "2026-12-26"
+commit: "0153d13"
+by: "frontend"
 ---
 
 ---
@@ -71,6 +105,38 @@ hash: "content:d224f12b8c2a56a4"
 quote: "quote:541b64df3c163685"
 written: "2026-12-25"
 commit: "92656d4"
+by: "agent-20"
+retired: true
+reason: "replaced by frontend, 2026-12-26"
+retired_by: "frontend"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/app.css"
+kind: "trap"
+text: "A .visually-hidden label inside a scroll box whose ancestors are all static can lengthen the document (earlier measurement: scrollHeight 2866 on a 900 px chat page). Keep buttons and scroll boxes positioned when adding a scroll container or an icon button with a hidden label."
+evidence: "`.btn, .icon-btn, .seg-btn, .chat-scroll, .log-view, .table-wrap, .dialog-body, .palette-list, .msg, .att-tray { position: relative; }`"
+hash: "content:734c02fe17778eb3"
+quote: "quote:541b64df3c163685"
+written: "2026-12-26"
+commit: "0153d13"
+by: "frontend"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/app.css"
+kind: "trap"
+text: "Keep scroll boxes and icon buttons positioned so .visually-hidden labels inside cannot extend the document. Check scrollHeight in a real browser; dom_stub has no layout."
+evidence: "`.btn, .icon-btn, .seg-btn, .chat-scroll, .log-view, .table-wrap, .dialog-body, .palette-list, .msg, .att-tray { position: relative; }`"
+hash: "content:c030cc4d260048a4"
+quote: "quote:541b64df3c163685"
+written: "2026-12-26"
+commit: "baae342"
 by: "agent-20"
 ---
 
@@ -100,6 +166,66 @@ hash: "span:6131b464582d96fc"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by frontend, 2026-12-26"
+retired_by: "frontend"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/app.js"
+symbol: "beat"
+ordinal: 0
+kind: "how"
+text: "Heartbeat reads /status, discards if statusRevision changed meanwhile (recheck, crossing #verify, document hidden), updates captchas first, returns on #verify. Otherwise learns account labels, feeds Overview, usage and MCP URLs, calls restart.read() (/control) and on Overview gets recent requests. #verify shares the banner buttons and watchWebCooldown. Tests: tests/ui/{overview,cooldown,recheck,captcha_accounts,account_names,restart_page}.test.mjs."
+hash: "span:4b9fbbc03a4ce26d"
+written: "2026-12-26"
+commit: "0153d13"
+by: "frontend"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/app.js"
+symbol: "beat"
+ordinal: 0
+kind: "how"
+text: "Reject stale /status via statusRevision. Update captchas first; #verify returns here. Otherwise feed account labels, Overview, usage, MCP and settings.learn, call restart.read() and fetch recent requests only on Overview."
+hash: "span:fa195a725793c5b0"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/app.js"
+symbol: "restart"
+ordinal: 0
+kind: "how"
+text: "Add a loss check here for a new form outside a dialog. Settings, Code mode, Accounts and Chat each answer separately, including before their tab first loads. createRestart reports a failed check as unknown without dropping other answers. Only an open dialog with input/select/textarea counts, not sign-in progress. Old chat cleanup is a separate confirmation cost. Test: tests/ui/restart_fresh.test.mjs."
+hash: "span:c184c4c604047c3a"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/app.js"
+symbol: "restart"
+ordinal: 0
+kind: "how"
+text: "Register unsaved input here even for unopened tabs: Settings, Code mode, Accounts, Chat, Live check report and editable dialogs. Cleanup, retitle and live work are separate interruptions. Desktop shares these checks. See restart_fresh.test.mjs."
+hash: "span:4c549f3285ce01ea"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -183,6 +309,38 @@ hash: "span:5e88ade732f86b96"
 written: "2026-12-19"
 commit: "afe2c42"
 by: "frontend"
+retired: true
+reason: "replaced by frontend, 2026-12-26"
+retired_by: "frontend"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/chat.js"
+symbol: "createChat"
+ordinal: 0
+kind: "how"
+text: "Chat tab's fetch POST /v1/chat/completions SSE (Authorization: Bearer only with key filled). readStream/readEvents consume data; usage.onChange marks picker options with limits; 429 calls onLimit for usage refresh, limitCard handles model_quota_exhausted. Conversation, attachments and key live in memory only. kept() for restart checks messages, pending attachments and composer, not the key on its own. Tests: tests/ui/{chat,limits,restart_page}.test.mjs."
+hash: "span:47372155126a8d72"
+written: "2026-12-26"
+commit: "0153d13"
+by: "frontend"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/chat.js"
+symbol: "createChat"
+ordinal: 0
+kind: "how"
+text: "Streams /v1/chat/completions via fetch; 429 calls onLimit. Conversation, attachments and key stay in memory. kept() warns restart and update even for just the key or whitespace in the composer. See desktop_chat.test.mjs."
+hash: "span:2ac61dc9aa844a9b"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -194,6 +352,22 @@ text: "\"Delete chats unused for N days\" on the Qwen chats tab. The ids are fix
 hash: "span:2367bb06a358110d"
 written: "2026-12-25"
 commit: "92656d4"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/chats_clean.js"
+symbol: "createCleanup"
+ordinal: 0
+kind: "how"
+text: "Confirm fixed ids grouped by owner, refresh /chats with age, project and account before each batch and drop newly protected or missing rows. POST /chats/prune one account at a time. Account failures stop that account; Stop or network loss stops the rest. See chat_owners.test.mjs and chats_clean.test.mjs."
+hash: "span:e6754e59f7447473"
+written: "2026-12-26"
+commit: "baae342"
 by: "agent-20"
 ---
 
@@ -223,6 +397,22 @@ hash: "span:1ea5f2ee88b6f169"
 written: "2026-12-25"
 commit: "92656d4"
 by: "agent-20"
+retired: true
+reason: "replaced by frontend, 2026-12-26"
+retired_by: "frontend"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/code.js"
+symbol: "createCode"
+ordinal: 0
+kind: "how"
+text: "Overview Qwen Code card (app.js passes code.section to createStatus). GET /code, POST /code/login, /code/login/cancel, /code/logout. available() false if gone or no data. When to use it is saved by POST /settings, outside the kv rebuilt on every poll; unsaved() compares mode.value to modeShown. Pending login rebuilt only on flowKey change to preserve focus. watchDashboard stops polling when hidden or verifying. Tests: tests/ui/from_the_page.test.mjs."
+hash: "span:84814a049be2d4f8"
+written: "2026-12-26"
+commit: "0153d13"
+by: "frontend"
 ---
 
 ---
@@ -320,6 +510,24 @@ quote: "quote:13a641dddd6753f7"
 written: "2026-12-25"
 commit: "92656d4"
 by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/logs.js"
+symbol: "createLogs"
+ordinal: 0
+kind: "trap"
+text: "Wait for .log-line, not only the response: Copy and Download use displayed lines and background tabs may get few frames. The desktop crash report is a separate control."
+evidence: "`if (queue.length && !frame) frame = requestAnimationFrame(flush);`"
+hash: "span:f2a3b343c277281b"
+quote: "quote:13a641dddd6753f7"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
 
 ---
@@ -371,6 +579,46 @@ by: "frontend"
 ---
 
 ---
+file: "src/qwen_proxy/server/ui/assets/restart.js"
+symbol: "createRestart"
+ordinal: 0
+kind: "how"
+text: "Heartbeat and Settings saves call read() for GET /control until absent (e.g. 404). ask refreshes before confirmation; send posts the current id. While waiting (also on another device’s under_way), under() suppresses the offline banner. A separate visible-page poller checks the original address every second, 5 s in lost. A different id or /control 404 triggers session(true); session 404 means no reload. Auto-reload needs every current loss name in agreed (captured at send), otherwise show Reload. Tests: tests/ui/restart.test.mjs, restart_page.test.mjs."
+hash: "span:2b914bcbf0be14a1"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/restart.js"
+symbol: "createRestart"
+ordinal: 0
+kind: "how"
+text: "read() checks /control unless absent, installing or waiting. After a restart, look polls the original address and refreshes the session before reload. Input during the wait clears agreed losses; any new loss or onReturn veto leaves a Reload button. Desktop install borrows interruptions and losses but owns its wait."
+hash: "span:c8ab25803fd8162d"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/restart.js"
+symbol: "signInCost"
+ordinal: 0
+kind: "how"
+text: "One warning covers all sign-ins: control_api._signing_in returns labels without kinds. server/app.py shutdown cancels SIGNINS tasks and closes LOGIN; BrowserTransport.close stops Chrome only when it owns _proc, not when attached to a manually opened browser."
+hash: "span:91452d5c1cd0df57"
+written: "2026-12-26"
+commit: "0153d13"
+by: "agent-20"
+---
+
+---
 file: "src/qwen_proxy/server/ui/assets/rotation.js"
 kind: "where"
 text: "Words for rotation events, account labels (learn/learnStatus/learnFor/nameOf), the request details' Account and Moved rows, moving.place's notes in words (NOTES), and the checkboxes of QWEN_PROXY_ROTATE_ON (eventChoices writes the text field, which is what is saved). A new event in rotation.EVENTS needs a line in EVENTS and, if it can be set, in CHOICES; without one it shows as its plain name. Labels: each id is asked for once; a list without the id makes it \"a removed account\"; `unread` holds the ids whose list could not be read (shown with the label the row carries, asked again, but not after a 404); on a server without GET /accounts the labels of the status are used. Tests: tests/ui/rotation.test.mjs, account_names.test.mjs."
@@ -389,6 +637,38 @@ text: "Settings tab: five sub-tabs (SETTINGS_TABS lists the dashboard._GROUPS of
 hash: "span:5f3aade43ffe27ed"
 written: "2026-12-25"
 commit: "92656d4"
+by: "agent-20"
+retired: true
+reason: "replaced by frontend, 2026-12-26"
+retired_by: "frontend"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/settings.js"
+symbol: "createSettings"
+ordinal: 0
+kind: "where"
+text: "Five sub-tabs per SETTINGS_TABS plus unlisted groups under Other, search and Changed only over all, unsaved() returns dirty row names for the restart. Current value searched except secrets. go(place), address(), reveal(name) handle #settings/<sub-tab or KEY>, also from the palette. Tests: tests/ui/{settings,settings_address,restart_page}.test.mjs."
+hash: "span:83afe01b6b803c5f"
+written: "2026-12-26"
+commit: "0153d13"
+by: "frontend"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/settings.js"
+symbol: "createSettings"
+ordinal: 0
+kind: "where"
+text: "Six SETTINGS_TABS plus Other for unknown groups. settings_cards.arrange groups the rows; #settings/phone opens alerts and WireGuard, models includes Local assistance. unsaved includes the setup guides as well as dirty rows. See setup_page.test.mjs and settings_address.test.mjs."
+hash: "span:f90cb18e7b97ab21"
+written: "2026-12-26"
+commit: "baae342"
 by: "agent-20"
 ---
 
@@ -463,4 +743,20 @@ hash: "span:24d86e024d94baba"
 written: "2026-12-24"
 commit: "389bc71"
 by: "coder"
+retired: true
+reason: "replaced by agent-20, 2026-12-26"
+retired_by: "agent-20"
+retired_at: "2026-12-26"
+---
+
+---
+file: "src/qwen_proxy/server/ui/assets/verify.js"
+symbol: "createVerify"
+ordinal: 0
+kind: "how"
+text: "#verify[/account] borrows the banner buttons and note via app.js select; beat and watchWebCooldown drive updates. The phone link opens #settings/phone instead of reading the topic here. See verify{,_navigation,_account}.test.mjs."
+hash: "span:3ee91a9e73fd13aa"
+written: "2026-12-26"
+commit: "baae342"
+by: "agent-20"
 ---
